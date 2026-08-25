@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 	"triegraph/internal/plan"
 )
 

@@ -3,7 +3,7 @@ package exec
 import (
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 func loadGraph(t *testing.T, edges [][3]uint64) *kv.Store {

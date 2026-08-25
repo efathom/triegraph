@@ -3,7 +3,7 @@ package kv
 import (
 	badger "github.com/dgraph-io/badger/v4"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 // AdjCursor adapts a Badger iterator to an index.Cursor over the dst values

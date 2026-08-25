@@ -5,7 +5,7 @@ import (
 	"sort"
 	"testing"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 // mapSource serves adjacency cursors over an in-memory graph (test double

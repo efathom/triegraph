@@ -5,7 +5,7 @@ import (
 	"sort"
 	"sync/atomic"
 
-	"triegraph/core/arena"
+	"triegraph/internal/arena"
 )
 
 // Ring is the Tier-1 immutable adjacency snapshot (spec §4.3). It is

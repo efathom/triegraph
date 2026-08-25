@@ -7,12 +7,12 @@ import (
 	"context"
 	"sync"
 
-	"triegraph/core/exec"
-	"triegraph/core/index"
-	"triegraph/core/kv"
 	"triegraph/internal/bolt"
 	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
+	"triegraph/internal/exec"
+	"triegraph/internal/index"
+	"triegraph/internal/kv"
 	"triegraph/internal/plan"
 )
 

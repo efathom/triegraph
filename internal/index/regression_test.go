@@ -3,7 +3,7 @@ package index
 import (
 	"testing"
 
-	"triegraph/core/arena"
+	"triegraph/internal/arena"
 )
 
 // B7: adjacency keys are src|etype|dst|seq, so parallel edges to the same

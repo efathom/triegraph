@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"triegraph/core/exec"
-	"triegraph/core/kv"
 	"triegraph/internal/catalog"
+	"triegraph/internal/exec"
+	"triegraph/internal/kv"
 	"triegraph/internal/server"
 )
 

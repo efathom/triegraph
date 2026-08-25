@@ -3,7 +3,7 @@ package catalog
 import (
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 func open(t *testing.T) *KV {

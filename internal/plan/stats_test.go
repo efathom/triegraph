@@ -3,7 +3,7 @@ package plan
 import (
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 func TestKVStatsReportsRecordedCardinalities(t *testing.T) {

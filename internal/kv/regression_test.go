@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 func openTest(t *testing.T, opts Options) *Store {

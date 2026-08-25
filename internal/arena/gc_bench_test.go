@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"triegraph/core/arena"
+	"triegraph/internal/arena"
 )
 
 // M0-3 GC-pause baseline harness (plan §3.3 M0-3, spec NFR-12 gate).

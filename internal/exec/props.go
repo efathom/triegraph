@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 // PropertySource reads vertex properties for projection and filtering.

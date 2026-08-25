@@ -19,23 +19,14 @@ jobs:
           go-version: '1.26.x'
           cache: true
 
-      # make ci = vet (both modules), lint (if present), tests + -race on the
-      # root module, tests + -race on the nested core/ module, and the
-      # codegen drift check.
+      # make ci = fmt-check, vet, lint (if present), tests + -race, and the
+      # codegen drift check. One module since the M2 restructure.
       - name: make ci
         run: make ci
 
-      # Lint both modules: golangci-lint does not traverse a nested module,
-      # so core/ (its own go.mod) is linted from its working directory.
-      - name: golangci-lint (root)
+      - name: golangci-lint
         uses: golangci/golangci-lint-action@v6
         with:
-          args: --timeout=5m
-
-      - name: golangci-lint (core)
-        uses: golangci/golangci-lint-action@v6
-        with:
-          working-directory: core
           args: --timeout=5m
 
       # NFR-12 GC-pause regression gate (see docs/m0-gc-baseline.md).

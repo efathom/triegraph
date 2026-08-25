@@ -3,8 +3,8 @@ package plan
 import (
 	"testing"
 
-	"triegraph/core/exec"
-	"triegraph/core/kv"
+	"triegraph/internal/exec"
+	"triegraph/internal/kv"
 )
 
 // End-to-end: a real store, a real plan, real rows out.

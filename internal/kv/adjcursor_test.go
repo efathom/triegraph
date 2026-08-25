@@ -3,7 +3,7 @@ package kv
 import (
 	"testing"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 func TestAdjCursorEndToEnd(t *testing.T) {

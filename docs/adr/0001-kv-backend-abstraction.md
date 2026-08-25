@@ -4,11 +4,11 @@
 - **Date:** 2026-08-17
 - **Relates to:** spec §4.2 (partition-local KV encoding), spec §4.5
   (compaction/rebuild), spec §7.1 (multi-Raft), spec §15 risk **R7**
-  (storage-engine swap), plan §2.1 (deps), plan §4.1/§4.2 (verified `core/kv`)
+  (storage-engine swap), plan §2.1 (deps), plan §4.1/§4.2 (verified `internal/kv`)
 
 ## Context
 
-Every graph row in a partition is a byte string under the `core/kv` key
+Every graph row in a partition is a byte string under the `internal/kv` key
 codec (big-endian, partition-prefixed, tags 0x01/0x02 adjacency, 0x04 props,
 0x05 labels, 0x06 stats, 0x07 replica dir — spec §4.2). The LTJ cursor
 contract requires **lexicographic byte order == tuple order**, so the
@@ -21,7 +21,7 @@ Three concerns shape the choice:
    timestamp.
 2. **Durability split.** Raft provides the write-ahead durability (plan
    §5.6 M2-1); the KV is a *replicated log follower* store. The engine's own
-   sync-on-commit is not needed (TiKV's raftdb/kvdb split — `core/kv/store.go`
+   sync-on-commit is not needed (TiKV's raftdb/kvdb split — `internal/kv/store.go`
    runs `WithSyncWrites(false)`).
 3. **Swap risk (spec R7).** Badger's LSM table-reuse / vlog behavior under
    heavy graph writes is an open risk; the fix must be an engine swap, not a
@@ -30,12 +30,12 @@ Three concerns shape the choice:
 ## Decision
 
 The frozen contract is the **exported method set of the concrete types
-`core/kv.Store` and `core/kv.Txn`** (plus the pure key codec). A swap target
+`internal/kv.Store` and `internal/kv.Txn`** (plus the pure key codec). A swap target
 must implement this surface; interface-ification happens only at swap time
 (no consumers depend on the concrete types today beyond this method set).
 
 ```go
-// core/kv — the frozen contract (implemented today as concrete types).
+// internal/kv — the frozen contract (implemented today as concrete types).
 // Swap target = a type with this method set.
 //   *Store:
 Update(fn func(*Txn) error) error        // read-write txn (single-partition commit path)
@@ -75,7 +75,7 @@ backup/restore coupling; no sync/durability flags (Raft owns durability).
   out of the core).
 - `ValueThreshold` 1 KiB (spec §4.2 default) keeps small props in-tree and
   large values in the vlog.
-- FlatBuffers/badger are already-resolved deps (`core/go.mod`).
+- FlatBuffers/badger are already-resolved deps (`go.mod`).
 
 ## Alternatives considered
 

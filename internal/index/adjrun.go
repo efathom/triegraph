@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sort"
 
-	"triegraph/core/arena"
+	"triegraph/internal/arena"
 )
 
 // AdjRun is an immutable sorted run of (dst, seq) pairs for one (src, etype)

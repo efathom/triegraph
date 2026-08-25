@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 // TieredCursorSource assembles the index stack of spec §4.3:

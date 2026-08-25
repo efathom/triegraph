@@ -3,8 +3,8 @@ package exec
 import (
 	"sync"
 
-	"triegraph/core/index"
-	"triegraph/core/kv"
+	"triegraph/internal/index"
+	"triegraph/internal/kv"
 )
 
 // KVCursorSource is the production CursorSource: one Badger-backed cursor

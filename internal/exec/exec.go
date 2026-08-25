@@ -7,7 +7,7 @@ package exec
 import (
 	"fmt"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 // Row is one result tuple: variable name -> bound value. Vertex bindings

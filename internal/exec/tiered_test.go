@@ -3,7 +3,7 @@ package exec
 import (
 	"testing"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 func ringOf(t *testing.T, edges [][3]uint64) *index.Ring {

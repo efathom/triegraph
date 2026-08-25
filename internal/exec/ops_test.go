@@ -5,7 +5,7 @@ import (
 	"sort"
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 // rowSource serves a static row list (test double for cursor/scan sources).

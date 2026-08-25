@@ -3,7 +3,7 @@ package exec
 import (
 	"sort"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 // M1-4 operator set (plan §4.9): Aggregate, HashJoin, Sort, Limit,

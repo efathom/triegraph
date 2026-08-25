@@ -1,8 +1,9 @@
 # Triegraph build orchestration (plan §2.2). Codegen is hermetic and CI-checked:
 # generated files are committed; CI regenerates and fails on diff.
 #
-# The repo is a Go workspace of two modules: the root module (cmd/, internal/)
-# and the nested core/ module (verified graph primitives). `ci` covers both.
+# The repo is a single Go module, `triegraph`: cmd/ and internal/. The nested
+# core/ module and the go.work workspace were collapsed into internal/ ahead of
+# M2, so one vet/test/race pass covers everything.
 
 GO          ?= go
 PROTOC      ?= protoc
@@ -22,16 +23,15 @@ JAVA        ?= java
 # codegen owns; drift-check uses the same list.
 # Directories owned by codegen. `go vet` analyses dependencies as well as the
 # named packages, so these cannot be excluded by package selection — the ANTLR
-# output trips `unreachable` ~95 times and fails the root module's vet no
-# matter which packages are listed. The root module therefore drops that one
-# analyser; golangci-lint still reports unreachable code in hand-written files,
-# because it skips files carrying the "Code generated ... DO NOT EDIT." header.
-# The core/ module has no generated code and runs the full analyser set.
+# output trips `unreachable` ~95 times and fails vet no matter which packages
+# are listed. The module therefore drops that one analyser; golangci-lint still
+# reports unreachable code in hand-written files, because it skips files
+# carrying the "Code generated ... DO NOT EDIT." header.
 GENDIRS     := internal/rpc internal/cypher/parser
 VETFLAGS    ?= -unreachable=false
 
-.PHONY: all build test race vet core-vet lint fmt-check proto grammar drift-check ci \
-	bench bench-gc fuzz-parser core-test core-race clean
+.PHONY: all build test race vet lint fmt-check proto grammar drift-check ci \
+	bench bench-gc fuzz-parser clean
 
 all: build
 
@@ -51,25 +51,16 @@ vet:
 # `gofmt -l` prints offending files and exits 0, so the exit status has to
 # be derived from the output or an unformatted tree passes CI silently.
 fmt-check:
-	@bad=$$($(GO)fmt -l . ./core 2>/dev/null | grep -v -e '^internal/rpc/' -e '^internal/cypher/parser/' -e '/internal/rpc/' -e '/internal/cypher/parser/' || true); \
+	@bad=$$($(GO)fmt -l . 2>/dev/null | grep -v -e '^internal/rpc/' -e '^internal/cypher/parser/' || true); \
 	if [ -n "$$bad" ]; then \
 	  echo "not gofmt-clean:"; echo "$$bad"; \
 	  echo "run: gofmt -w ."; \
 	  exit 1; \
 	fi
 
-core-vet:
-	cd core && $(GO) vet ./...
-
-core-test:
-	cd core && $(GO) test ./...
-
-core-race:
-	cd core && $(GO) test -race ./...
-
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then \
-	  golangci-lint run ./... && cd core && golangci-lint run ./...; \
+	  golangci-lint run ./...; \
 	elif [ -n "$$LINT_OPTIONAL" ]; then \
 	  echo "golangci-lint not installed — skipping (LINT_OPTIONAL is set)"; \
 	else \
@@ -119,7 +110,7 @@ drift-check:
 
 # fmt-check runs first: it is the cheapest check and the one most likely to
 # be the reason a diff is noisy.
-ci: fmt-check vet core-vet lint test race core-test core-race drift-check
+ci: fmt-check vet lint test race drift-check
 
 # Parse is network-facing; FuzzParse asserts it never panics and never
 # returns neither a statement nor a classified error.
@@ -136,10 +127,10 @@ fuzz-parser:
 	  -fuzztime $(FUZZTIME) -fuzzminimizetime $(FUZZMINTIME)
 
 bench-gc:
-	cd core && $(GO) test -run '^$$' -bench GCPause -benchtime=100x -benchmem ./arena/
+	$(GO) test -run '^$$' -bench GCPause -benchtime=100x -benchmem ./internal/arena/
 
 bench:
-	cd core && $(GO) test -bench=. -benchmem ./...
+	$(GO) test -bench=. -benchmem ./...
 
 clean:
 	rm -rf internal/rpc/*.pb.go internal/cypher/parser

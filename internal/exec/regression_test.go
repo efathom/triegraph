@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"triegraph/core/index"
+	"triegraph/internal/index"
 )
 
 // countingCursor records that it was released, so the operator tests can
