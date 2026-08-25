@@ -1,0 +1,436 @@
+// Package server wires the parser, planner, store and Bolt protocol into a
+// runnable single-node query engine (spec §3.1, plan §9.3).
+package server
+
+import (
+	"container/list"
+	"context"
+	"sync"
+
+	"triegraph/core/exec"
+	"triegraph/core/index"
+	"triegraph/core/kv"
+	"triegraph/internal/bolt"
+	"triegraph/internal/catalog"
+	"triegraph/internal/cypher"
+	"triegraph/internal/plan"
+)
+
+// DefaultPlanCacheSize bounds the plan cache. It is a hard bound, not a
+// hint: the Bolt port accepts arbitrary Cypher, so an unbounded cache is a
+// memory leak that any client can drive.
+const DefaultPlanCacheSize = 512
+
+// Options configures a Node.
+type Options struct {
+	Dir           string
+	PID           uint32
+	InMemory      bool
+	PlanCacheSize int
+}
+
+// Node is a single-partition query engine: a store, a catalog and a plan
+// cache. M1 is single-node; distribution lands in M2.
+type Node struct {
+	store *kv.Store
+	cat   *catalog.KV
+	pid   uint32
+
+	mu    sync.Mutex
+	cache map[string]*list.Element // canonical query text -> LRU entry
+	lru   *list.List
+	cap   int
+
+	snapMu   sync.RWMutex
+	snapshot *index.Ring         // Tier-1 immutable snapshot
+	delta    *index.Ring         // Tier-0 delta run (reserved for M2)
+	dirty    map[uint64]struct{} // vertices written since the snapshot
+}
+
+// cacheEntry is one plan-cache row. The canonical query text is stored, not
+// just its hash: Normalize's key is a 64-bit FNV of the canonical form, and
+// trusting a bare hash means a collision silently runs someone else's plan.
+type cacheEntry struct {
+	canon string
+	node  plan.Node
+}
+
+// Open opens the store and catalog for a partition.
+func Open(opts Options) (*Node, error) {
+	s, err := kv.Open(kv.Options{Dir: opts.Dir, InMemory: opts.InMemory})
+	if err != nil {
+		return nil, err
+	}
+	cat, err := catalog.Open(s, opts.PID)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	size := opts.PlanCacheSize
+	if size <= 0 {
+		size = DefaultPlanCacheSize
+	}
+	return &Node{
+		store: s, cat: cat, pid: opts.PID,
+		cache: map[string]*list.Element{},
+		lru:   list.New(),
+		cap:   size,
+		dirty: map[uint64]struct{}{},
+	}, nil
+}
+
+func (n *Node) Close() error {
+	n.snapMu.Lock()
+	if n.snapshot != nil {
+		n.snapshot.Close()
+		n.snapshot = nil
+	}
+	if n.delta != nil {
+		n.delta.Close()
+		n.delta = nil
+	}
+	n.snapMu.Unlock()
+	return n.store.Close()
+}
+
+// Store exposes the underlying store for read-only use.
+func (n *Node) Store() *kv.Store { return n.store }
+
+// Catalog exposes the catalog to the LDBC loader.
+func (n *Node) Catalog() *catalog.KV { return n.cat }
+
+// PID reports the partition this node serves.
+func (n *Node) PID() uint32 { return n.pid }
+
+// plan parses and plans a query, reusing a cached plan when one matches.
+//
+// The cache key is the query's canonical form with literals stripped, and
+// Normalize hands back the literals it stripped as $np parameters. Both
+// halves have to be used together: caching on the stripped form while
+// planning the ORIGINAL statement bakes the first caller's literals into
+// the plan, and every later caller with the same query shape silently gets
+// the first caller's answers.
+func (n *Node) plan(query string) (plan.Node, map[string]any, error) {
+	st, err := cypher.Parse(query)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, canon, params := cypher.NormalizeCanonical(st)
+
+	n.mu.Lock()
+	if el, ok := n.cache[canon]; ok {
+		n.lru.MoveToFront(el)
+		e := el.Value.(*cacheEntry)
+		n.mu.Unlock()
+		return e.node, params, nil
+	}
+	n.mu.Unlock()
+
+	var stats plan.Stats
+	if err := n.store.ViewAt(0, func(x *kv.Txn) error {
+		var e error
+		stats, e = plan.NewKVStats(x, n.pid)
+		return e
+	}); err != nil {
+		return nil, nil, err
+	}
+	// Plan the NORMALIZED statement, whose literals are now $np parameters,
+	// so the cached plan is literal-free and reusable.
+	lp, err := plan.Build(st, n.cat, stats)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	n.mu.Lock()
+	if el, ok := n.cache[canon]; ok { // lost the race; keep one entry
+		n.lru.MoveToFront(el)
+		e := el.Value.(*cacheEntry)
+		n.mu.Unlock()
+		return e.node, params, nil
+	}
+	el := n.lru.PushFront(&cacheEntry{canon: canon, node: lp})
+	n.cache[canon] = el
+	for n.lru.Len() > n.cap {
+		back := n.lru.Back()
+		n.lru.Remove(back)
+		delete(n.cache, back.Value.(*cacheEntry).canon)
+	}
+	n.mu.Unlock()
+	return lp, params, nil
+}
+
+// Run parses, plans and executes a query, returning a streaming Result.
+func (n *Node) Run(ctx context.Context, query string, params map[string]any) (bolt.Result, error) {
+	lp, lit, err := n.plan(query)
+	if err != nil {
+		return nil, err
+	}
+	// Caller parameters win over the literals Normalize lifted out; the two
+	// namespaces are disjoint ($np... is generated), so this is a merge, not
+	// an override.
+	merged := make(map[string]any, len(lit)+len(params))
+	for k, v := range lit {
+		merged[k] = v
+	}
+	for k, v := range params {
+		merged[k] = v
+	}
+	return n.open(ctx, lp, merged)
+}
+
+// Explain parses and plans a query, returning the EXPLAIN rendering without
+// executing it.
+func (n *Node) Explain(query string) (string, error) {
+	lp, _, err := n.plan(query)
+	if err != nil {
+		return "", err
+	}
+	return plan.Explain(lp), nil
+}
+
+// open starts a read transaction that lives as long as the Result (Badger
+// transactions are not goroutine-safe, so the result is single-consumer,
+// which matches Bolt's one-PULL-at-a-time model), builds a cursor source,
+// compiles, and adapts the operator to bolt.Result.
+func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (bolt.Result, error) {
+	cols := plan.Columns(lp)
+	etypes := planEdgeTypes(lp)
+	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
+
+	n.snapMu.RLock()
+	snap, delta := n.snapshot, n.delta
+	dirty := n.dirtySnapshot()
+	n.snapMu.RUnlock()
+
+	var src exec.CursorSource = kvSrc
+	if snap != nil {
+		src = exec.NewTieredCursorSource(snap, delta, kvSrc, etypes,
+			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
+	}
+	txn, err := n.store.NewReadTxn(0)
+	if err != nil {
+		kvSrc.Close()
+		return nil, err
+	}
+	op, err := plan.Compile(lp, plan.Env{
+		Cursors: src,
+		Props:   exec.NewKVPropertySource(txn, n.pid),
+		Labels:  exec.NewKVLabelSource(txn, n.pid),
+		Txn:     txn, PID: n.pid, Params: params, Cat: n.cat,
+	})
+	if err != nil {
+		txn.Discard()
+		kvSrc.Close()
+		return nil, err
+	}
+	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx}, nil
+}
+
+// dirtySnapshot copies the dirty set. Callers must hold snapMu.
+func (n *Node) dirtySnapshot() map[uint64]struct{} {
+	out := make(map[uint64]struct{}, len(n.dirty))
+	for v := range n.dirty {
+		out[v] = struct{}{}
+	}
+	return out
+}
+
+// opResult adapts an exec.Operator to bolt.Result.
+type opResult struct {
+	op   exec.Operator
+	src  *exec.KVCursorSource
+	txn  *kv.Txn
+	cols []string
+	ctx  context.Context
+	row  []any
+	err  error
+	done bool
+}
+
+func (r *opResult) Columns() []string { return r.cols }
+
+func (r *opResult) Next() bool {
+	if r.err != nil {
+		return false
+	}
+	// Cancellation is checked per row: a query over a large label scan can
+	// run for a long time, and the client may be gone.
+	if err := r.ctx.Err(); err != nil {
+		r.err = err
+		return false
+	}
+	if !r.op.Next() {
+		return false
+	}
+	row := r.op.Row()
+	out := make([]any, len(r.cols))
+	for i, c := range r.cols {
+		out[i] = bolt.ValueOf(row[c])
+	}
+	r.row = out
+	return true
+}
+
+func (r *opResult) Row() []any { return r.row }
+
+func (r *opResult) Err() error {
+	if r.err != nil {
+		return r.err
+	}
+	return r.op.Err()
+}
+
+func (r *opResult) Close() {
+	if r.done {
+		return
+	}
+	r.done = true
+	r.op.Close()
+	r.src.Close()
+	r.txn.Discard()
+}
+
+// planEdgeTypes collects every edge type the plan touches, so the cursor
+// source can restrict its scans to them.
+func planEdgeTypes(n plan.Node) []uint16 {
+	var out []uint16
+	seen := map[uint16]bool{}
+	add := func(ets []uint16) {
+		for _, et := range ets {
+			if !seen[et] {
+				seen[et] = true
+				out = append(out, et)
+			}
+		}
+	}
+	var walk func(plan.Node)
+	walk = func(x plan.Node) {
+		if x == nil {
+			return
+		}
+		switch t := x.(type) {
+		case *plan.ExpandOp:
+			add(t.Types)
+		case *plan.Intersect:
+			for _, leg := range t.Via {
+				add(leg.Types)
+			}
+		}
+		for _, c := range plan.Children(x) {
+			walk(c)
+		}
+	}
+	walk(n)
+	return out
+}
+
+// Write runs fn in one write transaction and records which vertices it
+// touched, so the Tier-1 snapshot knows which vertices it can still answer
+// for. Every write to this node must go through here — a write that skips
+// it leaves the snapshot claiming to be complete for a vertex it is not.
+func (n *Node) Write(fn func(*kv.Txn) error) error {
+	var touched []uint64
+	if err := n.store.Update(func(x *kv.Txn) error {
+		if err := fn(x); err != nil {
+			return err
+		}
+		touched = append(touched, x.Touched()...)
+		return nil
+	}); err != nil {
+		return err
+	}
+	n.markDirty(touched)
+	return nil
+}
+
+func (n *Node) markDirty(vids []uint64) {
+	if len(vids) == 0 {
+		return
+	}
+	n.snapMu.Lock()
+	for _, v := range vids {
+		n.dirty[v] = struct{}{}
+	}
+	n.snapMu.Unlock()
+}
+
+// Writer is the ingest seam used by Seed and the LDBC loader.
+type Writer interface {
+	Vertex(label string, props map[string]any) (uint64, error)
+	VertexValue(label string, props map[string]exec.Value) (uint64, error)
+	Edge(src uint64, etype string, dst uint64) error
+}
+
+// Seed runs fn inside a single write transaction, committing on success.
+func (n *Node) Seed(fn func(Writer) error) error {
+	return n.Write(func(x *kv.Txn) error {
+		return fn(&writer{txn: x, cat: n.cat, pid: n.pid})
+	})
+}
+
+type writer struct {
+	txn *kv.Txn
+	cat *catalog.KV
+	pid uint32
+}
+
+func (w *writer) Vertex(label string, props map[string]any) (uint64, error) {
+	typed := make(map[string]exec.Value, len(props))
+	for k, v := range props {
+		typed[k] = anyValue(v)
+	}
+	return w.VertexValue(label, typed)
+}
+
+func (w *writer) VertexValue(label string, props map[string]exec.Value) (uint64, error) {
+	lid, err := w.cat.EnsureLabel(label)
+	if err != nil {
+		return 0, err
+	}
+	vid, err := w.txn.NextVertexID(w.pid)
+	if err != nil {
+		return 0, err
+	}
+	if err := w.txn.CreateVertex(w.pid, vid, []uint16{lid}); err != nil {
+		return 0, err
+	}
+	for name, val := range props {
+		pid, err := w.cat.EnsureProp(name)
+		if err != nil {
+			return 0, err
+		}
+		if err := w.txn.Set(kv.VertexPropKey(w.pid, vid, pid), exec.EncodeValue(val)); err != nil {
+			return 0, err
+		}
+	}
+	return vid, nil
+}
+
+func (w *writer) Edge(src uint64, etype string, dst uint64) error {
+	eid, err := w.cat.EnsureEdgeType(etype)
+	if err != nil {
+		return err
+	}
+	return w.txn.SetEdge(w.pid, src, eid, dst, 0, nil)
+}
+
+func anyValue(a any) exec.Value {
+	switch t := a.(type) {
+	case nil:
+		return exec.Null()
+	case exec.Value:
+		return t
+	case int64:
+		return exec.Int(t)
+	case int:
+		return exec.Int(int64(t))
+	case float64:
+		return exec.Float(t)
+	case string:
+		return exec.Str(t)
+	case bool:
+		return exec.Bool(t)
+	default:
+		return exec.Null()
+	}
+}

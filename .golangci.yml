@@ -1,0 +1,16 @@
+# Generated code (ANTLR parser, protoc output) carries the canonical
+# "Code generated ... DO NOT EDIT." header and is skipped by default; this
+# file only pins the linter set so `make lint` and CI agree.
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -1,0 +1,173 @@
+// Package kv defines Triegraph's partition-local key encoding and the
+// storage-engine abstraction. Keys are big-endian so that lexicographic
+// byte order equals tuple order (required by the LTJ cursor contract).
+//
+// Layout (all keys prefixed with partition ID):
+//
+//	| pid:4B | tag:1B | payload... |
+//
+// Tags (spec §4.2):
+//
+//	0x01 adjacency-out:  src:8  etype:2  dst:8  seq:8
+//	0x02 adjacency-in:   dst:8  etype:2  src:8  seq:8
+//	0x03 vertex prop:    vid:8  propID:2
+//	0x04 vertex stub:    vid:8
+//	0x05 label index:    labelID:2  vid:8
+//	0x06 prop index:     labelID:2  propID:2  enc(val)  vid:8
+//	0x07 replica dir:    vid:8
+//	0x08 stats
+//	0x0A external ID dict
+package kv
+
+import (
+	"encoding/binary"
+	"math"
+)
+
+type Tag byte
+
+const (
+	TagAdjOut     Tag = 0x01
+	TagAdjIn      Tag = 0x02
+	TagVertexProp Tag = 0x03
+	TagVertexStub Tag = 0x04
+	TagLabelIndex Tag = 0x05
+	TagPropIndex  Tag = 0x06
+	TagReplicaDir Tag = 0x07
+	TagStats      Tag = 0x08
+	TagExtID      Tag = 0x0A
+)
+
+const (
+	PIDLen     = 4
+	TagLen     = 1
+	HdrLen     = PIDLen + TagLen
+	AdjKeyLen  = HdrLen + 8 + 2 + 8 + 8 // 31 bytes
+	StubKeyLen = HdrLen + 8
+	PropKeyLen = HdrLen + 8 + 2
+)
+
+func putHdr(k []byte, pid uint32, t Tag) {
+	binary.BigEndian.PutUint32(k[0:], pid)
+	k[4] = byte(t)
+}
+
+// PutStatsHdr writes | pid | TagStats | sub | into k, the common prefix of
+// every statistics/catalog key. k must be at least HdrLen+2 bytes.
+func PutStatsHdr(k []byte, pid uint32, sub uint16) {
+	putHdr(k, pid, TagStats)
+	binary.BigEndian.PutUint16(k[HdrLen:], sub)
+}
+
+// AdjOutKey encodes pid | 0x01 | src | etype | dst | seq.
+func AdjOutKey(pid uint32, src uint64, etype uint16, dst, seq uint64) []byte {
+	k := make([]byte, AdjKeyLen)
+	putHdr(k, pid, TagAdjOut)
+	binary.BigEndian.PutUint64(k[5:], src)
+	binary.BigEndian.PutUint16(k[13:], etype)
+	binary.BigEndian.PutUint64(k[15:], dst)
+	binary.BigEndian.PutUint64(k[23:], seq)
+	return k
+}
+
+// AdjInKey encodes pid | 0x02 | dst | etype | src | seq (reverse adjacency).
+func AdjInKey(pid uint32, dst uint64, etype uint16, src, seq uint64) []byte {
+	k := make([]byte, AdjKeyLen)
+	putHdr(k, pid, TagAdjIn)
+	binary.BigEndian.PutUint64(k[5:], dst)
+	binary.BigEndian.PutUint16(k[13:], etype)
+	binary.BigEndian.PutUint64(k[15:], src)
+	binary.BigEndian.PutUint64(k[23:], seq)
+	return k
+}
+
+// AdjOutPrefix is the seek prefix for the out-adjacency of (src, etype).
+func AdjOutPrefix(pid uint32, src uint64, etype uint16) []byte {
+	k := make([]byte, HdrLen+8+2)
+	putHdr(k, pid, TagAdjOut)
+	binary.BigEndian.PutUint64(k[5:], src)
+	binary.BigEndian.PutUint16(k[13:], etype)
+	return k
+}
+
+// AdjInPrefix is the seek prefix for the in-adjacency of (dst, etype).
+func AdjInPrefix(pid uint32, dst uint64, etype uint16) []byte {
+	k := make([]byte, HdrLen+8+2)
+	putHdr(k, pid, TagAdjIn)
+	binary.BigEndian.PutUint64(k[5:], dst)
+	binary.BigEndian.PutUint16(k[13:], etype)
+	return k
+}
+
+// AdjOutSeekKey positions a cursor at (src, etype, dst, seq=0) — the first
+// edge to dst (used by LTJ Seek).
+func AdjOutSeekKey(pid uint32, src uint64, etype uint16, dst uint64) []byte {
+	return AdjOutKey(pid, src, etype, dst, 0)
+}
+
+// ParseAdjKey decodes any adjacency key (tag 0x01 or 0x02). For TagAdjIn,
+// src/dst are returned in semantic order (src is the edge's source).
+func ParseAdjKey(k []byte) (pid uint32, tag Tag, src uint64, etype uint16, dst, seq uint64) {
+	pid = binary.BigEndian.Uint32(k[0:])
+	tag = Tag(k[4])
+	a := binary.BigEndian.Uint64(k[5:])
+	etype = binary.BigEndian.Uint16(k[13:])
+	b := binary.BigEndian.Uint64(k[15:])
+	seq = binary.BigEndian.Uint64(k[23:])
+	if tag == TagAdjOut {
+		return pid, tag, a, etype, b, seq
+	}
+	return pid, tag, b, etype, a, seq
+}
+
+func VertexStubKey(pid uint32, vid uint64) []byte {
+	k := make([]byte, StubKeyLen)
+	putHdr(k, pid, TagVertexStub)
+	binary.BigEndian.PutUint64(k[5:], vid)
+	return k
+}
+
+func VertexPropKey(pid uint32, vid uint64, prop uint16) []byte {
+	k := make([]byte, PropKeyLen)
+	putHdr(k, pid, TagVertexProp)
+	binary.BigEndian.PutUint64(k[5:], vid)
+	binary.BigEndian.PutUint16(k[13:], prop)
+	return k
+}
+
+func LabelIndexKey(pid uint32, label uint16, vid uint64) []byte {
+	k := make([]byte, HdrLen+2+8)
+	putHdr(k, pid, TagLabelIndex)
+	binary.BigEndian.PutUint16(k[5:], label)
+	binary.BigEndian.PutUint64(k[7:], vid)
+	return k
+}
+
+// LabelIndexPrefix is the seek prefix for all vids holding label.
+func LabelIndexPrefix(pid uint32, label uint16) []byte {
+	k := make([]byte, HdrLen+2)
+	putHdr(k, pid, TagLabelIndex)
+	binary.BigEndian.PutUint16(k[5:], label)
+	return k
+}
+
+// ReplicaDirKey maps vid -> []pid (partitions holding a stub of vid).
+func ReplicaDirKey(pid uint32, vid uint64) []byte {
+	k := make([]byte, StubKeyLen)
+	putHdr(k, pid, TagReplicaDir)
+	binary.BigEndian.PutUint64(k[5:], vid)
+	return k
+}
+
+// EncodeOrderableUint64 maps an int64 domain value to an order-preserving
+// uint64 for use inside TagPropIndex keys (flip the sign bit).
+func EncodeOrderableUint64(v int64) uint64 { return uint64(v) ^ (1 << 63) }
+
+// EncodeOrderableFloat64 is the IEEE-754 order-preserving transform.
+func EncodeOrderableFloat64(f float64) uint64 {
+	b := math.Float64bits(f)
+	if b&(1<<63) != 0 {
+		return ^b // negative: invert all bits
+	}
+	return b | (1 << 63) // non-negative: set sign bit
+}

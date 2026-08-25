@@ -1,0 +1,477 @@
+package ldbc
+
+import (
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"triegraph/core/exec"
+	"triegraph/core/kv"
+	"triegraph/internal/catalog"
+	"triegraph/internal/server"
+)
+
+// Options configures a load.
+type Options struct {
+	BatchSize int
+	Progress  func(Report)
+}
+
+// Report summarises a load.
+type Report struct {
+	Vertices int64
+	Edges    int64
+	Elapsed  time.Duration
+}
+
+// Load streams the LDBC CSV dataset in dir into n.
+func Load(dir string, n *server.Node, opts Options) (Report, error) {
+	if opts.BatchSize <= 0 {
+		opts.BatchSize = 1000
+	}
+	start := time.Now()
+	l := New(n)
+	if err := l.registerSchema(); err != nil {
+		return Report{}, err
+	}
+	rep := Report{}
+	if err := l.loadVertices(dir, opts, &rep); err != nil {
+		return rep, err
+	}
+	if err := l.loadEdges(dir, opts, &rep); err != nil {
+		return rep, err
+	}
+	rep.Elapsed = time.Since(start)
+	return rep, nil
+}
+
+// Loader resolves external ids and streams rows into a node.
+type Loader struct {
+	n   *server.Node
+	cat *catalog.KV
+	pid uint32
+}
+
+// New returns a loader bound to n.
+func New(n *server.Node) *Loader {
+	return &Loader{n: n, cat: n.Catalog(), pid: n.PID()}
+}
+
+// registerSchema ensures every label, edge type and property name has a
+// stable id before any data is read, so ids are dense and deterministic.
+func (l *Loader) registerSchema() error {
+	for _, vf := range vertexFiles {
+		if _, err := l.cat.EnsureLabel(vf.Label); err != nil {
+			return err
+		}
+		for _, p := range vf.Props {
+			if _, err := l.cat.EnsureProp(p.Name); err != nil {
+				return err
+			}
+		}
+	}
+	for _, name := range derivedLabels {
+		if _, err := l.cat.EnsureLabel(name); err != nil {
+			return err
+		}
+	}
+	for _, ef := range edgeFiles {
+		if _, err := l.cat.EnsureEdgeType(ef.EType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// errEOF signals that a batch reached end-of-file: commit and stop.
+var errEOF = errors.New("ldbc: eof")
+
+// openCSV opens an LDBC pipe-separated file and reads its header, returning
+// both the header slice and a name->index map.
+//
+// The slice matters: a self-join file repeats a column name
+// ("Place.id|Place.id"), and the map keeps only the last index for it.
+func openCSV(path string) (*os.File, *csv.Reader, []string, map[string]int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	r := csv.NewReader(f)
+	r.Comma = '|'
+	r.FieldsPerRecord = -1
+	r.ReuseRecord = true // the loader copies what it keeps
+	raw, err := r.Read()
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, nil, err
+	}
+	header := make([]string, len(raw))
+	col := map[string]int{}
+	for i, h := range raw {
+		header[i] = strings.TrimSpace(h)
+		col[header[i]] = i
+	}
+	return f, r, header, col, nil
+}
+
+func (l *Loader) loadVertices(dir string, opts Options, rep *Report) error {
+	for _, vf := range vertexFiles {
+		path := filepath.Join(dir, vf.Prefix+".csv")
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			continue // a dataset may omit a file
+		}
+		if err := l.streamVertices(path, vf, opts, rep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// column binds a propSpec to its index, dropping specs the file does not have.
+type boundProp struct {
+	spec propSpec
+	col  int
+	id   uint16
+}
+
+func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *Report) error {
+	f, r, _, col, err := openCSV(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	idCol, ok := col["id"]
+	if !ok {
+		return fmt.Errorf("ldbc: %s: no id column", path)
+	}
+	props := make([]boundProp, 0, len(vf.Props))
+	for _, spec := range vf.Props {
+		i, ok := col[spec.Name]
+		if !ok {
+			continue
+		}
+		id, err := l.cat.EnsureProp(spec.Name)
+		if err != nil {
+			return err
+		}
+		props = append(props, boundProp{spec: spec, col: i, id: id})
+	}
+	lid, err := l.cat.EnsureLabel(vf.Label)
+	if err != nil {
+		return err
+	}
+	typeCol := -1
+	if vf.TypeColumn != "" {
+		if i, ok := col[vf.TypeColumn]; ok {
+			typeCol = i
+		}
+	}
+
+	base := filepath.Base(path)
+	line := 1 // the header
+	for {
+		done, err := l.batch(func(x *kv.Txn) error {
+			for i := 0; i < opts.BatchSize; i++ {
+				rec, err := r.Read()
+				if err == io.EOF {
+					return errEOF
+				}
+				line++
+				if err != nil {
+					return fmt.Errorf("ldbc: %s line %d: %w", base, line, err)
+				}
+				extID, err := strconv.ParseUint(rec[idCol], 10, 64)
+				if err != nil {
+					return fmt.Errorf("ldbc: %s line %d: bad id %q: %w", base, line, rec[idCol], err)
+				}
+				labels := []uint16{lid}
+				if typeCol >= 0 && typeCol < len(rec) {
+					if extra, err := l.derivedLabel(rec[typeCol]); err != nil {
+						return err
+					} else if extra != 0 {
+						labels = append(labels, extra)
+					}
+				}
+				vid, _, err := x.ResolveExtID(l.pid, lid, extID)
+				if err != nil {
+					return err
+				}
+				if err := x.CreateVertex(l.pid, vid, labels); err != nil {
+					return err
+				}
+				for _, p := range props {
+					if p.col >= len(rec) {
+						continue
+					}
+					val, err := decodeProp(p.spec, rec[p.col])
+					if err != nil {
+						return fmt.Errorf("ldbc: %s line %d: %s: %w", base, line, p.spec.Name, err)
+					}
+					if val.IsNull() {
+						continue
+					}
+					if err := x.Set(kv.VertexPropKey(l.pid, vid, p.id), exec.EncodeValue(val)); err != nil {
+						return err
+					}
+				}
+				rep.Vertices++
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if opts.Progress != nil {
+			opts.Progress(*rep)
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+// derivedLabel maps a `type` column value onto its own label ("city" ->
+// City), or 0 when the value is not one the schema knows.
+func (l *Loader) derivedLabel(raw string) (uint16, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, nil
+	}
+	name := strings.ToUpper(v[:1]) + strings.ToLower(v[1:])
+	for _, known := range derivedLabels {
+		if known == name {
+			return l.cat.EnsureLabel(name)
+		}
+	}
+	return 0, nil
+}
+
+// decodeProp turns one CSV cell into a typed value. LDBC ships everything
+// as text, and storing it that way makes `WHERE m.length > 100` a string
+// comparison — "9" would beat "100".
+func decodeProp(spec propSpec, raw string) (exec.Value, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return exec.Null(), nil
+	}
+	switch spec.Kind {
+	case propInt:
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return exec.Null(), fmt.Errorf("expected an integer, got %q", s)
+		}
+		return exec.Int(n), nil
+	case propDate:
+		t, err := time.Parse(exec.DateLayout, s)
+		if err != nil {
+			return exec.Null(), fmt.Errorf("expected a date, got %q", s)
+		}
+		return exec.Str(t.Format(exec.DateLayout)), nil
+	case propDateTime:
+		// Normalize to the layout Bolt temporal parameters decode to, so a
+		// driver-supplied date compares correctly against a loaded one.
+		t, err := parseLDBCTime(s)
+		if err != nil {
+			return exec.Null(), err
+		}
+		return exec.Str(t.UTC().Format(exec.DateTimeLayout)), nil
+	default:
+		return exec.Str(s), nil
+	}
+}
+
+// ldbcTimeLayouts are the forms the generator emits across versions.
+var ldbcTimeLayouts = []string{
+	"2006-01-02T15:04:05.000-0700",
+	"2006-01-02T15:04:05.000Z0700",
+	"2006-01-02T15:04:05.000Z07:00",
+	"2006-01-02T15:04:05Z0700",
+	"2006-01-02T15:04:05",
+}
+
+func parseLDBCTime(s string) (time.Time, error) {
+	for _, layout := range ldbcTimeLayouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("expected a date-time, got %q", s)
+}
+
+func (l *Loader) loadEdges(dir string, opts Options, rep *Report) error {
+	for _, ef := range edgeFiles {
+		path := filepath.Join(dir, ef.Prefix+".csv")
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			continue
+		}
+		if err := l.streamEdges(path, ef, opts, rep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report) error {
+	f, r, header, _, err := openCSV(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fromCol, toCol, err := endpointColumns(header, ef, path)
+	if err != nil {
+		return err
+	}
+	eid, err := l.cat.EnsureEdgeType(ef.EType)
+	if err != nil {
+		return err
+	}
+	fromLid, err := l.cat.EnsureLabel(ef.FromLbl)
+	if err != nil {
+		return err
+	}
+	toLid, err := l.cat.EnsureLabel(ef.ToLbl)
+	if err != nil {
+		return err
+	}
+
+	base := filepath.Base(path)
+	line := 1
+	for {
+		done, err := l.batch(func(x *kv.Txn) error {
+			for i := 0; i < opts.BatchSize; i++ {
+				rec, err := r.Read()
+				if err == io.EOF {
+					return errEOF
+				}
+				line++
+				if err != nil {
+					return fmt.Errorf("ldbc: %s line %d: %w", base, line, err)
+				}
+				fromExt, err := strconv.ParseUint(rec[fromCol], 10, 64)
+				if err != nil {
+					return fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
+						base, line, ef.FromLbl, rec[fromCol], err)
+				}
+				toExt, err := strconv.ParseUint(rec[toCol], 10, 64)
+				if err != nil {
+					return fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
+						base, line, ef.ToLbl, rec[toCol], err)
+				}
+				from, err := l.resolveEndpoint(x, fromLid, fromExt)
+				if err != nil {
+					return err
+				}
+				to, err := l.resolveEndpoint(x, toLid, toExt)
+				if err != nil {
+					return err
+				}
+				if err := x.SetEdge(l.pid, from, eid, to, 0, nil); err != nil {
+					return err
+				}
+				rep.Edges++
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if opts.Progress != nil {
+			opts.Progress(*rep)
+		}
+		if done {
+			return nil
+		}
+	}
+}
+
+// resolveEndpoint maps an external id to a vid, creating the vertex stub
+// and label-index entry when the id was not in a vertex file. Without the
+// CreateVertex an endpoint that only appears in an edge file gets a vid
+// with no stub and no label entry — invisible to every MATCH, so the edge
+// silently goes nowhere.
+func (l *Loader) resolveEndpoint(x *kv.Txn, label uint16, extID uint64) (uint64, error) {
+	vid, created, err := x.ResolveExtID(l.pid, label, extID)
+	if err != nil {
+		return 0, err
+	}
+	if created {
+		if err := x.CreateVertex(l.pid, vid, []uint16{label}); err != nil {
+			return 0, err
+		}
+	}
+	return vid, nil
+}
+
+// endpointColumns finds the two id columns by scanning the header, so a
+// self-join file that repeats a column name ("Place.id|Place.id") resolves
+// to two different indices rather than to the same one twice.
+//
+// LDBC names the columns "<Label>.id" in newer generators and "<Label>_id"
+// in older ones.
+func endpointColumns(header []string, ef edgeFile, path string) (int, int, error) {
+	matches := func(name, label string) bool {
+		return name == label+".id" || name == label+"_id"
+	}
+	find := func(label string, skip int) (int, bool) {
+		for i, name := range header {
+			if i != skip && matches(name, label) {
+				return i, true
+			}
+		}
+		return 0, false
+	}
+	from, ok := find(ef.FromLbl, -1)
+	if !ok {
+		return 0, 0, fmt.Errorf("ldbc: %s: no id column for %s", path, ef.FromLbl)
+	}
+	to, ok := find(ef.ToLbl, from)
+	if !ok {
+		return 0, 0, fmt.Errorf("ldbc: %s: no id column for %s", path, ef.ToLbl)
+	}
+	return from, to, nil
+}
+
+// batch runs fn in one committed transaction, recording which vertices it
+// touched so the Tier-1 snapshot stays honest about what it can answer. It
+// returns done=true when fn signalled end-of-file (the transaction still
+// commits).
+func (l *Loader) batch(fn func(*kv.Txn) error) (done bool, err error) {
+	err = l.n.Write(func(x *kv.Txn) error {
+		if e := fn(x); e != nil {
+			if errors.Is(e, errEOF) {
+				done = true
+				return nil
+			}
+			return e
+		}
+		return nil
+	})
+	return done, err
+}
+
+// Resolve maps an external id to an internal vid, allocating the vertex on
+// first sight. It is the single-row form of what the streaming loader does
+// per batch, and exists for callers that resolve ids outside a load.
+func (l *Loader) Resolve(label string, extID uint64) (uint64, error) {
+	lid, err := l.cat.EnsureLabel(label)
+	if err != nil {
+		return 0, err
+	}
+	var vid uint64
+	if err := l.n.Write(func(x *kv.Txn) error {
+		var e error
+		vid, e = l.resolveEndpoint(x, lid, extID)
+		return e
+	}); err != nil {
+		return 0, err
+	}
+	return vid, nil
+}

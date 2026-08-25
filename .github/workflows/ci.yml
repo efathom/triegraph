@@ -1,0 +1,75 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      # make ci = vet (both modules), lint (if present), tests + -race on the
+      # root module, tests + -race on the nested core/ module, and the
+      # codegen drift check.
+      - name: make ci
+        run: make ci
+
+      # Lint both modules: golangci-lint does not traverse a nested module,
+      # so core/ (its own go.mod) is linted from its working directory.
+      - name: golangci-lint (root)
+        uses: golangci/golangci-lint-action@v6
+        with:
+          args: --timeout=5m
+
+      - name: golangci-lint (core)
+        uses: golangci/golangci-lint-action@v6
+        with:
+          working-directory: core
+          args: --timeout=5m
+
+      # NFR-12 GC-pause regression gate (see docs/m0-gc-baseline.md).
+      - name: GC-pause baseline (arena vs heap)
+        run: make bench-gc
+
+      # Parser fuzzing: Parse is the network-facing entry point, so the
+      # invariant it owes callers (a statement or a classified error, never
+      # a panic) is checked on every PR. The seed corpus runs as part of
+      # `make test`; this adds a short randomized pass.
+      - name: fuzz the Cypher parser
+        run: make fuzz-parser
+
+      # M0-4 gate: the obs HTTP surface must come up and answer. pprof is
+      # opt-in now, so the smoke test asks for it explicitly and also
+      # asserts it stays off by default.
+      - name: obs endpoints smoke test
+        run: |
+          go build -o /tmp/triegraphd ./cmd/triegraphd
+
+          /tmp/triegraphd --http 127.0.0.1:18080 --pprof &
+          PID=$!
+          sleep 1
+          test "$(curl -fsS localhost:18080/livez)" = "ok"
+          curl -fsS localhost:18080/metrics | grep -q 'triegraph_gc_pause_seconds'
+          curl -fsS -o /dev/null localhost:18080/debug/pprof/
+          kill $PID
+
+          # pprof must not be reachable unless asked for.
+          /tmp/triegraphd --http 127.0.0.1:18081 &
+          PID=$!
+          sleep 1
+          test "$(curl -fsS localhost:18081/livez)" = "ok"
+          if curl -fsS -o /dev/null localhost:18081/debug/pprof/; then
+            echo "pprof is served without --pprof"; kill $PID; exit 1
+          fi
+          kill $PID

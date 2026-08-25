@@ -1,0 +1,20 @@
+# Build artifacts
+/bench
+/triegraphd
+*.test
+*.out
+
+# Internal design docs stay out of the published repo
+/internal_docs/
+
+# Downloaded toolchain (make grammar fetches it on demand)
+/.tools/
+
+# Fuzz corpus is seeded in code; only crashers would be committed deliberately
+internal/bolt/testdata/fuzz/
+
+# Editor / OS noise
+.DS_Store
+
+# Local scratch
+/tmp/

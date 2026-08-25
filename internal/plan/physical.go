@@ -1,0 +1,661 @@
+package plan
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"triegraph/core/exec"
+	"triegraph/core/kv"
+	"triegraph/internal/catalog"
+	"triegraph/internal/cypher"
+)
+
+// Env carries everything Compile needs to bind a plan to storage.
+type Env struct {
+	Cursors exec.CursorSource
+	Props   exec.PropertySource
+	Labels  exec.LabelSource
+	Txn     *kv.Txn
+	PID     uint32
+	Params  map[string]any
+	Cat     catalog.Catalog
+}
+
+// Compile lowers a logical plan to a runnable operator tree.
+func Compile(n Node, env Env) (exec.Operator, error) {
+	if n == nil {
+		// A statement with no MATCH still needs a driving row — a leading
+		// MERGE, or UNWIND over a literal list.
+		return exec.NewSingleRow(), nil
+	}
+	switch t := n.(type) {
+	case *Scan:
+		vids, err := scanVIDs(t, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewVertexScan(t.Var, vids), nil
+
+	case *ExpandOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		switch t.Dir {
+		case cypher.DirIn:
+			return exec.NewExpandIn(in, env.Cursors, t.From, t.To), nil
+		case cypher.DirBoth:
+			// An undirected relationship is the union of both adjacencies.
+			// Treating it as an out-edge silently drops half the matches.
+			return exec.NewExpandBoth(in, env.Cursors, t.From, t.To), nil
+		default:
+			return exec.NewExpand(in, env.Cursors, t.From, t.To), nil
+		}
+
+	case *Intersect:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		if len(t.Via) < 2 {
+			return nil, fmt.Errorf("plan: Intersect needs at least 2 legs, got %d", len(t.Via))
+		}
+		legs := make([]exec.LTJLeg, len(t.Via))
+		for i, v := range t.Via {
+			legs[i] = exec.LTJLeg{Var: v.Var, Dir: ltjDir(v.Dir)}
+		}
+		return exec.NewLTJBindN(in, env.Cursors, legs, t.Bind), nil
+
+	case *LabelFilter:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		if env.Labels == nil {
+			return nil, fmt.Errorf("plan: label check on %q needs a label source", t.Var)
+		}
+		labels := append([]uint16(nil), t.Labels...)
+		v := t.Var
+		return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
+			vid, ok := r[v].AsVID()
+			if !ok {
+				return false, nil
+			}
+			for _, l := range labels {
+				has, err := env.Labels.HasLabel(vid, l)
+				if err != nil || !has {
+					return false, err
+				}
+			}
+			return true, nil
+		}), nil
+
+	case *RelUnique:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return compileRelUnique(in, t)
+
+	case *ProductOp:
+		l, err := Compile(t.Left, env)
+		if err != nil {
+			return nil, err
+		}
+		r, err := Compile(t.Right, env)
+		if err != nil {
+			l.Close()
+			return nil, err
+		}
+		return exec.NewProduct(l, r), nil
+
+	case *FilterOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
+			v, err := EvalExpr(t.Pred, r, env)
+			if err != nil {
+				return false, err
+			}
+			b, ok := v.AsBool()
+			return ok && b, nil
+		}), nil
+
+	case *ProjectOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		if t.Keep != nil {
+			// A prune, not a projection: the columns already exist.
+			return exec.NewProduce(in, append([]string(nil), t.Keep...)), nil
+		}
+		cols := make([]string, len(t.Items))
+		exprs := make([]cypher.Expr, len(t.Items))
+		for i, it := range t.Items {
+			cols[i], exprs[i] = it.Alias, it.Expr
+		}
+		return exec.NewProject(in, cols, func(r exec.Row) (exec.Row, error) {
+			out := make(exec.Row, len(cols))
+			for i, c := range cols {
+				v, err := EvalExpr(exprs[i], r, env)
+				if err != nil {
+					return nil, err
+				}
+				out[c] = v
+			}
+			return out, nil
+		}), nil
+
+	case *AggregateOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		aggs := make([]exec.Agg, 0, len(t.Aggs))
+		for _, a := range t.Aggs {
+			f, err := aggFunc(a)
+			if err != nil {
+				in.Close()
+				return nil, err
+			}
+			aggs = append(aggs, exec.Agg{Func: f, Var: a.Arg, Out: a.Out})
+		}
+		return exec.NewAggregate(in, append([]string(nil), t.GroupBy...), aggs), nil
+
+	case *SortOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		keys := make([]string, len(t.Keys))
+		desc := make([]bool, len(t.Keys))
+		for i, k := range t.Keys {
+			keys[i], desc[i] = k.Col, k.Desc
+		}
+		return exec.NewSort(in, keys, desc), nil
+
+	case *LimitOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		take := uint64(math.MaxUint64)
+		if t.Take >= 0 {
+			take = uint64(t.Take)
+		}
+		skip := uint64(0)
+		if t.Skip > 0 {
+			skip = uint64(t.Skip)
+		}
+		return exec.NewLimit(in, skip, take), nil
+
+	case *UnwindOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewUnwind(in, t.As, func(r exec.Row) ([]exec.Value, error) {
+			return listValues(t.Expr, r, env)
+		}), nil
+
+	case *MergeOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewMergeNode(in, exec.NewKVWriteSource(env.Txn), env.PID, t.Var, t.Labels), nil
+
+	default:
+		return nil, fmt.Errorf("plan: cannot compile %T", n)
+	}
+}
+
+func ltjDir(d cypher.Direction) exec.LTJDir {
+	switch d {
+	case cypher.DirIn:
+		return exec.LTJIn
+	case cypher.DirBoth:
+		return exec.LTJBoth
+	default:
+		return exec.LTJOut
+	}
+}
+
+func aggFunc(a AggItem) (exec.AggFunc, error) {
+	switch a.Func {
+	case "count*":
+		return exec.AggCount, nil
+	case "count":
+		if a.Distinct {
+			return exec.AggCountDistinct, nil
+		}
+		return exec.AggCountVar, nil
+	case "sum":
+		return exec.AggSum, nil
+	case "min":
+		return exec.AggMin, nil
+	case "max":
+		return exec.AggMax, nil
+	case "avg":
+		return exec.AggAvg, nil
+	}
+	return 0, fmt.Errorf("plan: unsupported aggregate %q", a.Func)
+}
+
+// compileRelUnique builds the relationship-isomorphism check: two distinct
+// pattern relationships may not bind the same graph edge.
+//
+// A cursor collapses parallel edges, so within one (src, etype, dst) the
+// engine binds at most one edge — which makes that triple the edge's
+// identity for this purpose. Two pattern relationships collide when their
+// endpoints resolve to the same vertex pair (unordered if either is
+// undirected) and their type sets overlap. Only those pairs are worth
+// checking, so the work is decided once at compile time.
+func compileRelUnique(in exec.Operator, t *RelUnique) (exec.Operator, error) {
+	overlap := func(a, b []uint16) bool {
+		// An empty type set means "any type", so it overlaps everything.
+		if len(a) == 0 || len(b) == 0 {
+			return true
+		}
+		for _, x := range a {
+			for _, y := range b {
+				if x == y {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	type pair struct {
+		a, b      RelRef
+		unordered bool
+	}
+	var checks []pair
+	for i := 0; i < len(t.Rels); i++ {
+		for j := i + 1; j < len(t.Rels); j++ {
+			a, b := t.Rels[i], t.Rels[j]
+			if !overlap(a.Types, b.Types) {
+				continue
+			}
+			checks = append(checks, pair{a: a, b: b, unordered: a.Both || b.Both})
+		}
+	}
+	if len(checks) == 0 {
+		return in, nil
+	}
+	ends := func(r exec.Row, e RelRef, unordered bool) (uint64, uint64, bool) {
+		f, fok := r[e.From].AsVID()
+		to, tok := r[e.To].AsVID()
+		if !fok || !tok {
+			return 0, 0, false
+		}
+		if unordered && f > to {
+			f, to = to, f
+		}
+		return f, to, true
+	}
+	return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
+		for _, c := range checks {
+			af, at, aok := ends(r, c.a, c.unordered)
+			bf, bt, bok := ends(r, c.b, c.unordered)
+			if aok && bok && af == bf && at == bt {
+				return false, nil // both pattern relationships are one edge
+			}
+		}
+		return true, nil
+	}), nil
+}
+
+// scanVIDs resolves a Scan to the vertex ids it binds. M1 materializes the
+// label index; a streaming label cursor is M2 work.
+func scanVIDs(s *Scan, env Env) ([]uint64, error) {
+	if s.Label == 0 {
+		return nil, fmt.Errorf(
+			"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
+			s.Var)
+	}
+	return env.Txn.LabelVertices(env.PID, s.Label)
+}
+
+// listValues evaluates a list expression for UNWIND.
+func listValues(e cypher.Expr, row exec.Row, env Env) ([]exec.Value, error) {
+	switch t := e.(type) {
+	case *cypher.ListLit:
+		out := make([]exec.Value, 0, len(t.Items))
+		for _, it := range t.Items {
+			v, err := EvalExpr(it, row, env)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case *cypher.Parameter:
+		raw, ok := env.Params[t.Name]
+		if !ok {
+			return nil, nil // an unset parameter unwinds to nothing
+		}
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, fmt.Errorf("plan: UNWIND $%s: parameter is %T, want a list", t.Name, raw)
+		}
+		out := make([]exec.Value, 0, len(list))
+		for _, x := range list {
+			out = append(out, literalValue(x))
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf(
+			"plan: UNWIND over %T is not supported yet; use a list literal or a parameter", e)
+	}
+}
+
+// EvalExpr evaluates a scalar expression against a row.
+func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
+	switch t := e.(type) {
+	case *cypher.Literal:
+		// Normalize lifts literals into generated parameters so one cached
+		// plan can serve every query of the same shape. Reading t.Value here
+		// would pin the plan to whichever literals it was built from.
+		if t.Param != "" {
+			if v, ok := env.Params[t.Param]; ok {
+				return literalValue(v), nil
+			}
+		}
+		return literalValue(t.Value), nil
+	case *cypher.Variable:
+		return row[t.Name], nil // absent reads as null
+	case *cypher.Parameter:
+		return literalValue(env.Params[t.Name]), nil
+	case *cypher.Property:
+		base, err := EvalExpr(t.Base, row, env)
+		if err != nil {
+			return exec.Null(), err
+		}
+		vid, ok := base.AsVID()
+		if !ok {
+			return exec.Null(), nil
+		}
+		pid, ok := env.Cat.PropID(t.Prop)
+		if !ok {
+			return exec.Null(), nil // unknown property is null, not an error
+		}
+		return env.Props.Prop(vid, pid)
+	case *cypher.LabelCheck:
+		return evalLabelCheck(t, row, env)
+	case *cypher.Comparison:
+		l, err := EvalExpr(t.L, row, env)
+		if err != nil {
+			return exec.Null(), err
+		}
+		r, err := EvalExpr(t.R, row, env)
+		if err != nil {
+			return exec.Null(), err
+		}
+		if l.IsNull() || r.IsNull() {
+			return exec.Null(), nil // three-valued logic
+		}
+		return exec.Bool(compareOp(t.Op, exec.Compare(l, r))), nil
+	case *cypher.StringExpr:
+		return evalStringExpr(t, row, env)
+	case *cypher.In:
+		return evalIn(t, row, env)
+	case *cypher.Binary:
+		return evalBinary(t, row, env)
+	case *cypher.Unary:
+		v, err := EvalExpr(t.X, row, env)
+		if err != nil {
+			return exec.Null(), err
+		}
+		switch t.Op {
+		case "NOT":
+			b, ok := v.AsBool()
+			if !ok {
+				return exec.Null(), nil
+			}
+			return exec.Bool(!b), nil
+		case "-":
+			if i, ok := v.AsInt(); ok {
+				return exec.Int(-i), nil
+			}
+			if f, ok := v.AsFloat(); ok {
+				return exec.Float(-f), nil
+			}
+			return exec.Null(), nil
+		}
+		return v, nil
+	case *cypher.IsNull:
+		v, err := EvalExpr(t.X, row, env)
+		if err != nil {
+			return exec.Null(), err
+		}
+		return exec.Bool(v.IsNull() != t.Not), nil
+	case *cypher.ListLit:
+		return exec.Null(), fmt.Errorf("plan: a list is not a scalar value here")
+	case *cypher.CountAll, *cypher.FuncCall:
+		return exec.Null(), fmt.Errorf(
+			"plan: %s can only appear in a RETURN or WITH projection", exprName(e, 0))
+	default:
+		return exec.Null(), fmt.Errorf("plan: cannot evaluate %T", e)
+	}
+}
+
+func evalLabelCheck(t *cypher.LabelCheck, row exec.Row, env Env) (exec.Value, error) {
+	base, err := EvalExpr(t.Base, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	vid, ok := base.AsVID()
+	if !ok {
+		return exec.Null(), nil
+	}
+	if env.Labels == nil {
+		return exec.Null(), fmt.Errorf("plan: label predicate needs a label source")
+	}
+	for _, name := range t.Labels {
+		id, ok := env.Cat.LabelID(name)
+		if !ok {
+			return exec.Bool(false), nil // a label nothing carries
+		}
+		has, err := env.Labels.HasLabel(vid, id)
+		if err != nil {
+			return exec.Null(), err
+		}
+		if !has {
+			return exec.Bool(false), nil
+		}
+	}
+	return exec.Bool(true), nil
+}
+
+func evalStringExpr(t *cypher.StringExpr, row exec.Row, env Env) (exec.Value, error) {
+	l, err := EvalExpr(t.L, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	r, err := EvalExpr(t.R, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	ls, lok := l.AsString()
+	rs, rok := r.AsString()
+	if !lok || !rok {
+		return exec.Null(), nil
+	}
+	switch strings.ToUpper(t.Op) {
+	case "STARTS WITH":
+		return exec.Bool(strings.HasPrefix(ls, rs)), nil
+	case "ENDS WITH":
+		return exec.Bool(strings.HasSuffix(ls, rs)), nil
+	case "CONTAINS":
+		return exec.Bool(strings.Contains(ls, rs)), nil
+	}
+	return exec.Null(), fmt.Errorf("plan: unknown string operator %q", t.Op)
+}
+
+func evalIn(t *cypher.In, row exec.Row, env Env) (exec.Value, error) {
+	x, err := EvalExpr(t.X, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	items, err := listValues(t.List, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	if x.IsNull() {
+		return exec.Null(), nil
+	}
+	sawNull := false
+	for _, it := range items {
+		if it.IsNull() {
+			sawNull = true
+			continue
+		}
+		if exec.Compare(x, it) == 0 {
+			return exec.Bool(true), nil
+		}
+	}
+	if sawNull {
+		return exec.Null(), nil // three-valued logic: might have matched
+	}
+	return exec.Bool(false), nil
+}
+
+func compareOp(op string, c int) bool {
+	switch op {
+	case "=":
+		return c == 0
+	case "<>":
+		return c != 0
+	case "<":
+		return c < 0
+	case "<=":
+		return c <= 0
+	case ">":
+		return c > 0
+	default:
+		return c >= 0
+	}
+}
+
+func evalBinary(t *cypher.Binary, row exec.Row, env Env) (exec.Value, error) {
+	l, err := EvalExpr(t.L, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	switch t.Op {
+	case "AND":
+		if b, ok := l.AsBool(); ok && !b {
+			return exec.Bool(false), nil // short-circuit
+		}
+	case "OR":
+		if b, ok := l.AsBool(); ok && b {
+			return exec.Bool(true), nil
+		}
+	}
+	r, err := EvalExpr(t.R, row, env)
+	if err != nil {
+		return exec.Null(), err
+	}
+	lb, lok := l.AsBool()
+	rb, rok := r.AsBool()
+	switch t.Op {
+	case "AND":
+		if !lok || !rok {
+			return exec.Null(), nil
+		}
+		return exec.Bool(lb && rb), nil
+	case "OR":
+		if !lok || !rok {
+			return exec.Null(), nil
+		}
+		return exec.Bool(lb || rb), nil
+	case "XOR":
+		if !lok || !rok {
+			return exec.Null(), nil
+		}
+		return exec.Bool(lb != rb), nil
+	}
+	return arith(t.Op, l, r)
+}
+
+// arith implements + - * / % ^ over Int and Float, plus string
+// concatenation for `+`.
+func arith(op string, l, r exec.Value) (exec.Value, error) {
+	if l.IsNull() || r.IsNull() {
+		return exec.Null(), nil
+	}
+	if op == "+" {
+		if ls, ok := l.AsString(); ok {
+			if rs, ok := r.AsString(); ok {
+				return exec.Str(ls + rs), nil
+			}
+		}
+	}
+	li, lInt := l.AsInt()
+	ri, rInt := r.AsInt()
+	if lInt && rInt && op != "/" && op != "^" {
+		switch op {
+		case "+":
+			return exec.Int(li + ri), nil
+		case "-":
+			return exec.Int(li - ri), nil
+		case "*":
+			return exec.Int(li * ri), nil
+		case "%":
+			if ri == 0 {
+				return exec.Null(), nil
+			}
+			return exec.Int(li % ri), nil
+		}
+	}
+	lf, lok := l.Number()
+	rf, rok := r.Number()
+	if !lok || !rok {
+		return exec.Null(), nil
+	}
+	switch op {
+	case "+":
+		return exec.Float(lf + rf), nil
+	case "-":
+		return exec.Float(lf - rf), nil
+	case "*":
+		return exec.Float(lf * rf), nil
+	case "/":
+		if rf == 0 {
+			return exec.Null(), nil
+		}
+		return exec.Float(lf / rf), nil
+	case "%":
+		if rf == 0 {
+			return exec.Null(), nil
+		}
+		return exec.Float(math.Mod(lf, rf)), nil
+	case "^":
+		return exec.Float(math.Pow(lf, rf)), nil
+	}
+	return exec.Null(), fmt.Errorf("plan: unknown operator %q", op)
+}
+
+func literalValue(a any) exec.Value {
+	switch t := a.(type) {
+	case nil:
+		return exec.Null()
+	case int64:
+		return exec.Int(t)
+	case int:
+		return exec.Int(int64(t))
+	case float64:
+		return exec.Float(t)
+	case string:
+		return exec.Str(t)
+	case bool:
+		return exec.Bool(t)
+	default:
+		return exec.Null()
+	}
+}

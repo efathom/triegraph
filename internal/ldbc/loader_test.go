@@ -1,0 +1,170 @@
+package ldbc
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"triegraph/internal/server"
+)
+
+// The miniature dataset in testdata mirrors the SF10 file layout: pipe
+// separated, one header line, `id` first, `_id` suffixes on foreign keys.
+func TestLoadMiniDataset(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	rep, err := Load("testdata", n, Options{BatchSize: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Vertices == 0 || rep.Edges == 0 {
+		t.Fatalf("loaded %d vertices and %d edges", rep.Vertices, rep.Edges)
+	}
+
+	res, err := n.Run(context.Background(),
+		"MATCH (p:Person)-[:KNOWS]->(f:Person) RETURN p.firstName, f.firstName", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	rows := 0
+	for res.Next() {
+		rows++
+	}
+	if err := res.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if rows == 0 {
+		t.Error("no KNOWS edges queryable after load")
+	}
+}
+
+// External LDBC ids are 64-bit and sparse; they must map to internal vids
+// through the dictionary, and the same external id must resolve twice to
+// the same vertex.
+func TestExternalIDMappingIsStable(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	l := New(n)
+	a, err := l.Resolve("Person", 933)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := l.Resolve("Person", 933)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b {
+		t.Errorf("external id 933 mapped to %d then %d", a, b)
+	}
+	c, err := l.Resolve("Person", 934)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c == a {
+		t.Error("distinct external ids collided")
+	}
+}
+
+// A malformed row must name the file and line, not fail anonymously
+// thousands of rows into an SF10 load.
+func TestMalformedRowIsReportedWithPosition(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	_, err = Load("testdata/malformed", n, Options{BatchSize: 4})
+	if err == nil {
+		t.Fatal("malformed dataset loaded without error")
+	}
+	if !strings.Contains(err.Error(), "person_0_0.csv") || !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("error %q does not locate the bad row", err)
+	}
+}
+
+// LDBC folds several entity types into one file and distinguishes them with
+// a `type` column. The Interactive reads match on those types
+// (`MATCH (c:Country)`), so the loader has to turn the column into a label.
+func TestLoadDerivesLabelsFromTypeColumn(t *testing.T) {
+	n := loadFixture(t)
+	for label, want := range map[string]int{"City": 1, "Country": 1, "Continent": 1, "Place": 3} {
+		got := countRows(t, n, "MATCH (x:"+label+") RETURN x")
+		if got != want {
+			t.Errorf("MATCH (x:%s) returned %d rows, want %d", label, got, want)
+		}
+	}
+}
+
+// A numeric column stored as text compares as text: "9" > "100". The
+// loader has to store it as a number.
+func TestLoadStoresNumericColumnsAsNumbers(t *testing.T) {
+	n := loadFixture(t)
+	got := countRows(t, n, "MATCH (p:Post) WHERE p.length > 50 RETURN p")
+	if got != 1 {
+		t.Errorf("posts longer than 50 = %d, want 1 (length must be numeric)", got)
+	}
+}
+
+// Dates are normalized to the same fixed-width layout Bolt temporal
+// parameters decode to, so a driver-supplied date and a loaded one compare.
+func TestLoadNormalizesDateTimes(t *testing.T) {
+	n := loadFixture(t)
+	got := countRows(t, n,
+		"MATCH (p:Post) WHERE p.creationDate < '2010-03-18T00:00:00.000+0000' RETURN p")
+	if got != 1 {
+		t.Errorf("posts before 2010-03-18 = %d, want 1", got)
+	}
+}
+
+// An id that appears only in an edge file still has to become a real,
+// matchable vertex — otherwise the edge points at nothing.
+func TestLoadCreatesEndpointsSeenOnlyInEdges(t *testing.T) {
+	n := loadFixture(t)
+	// person_0_0.csv holds 933-935; 936 appears only as a KNOWS endpoint.
+	if got := countRows(t, n, "MATCH (p:Person) RETURN p"); got != 4 {
+		t.Errorf("Person count = %d, want 4 including the edge-only endpoint 936", got)
+	}
+	// And the edge to it must actually be traversable.
+	if got := countRows(t, n,
+		"MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.firstName = 'Carol' RETURN b"); got != 1 {
+		t.Errorf("Carol's KNOWS edges = %d, want 1", got)
+	}
+}
+
+func loadFixture(t *testing.T) *server.Node {
+	t.Helper()
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	if _, err := Load("testdata", n, Options{BatchSize: 8}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func countRows(t *testing.T, n *server.Node, q string) int {
+	t.Helper()
+	res, err := n.Run(context.Background(), q, nil)
+	if err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	defer res.Close()
+	rows := 0
+	for res.Next() {
+		rows++
+	}
+	if err := res.Err(); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return rows
+}

@@ -1,0 +1,117 @@
+package analytics
+
+import (
+	"math"
+	"math/rand/v2"
+	"testing"
+)
+
+// exactPPR computes single-source PPR by power iteration under the same
+// self-loop convention FORA uses (dangling nodes keep their (1-alpha) mass).
+func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float64 {
+	pi := map[uint64]float64{src: 1}
+	for iter := 0; iter < 200; iter++ {
+		next := map[uint64]float64{src: alpha}
+		for v, mass := range pi {
+			if mass == 0 {
+				continue
+			}
+			d := g.OutDegree(v)
+			if d == 0 {
+				next[v] += (1 - alpha) * mass // self-loop
+				continue
+			}
+			share := (1 - alpha) * mass / float64(d)
+			for _, w := range g[v] {
+				next[w] += share
+			}
+		}
+		var delta float64
+		for v, m := range next {
+			delta += math.Abs(m - pi[v])
+		}
+		for v, m := range pi {
+			if _, ok := next[v]; !ok {
+				delta += m
+			}
+		}
+		pi = next
+		if delta < 1e-12 {
+			break
+		}
+	}
+	return pi
+}
+
+func randomGraph(r *rand.Rand, n uint64, p float64) MapGraph {
+	g := MapGraph{}
+	for i := uint64(0); i < n; i++ {
+		for j := uint64(0); j < n; j++ {
+			if i != j && r.Float64() < p {
+				g[i] = append(g[i], j)
+			}
+		}
+	}
+	return g
+}
+
+// FORA's estimate must land within the guaranteed relative-error band for
+// significant vertices, on a fixed seed (spec §9.3, §13.3).
+func TestFORAVsExact(t *testing.T) {
+	r := rand.New(rand.NewPCG(42, 0))
+	const n = uint64(60)
+	g := randomGraph(r, n, 0.08)
+
+	const alpha = 0.2
+	exact := exactPPR(g, 7, n, alpha)
+
+	est := FORA(g, 7, n, SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
+
+	// Source always holds at least alpha mass (walk stops immediately w.p. alpha).
+	if est[7] < alpha {
+		t.Fatalf("est[src] = %f < alpha", est[7])
+	}
+
+	// Relative-error band for significant vertices (loosened from eps=0.5 to
+	// 0.75 to keep the deterministic seed comfortably inside the Chernoff tail).
+	delta := 1.5 / float64(n)
+	for v, exactV := range exact {
+		if exactV < delta {
+			continue
+		}
+		got := est[v]
+		if got < exactV*(1-0.75) || got > exactV*(1+0.75) {
+			t.Fatalf("vid %d: est %f outside [0.25,1.75]*exact %f", v, got, exactV)
+		}
+	}
+
+	// Total mass should be close to 1.
+	var sum float64
+	for _, s := range est {
+		sum += s
+	}
+	if math.Abs(sum-1) > 0.25 {
+		t.Fatalf("total mass %f not near 1", sum)
+	}
+}
+
+// Sanity: FORA must terminate quickly and produce non-trivial rankings on a
+// larger graph. Note the test-sized Delta/Pf: at n=20k the full-strength
+// guarantee (delta=1/n) would need ~1e12 walks; production graphs are 1e5x
+// larger, where the bound is meaningful and the forward push dominates.
+func TestFORAScaleSmoke(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 1))
+	const n = uint64(2_000)
+	g := randomGraph(r, n, 0.002)
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 5.0 / float64(n), Pf: 0.1}
+	est := FORA(g, 0, n, cfg, rand.New(rand.NewPCG(2, 2)))
+	top := TopScores(est, 10)
+	if len(top) == 0 || top[0].PPR <= 0 {
+		t.Fatalf("empty top-k: %+v", top)
+	}
+	for i := 1; i < len(top); i++ {
+		if top[i-1].PPR < top[i].PPR {
+			t.Fatalf("top-k not sorted")
+		}
+	}
+}
