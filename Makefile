@@ -6,7 +6,6 @@
 # M2, so one vet/test/race pass covers everything.
 
 GO          ?= go
-PROTOC      ?= protoc
 # openCypher grammars are split CypherLexer.g4 + CypherParser.g4; the
 # official openCypher repo's monolithic Cypher.g4 has been removed (404),
 # so we source the grammars-v4 mirror (same upstream, Apache-2.0).
@@ -16,6 +15,26 @@ ANTLR_JAR   ?= .tools/antlr-4.13.1-complete.jar
 ANTLR_DL    ?= https://www.antlr.org/download/antlr-4.13.1-complete.jar
 # brew's openjdk is keg-only; point JAVA at the full path if `java` is missing.
 JAVA        ?= java
+
+# Codegen toolchain, pinned because the generated code is committed: a
+# different plugin version produces a different file and drift-check fails.
+# protoc-gen-go MUST match google.golang.org/protobuf in go.mod — generated
+# code calls into that runtime.
+PROTOC_VERSION     ?= 36.0
+PROTOC_GEN_GO      ?= v1.36.11
+PROTOC_GEN_GO_GRPC ?= v1.6.2
+PROTOC             ?= .tools/protoc/bin/protoc
+GOBIN_DIR          := $(shell $(GO) env GOPATH)/bin
+
+# protoc ships as a platform-specific zip.
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Darwin)
+  PROTOC_PLAT := osx-$(if $(filter arm64,$(UNAME_M)),aarch_64,x86_64)
+else
+  PROTOC_PLAT := linux-$(if $(filter aarch64,$(UNAME_M)),aarch_64,x86_64)
+endif
+PROTOC_URL ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-$(PROTOC_PLAT).zip
 
 # Generated code (ANTLR output) is excluded from vet/lint: the generated
 # parser trips `unreachable code` several hundred times, which would fail
@@ -30,7 +49,7 @@ JAVA        ?= java
 GENDIRS     := internal/rpc internal/cypher/parser
 VETFLAGS    ?= -unreachable=false
 
-.PHONY: all build test race vet lint fmt-check proto grammar drift-check ci \
+.PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci \
 	bench bench-gc fuzz-parser clean
 
 all: build
@@ -72,12 +91,29 @@ lint:
 
 # --- codegen ------------------------------------------------------------
 
-proto:
+# tools fetches the pinned codegen toolchain into .tools/ and $GOPATH/bin.
+# Idempotent and near-free on the second run. Same on-demand-download pattern
+# the ANTLR jar already uses; /.tools/ is gitignored.
+tools:
+	@if [ ! -x $(PROTOC) ]; then \
+	  echo "downloading protoc $(PROTOC_VERSION) ($(PROTOC_PLAT))"; \
+	  mkdir -p .tools/protoc; \
+	  curl -fsSL $(PROTOC_URL) -o .tools/protoc.zip; \
+	  unzip -oq .tools/protoc.zip -d .tools/protoc; \
+	  rm -f .tools/protoc.zip; \
+	  chmod +x $(PROTOC); \
+	fi
+	@command -v protoc-gen-go >/dev/null 2>&1 || \
+	  $(GO) install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO)
+	@command -v protoc-gen-go-grpc >/dev/null 2>&1 || \
+	  $(GO) install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC)
+
+proto: tools
 	mkdir -p internal/rpc
-	$(PROTOC) --proto_path=proto \
+	PATH="$(GOBIN_DIR):$$PATH" $(PROTOC) --proto_path=proto \
 	  --go_out=internal/rpc --go_opt=paths=source_relative \
 	  --go-grpc_out=internal/rpc --go-grpc_opt=paths=source_relative \
-	  proto/sampling.proto proto/admin.proto proto/delta.proto
+	  proto/raft.proto proto/cluster.proto
 
 grammar:
 	mkdir -p .tools internal/cypher/grammar internal/cypher/parser
@@ -96,14 +132,17 @@ grammar:
 	  -o /tmp/cypher_gen /tmp/cypher_gen/CypherParser.g4
 	cp /tmp/cypher_gen/*.go internal/cypher/parser/
 
-# generated output must match the committed state (checked in CI)
-drift-check:
-	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-	  && { [ -d internal/rpc ] || [ -d internal/cypher/parser ]; }; then \
+# Generated output must match the committed state. proto is regenerated here
+# rather than merely diffed: a stale commit and a clean working tree are
+# indistinguishable otherwise, which is exactly the failure this guards.
+#
+# The grammar half is NOT regenerated — `make grammar` downloads two .g4 files
+# from a third-party mirror on every run, so wiring it into `ci` would make
+# every build depend on someone else's uptime. It stays a dirty-tree check.
+drift-check: proto
+	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
 	  git diff --exit-code -- $(GENDIRS) || { \
 	    echo "generated code drift — run 'make proto grammar' and commit"; exit 1; }; \
-	else \
-	  echo "no generated code present; skipping drift check"; \
 	fi
 
 # --- verification --------------------------------------------------------

@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package triegraph.rpc.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// RaftTransport carries raft messages between nodes (spec §7.1, §11.2).
+//
+// One bidirectional stream per PEER, not per group: a node hosting 64
+// partitions would otherwise open 64 streams to every other node, and each
+// heartbeat interval would put 64 tiny frames on the wire instead of one
+// batch. Group membership is carried per message instead.
+service RaftTransport {
+  rpc Stream(stream RaftBatch) returns (stream RaftAck);
+}
+
+// RaftBatch is every message this node has queued for one peer, across all
+// of its groups, since the last flush.
+message RaftBatch {
+  // Sending node id, so the receiver can attribute a stream without a
+  // separate handshake.
+  uint64 from = 1;
+  repeated GroupMessage msgs = 2;
+}
+
+message GroupMessage {
+  // Partition id: the receiver's demultiplexing key.
+  uint64 group = 1;
+
+  // A marshalled raftpb.Message.
+  //
+  // Deliberately opaque. Importing raft's own .proto would register raftpb
+  // descriptors from two modules into one global registry — an init-time
+  // panic if they differ at all — and would pin this schema to raft's. The
+  // transport never inspects the message, so bytes are strictly better.
+  bytes msg = 2;
+}
+
+// RaftAck flows back on the same stream. It exists so a sender can tell the
+// difference between "delivered" and "the peer is up but rejecting", which
+// a fire-and-forget stream cannot.
+message RaftAck {
+  uint64 accepted = 1;
+  // Non-empty when the batch was rejected wholesale (unknown group, node
+  // shutting down). Per-message errors are not reported: raft recovers from
+  // a dropped message on its own, and reporting them would cost a round trip
+  // on the hot path.
+  string error = 2;
+}

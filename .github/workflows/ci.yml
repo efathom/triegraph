@@ -32,6 +32,12 @@ jobs:
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      # protoc and the two plugins, pinned by the Makefile. Fetched before
+      # `make ci` because drift-check now regenerates the protobuf output
+      # rather than only asking whether the tree is dirty.
+      - name: install the protobuf toolchain
+        run: make tools
+
       # make ci = fmt-check, vet, lint, tests + -race, and the codegen drift
       # check. One module since the M2 restructure, and the single gate: there
       # is no separate lint step to disagree with it.
