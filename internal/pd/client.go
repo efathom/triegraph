@@ -1,0 +1,314 @@
+package pd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"triegraph/internal/rpc"
+)
+
+// ClientOptions tunes the client.
+type ClientOptions struct {
+	// LeaseSize is how many timestamps to take per TSO RPC. Spec §7.2
+	// suggests 10k: large enough that PD is nowhere near the transaction
+	// hot path, small enough that a client crash wastes a millisecond of
+	// timestamp space rather than a second.
+	LeaseSize uint32
+	// Timeout bounds each individual RPC. Every call needs one — spec §11.4
+	// is enforced by an interceptor and a missing deadline is refused.
+	Timeout time.Duration
+}
+
+func (o ClientOptions) withDefaults() ClientOptions {
+	if o.LeaseSize == 0 {
+		o.LeaseSize = 10_000
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 3 * time.Second
+	}
+	return o
+}
+
+// Client talks to the PD cluster: leader tracking, a timestamp lease cache,
+// and a directory cache.
+type Client struct {
+	opts  ClientOptions
+	addrs map[uint64]string
+	ids   []uint64
+
+	mu     sync.Mutex
+	conns  map[uint64]*grpc.ClientConn
+	leader uint64
+	next   uint64 // next timestamp in the leased window
+	remain uint32 // how many are left in it
+	dir    *Directory
+	closed bool
+
+	leaseCalls atomic.Uint64
+	dirCalls   atomic.Uint64
+}
+
+func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
+	if len(addrs) == 0 {
+		return nil, errors.New("pd: a client needs at least one PD address")
+	}
+	ids := make([]uint64, 0, len(addrs))
+	cp := make(map[uint64]string, len(addrs))
+	for id, a := range addrs {
+		if a == "" {
+			return nil, fmt.Errorf("pd: node %d has an empty address", id)
+		}
+		ids = append(ids, id)
+		cp[id] = a
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return &Client{
+		opts: opts.withDefaults(), addrs: cp, ids: ids,
+		conns: map[uint64]*grpc.ClientConn{},
+	}, nil
+}
+
+// Timestamp returns one timestamp, from the local lease when possible.
+func (c *Client) Timestamp(ctx context.Context) (uint64, error) {
+	c.mu.Lock()
+	if c.remain > 0 {
+		ts := c.next
+		c.next++
+		c.remain--
+		c.mu.Unlock()
+		return ts, nil
+	}
+	c.mu.Unlock()
+
+	first, n, err := c.lease(ctx)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.next, c.remain = first+1, n-1
+	return first, nil
+}
+
+func (c *Client) lease(ctx context.Context) (uint64, uint32, error) {
+	var first uint64
+	var n uint32
+	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		c.leaseCalls.Add(1)
+		resp, err := cl.Tso(ctx, &rpc.TsoRequest{Count: c.opts.LeaseSize})
+		if err != nil {
+			return err
+		}
+		first, n = resp.GetFirst(), resp.GetCount()
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if n == 0 {
+		return 0, 0, errors.New("pd: PD returned an empty timestamp lease")
+	}
+	return first, n, nil
+}
+
+// Directory returns the cached directory, fetching it once if absent.
+func (c *Client) Directory(ctx context.Context) (*Directory, error) {
+	c.mu.Lock()
+	if c.dir != nil {
+		d := c.dir.Clone()
+		c.mu.Unlock()
+		return d, nil
+	}
+	c.mu.Unlock()
+	return c.RefreshDirectory(ctx)
+}
+
+// RefreshDirectory re-reads from PD. Call it when an epoch check fails.
+func (c *Client) RefreshDirectory(ctx context.Context) (*Directory, error) {
+	var resp *rpc.GetDirectoryResponse
+	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		c.dirCalls.Add(1)
+		r, err := cl.GetDirectory(ctx, &rpc.GetDirectoryRequest{})
+		resp = r
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	d := NewDirectory()
+	for _, s := range resp.GetStores() {
+		d.Stores[s.GetId()] = pbToStore(s)
+	}
+	for _, p := range resp.GetPartitions() {
+		d.Partitions[p.GetId()] = PartitionMeta{
+			ID: p.GetId(), Voters: append([]uint64(nil), p.GetVoters()...),
+			Leader: p.GetLeader(), ConfVer: p.GetConfVer(),
+		}
+	}
+	c.mu.Lock()
+	c.dir = d
+	c.mu.Unlock()
+	return d.Clone(), nil
+}
+
+func (c *Client) Heartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequest) ([]*rpc.Operator, error) {
+	var ops []*rpc.Operator
+	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		resp, err := cl.StoreHeartbeat(ctx, req)
+		if err != nil {
+			return err
+		}
+		ops = resp.GetOperators()
+		return nil
+	})
+	return ops, err
+}
+
+func (c *Client) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc.BootstrapResponse, error) {
+	var out *rpc.BootstrapResponse
+	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		r, err := cl.Bootstrap(ctx, req)
+		out = r
+		return err
+	})
+	return out, err
+}
+
+// callLeader runs fn against the PD that can answer.
+//
+// It tries the remembered leader, follows a redirect hint if one comes back,
+// and otherwise sweeps every PD once. One sweep per call: retrying forever
+// turns a dead cluster into a hung caller.
+func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.PdClient) error) error {
+	var lastErr error
+	for _, id := range c.tryOrder() {
+		cl, err := c.clientFor(id)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+		err = fn(callCtx, cl)
+		cancel()
+		if err == nil {
+			c.setLeader(id)
+			return nil
+		}
+		lastErr = err
+		// A redirect names the node that can answer; jump straight there
+		// rather than continuing the sweep.
+		if addr, ok := LeaderHint(err); ok {
+			if hinted, ok := c.idForAddr(addr); ok && hinted != id {
+				if cl, err := c.clientFor(hinted); err == nil {
+					callCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+					err = fn(callCtx, cl)
+					cancel()
+					if err == nil {
+						c.setLeader(hinted)
+						return nil
+					}
+					lastErr = err
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("pd: no PD could serve the request: %w", lastErr)
+}
+
+// tryOrder puts the remembered leader first.
+func (c *Client) tryOrder() []uint64 {
+	c.mu.Lock()
+	lead := c.leader
+	c.mu.Unlock()
+	if lead == 0 {
+		return append([]uint64(nil), c.ids...)
+	}
+	out := make([]uint64, 0, len(c.ids))
+	out = append(out, lead)
+	for _, id := range c.ids {
+		if id != lead {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// setLeader records who answered. A CHANGE discards the timestamp lease:
+// the window is probably still valid, but a client that cannot tell whether
+// its window predates a failover cannot reason about it, and 10k timestamps
+// is a cheap thing to throw away for that certainty.
+func (c *Client) setLeader(id uint64) {
+	c.mu.Lock()
+	if c.leader != id {
+		c.leader = id
+		c.next, c.remain = 0, 0
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) idForAddr(addr string) (uint64, bool) {
+	for id, a := range c.addrs {
+		if a == addr {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+func (c *Client) clientFor(id uint64) (rpc.PdClient, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("pd: client is closed")
+	}
+	if conn, ok := c.conns[id]; ok {
+		return rpc.NewPdClient(conn), nil
+	}
+	opts := append([]grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}, rpc.DialOptions()...)
+	conn, err := grpc.NewClient(c.addrs[id], opts...)
+	if err != nil {
+		return nil, err
+	}
+	c.conns[id] = conn
+	return rpc.NewPdClient(conn), nil
+}
+
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	var first error
+	for _, conn := range c.conns {
+		if err := conn.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	c.conns = map[uint64]*grpc.ClientConn{}
+	return first
+}
+
+// --- test seams ---------------------------------------------------------
+
+func (c *Client) leaseRPCs() uint64     { return c.leaseCalls.Load() }
+func (c *Client) directoryRPCs() uint64 { return c.dirCalls.Load() }
+func (c *Client) knownLeader() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leader
+}
