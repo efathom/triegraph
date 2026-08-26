@@ -4,9 +4,11 @@
 package raftx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.etcd.io/raft/v3"
@@ -33,10 +35,21 @@ type GroupConfig struct {
 	PartitionID uint64
 	Self        uint64 // this node's raft ID within the group
 	Peers       []raft.Peer
-	Applied     uint64 // index already applied to the state machine
 	Apply       ApplyFunc
 	Transport   Transport
 	TickMS      int // 100ms default
+
+	// Applied is the index the state machine has already applied. It comes
+	// from the STATE MACHINE, not from the log: the applied index recorded in
+	// the Raft store is written after Apply returns but before the data store
+	// has necessarily synced, so it is an upper bound used for log truncation,
+	// not the recovery authority. A caller that knows better (internal/cluster
+	// reads its own applied index back out of kvdb) sets this and wins.
+	Applied uint64
+
+	// Storage is the group's durable log. Nil means NewMemStorage(): a
+	// volatile group, for tests and single-node runs.
+	Storage Storage
 }
 
 func (c *GroupConfig) validate() error {
@@ -65,7 +78,7 @@ func (c *GroupConfig) validate() error {
 // to call from any goroutine while the loop ticks and drains Ready.
 type Group struct {
 	cfg  GroupConfig
-	ms   *raft.MemoryStorage // production: WAL-backed Storage impl
+	st   Storage
 	rn   *raft.RawNode
 	reqc chan request
 	tick chan time.Duration
@@ -74,9 +87,17 @@ type Group struct {
 
 	stopOnce sync.Once
 
-	mu    sync.Mutex
-	lead  uint64
-	state *raftpb.ConfState
+	seq     atomic.Uint64
+	pendMu  sync.Mutex
+	pending map[uint64]chan error
+
+	readMu  sync.Mutex
+	readers map[string]chan uint64
+
+	mu      sync.Mutex
+	lead    uint64
+	state   *raftpb.ConfState
+	failErr error
 }
 
 // request is one unit of work for the loop goroutine.
@@ -97,20 +118,41 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	if cfg.TickMS == 0 {
 		cfg.TickMS = 100
 	}
-	g := &Group{
-		cfg:  cfg,
-		ms:   raft.NewMemoryStorage(),
-		reqc: make(chan request),
-		tick: make(chan time.Duration, 1),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+	st := cfg.Storage
+	if st == nil {
+		st = NewMemStorage()
 	}
+	g := &Group{
+		cfg:     cfg,
+		st:      st,
+		reqc:    make(chan request),
+		tick:    make(chan time.Duration, 1),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+		pending: map[uint64]chan error{},
+		readers: map[string]chan uint64{},
+	}
+
+	hs, cs, err := st.InitialState()
+	if err != nil {
+		return nil, fmt.Errorf("raftx: partition %d: read initial state: %w", cfg.PartitionID, err)
+	}
+	// "Fresh" means this node has never voted and has no membership. Anything
+	// else is a restart, and Bootstrap on a restart seeds a second
+	// configuration on top of a log that already carries one.
+	fresh := raft.IsEmptyHardState(hs) && len(cs.GetVoters()) == 0
+
+	applied := cfg.Applied
+	if applied == 0 {
+		applied = st.Applied()
+	}
+
 	rc := &raft.Config{
 		ID:              cfg.Self,
 		ElectionTick:    10,
 		HeartbeatTick:   1,
-		Storage:         g.ms,
-		Applied:         cfg.Applied,
+		Storage:         st,
+		Applied:         applied,
 		MaxSizePerMsg:   1 << 20,
 		MaxInflightMsgs: 256,
 		PreVote:         true, // avoid disruptive elections after netsplit
@@ -121,10 +163,15 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		return nil, err
 	}
 	g.rn = rn
-	if len(cfg.Peers) > 0 {
+	if fresh && len(cfg.Peers) > 0 {
 		if err := rn.Bootstrap(cfg.Peers); err != nil {
 			return nil, err
 		}
+	}
+	if !fresh {
+		// So ConfState() answers correctly before the first conf change of
+		// this process reaches the apply loop.
+		g.state = cs
 	}
 	go g.loop()
 	return g, nil
@@ -135,20 +182,79 @@ func (g *Group) do(fn func(*raft.RawNode) error) error {
 	req := request{fn: fn, reply: make(chan error, 1)}
 	select {
 	case <-g.done:
-		return ErrStopped
+		return g.stoppedErr()
 	case g.reqc <- req:
 	}
 	select {
 	case <-g.done:
-		return ErrStopped
+		return g.stoppedErr()
 	case err := <-req.reply:
 		return err
 	}
 }
 
-// Propose replicates data through the group (leader-only; raft enforces).
-func (g *Group) Propose(data []byte) error {
-	return g.do(func(rn *raft.RawNode) error { return rn.Propose(data) })
+// propose envelopes data and hands it to raft. seq 0 means no acknowledgement
+// is expected.
+func (g *Group) propose(seq uint64, data []byte) error {
+	env := encodeProposal(g.cfg.Self, seq, data)
+	return g.do(func(rn *raft.RawNode) error { return rn.Propose(env) })
+}
+
+// Propose replicates data through the group without waiting for it to commit
+// (leader-only; raft enforces). It returns once raft has ACCEPTED the
+// proposal, which is not the same as the write having happened — use
+// ProposeWait when the answer has to mean something to a client.
+func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
+
+// ProposeWait replicates data and returns once THIS node has applied it.
+//
+// The returned error is the state machine's own, so a deterministic rejection
+// reaches the caller instead of being swallowed by the apply loop.
+//
+// A proposal can be lost without any error: a leader that loses an election
+// discards what it accepted but never committed. There is no notification for
+// that, so ctx is the only thing that ends the wait, and the caller retries.
+// Retries are safe because a replicated batch is a set of key/value ops —
+// applying it twice writes the same bytes twice.
+func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
+	if ctx == nil {
+		return errors.New("raftx: ProposeWait requires a context")
+	}
+	seq := g.seq.Add(1)
+	ch := make(chan error, 1)
+	g.pendMu.Lock()
+	g.pending[seq] = ch
+	g.pendMu.Unlock()
+	defer func() {
+		g.pendMu.Lock()
+		delete(g.pending, seq)
+		g.pendMu.Unlock()
+	}()
+
+	if err := g.propose(seq, data); err != nil {
+		return err
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return g.stoppedErr()
+	}
+}
+
+// ack delivers an apply result to a waiting proposer, if there is one. The
+// channel is buffered, so this never blocks the loop goroutine even when the
+// waiter has already given up and gone.
+func (g *Group) ack(seq uint64, err error) {
+	g.pendMu.Lock()
+	ch, ok := g.pending[seq]
+	delete(g.pending, seq)
+	g.pendMu.Unlock()
+	if ok {
+		ch <- err
+	}
 }
 
 // ProposeConfChange replicates a membership change. Both the v1 ConfChange
@@ -167,6 +273,71 @@ func (g *Group) Step(m *raftpb.Message) error {
 // local applied index is >= the leader's commit index.
 func (g *Group) ReadIndex(rctx []byte) {
 	_ = g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil })
+}
+
+// ReadIndexWait issues a linearizable read barrier and returns the index the
+// leader had committed when it answered (spec §7.4).
+//
+// The caller is NOT yet allowed to read: the contract is that a read is
+// linearizable once the local applied index has reached the returned index.
+// Waiting for that is the state machine's job — internal/cluster owns the
+// applied-state reader — so this returns the index and stops there.
+//
+// A barrier can go unanswered without an error: raft drops read requests when
+// there is no leader, and a leader that loses quorum under CheckQuorum stops
+// answering. ctx is what ends the wait.
+func (g *Group) ReadIndexWait(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		return 0, errors.New("raftx: ReadIndexWait requires a context")
+	}
+	// The same counter proposals use, so a read barrier and a proposal can
+	// never collide on a key. raft echoes rctx back verbatim, so the bytes
+	// themselves are the map key.
+	rctx := encodeReadCtx(g.cfg.Self, g.seq.Add(1))
+	ch := make(chan uint64, 1)
+	key := string(rctx)
+
+	g.readMu.Lock()
+	g.readers[key] = ch
+	g.readMu.Unlock()
+	defer func() {
+		g.readMu.Lock()
+		delete(g.readers, key)
+		g.readMu.Unlock()
+	}()
+
+	// Registered before the request is issued: drainReady runs immediately
+	// after do() hands the closure to the loop, so a barrier registered
+	// afterwards can miss its own ReadState.
+	if err := g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
+		return 0, err
+	}
+	select {
+	case idx := <-ch:
+		return idx, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-g.done:
+		return 0, g.stoppedErr()
+	}
+}
+
+// wakeReaders delivers a ReadState to whoever is waiting on it. Unmatched
+// contexts are normal: a caller that timed out has already deregistered, and
+// the fire-and-forget ReadIndex above registers nothing at all.
+func (g *Group) wakeReaders(states []raft.ReadState) {
+	if len(states) == 0 {
+		return
+	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	for _, rs := range states {
+		key := string(rs.RequestCtx)
+		if ch, ok := g.readers[key]; ok {
+			delete(g.readers, key)
+			ch <- rs.Index // buffered; never blocks the loop
+		}
+	}
 }
 
 // Campaign asks this node to become leader (single-node groups must call
@@ -206,51 +377,121 @@ func (g *Group) loop() {
 		// Drain after every tick AND every request: waiting for the next
 		// tick to persist a proposal's entries puts a TickMS-sized floor
 		// under write latency that has nothing to do with the network.
-		g.drainReady()
+		if err := g.drainReady(); err != nil {
+			// The group cannot continue. Stopping here — rather than
+			// logging and looping — is the point: raft's safety argument
+			// assumes a node that cannot persist also stops talking.
+			g.mu.Lock()
+			g.failErr = err
+			g.mu.Unlock()
+			return
+		}
 	}
+}
+
+// Err reports the storage failure that stopped the group, or nil when it is
+// running or was stopped by Stop.
+func (g *Group) Err() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.failErr
+}
+
+// stoppedErr is what a blocked caller gets when the loop is gone: the
+// underlying failure if there was one, so a caller is not told "stopped" when
+// the truth is "the disk failed".
+func (g *Group) stoppedErr() error {
+	if err := g.Err(); err != nil {
+		return err
+	}
+	return ErrStopped
 }
 
 // drainReady is the canonical raft Ready pump:
 // snapshot -> persist -> send -> apply committed -> readstates -> advance.
-func (g *Group) drainReady() {
+func (g *Group) drainReady() error {
 	for g.rn.HasReady() {
 		rd := g.rn.Ready()
 
 		// 1. Persist. The snapshot must reach storage BEFORE the entries
-		//    that follow it: MemoryStorage.ApplySnapshot resets the log, so
-		//    appending first and applying the snapshot afterwards discards
-		//    the entries just written.
+		//    that follow it: ApplySnapshot resets the log, so appending
+		//    first and applying the snapshot afterwards discards the
+		//    entries just written.
 		if !raft.IsEmptySnap(rd.Snapshot) {
-			_ = g.ms.ApplySnapshot(rd.Snapshot)
+			if err := g.st.ApplySnapshot(rd.Snapshot); err != nil {
+				return fmt.Errorf("raftx: partition %d: persist snapshot at %d: %w",
+					g.cfg.PartitionID, rd.Snapshot.GetMetadata().GetIndex(), err)
+			}
 		}
 		if len(rd.Entries) > 0 {
-			_ = g.ms.Append(rd.Entries)
+			if err := g.st.Append(rd.Entries); err != nil {
+				return fmt.Errorf("raftx: partition %d: append %d entries at %d: %w",
+					g.cfg.PartitionID, len(rd.Entries), rd.Entries[0].GetIndex(), err)
+			}
 		}
 		if !raft.IsEmptyHardState(rd.HardState) {
-			_ = g.ms.SetHardState(rd.HardState)
+			if err := g.st.SetHardState(rd.HardState); err != nil {
+				return fmt.Errorf("raftx: partition %d: persist hard state: %w",
+					g.cfg.PartitionID, err)
+			}
 		}
 
-		// 2. Ship messages through the shared transport.
+		// 2. Ship messages, and only now: a message that acknowledges an
+		//    entry this node has not persisted is a promise it cannot keep
+		//    across a restart.
 		if len(rd.Messages) > 0 {
 			g.cfg.Transport.Send(rd.Messages)
 		}
 
 		// 3. Apply committed entries.
+		//
+		//    Apply's error is deliberately NOT fatal. A state machine that
+		//    rejects a write rejects it identically on every replica, from
+		//    the same bytes — that is data, not a fault.
+		var lastApplied uint64
 		for _, e := range rd.CommittedEntries {
 			switch e.GetType() {
 			case raftpb.EntryNormal:
+				// raft appends an empty entry when a leader is elected; it
+				// carries no envelope and nothing to apply.
 				if len(e.GetData()) > 0 {
-					_ = g.cfg.Apply(e.GetData()) // errors surface via txn status
+					proposer, seq, payload, err := decodeProposal(e.GetData())
+					if err != nil {
+						// Same reasoning as an undecodable conf change: this
+						// is not an entry any build of this package wrote.
+						panic(fmt.Sprintf("raftx: partition %d: undecodable proposal at index %d: %v",
+							g.cfg.PartitionID, e.GetIndex(), err))
+					}
+					var aerr error
+					if len(payload) > 0 {
+						aerr = g.cfg.Apply(payload)
+					}
+					// Only this node's own proposals have waiters here; every
+					// replica applies the entry, but only the proposer has a
+					// caller blocked on it.
+					if seq != 0 && proposer == g.cfg.Self {
+						g.ack(seq, aerr)
+					}
 				}
 			case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
-				g.applyConfChange(e)
+				if err := g.applyConfChange(e); err != nil {
+					return err
+				}
+			}
+			lastApplied = e.GetIndex()
+		}
+		// Recorded once per Ready, not once per entry: it is a single 8-byte
+		// key in a SyncWrites store, and per-entry it would add a disk sync
+		// to every applied command.
+		if lastApplied > 0 {
+			if err := g.st.SetApplied(lastApplied); err != nil {
+				return fmt.Errorf("raftx: partition %d: persist applied index %d: %w",
+					g.cfg.PartitionID, lastApplied, err)
 			}
 		}
 
 		// 4. ReadStates answer outstanding ReadIndex barriers.
-		for _, rs := range rd.ReadStates {
-			_ = rs // production: wake the waiter, then serve from applied state
-		}
+		g.wakeReaders(rd.ReadStates)
 
 		g.rn.Advance(rd)
 	}
@@ -259,14 +500,15 @@ func (g *Group) drainReady() {
 		g.lead = lead
 		g.mu.Unlock()
 	}
+	return nil
 }
 
-// applyConfChange decodes and applies a membership entry. Both encodings
-// must be handled: raft emits EntryConfChangeV2 for joint-consensus changes
-// and for anything proposed as a ConfChangeV2, and an unhandled entry means
-// ApplyConfChange is never called — the group's ConfState then silently
-// diverges from its own log.
-func (g *Group) applyConfChange(e *raftpb.Entry) {
+// applyConfChange decodes and applies a membership entry, then persists the
+// resulting ConfState. Both encodings must be handled: raft emits
+// EntryConfChangeV2 for joint-consensus changes and for anything proposed as
+// a ConfChangeV2, and an unhandled entry means ApplyConfChange is never
+// called — the group's ConfState then silently diverges from its own log.
+func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	var (
 		cc  raftpb.ConfChangeI
 		err error
@@ -288,9 +530,17 @@ func (g *Group) applyConfChange(e *raftpb.Entry) {
 			g.cfg.PartitionID, e.GetIndex(), err))
 	}
 	st := g.rn.ApplyConfChange(cc)
+	// Persisted before it is published: a restart that reads a ConfState the
+	// log does not justify is worse than one that reads a stale one, because
+	// the stale one is re-derived by replaying the conf-change entry.
+	if err := g.st.SetConfState(st); err != nil {
+		return fmt.Errorf("raftx: partition %d: persist conf state at index %d: %w",
+			g.cfg.PartitionID, e.GetIndex(), err)
+	}
 	g.mu.Lock()
 	g.state = st
 	g.mu.Unlock()
+	return nil
 }
 
 // LeaderID returns the current known leader (0 = unknown).
