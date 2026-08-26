@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual trigger. GitHub does not always fire `pull_request: synchronize`
+  # for a push to an open PR's branch, which leaves the PR showing a stale
+  # failed run with no way to re-run against the new commit.
+  workflow_dispatch:
 
 permissions:
   contents: read
