@@ -56,7 +56,7 @@ func dial(t *testing.T, ex Executor) (*testConn, func()) {
 	}
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	tc := &testConn{Conn: c, r: bufio.NewReader(c)}
-	return tc, func() { c.Close(); cancel() }
+	return tc, func() { _ = c.Close(); cancel() }
 }
 
 // The handshake is 4 magic bytes then four 4-byte version proposals; the

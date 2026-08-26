@@ -12,7 +12,7 @@ func TestSimulateDoesNotCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	ops, err := s.Simulate(func(x *Txn) error {
 		return x.Set([]byte("k"), []byte("v"))
@@ -52,7 +52,7 @@ func TestApplyOpsIsDeterministicAcrossStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	ops, err := src.Simulate(func(x *Txn) error {
 		vid, err := x.NextVertexID(1)
@@ -77,7 +77,7 @@ func TestApplyOpsIsDeterministicAcrossStores(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer r.Close()
+		defer func() { _ = r.Close() }()
 		if err := r.ApplyOps(ops); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +101,7 @@ func TestSimulateRecordsDeletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if err := s.Update(func(x *Txn) error { return x.Set([]byte("k"), []byte("v")) }); err != nil {
 		t.Fatal(err)
 	}

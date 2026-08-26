@@ -11,7 +11,7 @@ func TestAdjCursorEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	const pid, src, etype = 1, 100, 0
 	edges := []uint64{2, 5, 9, 40}
@@ -64,7 +64,7 @@ func TestAdjCursorEndToEnd(t *testing.T) {
 // LTJ intersection across two Badger-backed adjacency cursors (Tier-2 path).
 func TestAdjCursorLTJIntersect(t *testing.T) {
 	s, _ := Open(Options{InMemory: true})
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	err := s.Update(func(tx *Txn) error {
 		for i, d := range []uint64{1, 3, 7, 8, 20} {

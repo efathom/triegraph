@@ -88,13 +88,11 @@ func TestTriangleCountVsBruteForce(t *testing.T) {
 	const n = 120
 	out := make(map[uint64][]uint64)
 	in := make(map[uint64][]uint64)
-	var edges [][2]uint64
 	for i := uint64(0); i < n; i++ {
 		for j := uint64(0); j < n; j++ {
 			if i != j && r.Float64() < 0.06 {
 				out[i] = append(out[i], j)
 				in[j] = append(in[j], i)
-				edges = append(edges, [2]uint64{i, j})
 			}
 		}
 	}

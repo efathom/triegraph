@@ -15,7 +15,7 @@ func TestCursorKeysAreStrictlyIncreasing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 
 	// b -> 1 twice (seq 0 and 1), b -> 2 once.
 	run, err := BuildAdjRun(a, []uint64{1, 1, 2}, []uint64{0, 1, 0})
@@ -43,7 +43,7 @@ func TestIntersectYieldsEachKeyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 
 	r1, err := BuildAdjRun(a, []uint64{1, 1, 2, 3, 3, 3}, []uint64{0, 1, 0, 0, 1, 2})
 	if err != nil {
@@ -130,7 +130,7 @@ func TestEmptyAdjRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	r, err := BuildAdjRun(a, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestDrawUniformOnEmptyRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	r, err := BuildAdjRun(a, nil, nil)
 	if err != nil {
 		t.Fatal(err)

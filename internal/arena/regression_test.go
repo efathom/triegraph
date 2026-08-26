@@ -10,7 +10,7 @@ func TestZeroLengthViewAtHighWaterMark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	off, err := a.Alloc(8)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +34,7 @@ func TestBytesRejectsOutOfRangeView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	for _, tc := range []struct {
 		name string
 		off  uint32
@@ -107,7 +107,7 @@ func TestPinDefersUnmap(t *testing.T) {
 // by n-byte ones.
 func TestPoolRolloverSegmentSizeIsStable(t *testing.T) {
 	p := NewPool("t", 0)
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	first, _, err := p.Alloc(16)
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +132,7 @@ func TestPoolRolloverSegmentSizeIsStable(t *testing.T) {
 // sized to fit it.
 func TestPoolAllocLargerThanSegment(t *testing.T) {
 	p := NewPool("t", 1<<12)
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	a, off, err := p.Alloc(1 << 16)
 	if err != nil {
 		t.Fatal(err)

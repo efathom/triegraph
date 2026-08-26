@@ -10,7 +10,7 @@ func TestExecutorRunsAQueryEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 
 	if err := n.Seed(func(w Writer) error {
 		alice, err := w.Vertex("Person", map[string]any{"name": "Alice"})
@@ -57,7 +57,7 @@ func TestExecutorReportsSyntaxErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	if _, err := n.Run(context.Background(), "MATCH (", nil); err == nil {
 		t.Fatal("invalid query accepted")
 	}

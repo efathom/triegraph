@@ -108,7 +108,7 @@ func openCSV(path string) (*os.File, *csv.Reader, []string, map[string]int, erro
 	r.ReuseRecord = true // the loader copies what it keeps
 	raw, err := r.Read()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, nil, nil, nil, err
 	}
 	header := make([]string, len(raw))
@@ -145,7 +145,7 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	idCol, ok := col["id"]
 	if !ok {
@@ -323,7 +323,7 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fromCol, toCol, err := endpointColumns(header, ef, path)
 	if err != nil {

@@ -91,7 +91,6 @@ type Expand struct {
 	cur     index.Cursor
 	curRow  Row
 	row     Row
-	started bool
 	err     error
 	reverse bool
 	both    bool

@@ -78,7 +78,7 @@ func buildArenaGraph(verts, deg int) (*arenaGraph, error) {
 // is unmapped once both are dropped (refs 2 -> 1 on Close, 1 -> 0 on
 // Unpin, then destroy because closed is set — see arena.go).
 func (g *arenaGraph) close() {
-	g.a.Close()
+	_ = g.a.Close()
 	g.a.Unpin()
 }
 

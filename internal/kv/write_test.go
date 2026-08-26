@@ -11,7 +11,7 @@ func TestNextVertexIDMonotonic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	if err := st.Update(func(x *Txn) error {
 		for i := uint64(1); i <= 100; i++ {
@@ -48,7 +48,7 @@ func TestCreateVertexAndFirstLabelVertex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	const pid = 3
 	if err := st.Update(func(x *Txn) error {

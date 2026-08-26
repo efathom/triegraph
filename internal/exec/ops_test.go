@@ -352,7 +352,7 @@ func TestMergeNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	const pid = 1
 	person := []uint16{1} // label id 1 = Person
@@ -418,7 +418,7 @@ func TestMergeNodePreBoundNoWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	const pid = 2
 	if err := st.Update(func(x *kv.Txn) error {

@@ -11,7 +11,7 @@ func TestKVStatsReportsRecordedCardinalities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	const pid = uint32(1)
 	const person, city = uint16(1), uint16(2)
@@ -70,7 +70,7 @@ func TestUnknownLabelCountIsNotZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if err := s.ViewAt(0, func(x *kv.Txn) error {
 		st, err := NewKVStats(x, 1)
 		if err != nil {

@@ -68,7 +68,7 @@ func TestValueCompareIsNumericAcrossIntAndFloat(t *testing.T) {
 		{Int(1), Float(1.5), -1},
 		{Float(1.5), Int(2), -1},
 		{Int(3), Float(1.5), 1},
-		{Float(-0.0), Int(0), 0},
+		{Float(math.Copysign(0, -1)), Int(0), 0},
 	}
 	for _, c := range cases {
 		if got := Compare(c.a, c.b); got != c.want {
@@ -104,7 +104,8 @@ func TestValueGroupKeyDistinguishes(t *testing.T) {
 		}
 		seen[k] = v
 	}
-	if VID(5).GroupKey() != VID(5).GroupKey() {
+	a, b := VID(5), VID(5)
+	if a.GroupKey() != b.GroupKey() {
 		t.Error("equal values produced different group keys")
 	}
 }
@@ -115,7 +116,7 @@ func TestValueGroupKeyDistinguishes(t *testing.T) {
 func TestValueGroupKeyAgreesWithCompare(t *testing.T) {
 	pairs := [][2]Value{
 		{Int(1), Float(1)},
-		{Float(-0.0), Float(0)},
+		{Float(math.Copysign(0, -1)), Float(0)},
 		{Int(-7), Float(-7)},
 	}
 	for _, p := range pairs {

@@ -11,7 +11,7 @@ func TestAllocAndViews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 
 	off, err := a.Alloc(16)
 	if err != nil {
@@ -49,7 +49,7 @@ func TestAllocAndViews(t *testing.T) {
 
 func TestOverflow(t *testing.T) {
 	a, _ := New("t", 64)
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	if _, err := a.Alloc(48); err != nil {
 		t.Fatalf("first alloc: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestOverflow(t *testing.T) {
 
 func TestSeal(t *testing.T) {
 	a, _ := New("t", 1024)
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	a.Seal()
 	if _, err := a.Alloc(8); err != ErrSealed {
 		t.Fatalf("expected ErrSealed, got %v", err)
@@ -82,7 +82,7 @@ func TestUnbalancedUnpinPanics(t *testing.T) {
 
 func TestPoolRollover(t *testing.T) {
 	p := NewPool("p", 128)
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	type ref struct {
 		a   *Arena
 		off uint32
