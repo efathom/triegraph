@@ -1,0 +1,111 @@
+package raftdb
+
+import (
+	"errors"
+	"testing"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestCompactDiscardsPrefixAndKeepsTheTerm(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents(
+		[2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 2}, [2]uint64{4, 2}, [2]uint64{5, 3},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(3); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := s.FirstIndex(); fi != 4 {
+		t.Errorf("FirstIndex after Compact(3) = %d, want 4", fi)
+	}
+	// raft matches a follower's log against Term(FirstIndex()-1); losing that
+	// term forces a snapshot for every follower that is merely one entry behind.
+	if term, err := s.Term(3); err != nil || term != 2 {
+		t.Errorf("Term(3) after compaction = %d, %v; want 2, nil", term, err)
+	}
+	if _, err := s.Term(2); !errors.Is(err, raft.ErrCompacted) {
+		t.Errorf("Term(2) err = %v, want ErrCompacted", err)
+	}
+	if _, err := s.Entries(2, 4, 1<<20); !errors.Is(err, raft.ErrCompacted) {
+		t.Errorf("Entries(2,4) err = %v, want ErrCompacted", err)
+	}
+	got, err := s.Entries(4, 6, 1<<20)
+	if err != nil || len(got) != 2 {
+		t.Errorf("Entries(4,6) = %d entries, %v; want 2, nil", len(got), err)
+	}
+}
+
+// Compaction beyond what has been applied would discard entries this node
+// still needs to replay after a restart.
+func TestCompactRefusesUnappliedAndOutOfRange(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(9); err == nil {
+		t.Error("Compact past LastIndex was accepted")
+	}
+	if err := s.Compact(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(1); !errors.Is(err, raft.ErrCompacted) {
+		t.Errorf("Compact(1) after Compact(2) = %v, want ErrCompacted", err)
+	}
+}
+
+// The GC loop is what keeps the log bounded in a running node.
+func TestRunGCTruncatesToTheAppliedIndex(t *testing.T) {
+	db := openTestDB(t)
+	s, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= 200; i++ {
+		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)}})
+	}
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApplied(150); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
+		t.Fatal(err)
+	}
+	// Applied 150, keep the last 20 before it: truncate to 130.
+	if fi, _ := s.FirstIndex(); fi != 131 {
+		t.Errorf("FirstIndex after GC = %d, want 131", fi)
+	}
+	if li, _ := s.LastIndex(); li != 200 {
+		t.Errorf("GC changed LastIndex to %d; it must only discard a prefix", li)
+	}
+}
+
+// A group with nothing applied yet must not be truncated at all.
+func TestRunGCLeavesUnappliedLogsAlone(t *testing.T) {
+	db := openTestDB(t)
+	s, err := db.Storage(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.gcOnce(GCConfig{KeepEntries: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := s.FirstIndex(); fi != 1 {
+		t.Errorf("FirstIndex = %d, want 1 — nothing is applied, nothing may be discarded", fi)
+	}
+}

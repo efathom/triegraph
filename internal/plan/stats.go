@@ -1,7 +1,7 @@
 package plan
 
 import (
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 // Stats supplies the cardinalities the cost model reasons over (spec §4.4).

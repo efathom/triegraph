@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 // KV is a Catalog persisted under the partition's TagStats keyspace and

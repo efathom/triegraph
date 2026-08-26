@@ -59,7 +59,11 @@ func load(args []string) int {
 		log.Printf("open: %v", err)
 		return 1
 	}
-	defer n.Close()
+	defer func() {
+		if err := n.Close(); err != nil {
+			log.Printf("close: %v", err)
+		}
+	}()
 
 	last := time.Now()
 	rep, err := ldbc.Load(*input, n, ldbc.Options{
@@ -154,7 +158,11 @@ func query(args []string) int {
 		log.Printf("open: %v", err)
 		return 1
 	}
-	defer n.Close()
+	defer func() {
+		if err := n.Close(); err != nil {
+			log.Printf("close: %v", err)
+		}
+	}()
 
 	if *repeat < 1 {
 		*repeat = 1

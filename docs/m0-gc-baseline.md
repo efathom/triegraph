@@ -1,7 +1,7 @@
 # M0-3 — GC-Pause Baseline (NFR-12 gate)
 
 **Date:** 2026-08-17 · **Machine:** Apple M3 Pro (darwin/arm64) · **Go:** 1.26.5
-**Harness:** `core/arena/gc_bench_test.go` (`BenchmarkGCPause_Heap10M` / `BenchmarkGCPause_Arena10M`)
+**Harness:** `internal/arena/gc_bench_test.go` (`BenchmarkGCPause_Heap10M` / `BenchmarkGCPause_Arena10M`)
 
 ## What is measured
 

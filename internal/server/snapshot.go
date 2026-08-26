@@ -3,8 +3,8 @@ package server
 import (
 	"context"
 
-	"triegraph/core/index"
-	"triegraph/core/kv"
+	"triegraph/internal/index"
+	"triegraph/internal/kv"
 )
 
 // RebuildSnapshot scans every TagAdjOut key in the partition and builds a

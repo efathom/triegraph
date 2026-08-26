@@ -1,0 +1,257 @@
+package raftdb
+
+import (
+	"errors"
+	"testing"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func openTestDB(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func ents(idxTerm ...[2]uint64) []*raftpb.Entry {
+	out := make([]*raftpb.Entry, 0, len(idxTerm))
+	for _, it := range idxTerm {
+		i, term := it[0], it[1]
+		out = append(out, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(term), Data: []byte{byte(i)}})
+	}
+	return out
+}
+
+// A fresh group must present the same empty log MemoryStorage does: first
+// index 1, last index 0, term 0 for the dummy entry at index 0.
+func TestEmptyGroupMatchesMemoryStorage(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := raft.NewMemoryStorage()
+	for _, c := range []struct {
+		name      string
+		got, want func() (uint64, error)
+	}{
+		{"FirstIndex", s.FirstIndex, ms.FirstIndex},
+		{"LastIndex", s.LastIndex, ms.LastIndex},
+		{"Term(0)", func() (uint64, error) { return s.Term(0) }, func() (uint64, error) { return ms.Term(0) }},
+	} {
+		g, gerr := c.got()
+		w, werr := c.want()
+		if g != w || !errors.Is(gerr, werr) {
+			t.Errorf("%s = %d,%v; MemoryStorage = %d,%v", c.name, g, gerr, w, werr)
+		}
+	}
+}
+
+// Entries must agree with MemoryStorage across the whole range, including the
+// two sentinel errors raft branches on.
+//
+// The sweep stops at hi = LastIndex()+1 because MemoryStorage *panics* past
+// that rather than returning an error; TestEntriesPastTheEndIsUnavailable
+// covers what this implementation does there instead.
+func TestEntriesMatchMemoryStorage(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := raft.NewMemoryStorage()
+	e := ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 2}, [2]uint64{4, 2}, [2]uint64{5, 3})
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	const maxHi = 6 // LastIndex() + 1
+	for lo := uint64(0); lo <= maxHi; lo++ {
+		for hi := lo; hi <= maxHi; hi++ {
+			got, gerr := s.Entries(lo, hi, 1<<20)
+			want, werr := ms.Entries(lo, hi, 1<<20)
+			if !errors.Is(gerr, werr) {
+				t.Fatalf("Entries(%d,%d) err = %v, want %v", lo, hi, gerr, werr)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("Entries(%d,%d) = %d entries, want %d", lo, hi, len(got), len(want))
+			}
+			for i := range got {
+				if got[i].GetIndex() != want[i].GetIndex() || got[i].GetTerm() != want[i].GetTerm() {
+					t.Fatalf("Entries(%d,%d)[%d] = %d/%d, want %d/%d",
+						lo, hi, i, got[i].GetIndex(), got[i].GetTerm(), want[i].GetIndex(), want[i].GetTerm())
+				}
+			}
+		}
+	}
+}
+
+// Asking beyond the end must be an error, not a panic and not a short read:
+// raft reads ErrUnavailable as "this node cannot serve that, send a snapshot".
+func TestEntriesPastTheEndIsUnavailable(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Entries(1, 4, 1<<20); !errors.Is(err, raft.ErrUnavailable) {
+		t.Errorf("Entries(1,4) over a 2-entry log err = %v, want ErrUnavailable", err)
+	}
+}
+
+// maxSize must not starve raft: the contract is "at least one entry".
+func TestEntriesReturnsAtLeastOneEntry(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 1})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Entries(1, 4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Errorf("Entries with maxSize 0 returned %d entries, want exactly 1", len(got))
+	}
+}
+
+// Term(i) must answer for i in [FirstIndex()-1, LastIndex()] and report
+// ErrCompacted below that — the check raft uses to decide a follower needs a
+// snapshot rather than entries.
+func TestTermBoundaries(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 5})); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Term(2); err != nil || got != 5 {
+		t.Errorf("Term(2) = %d, %v; want 5, nil", got, err)
+	}
+	if _, err := s.Term(3); !errors.Is(err, raft.ErrUnavailable) {
+		t.Errorf("Term(3) err = %v, want ErrUnavailable", err)
+	}
+}
+
+// The whole point of the package: state has to survive the process.
+func TestStateSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Storage(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetHardState(&raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(9), Commit: proto.Uint64(2)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	s2, err := db2.Storage(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, _, err := s2.InitialState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.GetTerm() != 2 || hs.GetVote() != 9 || hs.GetCommit() != 2 {
+		t.Errorf("HardState after reopen = %+v, want term 2 vote 9 commit 2", hs)
+	}
+	if li, _ := s2.LastIndex(); li != 2 {
+		t.Errorf("LastIndex after reopen = %d, want 2", li)
+	}
+	if term, err := s2.Term(2); err != nil || term != 2 {
+		t.Errorf("Term(2) after reopen = %d, %v; want 2, nil", term, err)
+	}
+}
+
+// A new leader overwrites a follower's tail. If Append only writes over the
+// overlap, a shorter new log leaves the old tail behind and LastIndex keeps
+// reporting entries from a term that lost.
+func TestAppendTruncatesConflictingSuffix(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 1}, [2]uint64{4, 1})); err != nil {
+		t.Fatal(err)
+	}
+	// A new leader in term 2 replaces index 3 and stops there.
+	if err := s.Append(ents([2]uint64{3, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if li, _ := s.LastIndex(); li != 3 {
+		t.Fatalf("LastIndex = %d, want 3 — the stale tail was not removed", li)
+	}
+	if term, err := s.Term(3); err != nil || term != 2 {
+		t.Errorf("Term(3) = %d, %v; want 2, nil", term, err)
+	}
+	if _, err := s.Entries(4, 5, 1<<20); !errors.Is(err, raft.ErrUnavailable) {
+		t.Errorf("Entries(4,5) err = %v, want ErrUnavailable", err)
+	}
+}
+
+// ApplySnapshot replaces the log wholesale.
+func TestApplySnapshotResetsTheLog(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	snap := &raftpb.Snapshot{
+		Data: []byte("state"),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index:     proto.Uint64(10),
+			Term:      proto.Uint64(3),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+	if err := s.ApplySnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := s.FirstIndex(); fi != 11 {
+		t.Errorf("FirstIndex = %d, want 11", fi)
+	}
+	if li, _ := s.LastIndex(); li != 10 {
+		t.Errorf("LastIndex = %d, want 10", li)
+	}
+	if term, err := s.Term(10); err != nil || term != 3 {
+		t.Errorf("Term(10) = %d, %v; want 3, nil (the snapshot's term must survive)", term, err)
+	}
+	if _, err := s.Entries(1, 3, 1<<20); !errors.Is(err, raft.ErrCompacted) {
+		t.Errorf("Entries over the snapshotted range err = %v, want ErrCompacted", err)
+	}
+	if _, cs, _ := s.InitialState(); len(cs.GetVoters()) != 3 {
+		t.Error("ApplySnapshot did not persist the snapshot's ConfState")
+	}
+	// Re-applying an older snapshot must be refused, not silently rewind the log.
+	if err := s.ApplySnapshot(snap); !errors.Is(err, raft.ErrSnapOutOfDate) {
+		t.Errorf("re-applying the same snapshot returned %v, want ErrSnapOutOfDate", err)
+	}
+}

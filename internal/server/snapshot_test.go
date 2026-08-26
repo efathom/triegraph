@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 	"triegraph/internal/plan"
 )
 
@@ -13,7 +13,7 @@ func TestRebuildSnapshotCoversEveryEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	if err := n.Seed(func(w Writer) error {
 		a, _ := w.Vertex("Person", map[string]any{"name": "A"})
 		b, _ := w.Vertex("Person", map[string]any{"name": "B"})
@@ -40,7 +40,7 @@ func TestQueryResultsUnchangedAcrossRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	if err := n.Seed(seedTriangle); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestWritesAfterRebuildAreVisible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	if err := n.Seed(seedTriangle); err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestRebuildRecordsPerDirectionDegrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	// A star: ten people all located in one city. Out-degree along
 	// IS_LOCATED_IN is 1; in-degree is 10.
 	if err := n.Seed(func(w Writer) error {

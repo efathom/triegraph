@@ -5,10 +5,10 @@ import (
 	"math"
 	"strings"
 
-	"triegraph/core/exec"
-	"triegraph/core/kv"
 	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
+	"triegraph/internal/exec"
+	"triegraph/internal/kv"
 )
 
 // Env carries everything Compile needs to bind a plan to storage.

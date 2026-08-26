@@ -3,8 +3,8 @@ package plan
 import (
 	"testing"
 
-	"triegraph/core/exec"
-	"triegraph/core/kv"
+	"triegraph/internal/exec"
+	"triegraph/internal/kv"
 )
 
 // End-to-end: a real store, a real plan, real rows out.
@@ -13,7 +13,7 @@ func TestCompileRunsAgainstStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	const pid = uint32(1)
 	const person, knows = uint16(1), uint16(2)

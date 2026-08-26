@@ -15,7 +15,7 @@ func TestLoadMiniDataset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 
 	rep, err := Load("testdata", n, Options{BatchSize: 8})
 	if err != nil {
@@ -51,7 +51,7 @@ func TestExternalIDMappingIsStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	l := New(n)
 	a, err := l.Resolve("Person", 933)
 	if err != nil {
@@ -80,7 +80,7 @@ func TestMalformedRowIsReportedWithPosition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	_, err = Load("testdata/malformed", n, Options{BatchSize: 4})
 	if err == nil {
 		t.Fatal("malformed dataset loaded without error")
@@ -145,7 +145,7 @@ func loadFixture(t *testing.T) *server.Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.Close() })
+	t.Cleanup(func() { _ = n.Close() })
 	if _, err := Load("testdata", n, Options{BatchSize: 8}); err != nil {
 		t.Fatal(err)
 	}

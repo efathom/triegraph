@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"triegraph/core/pattern"
 	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
+	"triegraph/internal/pattern"
 )
 
 // Node is one logical plan operator. The tree is rewritten by rbo.go and

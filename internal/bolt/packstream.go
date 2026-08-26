@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"triegraph/core/exec"
+	"triegraph/internal/exec"
 )
 
 // PackStream v2 markers (Bolt 4.4/5.x).

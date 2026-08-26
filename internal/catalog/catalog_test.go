@@ -3,7 +3,7 @@ package catalog
 import (
 	"testing"
 
-	"triegraph/core/kv"
+	"triegraph/internal/kv"
 )
 
 func open(t *testing.T) *KV {
@@ -81,7 +81,7 @@ func TestCatalogSurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	c1, err := Open(s, 1)
 	if err != nil {
 		t.Fatal(err)

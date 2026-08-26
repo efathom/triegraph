@@ -100,7 +100,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 		}
 		go func() {
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			// Cancelling the server closes every live connection too, not
 			// just the listener: otherwise shutdown waits on idle peers.
 			done := make(chan struct{})

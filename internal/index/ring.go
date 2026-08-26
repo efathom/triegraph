@@ -1,0 +1,206 @@
+package index
+
+import (
+	"fmt"
+	"sort"
+	"sync/atomic"
+
+	"triegraph/internal/arena"
+)
+
+// Ring is the Tier-1 immutable adjacency snapshot (spec §4.3). It is
+// rebuilt at compaction boundaries and read concurrently by LTJ cursors,
+// samplers and analytics, so it is allocated once in an arena and never
+// mutated.
+//
+// The Ring owns its arena. Every cursor it hands out takes its own pin and
+// releases it on Close, so a snapshot swapped out from under a running
+// query stays mapped until that query's last cursor is done — which is what
+// makes RebuildSnapshot safe to call while readers are in flight.
+//
+// M1 stores explicit sorted runs. The eBWT encoding of The Ring (SIGMOD
+// 2021) replaces the dsts region without changing this cursor surface.
+type Ring struct {
+	a      *arena.Arena
+	runs   []runEntry
+	base   uint32 // arena offset of the dsts region
+	edges  int
+	closed atomic.Bool
+}
+
+type runEntry struct {
+	key      uint64
+	off, len uint32
+}
+
+// vidBits caps a vertex id so direction and edge type fit in the run key:
+// | dir:1 | etype:16 | vid:47 |.
+const vidBits = 47
+
+const vidMask = 1<<vidBits - 1
+
+// MaxRingVID is the largest vertex id a Ring can represent. Ids above it
+// are rejected at Build rather than silently aliased onto another vertex.
+const MaxRingVID = vidMask
+
+// runKey packs (direction, etype, vid) into one sortable key.
+func runKey(out bool, etype uint16, vid uint64) uint64 {
+	var d uint64
+	if out {
+		d = 1
+	}
+	return d<<63 | uint64(etype)<<vidBits | (vid & vidMask)
+}
+
+// RingBuilder accumulates edges then writes one immutable snapshot.
+type RingBuilder struct {
+	out map[uint64][]uint64 // runKey -> dsts
+	in  map[uint64][]uint64
+	n   int
+	max uint64 // largest vid seen, checked against MaxRingVID at Build
+}
+
+func (b *RingBuilder) Add(src uint64, etype uint16, dst uint64) {
+	if b.out == nil {
+		b.out = map[uint64][]uint64{}
+		b.in = map[uint64][]uint64{}
+	}
+	if src > b.max {
+		b.max = src
+	}
+	if dst > b.max {
+		b.max = dst
+	}
+	b.out[runKey(true, etype, src)] = append(b.out[runKey(true, etype, src)], dst)
+	b.in[runKey(false, etype, dst)] = append(b.in[runKey(false, etype, dst)], src)
+	b.n++
+}
+
+// Edges reports how many edges have been added.
+func (b *RingBuilder) Edges() int { return b.n }
+
+// Build writes the snapshot into a freshly mapped arena that the returned
+// Ring owns.
+//
+// The arena is deliberately not taken from a shared pool: Build seals what
+// it writes into, and a sealed segment rejects every later allocation — a
+// pooled arena would make the second snapshot rebuild fail with
+// "arena: sealed".
+func (b *RingBuilder) Build() (*Ring, error) {
+	if b.max > MaxRingVID {
+		return nil, fmt.Errorf("index: ring: vertex id %d exceeds the %d-bit run key (max %d)",
+			b.max, vidBits, uint64(MaxRingVID))
+	}
+
+	keys := make([]uint64, 0, len(b.out)+len(b.in))
+	for k := range b.out {
+		keys = append(keys, k)
+	}
+	for k := range b.in {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+
+	// Total dsts after dedup decides the allocation size.
+	runs := make([]runEntry, 0, len(keys))
+	values := make([][]uint64, 0, len(keys))
+	total := 0
+	for _, k := range keys {
+		src := b.out[k]
+		if k>>63 == 0 {
+			src = b.in[k]
+		}
+		v := sortUnique(src)
+		runs = append(runs, runEntry{key: k, len: uint32(len(v))})
+		values = append(values, v)
+		total += len(v)
+	}
+
+	a, err := arena.New("ring", total*8)
+	if err != nil {
+		return nil, err
+	}
+	off, err := a.Alloc(total * 8)
+	if err != nil {
+		_ = a.Close()
+		return nil, err
+	}
+	view := a.Uint64s(off, total)
+	at := 0
+	for i, v := range values {
+		runs[i].off = uint32(at)
+		copy(view[at:], v)
+		at += len(v)
+	}
+	a.Seal()
+	return &Ring{a: a, runs: runs, base: off, edges: b.n}, nil
+}
+
+func sortUnique(v []uint64) []uint64 {
+	if len(v) == 0 {
+		return nil
+	}
+	sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
+	out := v[:1]
+	for _, x := range v[1:] {
+		if x != out[len(out)-1] {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func (r *Ring) Edges() int { return r.edges }
+
+// Close drops the Ring's own reference to its arena. The mapping survives
+// until every cursor still holding a pin has closed, so it is safe to close
+// a snapshot that a running query is reading. Idempotent and safe to call
+// from any goroutine.
+func (r *Ring) Close() {
+	if r.closed.CompareAndSwap(false, true) {
+		_ = r.a.Close()
+	}
+}
+
+func (r *Ring) Out(src uint64, etype uint16) Cursor { return r.cursor(runKey(true, etype, src)) }
+func (r *Ring) In(dst uint64, etype uint16) Cursor  { return r.cursor(runKey(false, etype, dst)) }
+
+// cursor binary-searches the run table and views the run's slice, holding a
+// pin for as long as the view is alive.
+func (r *Ring) cursor(key uint64) Cursor {
+	i := sort.Search(len(r.runs), func(i int) bool { return r.runs[i].key >= key })
+	if i >= len(r.runs) || r.runs[i].key != key {
+		return NewSliceCursor(nil)
+	}
+	e := r.runs[i]
+	if e.len == 0 {
+		return NewSliceCursor(nil)
+	}
+	if !r.a.Pin() {
+		// The arena is gone: the caller kept the Ring past its last
+		// reference. Report it rather than handing back a view into
+		// unmapped memory.
+		return NewErrCursor(fmt.Errorf("index: ring: snapshot has been released"))
+	}
+	return &ringCursor{
+		SliceCursor: *NewSliceCursor(r.a.Uint64s(r.base+e.off*8, int(e.len))),
+		a:           r.a,
+	}
+}
+
+// ringCursor is a SliceCursor over arena memory that releases its pin when
+// closed. Without the pin the mapping could be torn down mid-iteration by a
+// concurrent snapshot rebuild.
+type ringCursor struct {
+	SliceCursor
+	a      *arena.Arena
+	closed bool
+}
+
+func (c *ringCursor) Close() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	c.a.Unpin()
+}
