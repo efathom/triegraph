@@ -108,11 +108,19 @@ tools:
 	@command -v protoc-gen-go-grpc >/dev/null 2>&1 || \
 	  $(GO) install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC)
 
+# --proto_path is the REPO ROOT, not proto/, so each file registers under
+# "proto/raft.proto" rather than "raft.proto". go.etcd.io/raft/v3/raftpb
+# already owns the global name "raft.proto", and a second registration of
+# that path panics at init: "proto: file raft.proto is already registered".
+#
+# module=triegraph then derives the output path from go_package minus the
+# module prefix, so the files still land in internal/rpc/ rather than in a
+# proto/ subtree mirroring the source layout.
 proto: tools
 	mkdir -p internal/rpc
-	PATH="$(GOBIN_DIR):$$PATH" $(PROTOC) --proto_path=proto \
-	  --go_out=internal/rpc --go_opt=paths=source_relative \
-	  --go-grpc_out=internal/rpc --go-grpc_opt=paths=source_relative \
+	PATH="$(GOBIN_DIR):$$PATH" $(PROTOC) --proto_path=. \
+	  --go_out=. --go_opt=module=triegraph \
+	  --go-grpc_out=. --go-grpc_opt=module=triegraph \
 	  proto/raft.proto proto/cluster.proto
 
 grammar:

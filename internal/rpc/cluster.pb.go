@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v7.36.0
-// source: cluster.proto
+// source: proto/cluster.proto
 
 package rpc
 
@@ -39,7 +39,7 @@ type WriteBatch struct {
 
 func (x *WriteBatch) Reset() {
 	*x = WriteBatch{}
-	mi := &file_cluster_proto_msgTypes[0]
+	mi := &file_proto_cluster_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51,7 +51,7 @@ func (x *WriteBatch) String() string {
 func (*WriteBatch) ProtoMessage() {}
 
 func (x *WriteBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_proto_msgTypes[0]
+	mi := &file_proto_cluster_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -64,7 +64,7 @@ func (x *WriteBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteBatch.ProtoReflect.Descriptor instead.
 func (*WriteBatch) Descriptor() ([]byte, []int) {
-	return file_cluster_proto_rawDescGZIP(), []int{0}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *WriteBatch) GetPid() uint32 {
@@ -95,7 +95,7 @@ type Op struct {
 
 func (x *Op) Reset() {
 	*x = Op{}
-	mi := &file_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -107,7 +107,7 @@ func (x *Op) String() string {
 func (*Op) ProtoMessage() {}
 
 func (x *Op) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -120,7 +120,7 @@ func (x *Op) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Op.ProtoReflect.Descriptor instead.
 func (*Op) Descriptor() ([]byte, []int) {
-	return file_cluster_proto_rawDescGZIP(), []int{1}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *Op) GetKey() []byte {
@@ -144,11 +144,11 @@ func (x *Op) GetDel() bool {
 	return false
 }
 
-var File_cluster_proto protoreflect.FileDescriptor
+var File_proto_cluster_proto protoreflect.FileDescriptor
 
-const file_cluster_proto_rawDesc = "" +
+const file_proto_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\rcluster.proto\x12\x14triegraph.cluster.v1\"J\n" +
+	"\x13proto/cluster.proto\x12\x14triegraph.cluster.v1\"J\n" +
 	"\n" +
 	"WriteBatch\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12*\n" +
@@ -159,23 +159,23 @@ const file_cluster_proto_rawDesc = "" +
 	"\x03del\x18\x03 \x01(\bR\x03delB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
-	file_cluster_proto_rawDescOnce sync.Once
-	file_cluster_proto_rawDescData []byte
+	file_proto_cluster_proto_rawDescOnce sync.Once
+	file_proto_cluster_proto_rawDescData []byte
 )
 
-func file_cluster_proto_rawDescGZIP() []byte {
-	file_cluster_proto_rawDescOnce.Do(func() {
-		file_cluster_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_cluster_proto_rawDesc), len(file_cluster_proto_rawDesc)))
+func file_proto_cluster_proto_rawDescGZIP() []byte {
+	file_proto_cluster_proto_rawDescOnce.Do(func() {
+		file_proto_cluster_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)))
 	})
-	return file_cluster_proto_rawDescData
+	return file_proto_cluster_proto_rawDescData
 }
 
-var file_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
-var file_cluster_proto_goTypes = []any{
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_proto_cluster_proto_goTypes = []any{
 	(*WriteBatch)(nil), // 0: triegraph.cluster.v1.WriteBatch
 	(*Op)(nil),         // 1: triegraph.cluster.v1.Op
 }
-var file_cluster_proto_depIdxs = []int32{
+var file_proto_cluster_proto_depIdxs = []int32{
 	1, // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
 	1, // [1:1] is the sub-list for method output_type
 	1, // [1:1] is the sub-list for method input_type
@@ -184,26 +184,26 @@ var file_cluster_proto_depIdxs = []int32{
 	0, // [0:1] is the sub-list for field type_name
 }
 
-func init() { file_cluster_proto_init() }
-func file_cluster_proto_init() {
-	if File_cluster_proto != nil {
+func init() { file_proto_cluster_proto_init() }
+func file_proto_cluster_proto_init() {
+	if File_proto_cluster_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cluster_proto_rawDesc), len(file_cluster_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
-		GoTypes:           file_cluster_proto_goTypes,
-		DependencyIndexes: file_cluster_proto_depIdxs,
-		MessageInfos:      file_cluster_proto_msgTypes,
+		GoTypes:           file_proto_cluster_proto_goTypes,
+		DependencyIndexes: file_proto_cluster_proto_depIdxs,
+		MessageInfos:      file_proto_cluster_proto_msgTypes,
 	}.Build()
-	File_cluster_proto = out.File
-	file_cluster_proto_goTypes = nil
-	file_cluster_proto_depIdxs = nil
+	File_proto_cluster_proto = out.File
+	file_proto_cluster_proto_goTypes = nil
+	file_proto_cluster_proto_depIdxs = nil
 }

@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v7.36.0
-// source: raft.proto
+// source: proto/raft.proto
 
 package rpc
 
@@ -125,5 +125,5 @@ var RaftTransport_ServiceDesc = grpc.ServiceDesc{
 			ClientStreams: true,
 		},
 	},
-	Metadata: "raft.proto",
+	Metadata: "proto/raft.proto",
 }
