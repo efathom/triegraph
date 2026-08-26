@@ -11,11 +11,6 @@ import (
 	"triegraph/internal/kv"
 )
 
-func ctx(t *testing.T) (context.Context, context.CancelFunc) {
-	t.Helper()
-	return context.WithTimeout(context.Background(), 30*time.Second)
-}
-
 // dump returns every key/value a node holds for a partition.
 func dump(t *testing.T, n *cluster.Node, pid uint32) map[string][]byte {
 	t.Helper()
@@ -52,17 +47,21 @@ func sameBytes(t *testing.T, what string, a, b map[string][]byte) {
 }
 
 // writeN performs n writes against whichever node currently leads.
+//
+// Each write gets its own deadline rather than sharing one budget across the
+// batch: a 300-write batch that shares a 30s context fails on write 250
+// because of how long writes 0..249 took, which reports a timeout at the
+// wrong place and hides what actually slowed down.
 func writeN(t *testing.T, c *Cluster, pid uint32, n int) {
 	t.Helper()
-	cx, cancel := ctx(t)
-	defer cancel()
 	for i := 0; i < n; i++ {
 		leader := c.Leader(pid)
 		if leader == nil {
 			c.WaitForLeader(t, pid)
 			leader = c.Leader(pid)
 		}
-		if err := leader.Write(cx, pid, func(x *kv.Txn) error {
+		cx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := leader.Write(cx, pid, func(x *kv.Txn) error {
 			vid, err := x.NextVertexID(pid)
 			if err != nil {
 				return err
@@ -72,7 +71,9 @@ func writeN(t *testing.T, c *Cluster, pid uint32, n int) {
 			}
 			return x.Set(append(kv.PartitionPrefix(pid), byte(0xF0), byte(i)),
 				[]byte(fmt.Sprintf("write-%d", i)))
-		}); err != nil {
+		})
+		cancel()
+		if err != nil {
 			t.Fatalf("write %d: %v", i, err)
 		}
 	}
