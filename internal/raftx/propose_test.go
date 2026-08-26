@@ -55,7 +55,7 @@ func TestProposeWaitReturnsAfterApply(t *testing.T) {
 // group failure: every replica rejects the same bytes the same way.
 func TestProposeWaitSurfacesTheApplyError(t *testing.T) {
 	boom := errors.New("constraint violation")
-	g := startSingleNode(t, func([]byte) error { return boom }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return boom }, &recordingTransport{})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

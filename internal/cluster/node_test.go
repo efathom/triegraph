@@ -1,0 +1,194 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"triegraph/internal/kv"
+)
+
+var errNoSuchThing = errors.New("cluster: deliberate test failure")
+
+// singleNode brings up a one-partition, one-voter cluster in temp dirs. It
+// is a real Node — real Badger, real raft, real gRPC listener — with a
+// membership of one, which is enough to exercise the whole write path.
+func singleNode(t *testing.T) *Node {
+	t.Helper()
+	n, err := Open(Config{
+		NodeID:  1,
+		Addr:    "127.0.0.1:0",
+		Peers:   map[uint64]string{1: "127.0.0.1:0"},
+		RaftDir: t.TempDir(),
+		DataDir: t.TempDir(),
+		Partitions: map[uint32]Partition{
+			1: {Voters: []uint64{1}},
+		},
+		TickMS: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	if err := n.Campaign(1); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "leader", func() bool { return n.LeaderID(1) == 1 })
+	return n
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// The write path end to end: the closure runs once, its effects replicate,
+// and the data is readable afterwards.
+func TestWriteIsReadableAfterItReturns(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var vid uint64
+	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+		v, err := x.NextVertexID(1)
+		if err != nil {
+			return err
+		}
+		vid = v
+		return x.CreateVertex(1, v, []uint16{7})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if vid == 0 {
+		t.Fatal("the closure did not run")
+	}
+
+	// No wait: Write returned, so the batch is applied.
+	if err := n.Read(1, func(x *kv.Txn) error {
+		ok, err := x.VertexExists(1, vid)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			t.Errorf("vertex %d is not readable after Write returned", vid)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The closure must run EXACTLY once. Running it per replica is the bug this
+// whole design exists to prevent — each replica would allocate its own
+// vertex ids from its own counter.
+func TestWriteRunsTheClosureOnce(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runs := 0
+	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+		runs++
+		return x.Set([]byte("k"), []byte("v"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 1 {
+		t.Errorf("the write closure ran %d times, want exactly 1", runs)
+	}
+}
+
+// A closure that fails must not replicate anything.
+func TestWriteDoesNotReplicateAFailedClosure(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+		if err := x.Set([]byte("ghost"), []byte("v")); err != nil {
+			return err
+		}
+		return errNoSuchThing
+	}); err == nil {
+		t.Fatal("Write returned nil for a failing closure")
+	}
+	if err := n.Read(1, func(x *kv.Txn) error {
+		if _, err := x.Get([]byte("ghost")); err == nil {
+			t.Error("a failed closure's write was committed")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The applied index has to advance in kvdb, or a restart replays the log
+// from the beginning.
+func TestAppliedIndexAdvancesInTheDataStore(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	before := n.appliedIndex(1)
+	for i := 0; i < 3; i++ {
+		if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+			return x.Set([]byte{byte(i)}, []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := n.appliedIndex(1); after <= before {
+		t.Errorf("applied index went %d -> %d; it must advance with writes", before, after)
+	}
+}
+
+// A write to a partition this node does not host is a routing bug, and must
+// say so rather than hanging or writing to the wrong keyspace.
+func TestWriteToAnUnhostedPartitionFails(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := n.Write(ctx, 99, func(x *kv.Txn) error { return nil }); err == nil {
+		t.Error("a write to an unhosted partition was accepted")
+	}
+}
+
+// Config validation catches the topology mistakes that would otherwise show
+// up as a node that starts and then never elects.
+func TestConfigValidation(t *testing.T) {
+	base := func() Config {
+		return Config{
+			NodeID: 1, Addr: "127.0.0.1:1", Peers: map[uint64]string{1: "127.0.0.1:1"},
+			RaftDir: "/tmp/r", DataDir: "/tmp/d",
+			Partitions: map[uint32]Partition{1: {Voters: []uint64{1}}},
+		}
+	}
+	for name, mangle := range map[string]func(*Config){
+		"zero node id":             func(c *Config) { c.NodeID = 0 },
+		"no address for self":      func(c *Config) { c.Peers = map[uint64]string{2: "x"} },
+		"no partitions":            func(c *Config) { c.Partitions = nil },
+		"voter not in topology":    func(c *Config) { c.Partitions[1] = Partition{Voters: []uint64{1, 5}} },
+		"partition with no voters": func(c *Config) { c.Partitions[1] = Partition{} },
+		"same dir for both stores": func(c *Config) { c.DataDir = c.RaftDir },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := base()
+			mangle(&c)
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate accepted a config with %s", name)
+			}
+		})
+	}
+	if err := base().Validate(); err != nil {
+		t.Errorf("Validate rejected a good config: %v", err)
+	}
+}

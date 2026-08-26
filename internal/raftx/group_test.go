@@ -35,7 +35,7 @@ type applyLog struct {
 	data [][]byte
 }
 
-func (a *applyLog) apply(b []byte) error {
+func (a *applyLog) apply(_ uint64, b []byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.data = append(a.data, append([]byte(nil), b...))
@@ -113,7 +113,7 @@ func TestConcurrentProposalsAreSerialized(t *testing.T) {
 
 // B3 (cont.): the read and status paths race with the loop too.
 func TestConcurrentReadIndexAndStatus(t *testing.T) {
-	g := startSingleNode(t, func([]byte) error { return nil }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return nil }, &recordingTransport{})
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -135,7 +135,7 @@ func TestStartGroupRejectsMissingTransport(t *testing.T) {
 	_, err := StartGroup(GroupConfig{
 		PartitionID: 1, Self: 1,
 		Peers: []raft.Peer{{ID: 1}},
-		Apply: func([]byte) error { return nil },
+		Apply: func(uint64, []byte) error { return nil },
 	})
 	if err == nil {
 		t.Fatal("StartGroup with no Transport returned nil error")
@@ -157,7 +157,7 @@ func TestStartGroupRejectsZeroSelf(t *testing.T) {
 	_, err := StartGroup(GroupConfig{
 		PartitionID: 1,
 		Peers:       []raft.Peer{{ID: 1}},
-		Apply:       func([]byte) error { return nil },
+		Apply:       func(uint64, []byte) error { return nil },
 		Transport:   &recordingTransport{},
 	})
 	if err == nil {
@@ -200,7 +200,7 @@ func TestProposalAppliesWithoutWaitingForATick(t *testing.T) {
 // ApplyConfChange was never called — the membership change was silently
 // lost and the group's ConfState diverged from its log.
 func TestConfChangeV2IsApplied(t *testing.T) {
-	g := startSingleNode(t, func([]byte) error { return nil }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return nil }, &recordingTransport{})
 
 	typ := raftpb.ConfChangeAddLearnerNode
 	id := uint64(2)
@@ -222,7 +222,7 @@ func TestConfChangeV2IsApplied(t *testing.T) {
 
 // The v1 ConfChange encoding must keep working alongside V2.
 func TestConfChangeV1IsApplied(t *testing.T) {
-	g := startSingleNode(t, func([]byte) error { return nil }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return nil }, &recordingTransport{})
 	typ := raftpb.ConfChangeAddLearnerNode
 	id := uint64(3)
 	cc := &raftpb.ConfChange{Type: &typ, NodeId: &id}
@@ -246,7 +246,7 @@ func TestTransportReceivesOutboundMessages(t *testing.T) {
 	g, err := StartGroup(GroupConfig{
 		PartitionID: 9, Self: 1,
 		Peers:     []raft.Peer{{ID: 1}, {ID: 2}, {ID: 3}},
-		Apply:     func([]byte) error { return nil },
+		Apply:     func(uint64, []byte) error { return nil },
 		Transport: tr,
 		TickMS:    1,
 	})
@@ -260,7 +260,7 @@ func TestTransportReceivesOutboundMessages(t *testing.T) {
 // D11: Stop was a bare close(), so a second call panicked on a double
 // close. Shutdown paths call it more than once.
 func TestStopIsIdempotent(t *testing.T) {
-	g := startSingleNode(t, func([]byte) error { return nil }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return nil }, &recordingTransport{})
 	g.Stop()
 	g.Stop()
 }
@@ -268,7 +268,7 @@ func TestStopIsIdempotent(t *testing.T) {
 // After Stop, the mutating entry points report the group is gone rather
 // than blocking forever on a loop that is no longer running.
 func TestProposeAfterStopReturnsErrStopped(t *testing.T) {
-	g := startSingleNode(t, func([]byte) error { return nil }, &recordingTransport{})
+	g := startSingleNode(t, func(uint64, []byte) error { return nil }, &recordingTransport{})
 	g.Stop()
 	if err := g.Propose([]byte("x")); err != ErrStopped {
 		t.Errorf("Propose after Stop = %v, want ErrStopped", err)

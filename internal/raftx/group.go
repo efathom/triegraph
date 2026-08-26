@@ -19,10 +19,15 @@ import (
 // ApplyFunc applies one committed entry to the partition state machine
 // (Badger batch + arena/index updates).
 //
+// index is the Raft index of the entry. A state machine that persists its
+// own applied index needs it, and must record that index in the SAME atomic
+// write as the data — otherwise a crash between the two leaves the store and
+// the log disagreeing about what has been applied.
+//
 // It runs on the group's loop goroutine and MUST NOT call back into the
 // Group — Propose and friends wait for that same goroutine, so a re-entrant
 // call deadlocks.
-type ApplyFunc func(data []byte) error
+type ApplyFunc func(index uint64, data []byte) error
 
 // Transport is the shared multi-group message sink (spec §7.1). The
 // implementation batches across groups on a node.
@@ -464,7 +469,7 @@ func (g *Group) drainReady() error {
 					}
 					var aerr error
 					if len(payload) > 0 {
-						aerr = g.cfg.Apply(payload)
+						aerr = g.cfg.Apply(e.GetIndex(), payload)
 					}
 					// Only this node's own proposals have waiters here; every
 					// replica applies the entry, but only the proposer has a

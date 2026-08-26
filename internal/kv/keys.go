@@ -16,6 +16,8 @@
 //	0x06 prop index:     labelID:2  propID:2  enc(val)  vid:8
 //	0x07 replica dir:    vid:8
 //	0x08 stats
+//	0x09 apply state:    (no payload) — the Raft index this partition's data
+//	                     reflects, written in the same batch as that data
 //	0x0A external ID dict
 package kv
 
@@ -35,6 +37,7 @@ const (
 	TagPropIndex  Tag = 0x06
 	TagReplicaDir Tag = 0x07
 	TagStats      Tag = 0x08
+	TagApplyState Tag = 0x09
 	TagExtID      Tag = 0x0A
 )
 
@@ -170,4 +173,17 @@ func EncodeOrderableFloat64(f float64) uint64 {
 		return ^b // negative: invert all bits
 	}
 	return b | (1 << 63) // non-negative: set sign bit
+}
+
+// AppliedIndexKey holds the Raft index this partition's DATA reflects.
+//
+// It lives in kvdb rather than the Raft store on purpose. raftdb syncs on
+// every write and kvdb does not, so after a crash raftdb's applied index can
+// be ahead of the data. Recovering from that number would skip entries that
+// were never applied. This one is written in the same batch as the data it
+// describes, so it cannot be ahead of it.
+func AppliedIndexKey(pid uint32) []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, pid, TagApplyState)
+	return k
 }

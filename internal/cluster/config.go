@@ -1,0 +1,95 @@
+// Package cluster assembles the node: two Badger stores, one raftx.Group per
+// hosted partition, the gRPC transport, and the state machine that applies
+// committed write batches (spec §4.2, §7.1).
+package cluster
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+)
+
+// Partition is one partition's membership.
+type Partition struct {
+	// Voters are the node ids in this partition's Raft group. Every one must
+	// appear in Config.Peers.
+	Voters []uint64
+}
+
+// Config is the static cluster topology.
+//
+// Static is the point in plan 1: there is no placement driver yet, so this
+// comes from a file and never changes at runtime. Plan 2 replaces it, which
+// is why nothing here is mutable.
+type Config struct {
+	NodeID uint64
+	// Addr is this node's gRPC listen address.
+	Addr string
+	// Peers maps every node id in the cluster to its gRPC address,
+	// including this node.
+	Peers map[uint64]string
+	// Partitions maps partition id to membership. A partition whose voters
+	// do not include NodeID is not hosted here and is ignored.
+	Partitions map[uint32]Partition
+
+	// RaftDir and DataDir are SEPARATE Badger instances with opposite
+	// durability settings (spec §4.2). Pointing them at one directory would
+	// corrupt both.
+	RaftDir string
+	DataDir string
+
+	// TickMS is the raft tick period; 0 means raftx's default.
+	TickMS int
+	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
+	// default.
+	GCInterval time.Duration
+}
+
+// Validate rejects topologies that would produce a node which starts and
+// then quietly never elects.
+func (c Config) Validate() error {
+	if c.NodeID == 0 {
+		return errors.New("cluster: NodeID 0 is not a valid identity")
+	}
+	if c.Addr == "" {
+		return errors.New("cluster: Addr is required")
+	}
+	if _, ok := c.Peers[c.NodeID]; !ok {
+		return fmt.Errorf("cluster: Peers has no address for this node (%d)", c.NodeID)
+	}
+	if c.RaftDir == "" || c.DataDir == "" {
+		return errors.New("cluster: RaftDir and DataDir are both required")
+	}
+	if ra, err := filepath.Abs(c.RaftDir); err == nil {
+		if da, err := filepath.Abs(c.DataDir); err == nil && ra == da {
+			return errors.New(
+				"cluster: RaftDir and DataDir must be different directories — " +
+					"they are separate Badger instances with opposite SyncWrites settings")
+		}
+	}
+	if len(c.Partitions) == 0 {
+		return errors.New("cluster: no partitions configured")
+	}
+	for pid, p := range c.Partitions {
+		if len(p.Voters) == 0 {
+			return fmt.Errorf("cluster: partition %d has no voters", pid)
+		}
+		for _, v := range p.Voters {
+			if _, ok := c.Peers[v]; !ok {
+				return fmt.Errorf("cluster: partition %d lists voter %d, which is not in Peers", pid, v)
+			}
+		}
+	}
+	return nil
+}
+
+// hosts reports whether this node is a voter in a partition.
+func (c Config) hosts(pid uint32) bool {
+	for _, v := range c.Partitions[pid].Voters {
+		if v == c.NodeID {
+			return true
+		}
+	}
+	return false
+}
