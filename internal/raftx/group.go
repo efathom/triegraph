@@ -636,6 +636,24 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	return nil
 }
 
+// Status reports the group's known leader and current term.
+//
+// The term is what a state machine outside this package uses to detect a
+// leadership CHANGE, as opposed to merely being leader — PD's timestamp
+// oracle must re-read its persisted watermark on every transition, and
+// "LeaderID is still me" cannot distinguish one term from the next.
+func (g *Group) Status() (lead, term uint64) {
+	var l, t uint64
+	_ = g.do(func(rn *raft.RawNode) error {
+		st := rn.BasicStatus()
+		// BasicStatus embeds *pb.HardState, whose scalars are proto2
+		// pointers; GetTerm handles the nil case a fresh node has.
+		l, t = st.Lead, st.GetTerm()
+		return nil
+	})
+	return l, t
+}
+
 // LeaderID returns the current known leader (0 = unknown).
 func (g *Group) LeaderID() uint64 {
 	g.mu.Lock()
