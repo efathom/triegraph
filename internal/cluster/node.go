@@ -216,6 +216,15 @@ func (n *Node) FirstIndex(pid uint32) (uint64, error) {
 	return st.FirstIndex()
 }
 
+// AppliedIndex reports how far this node's DATA has been applied for a
+// partition, read from kvdb rather than from the Raft store.
+func (n *Node) AppliedIndex(pid uint32) (uint64, error) {
+	if _, err := n.group(pid); err != nil {
+		return 0, err
+	}
+	return n.readAppliedIndex(pid)
+}
+
 // Close shuts the node down in reverse dependency order: stop accepting, stop
 // proposing, then close the stores. Idempotent.
 func (n *Node) Close() error {

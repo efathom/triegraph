@@ -192,6 +192,20 @@ func (c *Cluster) FirstIndex(t *testing.T, id uint64, pid uint32) uint64 {
 	return first
 }
 
+// AppliedIndex reports how far a node's data has been applied.
+func (c *Cluster) AppliedIndex(t *testing.T, id uint64, pid uint32) uint64 {
+	t.Helper()
+	n, ok := c.nodes[id]
+	if !ok {
+		return 0
+	}
+	idx, err := n.AppliedIndex(pid)
+	if err != nil {
+		t.Fatalf("applied index for node %d partition %d: %v", id, pid, err)
+	}
+	return idx
+}
+
 // Eventually polls cond until it holds or the deadline passes. Elections and
 // replication are asynchronous; a fixed sleep is either flaky or slow.
 func Eventually(t *testing.T, what string, cond func() bool) {
