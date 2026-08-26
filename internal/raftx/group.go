@@ -4,9 +4,11 @@
 package raftx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.etcd.io/raft/v3"
@@ -85,6 +87,10 @@ type Group struct {
 
 	stopOnce sync.Once
 
+	seq     atomic.Uint64
+	pendMu  sync.Mutex
+	pending map[uint64]chan error
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -114,12 +120,13 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		st = NewMemStorage()
 	}
 	g := &Group{
-		cfg:  cfg,
-		st:   st,
-		reqc: make(chan request),
-		tick: make(chan time.Duration, 1),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		cfg:     cfg,
+		st:      st,
+		reqc:    make(chan request),
+		tick:    make(chan time.Duration, 1),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+		pending: map[uint64]chan error{},
 	}
 
 	hs, cs, err := st.InitialState()
@@ -182,9 +189,68 @@ func (g *Group) do(fn func(*raft.RawNode) error) error {
 	}
 }
 
-// Propose replicates data through the group (leader-only; raft enforces).
-func (g *Group) Propose(data []byte) error {
-	return g.do(func(rn *raft.RawNode) error { return rn.Propose(data) })
+// propose envelopes data and hands it to raft. seq 0 means no acknowledgement
+// is expected.
+func (g *Group) propose(seq uint64, data []byte) error {
+	env := encodeProposal(g.cfg.Self, seq, data)
+	return g.do(func(rn *raft.RawNode) error { return rn.Propose(env) })
+}
+
+// Propose replicates data through the group without waiting for it to commit
+// (leader-only; raft enforces). It returns once raft has ACCEPTED the
+// proposal, which is not the same as the write having happened — use
+// ProposeWait when the answer has to mean something to a client.
+func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
+
+// ProposeWait replicates data and returns once THIS node has applied it.
+//
+// The returned error is the state machine's own, so a deterministic rejection
+// reaches the caller instead of being swallowed by the apply loop.
+//
+// A proposal can be lost without any error: a leader that loses an election
+// discards what it accepted but never committed. There is no notification for
+// that, so ctx is the only thing that ends the wait, and the caller retries.
+// Retries are safe because a replicated batch is a set of key/value ops —
+// applying it twice writes the same bytes twice.
+func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
+	if ctx == nil {
+		return errors.New("raftx: ProposeWait requires a context")
+	}
+	seq := g.seq.Add(1)
+	ch := make(chan error, 1)
+	g.pendMu.Lock()
+	g.pending[seq] = ch
+	g.pendMu.Unlock()
+	defer func() {
+		g.pendMu.Lock()
+		delete(g.pending, seq)
+		g.pendMu.Unlock()
+	}()
+
+	if err := g.propose(seq, data); err != nil {
+		return err
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return g.stoppedErr()
+	}
+}
+
+// ack delivers an apply result to a waiting proposer, if there is one. The
+// channel is buffered, so this never blocks the loop goroutine even when the
+// waiter has already given up and gone.
+func (g *Group) ack(seq uint64, err error) {
+	g.pendMu.Lock()
+	ch, ok := g.pending[seq]
+	delete(g.pending, seq)
+	g.pendMu.Unlock()
+	if ok {
+		ch <- err
+	}
 }
 
 // ProposeConfChange replicates a membership change. Both the v1 ConfChange
@@ -317,8 +383,26 @@ func (g *Group) drainReady() error {
 		for _, e := range rd.CommittedEntries {
 			switch e.GetType() {
 			case raftpb.EntryNormal:
+				// raft appends an empty entry when a leader is elected; it
+				// carries no envelope and nothing to apply.
 				if len(e.GetData()) > 0 {
-					_ = g.cfg.Apply(e.GetData()) // errors surface via txn status
+					proposer, seq, payload, err := decodeProposal(e.GetData())
+					if err != nil {
+						// Same reasoning as an undecodable conf change: this
+						// is not an entry any build of this package wrote.
+						panic(fmt.Sprintf("raftx: partition %d: undecodable proposal at index %d: %v",
+							g.cfg.PartitionID, e.GetIndex(), err))
+					}
+					var aerr error
+					if len(payload) > 0 {
+						aerr = g.cfg.Apply(payload)
+					}
+					// Only this node's own proposals have waiters here; every
+					// replica applies the entry, but only the proposer has a
+					// caller blocked on it.
+					if seq != 0 && proposer == g.cfg.Self {
+						g.ack(seq, aerr)
+					}
 				}
 			case raftpb.EntryConfChange, raftpb.EntryConfChangeV2:
 				if err := g.applyConfChange(e); err != nil {

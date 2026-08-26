@@ -48,6 +48,12 @@ func (a *applyLog) count() int {
 	return len(a.data)
 }
 
+func (a *applyLog) at(i int) []byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.data[i]
+}
+
 // startSingleNode brings up a one-voter group and waits for it to elect
 // itself, which is the precondition for any proposal to be accepted.
 func startSingleNode(t *testing.T, apply ApplyFunc, tr Transport) *Group {
