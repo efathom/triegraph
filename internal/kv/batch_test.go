@@ -1,0 +1,140 @@
+package kv
+
+import (
+	"bytes"
+	"testing"
+)
+
+// Simulate must produce the effects without committing them: the store is
+// unchanged until ApplyOps runs.
+func TestSimulateDoesNotCommit(t *testing.T) {
+	s, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ops, err := s.Simulate(func(x *Txn) error {
+		return x.Set([]byte("k"), []byte("v"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 1 || !bytes.Equal(ops[0].Key, []byte("k")) {
+		t.Fatalf("ops = %+v, want one Set of k", ops)
+	}
+	if err := s.ViewAt(0, func(x *Txn) error {
+		if _, err := x.Get([]byte("k")); err == nil {
+			t.Error("Simulate committed the write")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyOps(ops); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ViewAt(0, func(x *Txn) error {
+		v, err := x.Get([]byte("k"))
+		if err != nil || !bytes.Equal(v, []byte("v")) {
+			t.Errorf("after ApplyOps: %q, %v; want v, nil", v, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The whole point: two stores that apply the same ops hold the same bytes,
+// even though the closure that produced them ran only once.
+func TestApplyOpsIsDeterministicAcrossStores(t *testing.T) {
+	src, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	ops, err := src.Simulate(func(x *Txn) error {
+		vid, err := x.NextVertexID(1)
+		if err != nil {
+			return err
+		}
+		if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+			return err
+		}
+		return x.SetEdge(1, vid, 3, vid+1, 0, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) == 0 {
+		t.Fatal("a vertex-and-edge write recorded no ops")
+	}
+
+	replicas := make([]*Store, 2)
+	for i := range replicas {
+		r, err := Open(Options{InMemory: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if err := r.ApplyOps(ops); err != nil {
+			t.Fatal(err)
+		}
+		replicas[i] = r
+	}
+	a, b := dumpAll(t, replicas[0]), dumpAll(t, replicas[1])
+	if len(a) != len(b) {
+		t.Fatalf("replicas hold %d and %d keys", len(a), len(b))
+	}
+	for k, va := range a {
+		if !bytes.Equal(va, b[k]) {
+			t.Errorf("key %x differs between replicas", k)
+		}
+	}
+}
+
+// Deletes have to replicate too, or a delete on the leader is a no-op
+// everywhere else.
+func TestSimulateRecordsDeletes(t *testing.T) {
+	s, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Update(func(x *Txn) error { return x.Set([]byte("k"), []byte("v")) }); err != nil {
+		t.Fatal(err)
+	}
+	ops, err := s.Simulate(func(x *Txn) error { return x.Delete([]byte("k")) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 1 || !ops[0].Delete {
+		t.Fatalf("ops = %+v, want one Delete", ops)
+	}
+	if err := s.ApplyOps(ops); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ViewAt(0, func(x *Txn) error {
+		if _, err := x.Get([]byte("k")); err == nil {
+			t.Error("the key survived a replicated delete")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func dumpAll(t *testing.T, s *Store) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	if err := s.ViewAt(0, func(x *Txn) error {
+		return x.ScanPrefix(nil, func(k, v []byte) error {
+			out[string(k)] = append([]byte(nil), v...)
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}

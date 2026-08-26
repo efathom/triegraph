@@ -147,11 +147,24 @@ type Txn struct {
 	// since it was built, so the node reads this after commit to know which
 	// vertices must fall through to Badger.
 	touched []uint64
+
+	// ops records the key/value effects of this transaction when recording is
+	// on. Replication needs the effects, not the closure: a closure that
+	// allocates a vertex id would allocate a different one on every replica.
+	ops       []Op
+	recording bool
 }
 
 // Touched reports the vertices whose adjacency this transaction wrote, in
 // write order and possibly with repeats. Valid until Discard.
 func (x *Txn) Touched() []uint64 { return x.touched }
+
+// Record turns on effect recording. Reads still go through the underlying
+// transaction, so a closure can read what it has written.
+func (x *Txn) Record() { x.recording = true }
+
+// Ops returns the recorded effects in the order they were applied.
+func (x *Txn) Ops() []Op { return x.ops }
 
 // Discard aborts the transaction, releasing its resources. Idempotent.
 func (x *Txn) Discard() { x.t.Discard() }
@@ -185,8 +198,28 @@ func (x *Txn) Get(key []byte) ([]byte, error) {
 	return it.ValueCopy(nil)
 }
 
-func (x *Txn) Set(key, val []byte) error { return x.t.Set(key, val) }
-func (x *Txn) Delete(key []byte) error   { return x.t.Delete(key) }
+// Set and Delete are the only two mutators in the package — every graph-aware
+// helper funnels through them — so recording here captures a whole write.
+//
+// The copies are required. Badger retains the caller's slices until commit,
+// and a recorded op that aliases a buffer its caller goes on to reuse would
+// replicate whatever that buffer held last.
+func (x *Txn) Set(key, val []byte) error {
+	if x.recording {
+		x.ops = append(x.ops, Op{
+			Key: append([]byte(nil), key...),
+			Val: append([]byte(nil), val...),
+		})
+	}
+	return x.t.Set(key, val)
+}
+
+func (x *Txn) Delete(key []byte) error {
+	if x.recording {
+		x.ops = append(x.ops, Op{Key: append([]byte(nil), key...), Delete: true})
+	}
+	return x.t.Delete(key)
+}
 
 // SetEdge writes both adjacency directions (the vertex-cut edge
 // double-write, spec §4.2 tags 0x01/0x02) and bumps the edge-type counter.
