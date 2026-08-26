@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package triegraph.cluster.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// WriteBatch is the replicated command: the key/value EFFECTS one write
+// produced, not the code that produced it (see internal/kv.Simulate).
+//
+// A write closure calls NextVertexID, reads counters and branches. Replaying
+// the closure on every replica would have each allocate its own vertex ids
+// and diverge on the first CREATE. Replaying these ops cannot.
+message WriteBatch {
+  // Partition the ops belong to. Present so a misrouted batch is detectable
+  // rather than silently applied to the wrong keyspace.
+  uint32 pid = 1;
+  repeated Op ops = 2;
+}
+
+message Op {
+  bytes key = 1;
+  bytes val = 2;
+  // del distinguishes a delete from a set-to-empty. They are different
+  // operations and an empty val is a legitimate value in this keyspace —
+  // vertex stubs and in-edge rows are both written with nil values.
+  bool del = 3;
+}
