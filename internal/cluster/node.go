@@ -110,6 +110,12 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Apply:       func(i uint64, b []byte) error { return n.apply(pid, i, b) },
 		Transport:   n.tr.ForGroup(uint64(pid)),
 		TickMS:      n.cfg.TickMS,
+		// Snapshotting is what makes the GC loop's truncation survivable:
+		// without it, a follower that falls behind the retained window can
+		// never be caught up.
+		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
+		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
+		SnapshotEntries: n.cfg.SnapshotEntries,
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)

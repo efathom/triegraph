@@ -44,6 +44,9 @@ type Config struct {
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
 	GCInterval time.Duration
+	// SnapshotEntries is how many applied entries to accumulate before
+	// taking a snapshot; 0 means raftx's default.
+	SnapshotEntries uint64
 }
 
 // Validate rejects topologies that would produce a node which starts and

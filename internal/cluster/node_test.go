@@ -14,9 +14,13 @@ var errNoSuchThing = errors.New("cluster: deliberate test failure")
 // singleNode brings up a one-partition, one-voter cluster in temp dirs. It
 // is a real Node — real Badger, real raft, real gRPC listener — with a
 // membership of one, which is enough to exercise the whole write path.
-func singleNode(t *testing.T) *Node {
+func singleNode(t *testing.T) *Node { return newNode(t, nil) }
+
+// newNode brings up a one-partition, one-voter cluster in temp dirs, with an
+// optional tweak to the config.
+func newNode(t *testing.T, tweak func(*Config)) *Node {
 	t.Helper()
-	n, err := Open(Config{
+	cfg := Config{
 		NodeID:  1,
 		Addr:    "127.0.0.1:0",
 		Peers:   map[uint64]string{1: "127.0.0.1:0"},
@@ -26,7 +30,11 @@ func singleNode(t *testing.T) *Node {
 			1: {Voters: []uint64{1}},
 		},
 		TickMS: 5,
-	})
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	n, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
