@@ -37,6 +37,12 @@ type Storage interface {
 
 	// ApplySnapshot replaces the log with a snapshot.
 	ApplySnapshot(snap *raftpb.Snapshot) error
+
+	// CreateSnapshot records a snapshot the application generated at index i.
+	CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*raftpb.Snapshot, error)
+
+	// Compact discards every entry at or below index, keeping its term.
+	Compact(index uint64) error
 }
 
 // memStorage adapts raft.MemoryStorage to Storage. The ConfState and applied

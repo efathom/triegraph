@@ -29,6 +29,17 @@ import (
 // call deadlocks.
 type ApplyFunc func(index uint64, data []byte) error
 
+// SnapshotFunc asks the state machine for a dump of itself.
+//
+// It returns the index the dump corresponds to rather than taking one,
+// because only the state machine knows how far it has actually persisted —
+// the Raft store's applied index can be ahead of the data (see
+// GroupConfig.Applied).
+type SnapshotFunc func() (index uint64, data []byte, err error)
+
+// InstallFunc replaces the state machine with a snapshot's payload.
+type InstallFunc func(index uint64, data []byte) error
+
 // Transport is the shared multi-group message sink (spec §7.1). The
 // implementation batches across groups on a node.
 type Transport interface {
@@ -55,6 +66,17 @@ type GroupConfig struct {
 	// Storage is the group's durable log. Nil means NewMemStorage(): a
 	// volatile group, for tests and single-node runs.
 	Storage Storage
+
+	// Snapshot and Install are the state machine's half of snapshotting.
+	// Both nil disables it, and the log then grows without bound once a
+	// follower falls behind — which is a legitimate choice for a
+	// single-voter group that can never have one.
+	Snapshot SnapshotFunc
+	Install  InstallFunc
+
+	// SnapshotEntries is how many applied entries to accumulate past the
+	// last snapshot before taking another. 0 means 8192.
+	SnapshotEntries uint64
 }
 
 func (c *GroupConfig) validate() error {
@@ -122,6 +144,9 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	if cfg.TickMS == 0 {
 		cfg.TickMS = 100
+	}
+	if cfg.SnapshotEntries == 0 {
+		cfg.SnapshotEntries = 8192
 	}
 	st := cfg.Storage
 	if st == nil {
@@ -423,9 +448,21 @@ func (g *Group) drainReady() error {
 		//    first and applying the snapshot afterwards discards the
 		//    entries just written.
 		if !raft.IsEmptySnap(rd.Snapshot) {
+			idx := rd.Snapshot.GetMetadata().GetIndex()
+			// The state machine is replaced BEFORE the metadata is
+			// recorded. A crash between the two re-installs on restart,
+			// which is idempotent; the reverse order leaves a truncation
+			// point with no data behind it — a log claiming entries were
+			// safely discarded when what they described never landed.
+			if g.cfg.Install != nil {
+				if err := g.cfg.Install(idx, rd.Snapshot.GetData()); err != nil {
+					return fmt.Errorf("raftx: partition %d: install snapshot at %d: %w",
+						g.cfg.PartitionID, idx, err)
+				}
+			}
 			if err := g.st.ApplySnapshot(rd.Snapshot); err != nil {
 				return fmt.Errorf("raftx: partition %d: persist snapshot at %d: %w",
-					g.cfg.PartitionID, rd.Snapshot.GetMetadata().GetIndex(), err)
+					g.cfg.PartitionID, idx, err)
 			}
 		}
 		if len(rd.Entries) > 0 {
@@ -495,6 +532,10 @@ func (g *Group) drainReady() error {
 			}
 		}
 
+		if err := g.maybeSnapshot(); err != nil {
+			return err
+		}
+
 		// 4. ReadStates answer outstanding ReadIndex barriers.
 		g.wakeReaders(rd.ReadStates)
 
@@ -504,6 +545,53 @@ func (g *Group) drainReady() error {
 		g.mu.Lock()
 		g.lead = lead
 		g.mu.Unlock()
+	}
+	return nil
+}
+
+// maybeSnapshot takes a snapshot once enough has been applied past the last
+// one, and compacts the log to it.
+//
+// This is what makes truncation survivable. The GC loop discards applied
+// entries; without a snapshot behind them, a follower that falls further
+// behind than the retained window can never be caught up, because the leader
+// has neither the entries nor a state dump to send.
+func (g *Group) maybeSnapshot() error {
+	if g.cfg.Snapshot == nil {
+		return nil
+	}
+	first, err := g.st.FirstIndex()
+	if err != nil {
+		return err
+	}
+	applied := g.st.Applied()
+	if applied < first || applied-first+1 < g.cfg.SnapshotEntries {
+		return nil
+	}
+
+	index, data, err := g.cfg.Snapshot()
+	if err != nil {
+		return fmt.Errorf("raftx: partition %d: generate snapshot: %w", g.cfg.PartitionID, err)
+	}
+	// The state machine may be behind what raft has applied; snapshotting
+	// past what it actually holds would claim durability it does not have.
+	if index < first {
+		return nil
+	}
+	_, cs, err := g.st.InitialState()
+	if err != nil {
+		return err
+	}
+	if _, err := g.st.CreateSnapshot(index, cs, data); err != nil {
+		if errors.Is(err, raft.ErrSnapOutOfDate) {
+			return nil // another pass already covered this index
+		}
+		return fmt.Errorf("raftx: partition %d: record snapshot at %d: %w",
+			g.cfg.PartitionID, index, err)
+	}
+	if err := g.st.Compact(index); err != nil && !errors.Is(err, raft.ErrCompacted) {
+		return fmt.Errorf("raftx: partition %d: compact to %d: %w",
+			g.cfg.PartitionID, index, err)
 	}
 	return nil
 }

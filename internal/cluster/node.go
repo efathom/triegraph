@@ -73,7 +73,7 @@ func Open(cfg Config) (*Node, error) {
 	go func() { _ = n.gsrv.Serve(n.lis) }()
 
 	for pid, p := range cfg.Partitions {
-		if !cfg.hosts(pid) {
+		if !cfg.Hosts(pid) {
 			continue
 		}
 		if err := n.startGroup(pid, p); err != nil {
@@ -110,6 +110,12 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Apply:       func(i uint64, b []byte) error { return n.apply(pid, i, b) },
 		Transport:   n.tr.ForGroup(uint64(pid)),
 		TickMS:      n.cfg.TickMS,
+		// Snapshotting is what makes the GC loop's truncation survivable:
+		// without it, a follower that falls behind the retained window can
+		// never be caught up.
+		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
+		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
+		SnapshotEntries: n.cfg.SnapshotEntries,
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)
@@ -196,6 +202,29 @@ func (n *Node) LeaderID(pid uint32) uint64 {
 	return g.LeaderID()
 }
 
+// FirstIndex reports the first Raft index still retained for a partition.
+// It rises above 1 only after compaction, so it is how a test tells a
+// snapshot catch-up from an ordinary one.
+func (n *Node) FirstIndex(pid uint32) (uint64, error) {
+	if _, err := n.group(pid); err != nil {
+		return 0, err
+	}
+	st, err := n.raft.Storage(uint64(pid))
+	if err != nil {
+		return 0, err
+	}
+	return st.FirstIndex()
+}
+
+// AppliedIndex reports how far this node's DATA has been applied for a
+// partition, read from kvdb rather than from the Raft store.
+func (n *Node) AppliedIndex(pid uint32) (uint64, error) {
+	if _, err := n.group(pid); err != nil {
+		return 0, err
+	}
+	return n.readAppliedIndex(pid)
+}
+
 // Close shuts the node down in reverse dependency order: stop accepting, stop
 // proposing, then close the stores. Idempotent.
 func (n *Node) Close() error {
@@ -203,7 +232,11 @@ func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		close(n.gcOff)
 		if n.gsrv != nil {
-			n.gsrv.GracefulStop() // also closes n.lis
+			// Stop, NOT GracefulStop. GracefulStop blocks until every open
+			// RPC returns, and the raft Stream is long-lived by design — it
+			// ends when the PEER closes it, which a shutting-down node
+			// cannot make happen. GracefulStop here deadlocks forever.
+			n.gsrv.Stop() // also closes n.lis
 		}
 		n.mu.Lock()
 		groups := make([]*raftx.Group, 0, len(n.groups))

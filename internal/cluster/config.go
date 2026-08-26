@@ -14,7 +14,7 @@ import (
 type Partition struct {
 	// Voters are the node ids in this partition's Raft group. Every one must
 	// appear in Config.Peers.
-	Voters []uint64
+	Voters []uint64 `json:"voters"`
 }
 
 // Config is the static cluster topology.
@@ -23,27 +23,30 @@ type Partition struct {
 // comes from a file and never changes at runtime. Plan 2 replaces it, which
 // is why nothing here is mutable.
 type Config struct {
-	NodeID uint64
+	NodeID uint64 `json:"node_id"`
 	// Addr is this node's gRPC listen address.
-	Addr string
+	Addr string `json:"addr"`
 	// Peers maps every node id in the cluster to its gRPC address,
 	// including this node.
-	Peers map[uint64]string
+	Peers map[uint64]string `json:"peers"`
 	// Partitions maps partition id to membership. A partition whose voters
 	// do not include NodeID is not hosted here and is ignored.
-	Partitions map[uint32]Partition
+	Partitions map[uint32]Partition `json:"partitions"`
 
 	// RaftDir and DataDir are SEPARATE Badger instances with opposite
 	// durability settings (spec §4.2). Pointing them at one directory would
 	// corrupt both.
-	RaftDir string
-	DataDir string
+	RaftDir string `json:"raft_dir"`
+	DataDir string `json:"data_dir"`
 
 	// TickMS is the raft tick period; 0 means raftx's default.
-	TickMS int
+	TickMS int `json:"tick_ms,omitempty"`
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
-	GCInterval time.Duration
+	GCInterval time.Duration `json:"gc_interval,omitempty"`
+	// SnapshotEntries is how many applied entries to accumulate before
+	// taking a snapshot; 0 means raftx's default.
+	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
 }
 
 // Validate rejects topologies that would produce a node which starts and
@@ -84,8 +87,8 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// hosts reports whether this node is a voter in a partition.
-func (c Config) hosts(pid uint32) bool {
+// Hosts reports whether this node is a voter in a partition.
+func (c Config) Hosts(pid uint32) bool {
 	for _, v := range c.Partitions[pid].Voters {
 		if v == c.NodeID {
 			return true

@@ -1,0 +1,221 @@
+// Package clustertest starts an in-process cluster over real loopback gRPC:
+// real Badger in temp dirs, real raft, real streams between nodes. Only the
+// process boundary is missing.
+package clustertest
+
+import (
+	"fmt"
+	"net"
+	"testing"
+	"time"
+
+	"triegraph/internal/cluster"
+)
+
+// Cluster is N nodes sharing one topology.
+type Cluster struct {
+	cfgs  map[uint64]cluster.Config
+	nodes map[uint64]*cluster.Node
+	parts []uint32
+}
+
+// Start brings up `nodes` nodes hosting `parts` partitions, every node a
+// voter in every partition, and waits for each partition to elect.
+func Start(t *testing.T, nodes, parts int) *Cluster {
+	t.Helper()
+	if nodes < 1 || parts < 1 {
+		t.Fatalf("Start(%d, %d): both must be positive", nodes, parts)
+	}
+
+	ids := make([]uint64, 0, nodes)
+	peers := map[uint64]string{}
+	for i := 1; i <= nodes; i++ {
+		id := uint64(i)
+		ids = append(ids, id)
+		peers[id] = freePort(t)
+	}
+	pmap := map[uint32]cluster.Partition{}
+	pids := make([]uint32, 0, parts)
+	for p := 1; p <= parts; p++ {
+		pmap[uint32(p)] = cluster.Partition{Voters: ids}
+		pids = append(pids, uint32(p))
+	}
+
+	c := &Cluster{
+		cfgs:  map[uint64]cluster.Config{},
+		nodes: map[uint64]*cluster.Node{},
+		parts: pids,
+	}
+	for _, id := range ids {
+		c.cfgs[id] = cluster.Config{
+			NodeID:     id,
+			Addr:       peers[id],
+			Peers:      peers,
+			Partitions: pmap,
+			RaftDir:    t.TempDir(),
+			DataDir:    t.TempDir(),
+			// Fast ticks: a test should not wait a real election timeout.
+			TickMS:          20,
+			SnapshotEntries: 64,
+		}
+	}
+	for _, id := range ids {
+		c.open(t, id)
+	}
+	t.Cleanup(c.Stop)
+
+	for _, pid := range pids {
+		c.WaitForLeader(t, pid)
+	}
+	return c
+}
+
+func (c *Cluster) open(t *testing.T, id uint64) {
+	t.Helper()
+	n, err := cluster.Open(c.cfgs[id])
+	if err != nil {
+		t.Fatalf("open node %d: %v", id, err)
+	}
+	c.nodes[id] = n
+}
+
+// freePort reserves a loopback address by binding and immediately releasing
+// it.
+//
+// This is a time-of-check race in principle: another process could take the
+// port between the close and the node's own Listen. In practice the window
+// is microseconds and the alternative — letting each node bind :0 and
+// discovering its address afterwards — does not work here, because every
+// node's Peers map must be complete before ANY node starts.
+func freePort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
+
+// Nodes returns every live node, in ascending id order.
+func (c *Cluster) Nodes() []*cluster.Node {
+	out := make([]*cluster.Node, 0, len(c.nodes))
+	for i := uint64(1); i <= uint64(len(c.cfgs)); i++ {
+		if n, ok := c.nodes[i]; ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Leader returns the node currently leading a partition, or nil.
+func (c *Cluster) Leader(pid uint32) *cluster.Node {
+	for _, n := range c.nodes {
+		if id := n.LeaderID(pid); id != 0 {
+			if l, ok := c.nodes[id]; ok {
+				return l
+			}
+		}
+	}
+	return nil
+}
+
+// LeaderID is Leader's id, or 0.
+func (c *Cluster) LeaderID(pid uint32) uint64 {
+	for _, n := range c.nodes {
+		if id := n.LeaderID(pid); id != 0 {
+			if _, ok := c.nodes[id]; ok {
+				return id
+			}
+		}
+	}
+	return 0
+}
+
+// WaitForLeader blocks until a partition has one.
+func (c *Cluster) WaitForLeader(t *testing.T, pid uint32) {
+	t.Helper()
+	Eventually(t, fmt.Sprintf("partition %d to elect", pid), func() bool {
+		return c.Leader(pid) != nil
+	})
+}
+
+// Kill stops a node abruptly.
+//
+// NOT a kill -9: the stores are closed, so Badger flushes. What this
+// exercises is restart and log replay, not an unflushed page cache. True
+// process-level chaos is M2-8, in plan 4.
+func (c *Cluster) Kill(id uint64) {
+	if n, ok := c.nodes[id]; ok {
+		_ = n.Close()
+		delete(c.nodes, id)
+	}
+}
+
+// Restart reopens a killed node against the same directories.
+func (c *Cluster) Restart(t *testing.T, id uint64) {
+	t.Helper()
+	if _, live := c.nodes[id]; live {
+		c.Kill(id)
+	}
+	c.open(t, id)
+}
+
+func (c *Cluster) Stop() {
+	for id, n := range c.nodes {
+		_ = n.Close()
+		delete(c.nodes, id)
+	}
+}
+
+// Partitions lists the partition ids this cluster hosts.
+func (c *Cluster) Partitions() []uint32 { return c.parts }
+
+// FirstIndex reports a node's first retained Raft index for a partition. It
+// is > 1 only once the log has been compacted, which is what the exit gate
+// needs to distinguish a snapshot catch-up from an ordinary one.
+func (c *Cluster) FirstIndex(t *testing.T, id uint64, pid uint32) uint64 {
+	t.Helper()
+	n, ok := c.nodes[id]
+	if !ok {
+		return 0
+	}
+	first, err := n.FirstIndex(pid)
+	if err != nil {
+		t.Fatalf("first index for node %d partition %d: %v", id, pid, err)
+	}
+	return first
+}
+
+// AppliedIndex reports how far a node's data has been applied.
+func (c *Cluster) AppliedIndex(t *testing.T, id uint64, pid uint32) uint64 {
+	t.Helper()
+	n, ok := c.nodes[id]
+	if !ok {
+		return 0
+	}
+	idx, err := n.AppliedIndex(pid)
+	if err != nil {
+		t.Fatalf("applied index for node %d partition %d: %v", id, pid, err)
+	}
+	return idx
+}
+
+// Eventually polls cond until it holds or the deadline passes. Elections and
+// replication are asynchronous; a fixed sleep is either flaky or slow.
+func Eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}

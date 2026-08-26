@@ -187,3 +187,11 @@ func AppliedIndexKey(pid uint32) []byte {
 	putHdr(k, pid, TagApplyState)
 	return k
 }
+
+// PartitionPrefix covers every key in a partition. It is what a snapshot
+// dumps and what an install drops.
+func PartitionPrefix(pid uint32) []byte {
+	k := make([]byte, PIDLen)
+	binary.BigEndian.PutUint32(k, pid)
+	return k
+}

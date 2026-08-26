@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"syscall"
 	"time"
 
 	"triegraph/internal/bolt"
+	"triegraph/internal/cluster"
 	"triegraph/internal/obs"
 	"triegraph/internal/server"
 )
@@ -45,6 +47,8 @@ func run() int {
 	role := flag.String("role", "storage", "pd|coordinator|storage|learner")
 	boltAddr := flag.String("bolt", "127.0.0.1:7687", "Bolt listen address")
 	dataDir := flag.String("data", "", "storage directory (empty = in-memory)")
+	clusterCfg := flag.String("cluster-config", "",
+		"cluster topology JSON; starts this node as a Raft member (no Bolt surface yet)")
 	flag.Parse()
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -60,6 +64,14 @@ func run() int {
 	if *role != "storage" {
 		log.Printf("triegraphd: role %q is not implemented in M1 (only --role=storage)", *role)
 		return 2
+	}
+
+	// Cluster mode serves raft and the obs surface only. The query engine
+	// plans against a single partition and cannot route to another
+	// (ExpandRemote is M2-7), so a Bolt listener here would answer from
+	// whichever partition happens to be local and present it as complete.
+	if *clusterCfg != "" {
+		return runCluster(*clusterCfg, *httpAddr, *enablePprof)
 	}
 
 	node, err := server.Open(server.Options{Dir: *dataDir, PID: 1, InMemory: *dataDir == ""})
@@ -143,4 +155,61 @@ func run() int {
 		log.Printf("triegraphd: tracer shutdown: %v", err)
 	}
 	return exit
+}
+
+// runCluster starts this node as a Raft member and blocks until signalled.
+func runCluster(cfgPath, httpAddr string, pprof bool) int {
+	cfg, err := cluster.LoadConfig(cfgPath)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 2
+	}
+	node, err := cluster.Open(cfg)
+	if err != nil {
+		log.Printf("triegraphd: open cluster node: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := node.Close(); err != nil {
+			log.Printf("triegraphd: close cluster node: %v", err)
+		}
+	}()
+
+	hosted := make([]uint32, 0, len(cfg.Partitions))
+	for pid := range cfg.Partitions {
+		if cfg.Hosts(pid) {
+			hosted = append(hosted, pid)
+		}
+	}
+	sort.Slice(hosted, func(i, j int) bool { return hosted[i] < hosted[j] })
+	log.Printf("triegraphd: node %d listening on %s, hosting partitions %v",
+		cfg.NodeID, cfg.Addr, hosted)
+	log.Printf("triegraphd: cluster mode serves Raft only; the Bolt query surface is single-node until M2-7")
+
+	mux := obs.MetricsMux(obs.MuxOptions{Pprof: pprof})
+	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := &http.Server{
+		Addr:              httpAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("triegraphd: obs HTTP: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	return 0
 }

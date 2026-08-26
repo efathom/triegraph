@@ -86,6 +86,19 @@ func (s *Store) ApplyOpsAt(commitTs uint64, ops []Op) error {
 	return t.CommitAt(commitTs, nil)
 }
 
+// DropPrefix removes every key under prefix.
+//
+// Badger's DropPrefix is a bulk operation that bypasses transactions, which
+// is exactly what a snapshot install wants: it replaces a partition wholesale
+// rather than accumulating one delete per key in a transaction that may not
+// fit in memory.
+func (s *Store) DropPrefix(prefix []byte) error {
+	if s.managed {
+		return ErrManaged
+	}
+	return s.db.DropPrefix(prefix)
+}
+
 // compile-time guard: the batch path is Badger's write batch, and a change in
 // its availability should fail here rather than at run time.
 var _ = (*badger.WriteBatch)(nil)
