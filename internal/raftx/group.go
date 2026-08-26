@@ -91,6 +91,9 @@ type Group struct {
 	pendMu  sync.Mutex
 	pending map[uint64]chan error
 
+	readMu  sync.Mutex
+	readers map[string]chan uint64
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -127,6 +130,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		pending: map[uint64]chan error{},
+		readers: map[string]chan uint64{},
 	}
 
 	hs, cs, err := st.InitialState()
@@ -269,6 +273,71 @@ func (g *Group) Step(m *raftpb.Message) error {
 // local applied index is >= the leader's commit index.
 func (g *Group) ReadIndex(rctx []byte) {
 	_ = g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil })
+}
+
+// ReadIndexWait issues a linearizable read barrier and returns the index the
+// leader had committed when it answered (spec §7.4).
+//
+// The caller is NOT yet allowed to read: the contract is that a read is
+// linearizable once the local applied index has reached the returned index.
+// Waiting for that is the state machine's job — internal/cluster owns the
+// applied-state reader — so this returns the index and stops there.
+//
+// A barrier can go unanswered without an error: raft drops read requests when
+// there is no leader, and a leader that loses quorum under CheckQuorum stops
+// answering. ctx is what ends the wait.
+func (g *Group) ReadIndexWait(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		return 0, errors.New("raftx: ReadIndexWait requires a context")
+	}
+	// The same counter proposals use, so a read barrier and a proposal can
+	// never collide on a key. raft echoes rctx back verbatim, so the bytes
+	// themselves are the map key.
+	rctx := encodeReadCtx(g.cfg.Self, g.seq.Add(1))
+	ch := make(chan uint64, 1)
+	key := string(rctx)
+
+	g.readMu.Lock()
+	g.readers[key] = ch
+	g.readMu.Unlock()
+	defer func() {
+		g.readMu.Lock()
+		delete(g.readers, key)
+		g.readMu.Unlock()
+	}()
+
+	// Registered before the request is issued: drainReady runs immediately
+	// after do() hands the closure to the loop, so a barrier registered
+	// afterwards can miss its own ReadState.
+	if err := g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
+		return 0, err
+	}
+	select {
+	case idx := <-ch:
+		return idx, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-g.done:
+		return 0, g.stoppedErr()
+	}
+}
+
+// wakeReaders delivers a ReadState to whoever is waiting on it. Unmatched
+// contexts are normal: a caller that timed out has already deregistered, and
+// the fire-and-forget ReadIndex above registers nothing at all.
+func (g *Group) wakeReaders(states []raft.ReadState) {
+	if len(states) == 0 {
+		return
+	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	for _, rs := range states {
+		key := string(rs.RequestCtx)
+		if ch, ok := g.readers[key]; ok {
+			delete(g.readers, key)
+			ch <- rs.Index // buffered; never blocks the loop
+		}
+	}
 }
 
 // Campaign asks this node to become leader (single-node groups must call
@@ -422,9 +491,7 @@ func (g *Group) drainReady() error {
 		}
 
 		// 4. ReadStates answer outstanding ReadIndex barriers.
-		for _, rs := range rd.ReadStates {
-			_ = rs // production: wake the waiter, then serve from applied state
-		}
+		g.wakeReaders(rd.ReadStates)
 
 		g.rn.Advance(rd)
 	}

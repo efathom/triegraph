@@ -43,3 +43,13 @@ func decodeProposal(b []byte) (proposer, seq uint64, payload []byte, err error) 
 		binary.BigEndian.Uint64(b[8:16]),
 		b[proposalHdrLen:], nil
 }
+
+// encodeReadCtx builds the opaque context raft echoes back with a ReadState.
+// Same shape as a proposal header and drawn from the same counter, so a read
+// barrier can never be keyed the same as another node's.
+func encodeReadCtx(node, seq uint64) []byte {
+	out := make([]byte, 16)
+	binary.BigEndian.PutUint64(out[0:8], node)
+	binary.BigEndian.PutUint64(out[8:16], seq)
+	return out
+}
