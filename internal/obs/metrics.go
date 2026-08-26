@@ -37,6 +37,25 @@ var (
 		Namespace: "triegraph", Name: "learner_lag_ts",
 	}, []string{"partition"})
 
+	// RPC surface (spec §13.1). Labelled by method and gRPC status code;
+	// cardinality is bounded by the number of methods this binary serves.
+	RPCDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "triegraph", Name: "rpc_duration_seconds",
+		Buckets: prometheus.ExponentialBuckets(0.0001, 4, 12),
+	}, []string{"method", "code"})
+
+	RPCInFlight = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "triegraph", Name: "rpc_in_flight",
+	}, []string{"method"})
+
+	// RPCDropped counts raft messages discarded because a peer's send queue
+	// was full. It is the signal that a follower is too far behind to catch
+	// up on the hot path, which raft masks by simply retrying — so without
+	// this metric a degraded cluster looks identical to a healthy one.
+	RPCDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "triegraph", Name: "rpc_messages_dropped_total",
+	}, []string{"peer"})
+
 	// GCPauseSeconds is a plain histogram (no labels) so it is always
 	// emitted; the label-bearing vecs above only appear once observed,
 	// which is the correct Prometheus behavior for empty label sets.
@@ -53,6 +72,7 @@ var registerOnce sync.Once
 func MustRegister() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(QueryDuration, FragmentFanout, ArenaBytes,
-			RaftApplyDuration, LearnerLagTS, GCPauseSeconds)
+			RaftApplyDuration, LearnerLagTS, GCPauseSeconds,
+			RPCDuration, RPCInFlight, RPCDropped)
 	})
 }
