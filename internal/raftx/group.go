@@ -124,6 +124,7 @@ type Group struct {
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
+	confVer uint64
 	failErr error
 }
 
@@ -291,6 +292,19 @@ func (g *Group) ack(seq uint64, err error) {
 // and the v2 joint-consensus form satisfy raftpb.ConfChangeI.
 func (g *Group) ProposeConfChange(cc raftpb.ConfChangeI) error {
 	return g.do(func(rn *raft.RawNode) error { return rn.ProposeConfChange(cc) })
+}
+
+// TransferLeader asks raft to move leadership to target.
+//
+// It is a request, not a command: raft only transfers to a peer whose log
+// has caught up, and silently declines otherwise. That is the correct
+// behaviour — a transfer to a lagging peer would stall every write on the
+// partition until it caught up.
+func (g *Group) TransferLeader(target uint64) error {
+	return g.do(func(rn *raft.RawNode) error {
+		rn.TransferLeader(target)
+		return nil
+	})
 }
 
 // Step feeds an incoming message from a peer (transport entry point).
@@ -632,8 +646,18 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	}
 	g.mu.Lock()
 	g.state = st
+	g.confVer++
 	g.mu.Unlock()
 	return nil
+}
+
+// ConfVer counts the membership changes this group has APPLIED. It is the
+// local half of PD's epoch check: an operator carrying a different value was
+// computed against a configuration this group has moved past.
+func (g *Group) ConfVer() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.confVer
 }
 
 // Status reports the group's known leader and current term.
