@@ -61,17 +61,32 @@ func Open(opts Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	cat, err := catalog.Open(s, opts.PID)
+	n, err := Attach(s, opts.PID, opts.PlanCacheSize)
 	if err != nil {
 		_ = s.Close()
 		return nil, err
 	}
-	size := opts.PlanCacheSize
+	return n, nil
+}
+
+// Attach builds a query node over a store somebody else owns.
+//
+// The distributed engine needs this: a cluster.Node already holds the data
+// store for every partition it serves, and opening a second Badger instance
+// on the same directory would fail outright. Note that Close on a node
+// built this way still closes the store — the distributed engine therefore
+// does not call it.
+func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
+	cat, err := catalog.Open(s, pid)
+	if err != nil {
+		return nil, err
+	}
+	size := planCacheSize
 	if size <= 0 {
 		size = DefaultPlanCacheSize
 	}
 	return &Node{
-		store: s, cat: cat, pid: opts.PID,
+		store: s, cat: cat, pid: pid,
 		cache: map[string]*list.Element{},
 		lru:   list.New(),
 		cap:   size,
@@ -237,8 +252,12 @@ func (n *Node) dirtySnapshot() map[uint64]struct{} {
 
 // opResult adapts an exec.Operator to bolt.Result.
 type opResult struct {
-	op   exec.Operator
-	src  *exec.KVCursorSource
+	op exec.Operator
+	// src is whatever cursor source the query was compiled against —
+	// KVCursorSource on a single node, a routed one across a cluster. Only
+	// Close is needed here, and keeping the field that narrow is what lets
+	// the distributed path reuse this adapter unchanged.
+	src  interface{ Close() }
 	txn  *kv.Txn
 	cols []string
 	ctx  context.Context

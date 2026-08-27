@@ -14,12 +14,23 @@ import (
 // Env carries everything Compile needs to bind a plan to storage.
 type Env struct {
 	Cursors exec.CursorSource
-	Props   exec.PropertySource
-	Labels  exec.LabelSource
-	Txn     *kv.Txn
-	PID     uint32
-	Params  map[string]any
-	Cat     catalog.Catalog
+	// Remote, when set, makes ExpandOp compile to the batched operator
+	// instead of the per-vertex one. nil means single-partition, which is
+	// what every M1 caller passes.
+	//
+	// Note what this does NOT change: Intersect still compiles to LTJ over
+	// env.Cursors. LTJ seeks its cursors to positions it computes from the
+	// other legs' answers, so it cannot be batched ahead of time — it runs
+	// over the routed source, one round trip per seek. Making that fast
+	// needs a different idea (pushing the intersection to the owning
+	// partition), and that is M3's.
+	Remote exec.BatchExpander
+	Props  exec.PropertySource
+	Labels exec.LabelSource
+	Txn    *kv.Txn
+	PID    uint32
+	Params map[string]any
+	Cat    catalog.Catalog
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -42,16 +53,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch t.Dir {
-		case cypher.DirIn:
-			return exec.NewExpandIn(in, env.Cursors, t.From, t.To), nil
-		case cypher.DirBoth:
-			// An undirected relationship is the union of both adjacencies.
-			// Treating it as an out-edge silently drops half the matches.
-			return exec.NewExpandBoth(in, env.Cursors, t.From, t.To), nil
-		default:
-			return exec.NewExpand(in, env.Cursors, t.From, t.To), nil
-		}
+		return compileExpand(t, in, env), nil
 
 	case *Intersect:
 		in, err := Compile(t.Input, env)
