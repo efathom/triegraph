@@ -14,12 +14,15 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
 	"triegraph/internal/obs"
+	"triegraph/internal/pd"
+	"triegraph/internal/rpc"
 	"triegraph/internal/server"
 )
 
@@ -49,6 +52,8 @@ func run() int {
 	dataDir := flag.String("data", "", "storage directory (empty = in-memory)")
 	clusterCfg := flag.String("cluster-config", "",
 		"cluster topology JSON; starts this node as a Raft member (no Bolt surface yet)")
+	pdConfig := flag.String("pd-config", "", "PD topology JSON (use with --role=pd)")
+	pdAddrs := flag.String("pd", "", "comma-separated PD addresses this store reports to")
 	flag.Parse()
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -61,6 +66,14 @@ func run() int {
 	// without credentials and MERGE writes are reachable. That is why the
 	// default bind is loopback; exposing it more widely needs the mTLS and
 	// RBAC work of M5.
+	if *role == "pd" {
+		if *pdConfig == "" {
+			log.Printf("triegraphd: --role=pd requires --pd-config")
+			return 2
+		}
+		return runPD(*pdConfig, *httpAddr, *enablePprof)
+	}
+
 	if *role != "storage" {
 		log.Printf("triegraphd: role %q is not implemented in M1 (only --role=storage)", *role)
 		return 2
@@ -71,7 +84,7 @@ func run() int {
 	// (ExpandRemote is M2-7), so a Bolt listener here would answer from
 	// whichever partition happens to be local and present it as complete.
 	if *clusterCfg != "" {
-		return runCluster(*clusterCfg, *httpAddr, *enablePprof)
+		return runCluster(*clusterCfg, *pdAddrs, *httpAddr, *enablePprof)
 	}
 
 	node, err := server.Open(server.Options{Dir: *dataDir, PID: 1, InMemory: *dataDir == ""})
@@ -158,7 +171,7 @@ func run() int {
 }
 
 // runCluster starts this node as a Raft member and blocks until signalled.
-func runCluster(cfgPath, httpAddr string, pprof bool) int {
+func runCluster(cfgPath, pdList, httpAddr string, pprof bool) int {
 	cfg, err := cluster.LoadConfig(cfgPath)
 	if err != nil {
 		log.Printf("triegraphd: %v", err)
@@ -186,6 +199,76 @@ func runCluster(cfgPath, httpAddr string, pprof bool) int {
 		cfg.NodeID, cfg.Addr, hosted)
 	log.Printf("triegraphd: cluster mode serves Raft only; the Bolt query surface is single-node until M2-7")
 
+	if pdList != "" {
+		addrs := map[uint64]string{}
+		for i, a := range strings.Split(pdList, ",") {
+			addrs[uint64(i+1)] = strings.TrimSpace(a)
+		}
+		c, err := pd.NewClient(addrs, pd.ClientOptions{})
+		if err != nil {
+			log.Printf("triegraphd: PD client: %v", err)
+			return 2
+		}
+		defer func() { _ = c.Close() }()
+
+		// Bootstrap from the static file, then heartbeat. Bootstrap is
+		// idempotent, so a first boot and a restart are the same path —
+		// which is what makes the static config a fallback rather than a
+		// parallel system.
+		bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if _, err := c.Bootstrap(bctx, bootstrapFromConfig(cfg)); err != nil {
+			log.Printf("triegraphd: PD bootstrap: %v", err)
+		}
+		bcancel()
+		node.StartPDLink(c, cfg.HeartbeatInterval)
+		log.Printf("triegraphd: reporting to PD at %v", addrs)
+	}
+
+	return serveObsUntilSignal(httpAddr, pprof)
+}
+
+// bootstrapFromConfig turns the static topology into a bootstrap request.
+// It seeds PD the first time; afterwards Bootstrap returns the directory PD
+// already has and this is ignored.
+func bootstrapFromConfig(cfg cluster.Config) *rpc.BootstrapRequest {
+	req := &rpc.BootstrapRequest{}
+	for id, addr := range cfg.Peers {
+		req.Stores = append(req.Stores, &rpc.StorePb{Id: id, Addr: addr})
+	}
+	for pid, p := range cfg.Partitions {
+		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
+			Id: pid, Voters: append([]uint64(nil), p.Voters...),
+		})
+	}
+	return req
+}
+
+// runPD starts this process as a Placement Driver replica.
+func runPD(cfgPath, httpAddr string, pprof bool) int {
+	cfg, err := pd.LoadConfig(cfgPath)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 2
+	}
+	node, err := pd.Open(cfg)
+	if err != nil {
+		log.Printf("triegraphd: open PD: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := node.Close(); err != nil {
+			log.Printf("triegraphd: close PD: %v", err)
+		}
+	}()
+	log.Printf("triegraphd: PD node %d listening on %s (peers %v)",
+		cfg.NodeID, cfg.Addr, cfg.Peers)
+	return serveObsUntilSignal(httpAddr, pprof)
+}
+
+// serveObsUntilSignal runs the admin surface and blocks until SIGTERM.
+// Shared by both cluster roles, which differ only in what they started
+// before calling it.
+func serveObsUntilSignal(httpAddr string, pprof bool) int {
 	mux := obs.MetricsMux(obs.MuxOptions{Pprof: pprof})
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

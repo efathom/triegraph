@@ -54,8 +54,15 @@ func Start(t *testing.T, nodes, parts int) *Cluster {
 			Partitions: pmap,
 			RaftDir:    t.TempDir(),
 			DataDir:    t.TempDir(),
-			// Fast ticks: a test should not wait a real election timeout.
-			TickMS:          20,
+			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
+			//
+			// NOT lower. At 20ms the timeout is 200ms, and a cluster running
+			// at bare quorum under -race on a loaded CI runner exceeds that
+			// on an ordinary scheduling hiccup: CheckQuorum then makes the
+			// leader resign, and the resulting election churn can stop
+			// progress entirely. That is what failed PR #5's CI — a test
+			// that kills a FOLLOWER saw the leader step down anyway.
+			TickMS:          100,
 			SnapshotEntries: 64,
 		}
 	}

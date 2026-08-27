@@ -1,0 +1,147 @@
+syntax = "proto3";
+
+package triegraph.pd.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// ---------------------------------------------------------------------
+// Replicated commands: what a PD Raft entry contains.
+// ---------------------------------------------------------------------
+
+// PdCommand is one mutation of PD's state machine.
+//
+// A oneof rather than separate entry types: the apply loop then has a single
+// exhaustive switch, and an unrecognised command is a decode error rather
+// than a silently skipped entry — which on a state machine means this
+// replica diverges from the others forever.
+message PdCommand {
+  oneof cmd {
+    StorePb put_store = 1;
+    PartitionMetaPb put_partition = 2;
+    // set_watermark carries the TSO bound. It is the only command on the
+    // latency path of a transaction, which is why the watermark moves in
+    // coarse jumps rather than per timestamp.
+    int64 set_watermark = 3;
+    uint64 remove_store = 4;
+  }
+}
+
+message StorePb {
+  uint64 id = 1;
+  string addr = 2;
+  map<string, string> labels = 3;
+  uint64 capacity = 4;
+  uint64 available = 5;
+  int32 partition_count = 6;
+  int32 leader_count = 7;
+  double arena_pressure = 8;
+  // last_heartbeat_ms is PD's clock, not the store's. A store's own clock
+  // is not trustworthy for liveness decisions about that store.
+  int64 last_heartbeat_ms = 9;
+  // explicit_state is set by an operator draining a store; 0 means unset.
+  int32 explicit_state = 10;
+}
+
+message PartitionMetaPb {
+  uint32 id = 1;
+  repeated uint64 voters = 2;
+  uint64 leader = 3;
+  uint64 conf_ver = 4;
+}
+
+// ---------------------------------------------------------------------
+// The service.
+// ---------------------------------------------------------------------
+
+service Pd {
+  // Bootstrap seeds the initial directory. Idempotent: calling it on an
+  // already-bootstrapped cluster returns the existing directory rather than
+  // an error, so a retried startup is not a failure.
+  rpc Bootstrap(BootstrapRequest) returns (BootstrapResponse);
+
+  // Tso leases a window of timestamps.
+  rpc Tso(TsoRequest) returns (TsoResponse);
+
+  // StoreHeartbeat reports a store's telemetry and returns the operators PD
+  // wants it to perform. Operators travel in the RESPONSE (TiKV PD's
+  // design): PD never needs to dial a store, so a store behind NAT or a
+  // restarting store needs no reconnection logic on PD's side.
+  rpc StoreHeartbeat(StoreHeartbeatRequest) returns (StoreHeartbeatResponse);
+
+  // GetDirectory returns the current placement.
+  rpc GetDirectory(GetDirectoryRequest) returns (GetDirectoryResponse);
+}
+
+message BootstrapRequest {
+  repeated StorePb stores = 1;
+  repeated PartitionMetaPb partitions = 2;
+}
+
+message BootstrapResponse {
+  repeated StorePb stores = 1;
+  repeated PartitionMetaPb partitions = 2;
+  // already was true if the cluster had been bootstrapped before this call.
+  bool already = 3;
+}
+
+message TsoRequest {
+  // count is how many consecutive timestamps to reserve. 1 is a single
+  // timestamp; coordinators lease larger windows (spec §7.2).
+  uint32 count = 1;
+}
+
+message TsoResponse {
+  // first is the start of [first, first+count) in logical space.
+  uint64 first = 1;
+  uint32 count = 2;
+}
+
+message StoreHeartbeatRequest {
+  StorePb store = 1;
+  // partitions this store believes it hosts, with the epoch it holds. PD
+  // uses these to detect a store acting on a stale directory.
+  repeated PartitionMetaPb partitions = 2;
+}
+
+message StoreHeartbeatResponse {
+  repeated Operator operators = 1;
+}
+
+// Operator is one placement instruction (spec §6.5).
+//
+// Operators are IDEMPOTENT and carry the epoch they were computed against.
+// A store that receives one after the membership changed must reject it —
+// applying a stale operator undoes the reconfiguration that superseded it.
+message Operator {
+  enum Kind {
+    NOOP = 0;
+    ADD_REPLICA = 1;
+    REMOVE_REPLICA = 2;
+    TRANSFER_LEADER = 3;
+    // SPLIT and MERGE are M2-6. They are named here so the enum is stable
+    // across that change, not because anything emits them.
+    SPLIT = 4;
+    MERGE = 5;
+  }
+  Kind kind = 1;
+  uint32 partition_id = 2;
+  // target's meaning depends on kind: the store to add, remove, or make
+  // leader.
+  uint64 target = 3;
+  // conf_ver is the epoch this operator was computed against.
+  uint64 conf_ver = 4;
+}
+
+// PdSnapshot is the state machine's whole state, for Raft snapshot install.
+message PdSnapshot {
+  GetDirectoryResponse directory = 1;
+  int64 watermark = 2;
+  uint64 applied = 3;
+}
+
+message GetDirectoryRequest {}
+
+message GetDirectoryResponse {
+  repeated StorePb stores = 1;
+  repeated PartitionMetaPb partitions = 2;
+}

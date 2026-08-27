@@ -47,6 +47,13 @@ type Config struct {
 	// SnapshotEntries is how many applied entries to accumulate before
 	// taking a snapshot; 0 means raftx's default.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
+
+	// PD maps PD node ids to addresses. Empty means no control plane: the
+	// static Partitions map above is the whole topology, which is plan 1's
+	// behaviour and still what most tests use.
+	PD map[uint64]string `json:"pd,omitempty"`
+	// HeartbeatInterval is how often to report to PD; 0 means 5s.
+	HeartbeatInterval time.Duration `json:"heartbeat_interval,omitempty"`
 }
 
 // Validate rejects topologies that would produce a node which starts and
@@ -69,6 +76,11 @@ func (c Config) Validate() error {
 			return errors.New(
 				"cluster: RaftDir and DataDir must be different directories — " +
 					"they are separate Badger instances with opposite SyncWrites settings")
+		}
+	}
+	for id, a := range c.PD {
+		if id == 0 || a == "" {
+			return fmt.Errorf("cluster: PD entry %d has an empty id or address", id)
 		}
 	}
 	if len(c.Partitions) == 0 {

@@ -1,0 +1,200 @@
+// Package pd is the Placement Driver: the cluster's control plane (spec
+// §3.2, §6.5, §7.2).
+//
+// It is itself a Raft group — reserved group id 0 — running on the same
+// raftx/raftdb/rpc machinery as a data partition. What differs is the state
+// machine: metadata rather than graph rows.
+package pd
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// StoreState is a store's lifecycle position (spec §6.5).
+//
+// It is a lifecycle rather than a boolean because the two ends mean very
+// different things to the scheduler: a store that missed one heartbeat is
+// probably in a GC pause, and replicating away from it would turn a 200ms
+// hiccup into gigabytes of data movement.
+type StoreState int
+
+const (
+	// StoreUp is heartbeating normally.
+	StoreUp StoreState = iota
+	// StoreDisconnected has missed heartbeats but is not yet presumed lost.
+	// The scheduler does NOT act on this state.
+	StoreDisconnected
+	// StoreDown is presumed lost; its replicas are replenished elsewhere.
+	StoreDown
+	// StoreOffline is being drained deliberately by an operator.
+	StoreOffline
+	// StoreTombstone is drained and gone; its id is never reused.
+	StoreTombstone
+)
+
+func (s StoreState) String() string {
+	switch s {
+	case StoreUp:
+		return "up"
+	case StoreDisconnected:
+		return "disconnected"
+	case StoreDown:
+		return "down"
+	case StoreOffline:
+		return "offline"
+	case StoreTombstone:
+		return "tombstone"
+	}
+	return fmt.Sprintf("StoreState(%d)", int(s))
+}
+
+// Timeouts are the lifecycle thresholds (spec §6.5 defaults).
+type Timeouts struct {
+	// Disconnect is how long without a heartbeat before a store is
+	// considered disconnected. The scheduler ignores this state.
+	Disconnect time.Duration
+	// Down is how long before a store's replicas are replenished elsewhere.
+	// Deliberately much longer than Disconnect: a replica move is expensive
+	// and a rolling restart must not trigger one.
+	Down time.Duration
+}
+
+func DefaultTimeouts() Timeouts {
+	return Timeouts{Disconnect: 20 * time.Second, Down: 30 * time.Minute}
+}
+
+// Store is one storage node as PD sees it.
+type Store struct {
+	ID     uint64
+	Addr   string
+	Labels map[string]string
+
+	// Telemetry from the last heartbeat.
+	Capacity       uint64
+	Available      uint64
+	PartitionCount int
+	LeaderCount    int
+	ArenaPressure  float64
+
+	LastHeartbeat time.Time
+
+	// Explicit is set by an operator draining or removing a store. It wins
+	// over anything the heartbeats say — an operator draining a machine must
+	// not have it un-drained by the machine itself.
+	Explicit StoreState
+}
+
+// StateAt derives the store's lifecycle position at a moment in time.
+func (s *Store) StateAt(now time.Time, cfg Timeouts) StoreState {
+	if s.Explicit == StoreOffline || s.Explicit == StoreTombstone {
+		return s.Explicit
+	}
+	since := now.Sub(s.LastHeartbeat)
+	switch {
+	case since >= cfg.Down:
+		return StoreDown
+	case since >= cfg.Disconnect:
+		return StoreDisconnected
+	default:
+		return StoreUp
+	}
+}
+
+func (s *Store) clone() *Store {
+	c := *s
+	if s.Labels != nil {
+		c.Labels = make(map[string]string, len(s.Labels))
+		for k, v := range s.Labels {
+			c.Labels[k] = v
+		}
+	}
+	return &c
+}
+
+// PartitionMeta is one partition's placement.
+type PartitionMeta struct {
+	ID     uint32
+	Voters []uint64
+	// Leader is the last leader PD was told about, 0 if unknown. It is
+	// advisory: PD learns it from heartbeats and is always slightly behind.
+	Leader uint64
+	// ConfVer increments on every membership change. It is what makes a
+	// stale operator detectable — see Directory.CheckEpoch.
+	ConfVer uint64
+}
+
+func (p PartitionMeta) HasVoter(id uint64) bool {
+	for _, v := range p.Voters {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (p PartitionMeta) clone() PartitionMeta {
+	c := p
+	c.Voters = append([]uint64(nil), p.Voters...)
+	return c
+}
+
+// Directory is PD's whole world: which stores exist and where each partition
+// lives.
+type Directory struct {
+	Stores     map[uint64]*Store
+	Partitions map[uint32]PartitionMeta
+}
+
+func NewDirectory() *Directory {
+	return &Directory{
+		Stores:     map[uint64]*Store{},
+		Partitions: map[uint32]PartitionMeta{},
+	}
+}
+
+// Clone is a DEEP copy. The scheduler reads a snapshot while the apply loop
+// mutates the live directory; sharing a slice header between them is a data
+// race that only manifests when the two interleave.
+func (d *Directory) Clone() *Directory {
+	c := &Directory{
+		Stores:     make(map[uint64]*Store, len(d.Stores)),
+		Partitions: make(map[uint32]PartitionMeta, len(d.Partitions)),
+	}
+	for id, s := range d.Stores {
+		c.Stores[id] = s.clone()
+	}
+	for id, p := range d.Partitions {
+		c.Partitions[id] = p.clone()
+	}
+	return c
+}
+
+// ErrEpochStale means the caller acted on a directory that has since moved.
+var ErrEpochStale = errors.New("pd: directory epoch is stale")
+
+// CheckEpoch validates a caller's view of a partition.
+//
+// Both directions are errors. Behind means the caller has not seen a
+// reconfiguration, and acting on that view could undo it. Ahead means the
+// caller saw a directory this PD has not applied — it talked to a different
+// PD, or this PD's state was rolled back, and neither is a condition to
+// proceed through.
+func (d *Directory) CheckEpoch(pid uint32, confVer uint64) error {
+	p, ok := d.Partitions[pid]
+	if !ok {
+		return fmt.Errorf("pd: unknown partition %d", pid)
+	}
+	switch {
+	case confVer < p.ConfVer:
+		return fmt.Errorf("%w: partition %d is at conf_ver %d, caller has %d",
+			ErrEpochStale, pid, p.ConfVer, confVer)
+	case confVer > p.ConfVer:
+		return fmt.Errorf(
+			"pd: partition %d: caller's conf_ver %d is AHEAD of this PD's %d; "+
+				"the caller has seen state this PD has not applied",
+			pid, confVer, p.ConfVer)
+	}
+	return nil
+}

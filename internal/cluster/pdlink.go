@@ -1,0 +1,157 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+
+	"triegraph/internal/pd"
+	"triegraph/internal/rpc"
+)
+
+// ErrStaleOperator means PD computed an operator against a membership this
+// partition has since moved past.
+var ErrStaleOperator = errors.New("cluster: operator was computed against a stale epoch")
+
+// Voters reports a partition's current membership, from raft rather than
+// from PD — this node's own ConfState is the authority on where it is.
+func (n *Node) Voters(pid uint32) ([]uint64, error) {
+	g, err := n.group(pid)
+	if err != nil {
+		return nil, err
+	}
+	return append([]uint64(nil), g.ConfState().GetVoters()...), nil
+}
+
+// confVer is this node's local epoch for a partition: the number of
+// membership changes its own log has applied.
+func (n *Node) confVer(pid uint32) (uint64, error) {
+	g, err := n.group(pid)
+	if err != nil {
+		return 0, err
+	}
+	return g.ConfVer(), nil
+}
+
+// ApplyOperator performs one PD instruction.
+//
+// The epoch check comes first and is not advisory. An operator computed
+// against a superseded membership would UNDO the change that superseded it,
+// and since both are legitimate ConfChanges, no later check would catch it.
+func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
+	if op.GetKind() == rpc.Operator_NOOP {
+		return nil
+	}
+	pid := op.GetPartitionId()
+	g, err := n.group(pid)
+	if err != nil {
+		return err
+	}
+	local, err := n.confVer(pid)
+	if err != nil {
+		return err
+	}
+	if op.GetConfVer() != local {
+		return fmt.Errorf("%w: partition %d is at conf_ver %d, the operator carries %d",
+			ErrStaleOperator, pid, local, op.GetConfVer())
+	}
+
+	switch op.GetKind() {
+	case rpc.Operator_ADD_REPLICA:
+		typ, id := raftpb.ConfChangeAddNode, op.GetTarget()
+		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
+	case rpc.Operator_REMOVE_REPLICA:
+		typ, id := raftpb.ConfChangeRemoveNode, op.GetTarget()
+		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
+	case rpc.Operator_TRANSFER_LEADER:
+		return g.TransferLeader(op.GetTarget())
+	case rpc.Operator_SPLIT, rpc.Operator_MERGE:
+		// Named in the enum so it stays stable across M2-6. Failing loudly
+		// beats dropping silently: a scheduler that thinks a split happened
+		// will keep the partition marked busy forever.
+		return fmt.Errorf("cluster: operator %v is not implemented until M2-6", op.GetKind())
+	}
+	return fmt.Errorf("cluster: unknown operator kind %v", op.GetKind())
+}
+
+// heartbeatRequest describes this node to PD.
+func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
+	n.mu.RLock()
+	pids := make([]uint32, 0, len(n.groups))
+	for pid := range n.groups {
+		pids = append(pids, pid)
+	}
+	n.mu.RUnlock()
+
+	req := &rpc.StoreHeartbeatRequest{
+		Store: &rpc.StorePb{
+			Id:             n.cfg.NodeID,
+			Addr:           n.cfg.Addr,
+			PartitionCount: int32(len(pids)),
+		},
+	}
+	leaders := 0
+	for _, pid := range pids {
+		g, err := n.group(pid)
+		if err != nil {
+			continue
+		}
+		lead := g.LeaderID()
+		if lead == n.cfg.NodeID {
+			leaders++
+		}
+		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
+			Id:      pid,
+			Voters:  append([]uint64(nil), g.ConfState().GetVoters()...),
+			Leader:  lead,
+			ConfVer: g.ConfVer(),
+		})
+	}
+	req.Store.LeaderCount = int32(leaders)
+	return req
+}
+
+// StartPDLink runs the heartbeat loop until the node closes.
+//
+// Operators arrive in the heartbeat RESPONSE, so PD never dials a store.
+// A failed heartbeat is logged and retried on the next tick: PD being
+// briefly unreachable must not stop a store from serving traffic it already
+// has the data for.
+func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
+	if every <= 0 {
+		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
+	}
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-n.gcOff:
+				return
+			case <-t.C:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), every)
+			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
+			if err != nil {
+				cancel()
+				log.Printf("cluster: node %d: PD heartbeat: %v", n.cfg.NodeID, err)
+				continue
+			}
+			for _, op := range ops {
+				if err := n.ApplyOperator(ctx, op); err != nil {
+					// A stale operator is expected during reconfiguration
+					// and is not worth alarming about; anything else is.
+					if !errors.Is(err, ErrStaleOperator) {
+						log.Printf("cluster: node %d: operator %v on partition %d: %v",
+							n.cfg.NodeID, op.GetKind(), op.GetPartitionId(), err)
+					}
+				}
+			}
+			cancel()
+		}
+	}()
+}

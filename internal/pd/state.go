@@ -1,0 +1,210 @@
+package pd
+
+import (
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/rpc"
+)
+
+// State is PD's replicated state machine.
+//
+// In memory rather than on disk: the whole directory is a few hundred stores
+// and a few thousand partitions — kilobytes. It rebuilds by replaying the
+// Raft log, which is snapshotted like any other group's. A second storage
+// engine here would buy nothing and add a second crash-consistency story.
+type State struct {
+	mu        sync.RWMutex
+	dir       *Directory
+	watermark int64
+	applied   uint64
+}
+
+func NewState() *State { return &State{dir: NewDirectory()} }
+
+// Apply folds one committed command in. It runs on the group's loop
+// goroutine and MUST NOT call back into the Group.
+func (s *State) Apply(index uint64, data []byte) error {
+	var cmd rpc.PdCommand
+	if err := proto.Unmarshal(data, &cmd); err != nil {
+		// Not a command this build wrote. Refusing is the only safe answer:
+		// skipping it leaves this replica permanently one command behind
+		// every other, which is divergence, not a delay.
+		return fmt.Errorf("pd: undecodable command at index %d: %w", index, err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch c := cmd.GetCmd().(type) {
+	case *rpc.PdCommand_PutStore:
+		s.putStoreLocked(c.PutStore)
+	case *rpc.PdCommand_PutPartition:
+		s.putPartitionLocked(c.PutPartition)
+	case *rpc.PdCommand_SetWatermark:
+		// Monotonic: a replayed or reordered command must never move the
+		// bound backwards, or a timestamp already issued becomes issuable
+		// again.
+		if c.SetWatermark > s.watermark {
+			s.watermark = c.SetWatermark
+		}
+	case *rpc.PdCommand_RemoveStore:
+		delete(s.dir.Stores, c.RemoveStore)
+	default:
+		return fmt.Errorf("pd: unrecognised command at index %d", index)
+	}
+
+	s.applied = index
+	return nil
+}
+
+func (s *State) putStoreLocked(p *rpc.StorePb) {
+	s.dir.Stores[p.GetId()] = pbToStore(p)
+}
+
+// putPartitionLocked writes a partition's placement, owning ConfVer itself.
+//
+// The epoch moves on MEMBERSHIP changes only. Heartbeats replay the current
+// state constantly; an epoch that moved on every heartbeat would invalidate
+// every cached directory in the cluster several times a second.
+func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
+	next := PartitionMeta{
+		ID:     p.GetId(),
+		Voters: append([]uint64(nil), p.GetVoters()...),
+		Leader: p.GetLeader(),
+	}
+	slices.Sort(next.Voters) // canonical order, so equality is comparable
+
+	cur, existed := s.dir.Partitions[next.ID]
+	switch {
+	case !existed:
+		next.ConfVer = 1
+	case slices.Equal(cur.Voters, next.Voters):
+		next.ConfVer = cur.ConfVer // leader-only update
+	default:
+		next.ConfVer = cur.ConfVer + 1
+	}
+	s.dir.Partitions[next.ID] = next
+}
+
+// Directory returns a deep copy, safe to read while the apply loop runs.
+func (s *State) Directory() *Directory {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dir.Clone()
+}
+
+func (s *State) Watermark() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.watermark
+}
+
+func (s *State) AppliedIndex() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.applied
+}
+
+// Snapshot serialises the whole state plus the applied index.
+func (s *State) Snapshot() ([]byte, error) {
+	_, b, err := s.SnapshotAt()
+	return b, err
+}
+
+// SnapshotAt returns the dump and the index it corresponds to, read under
+// one lock. Taking the index separately could label the payload with a
+// position the apply loop reached after the dump was made.
+func (s *State) SnapshotAt() (uint64, []byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	snap := &rpc.GetDirectoryResponse{}
+	for _, st := range s.dir.Stores {
+		snap.Stores = append(snap.Stores, storeToPb(st))
+	}
+	for _, p := range s.dir.Partitions {
+		snap.Partitions = append(snap.Partitions, partitionToPb(p))
+	}
+	b, err := proto.Marshal(&rpc.PdSnapshot{
+		Directory: snap,
+		Watermark: s.watermark,
+		Applied:   s.applied,
+	})
+	return s.applied, b, err
+}
+
+// Restore replaces the state with a snapshot's.
+func (s *State) Restore(data []byte) error {
+	var snap rpc.PdSnapshot
+	if err := proto.Unmarshal(data, &snap); err != nil {
+		return fmt.Errorf("pd: undecodable snapshot: %w", err)
+	}
+	dir := NewDirectory()
+	for _, p := range snap.GetDirectory().GetStores() {
+		dir.Stores[p.GetId()] = pbToStore(p)
+	}
+	for _, p := range snap.GetDirectory().GetPartitions() {
+		dir.Partitions[p.GetId()] = PartitionMeta{
+			ID:      p.GetId(),
+			Voters:  append([]uint64(nil), p.GetVoters()...),
+			Leader:  p.GetLeader(),
+			ConfVer: p.GetConfVer(),
+		}
+	}
+	s.mu.Lock()
+	s.dir, s.watermark, s.applied = dir, snap.GetWatermark(), snap.GetApplied()
+	s.mu.Unlock()
+	return nil
+}
+
+// --- command encoders ---------------------------------------------------
+
+func EncodePutStore(s *Store) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutStore{PutStore: storeToPb(s)}})
+}
+
+func EncodePutPartition(p PartitionMeta) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutPartition{PutPartition: partitionToPb(p)}})
+}
+
+func EncodeSetWatermark(w int64) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_SetWatermark{SetWatermark: w}})
+}
+
+func EncodeRemoveStore(id uint64) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RemoveStore{RemoveStore: id}})
+}
+
+func storeToPb(s *Store) *rpc.StorePb {
+	return &rpc.StorePb{
+		Id: s.ID, Addr: s.Addr, Labels: s.Labels,
+		Capacity: s.Capacity, Available: s.Available,
+		PartitionCount: int32(s.PartitionCount), LeaderCount: int32(s.LeaderCount),
+		ArenaPressure:   s.ArenaPressure,
+		LastHeartbeatMs: s.LastHeartbeat.UnixMilli(),
+		ExplicitState:   int32(s.Explicit),
+	}
+}
+
+func pbToStore(p *rpc.StorePb) *Store {
+	return &Store{
+		ID: p.GetId(), Addr: p.GetAddr(), Labels: p.GetLabels(),
+		Capacity: p.GetCapacity(), Available: p.GetAvailable(),
+		PartitionCount: int(p.GetPartitionCount()), LeaderCount: int(p.GetLeaderCount()),
+		ArenaPressure: p.GetArenaPressure(),
+		LastHeartbeat: time.UnixMilli(p.GetLastHeartbeatMs()),
+		Explicit:      StoreState(p.GetExplicitState()),
+	}
+}
+
+func partitionToPb(p PartitionMeta) *rpc.PartitionMetaPb {
+	return &rpc.PartitionMetaPb{
+		Id: p.ID, Voters: append([]uint64(nil), p.Voters...),
+		Leader: p.Leader, ConfVer: p.ConfVer,
+	}
+}
