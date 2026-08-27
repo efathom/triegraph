@@ -3,16 +3,26 @@ package txn
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
+	"time"
+
+	"triegraph/internal/pd"
 )
 
-// fakeTSO hands out increasing timestamps with a plausible physical part.
-type fakeTSO struct{ n atomic.Uint64 }
+// fakeTSO is PD's real oracle with persistence stubbed out.
+//
+// NOT a counter. Lock TTLs are measured from a timestamp's PHYSICAL
+// component against the resolver's wall clock, so a fake that returns
+// `counter << 18` makes every lock look decades expired — and any resolver
+// then rolls back live transactions. That produced a torn-read failure that
+// looked exactly like a protocol bug.
+type fakeTSO struct{ inner *pd.TSO }
 
-func (f *fakeTSO) Timestamp(context.Context) (uint64, error) {
-	return f.n.Add(1) << 18, nil
+func newFakeTSO() *fakeTSO {
+	return &fakeTSO{inner: pd.NewTSO(pd.SystemClock{}, time.Second, func(int64) error { return nil })}
 }
+
+func (f *fakeTSO) Timestamp(context.Context) (uint64, error) { return f.inner.Next() }
 
 func oneShard([]byte) uint32 { return 1 }
 func twoShards(k []byte) uint32 {
@@ -25,7 +35,7 @@ func twoShards(k []byte) uint32 {
 func newCoord(t *testing.T, route func([]byte) uint32) (*Coordinator, *fakeRouter) {
 	t.Helper()
 	r := newFakeRouter(t, route)
-	return NewCoordinator(&fakeTSO{}, r, 3000), r
+	return NewCoordinator(newFakeTSO(), r, 3000), r
 }
 
 func TestSinglePartitionCommitIsVisible(t *testing.T) {
