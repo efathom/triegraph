@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -122,7 +123,11 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	return nil
 }
 
-// Partitions lists the partitions this node currently hosts.
+// Partitions lists the partitions this node currently hosts, ascending.
+//
+// Sorted because the query engine picks one of them to open the catalog on,
+// and a map's iteration order varies run to run — an unstable pick is an
+// unstable engine.
 func (n *Node) Partitions() []uint32 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -130,6 +135,7 @@ func (n *Node) Partitions() []uint32 {
 	for pid := range n.groups {
 		out = append(out, pid)
 	}
+	slices.Sort(out)
 	return out
 }
 

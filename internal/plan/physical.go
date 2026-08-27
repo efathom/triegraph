@@ -14,12 +14,33 @@ import (
 // Env carries everything Compile needs to bind a plan to storage.
 type Env struct {
 	Cursors exec.CursorSource
-	Props   exec.PropertySource
-	Labels  exec.LabelSource
-	Txn     *kv.Txn
-	PID     uint32
-	Params  map[string]any
-	Cat     catalog.Catalog
+	// Remote, when set, makes ExpandOp compile to the batched operator
+	// instead of the per-vertex one. nil means single-partition, which is
+	// what every M1 caller passes.
+	//
+	// Note what this does NOT change: Intersect still compiles to LTJ over
+	// env.Cursors. LTJ seeks its cursors to positions it computes from the
+	// other legs' answers, so it cannot be batched ahead of time — it runs
+	// over the routed source, one round trip per seek. Making that fast
+	// needs a different idea (pushing the intersection to the owning
+	// partition), and that is M3's.
+	Remote exec.BatchExpander
+	// Scan, when set, answers anchor scans across the whole cluster
+	// instead of from env.PID alone. nil means single-partition.
+	//
+	// An anchor scan is the other half of making a query distributed, and
+	// it is easy to forget: an expansion starts from a vertex the directory
+	// can route, but a scan has no vertex to route by. Without this the
+	// engine finds only the anchors that happen to live in the partition
+	// the query was planned on, and returns a fraction of the answer with
+	// no error.
+	Scan   exec.VertexScanner
+	Props  exec.PropertySource
+	Labels exec.LabelSource
+	Txn    *kv.Txn
+	PID    uint32
+	Params map[string]any
+	Cat    catalog.Catalog
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -42,16 +63,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch t.Dir {
-		case cypher.DirIn:
-			return exec.NewExpandIn(in, env.Cursors, t.From, t.To), nil
-		case cypher.DirBoth:
-			// An undirected relationship is the union of both adjacencies.
-			// Treating it as an out-edge silently drops half the matches.
-			return exec.NewExpandBoth(in, env.Cursors, t.From, t.To), nil
-		default:
-			return exec.NewExpand(in, env.Cursors, t.From, t.To), nil
-		}
+		return compileExpand(t, in, env), nil
 
 	case *Intersect:
 		in, err := Compile(t.Input, env)
@@ -317,6 +329,9 @@ func scanVIDs(s *Scan, env Env) ([]uint64, error) {
 		return nil, fmt.Errorf(
 			"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
 			s.Var)
+	}
+	if env.Scan != nil {
+		return env.Scan.ScanLabel(s.Label)
 	}
 	return env.Txn.LabelVertices(env.PID, s.Label)
 }

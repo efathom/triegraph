@@ -1,0 +1,216 @@
+package rpc
+
+import (
+	"context"
+	"io"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"triegraph/internal/index"
+)
+
+// MaxNeighboursPerVertex caps one vertex's expansion.
+//
+// A hub in a power-law graph has millions of edges; without a cap one
+// request materialises all of them in the server's heap and then tries to
+// put them in a 32 MiB frame. The cap is 1M vids = 8 MiB, comfortably
+// inside the frame limit, and `truncated` tells the caller it happened.
+const MaxNeighboursPerVertex = 1 << 20
+
+// LocalStore is what the expansion server needs from a partition.
+//
+// An interface rather than *kv.Store so the server can be tested against
+// fixed adjacency: standing up Badger to check that a truncated list is
+// marked truncated is a slow way to test a boolean.
+type LocalStore interface {
+	AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bool) (index.Cursor, error)
+	// LabelVertices lists a label's vertices in one partition, ascending.
+	LabelVertices(pid uint32, label uint16) ([]uint64, error)
+}
+
+// ExpansionService answers adjacency requests from remote queries
+// (spec §8.6).
+//
+// Named Service rather than Server because protoc-gen-go-grpc already owns
+// the name ExpansionServer for the generated interface.
+type ExpansionService struct {
+	UnimplementedExpansionServer
+	local LocalStore
+}
+
+func NewExpansionService(s LocalStore) *ExpansionService {
+	return &ExpansionService{local: s}
+}
+
+// ExpandBatch answers many vertices at once — the §8.6 shape.
+func (s *ExpansionService) ExpandBatch(ctx context.Context, req *ExpandBatchRequest) (*ExpandBatchResponse, error) {
+	if len(req.GetEtypes()) == 0 {
+		// Refused, not widened. "No edge types" would otherwise mean "scan
+		// every type", which turns a bounded expansion into a full
+		// adjacency read of the vertex.
+		return nil, status.Error(codes.InvalidArgument,
+			"rpc: expansion needs at least one edge type")
+	}
+	limit := int(req.GetLimitPerVertex())
+	if limit <= 0 || limit > MaxNeighboursPerVertex {
+		limit = MaxNeighboursPerVertex
+	}
+
+	out := &ExpandBatchResponse{Expansions: make([]*VertexExpansion, 0, len(req.GetVids()))}
+	for _, vid := range req.GetVids() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ns, truncated, err := s.neighbours(req, vid, limit)
+		if err != nil {
+			// A read failure is reported, never returned as an empty
+			// expansion: an empty expansion is a valid answer, and a caller
+			// that received one would silently drop rows.
+			return nil, status.Errorf(codes.Internal,
+				"rpc: expand partition %d vertex %d: %v", req.GetPid(), vid, err)
+		}
+		// A vertex with no neighbours still gets an entry. Its absence
+		// would be indistinguishable from a dropped response.
+		out.Expansions = append(out.Expansions, &VertexExpansion{
+			Vid: vid, Neighbours: ns, Truncated: truncated,
+		})
+	}
+	return out, nil
+}
+
+// neighbours merges one vertex's cursors across edge types.
+func (s *ExpansionService) neighbours(req *ExpandBatchRequest, vid uint64, limit int) ([]uint64, bool, error) {
+	cs := make([]index.Cursor, 0, len(req.GetEtypes()))
+	for _, et := range req.GetEtypes() {
+		c, err := s.local.AdjCursor(0, req.GetPid(), vid, uint16(et), req.GetOut())
+		if err != nil {
+			index.CloseAll(cs)
+			return nil, false, err
+		}
+		cs = append(cs, c)
+	}
+	merged := index.MergeN(cs)
+	defer merged.Close()
+
+	// A FRESH cursor is already positioned on its first key, so this drains
+	// with AtEnd/Key/Next. `for merged.Next()` would silently drop every
+	// vertex's first neighbour — see index.Cursor's contract.
+	var ns []uint64
+	for !merged.AtEnd() {
+		if len(ns) == limit {
+			return ns, true, nil
+		}
+		ns = append(ns, merged.Key())
+		merged.Next()
+	}
+	if err := merged.Err(); err != nil {
+		return nil, false, err
+	}
+	return ns, false, nil
+}
+
+// Expand serves one cursor over a stream.
+func (s *ExpansionService) Expand(stream Expansion_ExpandServer) error {
+	var (
+		cur  index.Cursor
+		open bool
+	)
+	defer func() {
+		if cur != nil {
+			cur.Close()
+		}
+	}()
+
+	for {
+		req, err := stream.Recv()
+		if err == io.EOF {
+			return nil // the client closed the cursor
+		}
+		if err != nil {
+			return err
+		}
+		// The context dies with the client. Without this check a vanished
+		// client leaves a Badger iterator open, and iterators pin SSTs.
+		if err := stream.Context().Err(); err != nil {
+			return err
+		}
+
+		switch r := req.GetReq().(type) {
+		case *ExpandRequest_Open:
+			if open {
+				return status.Error(codes.InvalidArgument,
+					"rpc: a cursor stream may be opened once")
+			}
+			cur, err = s.openCursor(r.Open)
+			if err != nil {
+				return err
+			}
+			open = true
+			// No Next() here. A fresh cursor is ALREADY on its first key —
+			// advancing would drop the first neighbour of every vertex this
+			// stream ever serves.
+		case *ExpandRequest_Seek:
+			if !open {
+				return status.Error(codes.FailedPrecondition, "rpc: cursor is not open")
+			}
+			cur.Seek(r.Seek)
+		case *ExpandRequest_Next:
+			if !open {
+				return status.Error(codes.FailedPrecondition, "rpc: cursor is not open")
+			}
+			cur.Next()
+		default:
+			return status.Error(codes.InvalidArgument, "rpc: unrecognised expansion request")
+		}
+
+		resp := &ExpandResponse{AtEnd: cur.AtEnd()}
+		if !cur.AtEnd() {
+			resp.Key = cur.Key()
+		}
+		if err := cur.Err(); err != nil {
+			// Reported alongside at_end, never instead of a key. A cursor
+			// that failed must not be mistaken for one that finished.
+			resp.Error = err.Error()
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *ExpansionService) openCursor(o *OpenCursor) (index.Cursor, error) {
+	if len(o.GetEtypes()) == 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			"rpc: expansion needs at least one edge type")
+	}
+	cs := make([]index.Cursor, 0, len(o.GetEtypes()))
+	for _, et := range o.GetEtypes() {
+		c, err := s.local.AdjCursor(0, o.GetPid(), o.GetVid(), uint16(et), o.GetOut())
+		if err != nil {
+			index.CloseAll(cs)
+			return nil, status.Errorf(codes.Internal, "rpc: open cursor: %v", err)
+		}
+		cs = append(cs, c)
+	}
+	return index.MergeN(cs), nil
+}
+
+// ScanLabel lists a label's vertices in one partition.
+//
+// An anchor scan has no vertex to route by, so the caller asks every
+// partition and unions the answers. A failure is reported rather than
+// returned as an empty list: an empty scan is a valid answer, and a caller
+// that took one would silently drop every row anchored in this partition.
+func (s *ExpansionService) ScanLabel(ctx context.Context, req *ScanLabelRequest) (*ScanLabelResponse, error) {
+	if req.GetLabel() == 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			"rpc: a scan needs a label; an unlabelled scan has no index to drive it")
+	}
+	vids, err := s.local.LabelVertices(req.GetPid(), uint16(req.GetLabel()))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal,
+			"rpc: scan label %d in partition %d: %v", req.GetLabel(), req.GetPid(), err)
+	}
+	return &ScanLabelResponse{Vids: vids}, nil
+}
