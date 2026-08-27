@@ -1,0 +1,122 @@
+package rpc
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"triegraph/internal/index"
+)
+
+var errBoom = errors.New("read failed")
+
+// fakeLocal serves fixed adjacency, so the server's behaviour is testable
+// without a Badger instance.
+type fakeLocal struct {
+	adj map[uint64][]uint64
+	err error
+}
+
+func (f *fakeLocal) AdjCursor(_ uint64, _ uint32, vid uint64, _ uint16, _ bool) (index.Cursor, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return index.NewSliceCursor(f.adj[vid]), nil
+}
+
+func TestExpandBatchReturnsSortedNeighbours(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{adj: map[uint64][]uint64{
+		1: {5, 7, 9},
+		2: {4},
+		3: nil,
+	}})
+	resp, err := s.ExpandBatch(context.Background(), &ExpandBatchRequest{
+		Pid: 1, Out: true, Etypes: []uint32{3}, Vids: []uint64{1, 2, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetError() != "" {
+		t.Fatalf("batch error: %s", resp.GetError())
+	}
+	got := map[uint64][]uint64{}
+	for _, e := range resp.GetExpansions() {
+		got[e.GetVid()] = e.GetNeighbours()
+	}
+	if len(got[1]) != 3 || got[1][0] != 5 || got[1][2] != 9 {
+		t.Errorf("vertex 1 = %v, want [5 7 9]", got[1])
+	}
+	if len(got[2]) != 1 {
+		t.Errorf("vertex 2 = %v, want [4]", got[2])
+	}
+	// A vertex with no neighbours must still appear. Its absence would be
+	// indistinguishable from a dropped response, and the caller would have
+	// to guess.
+	if _, present := got[3]; !present {
+		t.Error("a vertex with no neighbours was omitted from the batch")
+	}
+}
+
+// A read failure must be reported, never returned as an empty expansion.
+func TestExpandBatchReportsAFailureRatherThanEmptiness(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{err: errBoom})
+	resp, err := s.ExpandBatch(context.Background(), &ExpandBatchRequest{
+		Pid: 1, Out: true, Etypes: []uint32{3}, Vids: []uint64{1},
+	})
+	if err == nil && resp.GetError() == "" {
+		t.Fatal("a failed read came back as a clean empty expansion; " +
+			"this silently truncates the caller's result set")
+	}
+}
+
+// limit_per_vertex must say when it cut a list short.
+func TestExpandBatchMarksTruncation(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{adj: map[uint64][]uint64{1: {1, 2, 3, 4, 5}}})
+	resp, err := s.ExpandBatch(context.Background(), &ExpandBatchRequest{
+		Pid: 1, Out: true, Etypes: []uint32{3}, Vids: []uint64{1}, LimitPerVertex: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := resp.GetExpansions()[0]
+	if len(e.GetNeighbours()) != 2 {
+		t.Errorf("returned %d neighbours under a limit of 2", len(e.GetNeighbours()))
+	}
+	if !e.GetTruncated() {
+		t.Error("a truncated list is not marked; the caller cannot tell " +
+			"'no more' from 'no more that I sent'")
+	}
+}
+
+// An unconstrained edge type is refused rather than turned into a full scan.
+func TestExpandBatchRequiresEdgeTypes(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{})
+	if _, err := s.ExpandBatch(context.Background(), &ExpandBatchRequest{
+		Pid: 1, Out: true, Vids: []uint64{1},
+	}); err == nil {
+		t.Error("a request with no edge types was accepted")
+	}
+}
+
+// A hub must not be able to exhaust the server's memory.
+func TestExpandBatchCapsAHugeAdjacency(t *testing.T) {
+	huge := make([]uint64, MaxNeighboursPerVertex+10)
+	for i := range huge {
+		huge[i] = uint64(i + 1)
+	}
+	s := NewExpansionService(&fakeLocal{adj: map[uint64][]uint64{1: huge}})
+	resp, err := s.ExpandBatch(context.Background(), &ExpandBatchRequest{
+		Pid: 1, Out: true, Etypes: []uint32{3}, Vids: []uint64{1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := resp.GetExpansions()[0]
+	if len(e.GetNeighbours()) > MaxNeighboursPerVertex {
+		t.Errorf("returned %d neighbours, above the %d cap",
+			len(e.GetNeighbours()), MaxNeighboursPerVertex)
+	}
+	if !e.GetTruncated() {
+		t.Error("a capped list is not marked truncated")
+	}
+}
