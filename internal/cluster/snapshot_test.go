@@ -117,8 +117,11 @@ func TestGroupSnapshotsAndCompactsAutomatically(t *testing.T) {
 	defer cancel()
 
 	for i := 0; i < 40; i++ {
+		// A real key builder, not a fabricated `pid | byte(i)`: that form is
+		// HdrLen bytes and collides with the per-partition singleton tags —
+		// at i == 0x0B it IS the partition-range key.
 		if err := n.Write(ctx, 1, func(x *kv.Txn) error {
-			return x.Set(append(kv.PartitionPrefix(1), byte(i)), []byte("v"))
+			return x.Set(kv.VertexPropKey(1, uint64(i), 1), []byte("v"))
 		}); err != nil {
 			t.Fatal(err)
 		}

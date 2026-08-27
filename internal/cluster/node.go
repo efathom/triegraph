@@ -155,6 +155,17 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 	if len(ops) == 0 {
 		return nil // a read-only closure has nothing to replicate
 	}
+	// Refuse a stale-routed write before it is proposed. Once a partition's
+	// range narrows, a client that routed on the old directory would
+	// otherwise write a vertex into a partition that no longer owns it —
+	// invisible to every reader that routed correctly.
+	r, err := n.Range(pid)
+	if err != nil {
+		return err
+	}
+	if err := checkRange(pid, r, ops); err != nil {
+		return err
+	}
 	b, err := encodeBatch(pid, ops)
 	if err != nil {
 		return err
