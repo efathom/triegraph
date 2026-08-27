@@ -39,6 +39,8 @@ message StorePb {
   int32 partition_count = 6;
   int32 leader_count = 7;
   double arena_pressure = 8;
+  // partition_bytes is this store's per-partition size estimate.
+  map<uint32, uint64> partition_bytes = 11;
   // last_heartbeat_ms is PD's clock, not the store's. A store's own clock
   // is not trustworthy for liveness decisions about that store.
   int64 last_heartbeat_ms = 9;
@@ -108,6 +110,10 @@ message StoreHeartbeatRequest {
   // partitions this store believes it hosts, with the epoch it holds. PD
   // uses these to detect a store acting on a stale directory.
   repeated PartitionMetaPb partitions = 2;
+  // Estimated on-disk bytes per partition on this store. Only the LEADER's
+  // numbers are used: every replica reports its own, and a follower mid
+  // snapshot-install would otherwise look like a partition that shrank.
+  map<uint32, uint64> partition_bytes = 3;
 }
 
 message StoreHeartbeatResponse {

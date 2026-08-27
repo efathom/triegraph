@@ -219,6 +219,7 @@ func storeToPb(s *Store) *rpc.StorePb {
 		ArenaPressure:   s.ArenaPressure,
 		LastHeartbeatMs: s.LastHeartbeat.UnixMilli(),
 		ExplicitState:   int32(s.Explicit),
+		PartitionBytes:  s.PartitionBytes,
 	}
 }
 
@@ -227,9 +228,10 @@ func pbToStore(p *rpc.StorePb) *Store {
 		ID: p.GetId(), Addr: p.GetAddr(), Labels: p.GetLabels(),
 		Capacity: p.GetCapacity(), Available: p.GetAvailable(),
 		PartitionCount: int(p.GetPartitionCount()), LeaderCount: int(p.GetLeaderCount()),
-		ArenaPressure: p.GetArenaPressure(),
-		LastHeartbeat: time.UnixMilli(p.GetLastHeartbeatMs()),
-		Explicit:      StoreState(p.GetExplicitState()),
+		ArenaPressure:  p.GetArenaPressure(),
+		LastHeartbeat:  time.UnixMilli(p.GetLastHeartbeatMs()),
+		Explicit:       StoreState(p.GetExplicitState()),
+		PartitionBytes: p.GetPartitionBytes(),
 	}
 }
 

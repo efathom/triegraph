@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
 
@@ -142,9 +143,19 @@ func TestPlanIsEmptyWhenHealthy(t *testing.T) {
 	d := dirWith(t, now, []uint64{1, 2, 3}, map[uint32][]uint64{
 		1: {1, 2, 3}, 2: {1, 2, 3}, 3: {1, 2, 3},
 	})
-	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2, 3}, Leader: 1, ConfVer: 1}
-	d.Partitions[2] = PartitionMeta{ID: 2, Voters: []uint64{1, 2, 3}, Leader: 2, ConfVer: 1}
-	d.Partitions[3] = PartitionMeta{ID: 3, Voters: []uint64{1, 2, 3}, Leader: 3, ConfVer: 1}
+	// Real ranges that tile the keyspace: a healthy cluster is one whose
+	// partitions are correctly replicated, correctly sized AND correctly
+	// covering, and the sizing policy needs the third to be true.
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2, 3}, Leader: 1, ConfVer: 1,
+		Range: kv.VIDRange{Lo: 0, Hi: 100}}
+	d.Partitions[2] = PartitionMeta{ID: 2, Voters: []uint64{1, 2, 3}, Leader: 2, ConfVer: 1,
+		Range: kv.VIDRange{Lo: 100, Hi: 200}}
+	d.Partitions[3] = PartitionMeta{ID: 3, Voters: []uint64{1, 2, 3}, Leader: 3, ConfVer: 1,
+		Range: kv.VIDRange{Lo: 200, Hi: ^uint64(0)}}
+	// Each is comfortably between the merge and split thresholds.
+	for _, id := range []uint64{1, 2, 3} {
+		d.Stores[id].PartitionBytes = map[uint32]uint64{1: 8 << 30, 2: 8 << 30, 3: 8 << 30}
+	}
 
 	if ops := s.Plan(d, now); len(ops) != 0 {
 		t.Errorf("a healthy cluster produced %v", kinds(ops))

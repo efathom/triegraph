@@ -239,6 +239,8 @@ type StorePb struct {
 	PartitionCount int32                  `protobuf:"varint,6,opt,name=partition_count,json=partitionCount,proto3" json:"partition_count,omitempty"`
 	LeaderCount    int32                  `protobuf:"varint,7,opt,name=leader_count,json=leaderCount,proto3" json:"leader_count,omitempty"`
 	ArenaPressure  float64                `protobuf:"fixed64,8,opt,name=arena_pressure,json=arenaPressure,proto3" json:"arena_pressure,omitempty"`
+	// partition_bytes is this store's per-partition size estimate.
+	PartitionBytes map[uint32]uint64 `protobuf:"bytes,11,rep,name=partition_bytes,json=partitionBytes,proto3" json:"partition_bytes,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	// last_heartbeat_ms is PD's clock, not the store's. A store's own clock
 	// is not trustworthy for liveness decisions about that store.
 	LastHeartbeatMs int64 `protobuf:"varint,9,opt,name=last_heartbeat_ms,json=lastHeartbeatMs,proto3" json:"last_heartbeat_ms,omitempty"`
@@ -332,6 +334,13 @@ func (x *StorePb) GetArenaPressure() float64 {
 		return x.ArenaPressure
 	}
 	return 0
+}
+
+func (x *StorePb) GetPartitionBytes() map[uint32]uint64 {
+	if x != nil {
+		return x.PartitionBytes
+	}
+	return nil
 }
 
 func (x *StorePb) GetLastHeartbeatMs() int64 {
@@ -650,9 +659,13 @@ type StoreHeartbeatRequest struct {
 	Store *StorePb               `protobuf:"bytes,1,opt,name=store,proto3" json:"store,omitempty"`
 	// partitions this store believes it hosts, with the epoch it holds. PD
 	// uses these to detect a store acting on a stale directory.
-	Partitions    []*PartitionMetaPb `protobuf:"bytes,2,rep,name=partitions,proto3" json:"partitions,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Partitions []*PartitionMetaPb `protobuf:"bytes,2,rep,name=partitions,proto3" json:"partitions,omitempty"`
+	// Estimated on-disk bytes per partition on this store. Only the LEADER's
+	// numbers are used: every replica reports its own, and a follower mid
+	// snapshot-install would otherwise look like a partition that shrank.
+	PartitionBytes map[uint32]uint64 `protobuf:"bytes,3,rep,name=partition_bytes,json=partitionBytes,proto3" json:"partition_bytes,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StoreHeartbeatRequest) Reset() {
@@ -695,6 +708,13 @@ func (x *StoreHeartbeatRequest) GetStore() *StorePb {
 func (x *StoreHeartbeatRequest) GetPartitions() []*PartitionMetaPb {
 	if x != nil {
 		return x.Partitions
+	}
+	return nil
+}
+
+func (x *StoreHeartbeatRequest) GetPartitionBytes() map[uint32]uint64 {
+	if x != nil {
+		return x.PartitionBytes
 	}
 	return nil
 }
@@ -1017,7 +1037,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x12alloc_partition_id\x18\x05 \x01(\rH\x00R\x10allocPartitionId\x12%\n" +
 	"\rset_watermark\x18\x03 \x01(\x03H\x00R\fsetWatermark\x12#\n" +
 	"\fremove_store\x18\x04 \x01(\x04H\x00R\vremoveStoreB\x05\n" +
-	"\x03cmd\"\xa6\x03\n" +
+	"\x03cmd\"\xc0\x04\n" +
 	"\aStorePb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12<\n" +
@@ -1026,13 +1046,17 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\tavailable\x18\x05 \x01(\x04R\tavailable\x12'\n" +
 	"\x0fpartition_count\x18\x06 \x01(\x05R\x0epartitionCount\x12!\n" +
 	"\fleader_count\x18\a \x01(\x05R\vleaderCount\x12%\n" +
-	"\x0earena_pressure\x18\b \x01(\x01R\rarenaPressure\x12*\n" +
+	"\x0earena_pressure\x18\b \x01(\x01R\rarenaPressure\x12U\n" +
+	"\x0fpartition_bytes\x18\v \x03(\v2,.triegraph.pd.v1.StorePb.PartitionBytesEntryR\x0epartitionBytes\x12*\n" +
 	"\x11last_heartbeat_ms\x18\t \x01(\x03R\x0flastHeartbeatMs\x12%\n" +
 	"\x0eexplicit_state\x18\n" +
 	" \x01(\x05R\rexplicitState\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
+	"\x13PartitionBytesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xa2\x01\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -1056,12 +1080,16 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05count\x18\x01 \x01(\rR\x05count\"9\n" +
 	"\vTsoResponse\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x04R\x05first\x12\x14\n" +
-	"\x05count\x18\x02 \x01(\rR\x05count\"\x89\x01\n" +
+	"\x05count\x18\x02 \x01(\rR\x05count\"\xb1\x02\n" +
 	"\x15StoreHeartbeatRequest\x12.\n" +
 	"\x05store\x18\x01 \x01(\v2\x18.triegraph.pd.v1.StorePbR\x05store\x12@\n" +
 	"\n" +
 	"partitions\x18\x02 \x03(\v2 .triegraph.pd.v1.PartitionMetaPbR\n" +
-	"partitions\"Q\n" +
+	"partitions\x12c\n" +
+	"\x0fpartition_bytes\x18\x03 \x03(\v2:.triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntryR\x0epartitionBytes\x1aA\n" +
+	"\x13PartitionBytesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"Q\n" +
 	"\x16StoreHeartbeatResponse\x127\n" +
 	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xe5\x02\n" +
 	"\bOperator\x122\n" +
@@ -1111,7 +1139,7 @@ func file_proto_pd_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_pd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_proto_pd_proto_goTypes = []any{
 	(Operator_Kind)(0),             // 0: triegraph.pd.v1.Operator.Kind
 	(*PdCommand)(nil),              // 1: triegraph.pd.v1.PdCommand
@@ -1128,35 +1156,39 @@ var file_proto_pd_proto_goTypes = []any{
 	(*GetDirectoryRequest)(nil),    // 12: triegraph.pd.v1.GetDirectoryRequest
 	(*GetDirectoryResponse)(nil),   // 13: triegraph.pd.v1.GetDirectoryResponse
 	nil,                            // 14: triegraph.pd.v1.StorePb.LabelsEntry
+	nil,                            // 15: triegraph.pd.v1.StorePb.PartitionBytesEntry
+	nil,                            // 16: triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
 }
 var file_proto_pd_proto_depIdxs = []int32{
 	2,  // 0: triegraph.pd.v1.PdCommand.put_store:type_name -> triegraph.pd.v1.StorePb
 	3,  // 1: triegraph.pd.v1.PdCommand.put_partition:type_name -> triegraph.pd.v1.PartitionMetaPb
 	14, // 2: triegraph.pd.v1.StorePb.labels:type_name -> triegraph.pd.v1.StorePb.LabelsEntry
-	2,  // 3: triegraph.pd.v1.BootstrapRequest.stores:type_name -> triegraph.pd.v1.StorePb
-	3,  // 4: triegraph.pd.v1.BootstrapRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	2,  // 5: triegraph.pd.v1.BootstrapResponse.stores:type_name -> triegraph.pd.v1.StorePb
-	3,  // 6: triegraph.pd.v1.BootstrapResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	2,  // 7: triegraph.pd.v1.StoreHeartbeatRequest.store:type_name -> triegraph.pd.v1.StorePb
-	3,  // 8: triegraph.pd.v1.StoreHeartbeatRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	10, // 9: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
-	0,  // 10: triegraph.pd.v1.Operator.kind:type_name -> triegraph.pd.v1.Operator.Kind
-	13, // 11: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
-	2,  // 12: triegraph.pd.v1.GetDirectoryResponse.stores:type_name -> triegraph.pd.v1.StorePb
-	3,  // 13: triegraph.pd.v1.GetDirectoryResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	4,  // 14: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
-	6,  // 15: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
-	8,  // 16: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
-	12, // 17: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
-	5,  // 18: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
-	7,  // 19: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
-	9,  // 20: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
-	13, // 21: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
-	18, // [18:22] is the sub-list for method output_type
-	14, // [14:18] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	15, // 3: triegraph.pd.v1.StorePb.partition_bytes:type_name -> triegraph.pd.v1.StorePb.PartitionBytesEntry
+	2,  // 4: triegraph.pd.v1.BootstrapRequest.stores:type_name -> triegraph.pd.v1.StorePb
+	3,  // 5: triegraph.pd.v1.BootstrapRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	2,  // 6: triegraph.pd.v1.BootstrapResponse.stores:type_name -> triegraph.pd.v1.StorePb
+	3,  // 7: triegraph.pd.v1.BootstrapResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	2,  // 8: triegraph.pd.v1.StoreHeartbeatRequest.store:type_name -> triegraph.pd.v1.StorePb
+	3,  // 9: triegraph.pd.v1.StoreHeartbeatRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	16, // 10: triegraph.pd.v1.StoreHeartbeatRequest.partition_bytes:type_name -> triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
+	10, // 11: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
+	0,  // 12: triegraph.pd.v1.Operator.kind:type_name -> triegraph.pd.v1.Operator.Kind
+	13, // 13: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
+	2,  // 14: triegraph.pd.v1.GetDirectoryResponse.stores:type_name -> triegraph.pd.v1.StorePb
+	3,  // 15: triegraph.pd.v1.GetDirectoryResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	4,  // 16: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
+	6,  // 17: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
+	8,  // 18: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
+	12, // 19: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
+	5,  // 20: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
+	7,  // 21: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
+	9,  // 22: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
+	13, // 23: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
+	20, // [20:24] is the sub-list for method output_type
+	16, // [16:20] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_proto_pd_proto_init() }
@@ -1177,7 +1209,7 @@ func file_proto_pd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_pd_proto_rawDesc), len(file_proto_pd_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   14,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

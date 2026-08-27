@@ -102,6 +102,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			PartitionCount: int32(len(pids)),
 		},
 	}
+	req.PartitionBytes = map[uint32]uint64{}
 	leaders := 0
 	for _, pid := range pids {
 		g, err := n.group(pid)
@@ -112,12 +113,21 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if lead == n.cfg.NodeID {
 			leaders++
 		}
+		r, err := n.Range(pid)
+		if err != nil {
+			continue
+		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:      pid,
 			Voters:  append([]uint64(nil), g.ConfState().GetVoters()...),
 			Leader:  lead,
 			ConfVer: g.ConfVer(),
+			RangeLo: r.Lo,
+			RangeHi: r.Hi,
 		})
+		if sz, err := n.data.PartitionSize(pid); err == nil {
+			req.PartitionBytes[pid] = sz
+		}
 	}
 	req.Store.LeaderCount = int32(leaders)
 	return req

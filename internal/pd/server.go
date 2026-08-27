@@ -151,6 +151,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	// evidence about that store's liveness.
 	st := pbToStore(sp)
 	st.LastHeartbeat = s.n.now()
+	if pb := req.GetPartitionBytes(); len(pb) > 0 {
+		st.PartitionBytes = pb
+	}
 	b, err := EncodePutStore(st)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -173,7 +176,23 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
-	return &rpc.StoreHeartbeatResponse{Operators: s.n.operatorsFor(sp.GetId())}, nil
+	ops := s.n.operatorsFor(sp.GetId())
+	// A split's new id is replicated BEFORE the operator leaves PD. If the
+	// leader failed over in between, the successor would otherwise re-issue
+	// the same id for a different split.
+	for _, op := range ops {
+		if op.GetKind() != rpc.Operator_SPLIT {
+			continue
+		}
+		b, err := EncodeAllocPartitionID(op.GetNewPartitionId())
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
+	return &rpc.StoreHeartbeatResponse{Operators: ops}, nil
 }
 
 func (s *Server) GetDirectory(_ context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
