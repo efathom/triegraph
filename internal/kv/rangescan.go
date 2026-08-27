@@ -36,6 +36,10 @@ func PartitionOf(key []byte) uint32 {
 var vidTags = []Tag{
 	TagAdjOut, TagAdjIn, TagVertexProp, TagVertexStub, TagReplicaDir,
 	TagLabelIndex, TagPropIndex,
+	// Transactional rows move with the vertex their user key belongs to.
+	// Leaving a lock behind would leave that vertex permanently in doubt in
+	// a partition that no longer holds it.
+	TagTxnData, TagTxnLock, TagTxnWrite,
 }
 
 // ExtractRange returns every row in [lo, hi) as ops keyed under newPID.
