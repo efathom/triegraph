@@ -69,11 +69,19 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
 	case rpc.Operator_TRANSFER_LEADER:
 		return g.TransferLeader(op.GetTarget())
-	case rpc.Operator_SPLIT, rpc.Operator_MERGE:
-		// Named in the enum so it stays stable across M2-6. Failing loudly
-		// beats dropping silently: a scheduler that thinks a split happened
-		// will keep the partition marked busy forever.
-		return fmt.Errorf("cluster: operator %v is not implemented until M2-6", op.GetKind())
+	case rpc.Operator_SPLIT:
+		if op.GetNewPartitionId() == 0 || op.GetSplitAt() == 0 {
+			return fmt.Errorf("cluster: SPLIT for partition %d names no %s",
+				pid, splitMissing(op))
+		}
+		return n.Split(ctx, pid, op.GetNewPartitionId(), op.GetSplitAt())
+	case rpc.Operator_MERGE:
+		if op.GetSource() == 0 {
+			return fmt.Errorf("cluster: MERGE into partition %d names no donor", pid)
+		}
+		return n.Merge(ctx, pid, uint32(op.GetSource()))
+	case rpc.Operator_MOVE_REPLICA:
+		return n.moveReplica(ctx, pid, op.GetSource(), op.GetTarget())
 	}
 	return fmt.Errorf("cluster: unknown operator kind %v", op.GetKind())
 }
@@ -94,6 +102,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			PartitionCount: int32(len(pids)),
 		},
 	}
+	req.PartitionBytes = map[uint32]uint64{}
 	leaders := 0
 	for _, pid := range pids {
 		g, err := n.group(pid)
@@ -104,12 +113,21 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if lead == n.cfg.NodeID {
 			leaders++
 		}
+		r, err := n.Range(pid)
+		if err != nil {
+			continue
+		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:      pid,
 			Voters:  append([]uint64(nil), g.ConfState().GetVoters()...),
 			Leader:  lead,
 			ConfVer: g.ConfVer(),
+			RangeLo: r.Lo,
+			RangeHi: r.Hi,
 		})
+		if sz, err := n.data.PartitionSize(pid); err == nil {
+			req.PartitionBytes[pid] = sz
+		}
 	}
 	req.Store.LeaderCount = int32(leaders)
 	return req
@@ -154,4 +172,12 @@ func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
 			cancel()
 		}
 	}()
+}
+
+// splitMissing names which half of a SPLIT operator the caller left out.
+func splitMissing(op *rpc.Operator) string {
+	if op.GetNewPartitionId() == 0 {
+		return "new partition id"
+	}
+	return "cut point"
 }

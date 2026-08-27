@@ -18,6 +18,8 @@
 //	0x08 stats
 //	0x09 apply state:    (no payload) — the Raft index this partition's data
 //	                     reflects, written in the same batch as that data
+//	0x0B partition range: (no payload) — the half-open vid range this
+//	                      partition owns, [lo:8 | hi:8]. Absent means "all".
 //	0x0A external ID dict
 package kv
 
@@ -29,16 +31,17 @@ import (
 type Tag byte
 
 const (
-	TagAdjOut     Tag = 0x01
-	TagAdjIn      Tag = 0x02
-	TagVertexProp Tag = 0x03
-	TagVertexStub Tag = 0x04
-	TagLabelIndex Tag = 0x05
-	TagPropIndex  Tag = 0x06
-	TagReplicaDir Tag = 0x07
-	TagStats      Tag = 0x08
-	TagApplyState Tag = 0x09
-	TagExtID      Tag = 0x0A
+	TagAdjOut         Tag = 0x01
+	TagAdjIn          Tag = 0x02
+	TagVertexProp     Tag = 0x03
+	TagVertexStub     Tag = 0x04
+	TagLabelIndex     Tag = 0x05
+	TagPropIndex      Tag = 0x06
+	TagReplicaDir     Tag = 0x07
+	TagStats          Tag = 0x08
+	TagApplyState     Tag = 0x09
+	TagExtID          Tag = 0x0A
+	TagPartitionRange Tag = 0x0B
 )
 
 const (
@@ -193,5 +196,16 @@ func AppliedIndexKey(pid uint32) []byte {
 func PartitionPrefix(pid uint32) []byte {
 	k := make([]byte, PIDLen)
 	binary.BigEndian.PutUint32(k, pid)
+	return k
+}
+
+// PartitionRangeKey holds the half-open vertex-id range a partition owns.
+//
+// It lives in kvdb rather than only in PD's directory because the store must
+// be able to refuse a stale-routed write WITHOUT consulting PD — a check
+// that needed a round trip would be on the write path.
+func PartitionRangeKey(pid uint32) []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, pid, TagPartitionRange)
 	return k
 }

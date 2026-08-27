@@ -1,0 +1,122 @@
+package pd
+
+import (
+	"sort"
+
+	"triegraph/internal/rpc"
+)
+
+// SplitPoint chooses where to cut a partition.
+//
+// The midpoint of the partition's RANGE, not of its data. Spec §5.5 asks for
+// the median src "from stats" and there are no such stats: PD sees a size
+// and a range, nothing about how ids are distributed inside it.
+//
+// So this is right when ids are dense and wrong when they are sparse — a
+// partition holding 1..1000 and 10^18 cuts into a full half and an empty
+// one. That is survivable: an empty partition merges back on the next pass.
+// The real answer is a sampled median from the ingest-side histogram, which
+// does not exist yet.
+func SplitPoint(p PartitionMeta) (uint64, bool) {
+	r := p.Range
+	if r.Hi-r.Lo < 2 {
+		return 0, false // nothing to cut
+	}
+	mid := r.Lo + (r.Hi-r.Lo)/2
+	if mid <= r.Lo || mid >= r.Hi {
+		return 0, false
+	}
+	return mid, true
+}
+
+// planSplitLocked emits a SPLIT for the first partition over the threshold.
+//
+// It takes no store budget: a split moves no data between machines, so it
+// does not consume the per-store move allowance the replica planner rations.
+// What limits it is `inflight` — one operator per partition at a time.
+func (s *Scheduler) planSplitLocked(d *Directory) []*rpc.Operator {
+	if s.cfg.SplitSize == 0 {
+		return nil
+	}
+	for _, pid := range sortedPartitions(d) {
+		if _, busy := s.inflight[pid]; busy {
+			continue
+		}
+		p := d.Partitions[pid]
+		if sizeOf(d, p) < s.cfg.SplitSize {
+			continue
+		}
+		at, ok := SplitPoint(p)
+		if !ok {
+			continue
+		}
+		// PD allocates the id: a store inventing one would collide with
+		// another store's split, and ids must never be reused.
+		newPID := d.NextPID
+		if newPID == 0 {
+			continue
+		}
+		d.NextPID++
+		return []*rpc.Operator{{
+			Kind: rpc.Operator_SPLIT, PartitionId: pid,
+			NewPartitionId: newPID, SplitAt: at, ConfVer: p.ConfVer,
+			Target: p.Leader,
+		}}
+	}
+	return nil
+}
+
+// planMergeLocked folds two small adjacent partitions together.
+//
+// The union is checked against the SPLIT threshold, not the merge one.
+// Without that check a partition at the boundary splits, its halves fall
+// under the merge threshold, they merge, and the cluster oscillates forever.
+func (s *Scheduler) planMergeLocked(d *Directory) []*rpc.Operator {
+	if s.cfg.MergeSize == 0 || s.cfg.SplitSize == 0 {
+		return nil
+	}
+	ps := make([]PartitionMeta, 0, len(d.Partitions))
+	for _, p := range d.Partitions {
+		ps = append(ps, p)
+	}
+	sort.Slice(ps, func(i, j int) bool { return ps[i].Range.Lo < ps[j].Range.Lo })
+
+	for i := 1; i < len(ps); i++ {
+		a, b := ps[i-1], ps[i]
+		if _, busy := s.inflight[a.ID]; busy {
+			continue
+		}
+		if _, busy := s.inflight[b.ID]; busy {
+			continue
+		}
+		// An empty range is degenerate — a partition that holds nothing.
+		// Two of them are trivially "adjacent" at zero, and merging them
+		// would be a lot of machinery for no data.
+		if a.Range.Empty() || b.Range.Empty() || !a.Range.Adjacent(b.Range) {
+			continue
+		}
+		sa, sb := sizeOf(d, a), sizeOf(d, b)
+		if sa >= s.cfg.MergeSize || sb >= s.cfg.MergeSize {
+			continue
+		}
+		if sa+sb >= s.cfg.SplitSize {
+			continue // would have to be split straight back apart
+		}
+		return []*rpc.Operator{{
+			Kind: rpc.Operator_MERGE, PartitionId: a.ID,
+			Source: uint64(b.ID), ConfVer: a.ConfVer, Target: a.Leader,
+		}}
+	}
+	return nil
+}
+
+// sizeOf is a partition's size as its LEADER reports it.
+//
+// Only the leader's number: every replica reports its own, and a follower
+// midway through a snapshot install looks like a partition that shrank.
+func sizeOf(d *Directory, p PartitionMeta) uint64 {
+	if st, ok := d.Stores[p.Leader]; ok {
+		return st.PartitionBytes[p.ID]
+	}
+	return 0
+}

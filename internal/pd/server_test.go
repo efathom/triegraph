@@ -97,3 +97,8 @@ func TestGetDirectoryReturnsWhatWasBootstrapped(t *testing.T) {
 		t.Error("the bootstrapped partition has no epoch")
 	}
 }
+
+func pdTestCtx(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.Background(), 10*time.Second)
+}

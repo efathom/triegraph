@@ -19,7 +19,11 @@ type SchedulerConfig struct {
 	// LeaderImbalance is the fraction above the mean leader count that
 	// triggers a transfer. 0 disables leader balancing.
 	LeaderImbalance float64
-	Timeouts        Timeouts
+	// SplitSize and MergeSize are the partition sizing thresholds
+	// (spec §13: 16 GiB / 4 GiB). 0 disables the policy.
+	SplitSize uint64
+	MergeSize uint64
+	Timeouts  Timeouts
 }
 
 func (c SchedulerConfig) withDefaults() SchedulerConfig {
@@ -31,6 +35,12 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	}
 	if c.Timeouts == (Timeouts{}) {
 		c.Timeouts = DefaultTimeouts()
+	}
+	if c.SplitSize == 0 {
+		c.SplitSize = 16 << 30 // spec §13 partition.split_size
+	}
+	if c.MergeSize == 0 {
+		c.MergeSize = 4 << 30 // spec §13 partition.merge_size
 	}
 	return c
 }
@@ -85,10 +95,19 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 		budget[op.GetTarget()]++
 	}
 
+	// The chain order IS the policy (spec §6.5). Replica-count correctness
+	// is a durability problem and outranks sizing; sizing outranks balance,
+	// which is only tidiness. Each step runs only if nothing more urgent
+	// was found — mixing them lets a cheap transfer consume the budget an
+	// urgent repair needed.
 	var ops []*rpc.Operator
 	ops = append(ops, s.planReplicaCountLocked(d, now, budget)...)
-	// Leader balance only if nothing more urgent was found. Mixing the two
-	// lets a cheap transfer consume the budget an urgent repair needed.
+	if len(ops) == 0 {
+		ops = append(ops, s.planSplitLocked(d)...)
+	}
+	if len(ops) == 0 {
+		ops = append(ops, s.planMergeLocked(d)...)
+	}
 	if len(ops) == 0 {
 		ops = append(ops, s.planLeaderBalanceLocked(d, now, budget)...)
 	}

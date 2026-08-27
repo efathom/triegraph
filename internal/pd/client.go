@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -311,4 +312,50 @@ func (c *Client) knownLeader() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.leader
+}
+
+// RouteWithRetry runs fn against the partition holding vid, refreshing the
+// directory and re-routing when fn reports the route was stale.
+//
+// ErrOutOfRange is retryable BY CONSTRUCTION: it means a split moved the
+// vertex, the data is intact, and the only thing wrong is the caller's map.
+// A client that treated it as fatal would surface every split to the
+// application as an error.
+func (c *Client) RouteWithRetry(ctx context.Context, vid uint64, fn func(PartitionMeta) error) error {
+	const attempts = 3
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		d, err := c.Directory(ctx)
+		if err != nil {
+			return err
+		}
+		p, rerr := d.Route(vid)
+		if rerr != nil {
+			lastErr = rerr
+		} else if err := fn(p); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			if !IsStaleRoute(err) {
+				return err
+			}
+		}
+		if _, err := c.RefreshDirectory(ctx); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("pd: routing vertex %d still stale after %d attempts: %w",
+		vid, attempts, lastErr)
+}
+
+// IsStaleRoute reports whether an error means "your directory is old".
+//
+// It matches on the message as well as the sentinel, because the error may
+// have crossed a process boundary and errors.Is does not survive that.
+func IsStaleRoute(err error) bool {
+	return err != nil && (errors.Is(err, ErrNoRoute) ||
+		strings.Contains(err.Error(), "outside this partition's range"))
 }

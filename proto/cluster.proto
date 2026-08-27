@@ -25,3 +25,35 @@ message Op {
   // vertex stubs and in-edge rows are both written with nil values.
   bool del = 3;
 }
+
+// ClusterCommand is one entry in a partition's Raft log.
+//
+// A oneof so the apply loop has a single exhaustive switch: an entry this
+// build does not recognise is a decode error, not a silently skipped entry,
+// which on a state machine means permanent divergence from the other
+// replicas.
+message ClusterCommand {
+  oneof cmd {
+    WriteBatch write = 1;
+    SplitCommand split = 2;
+    MergeCommand merge = 3;
+  }
+}
+
+// SplitCommand cuts a partition at a vertex id.
+//
+// Every replica applies this by deriving the new partition's rows from its
+// OWN copy of the data — no transfer. That is safe because every replica of
+// a partition holds identical bytes at a given applied index.
+message SplitCommand {
+  // new_pid is allocated by PD and never reused.
+  uint32 new_pid = 1;
+  // split_at is the first vertex id that moves. The old partition keeps
+  // [lo, split_at); the new one takes [split_at, hi).
+  uint64 split_at = 2;
+}
+
+// MergeCommand absorbs an adjacent partition.
+message MergeCommand {
+  uint32 from_pid = 1;
+}

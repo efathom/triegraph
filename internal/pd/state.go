@@ -8,6 +8,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
 
@@ -22,6 +23,9 @@ type State struct {
 	dir       *Directory
 	watermark int64
 	applied   uint64
+	// nextPID is the id high-water mark. Ids are NEVER reused: a stale route
+	// to a dead partition must fail rather than reach a live unrelated one.
+	nextPID uint32
 }
 
 func NewState() *State { return &State{dir: NewDirectory()} }
@@ -52,6 +56,18 @@ func (s *State) Apply(index uint64, data []byte) error {
 		if c.SetWatermark > s.watermark {
 			s.watermark = c.SetWatermark
 		}
+	case *rpc.PdCommand_AllocPartitionId:
+		if c.AllocPartitionId > s.nextPID {
+			s.nextPID = c.AllocPartitionId
+		}
+	case *rpc.PdCommand_ApplySplit:
+		if err := s.applySplitLocked(c.ApplySplit); err != nil {
+			return err
+		}
+	case *rpc.PdCommand_ApplyMerge:
+		if err := s.applyMergeLocked(c.ApplyMerge); err != nil {
+			return err
+		}
 	case *rpc.PdCommand_RemoveStore:
 		delete(s.dir.Stores, c.RemoveStore)
 	default:
@@ -76,6 +92,7 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 		ID:     p.GetId(),
 		Voters: append([]uint64(nil), p.GetVoters()...),
 		Leader: p.GetLeader(),
+		Range:  kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
 	}
 	slices.Sort(next.Voters) // canonical order, so equality is comparable
 
@@ -89,13 +106,27 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 		next.ConfVer = cur.ConfVer + 1
 	}
 	s.dir.Partitions[next.ID] = next
+	// Keep the allocator ahead of any id we have seen, so a directory
+	// restored from a snapshot cannot re-issue one.
+	if next.ID > s.nextPID {
+		s.nextPID = next.ID
+	}
+}
+
+// NextPartitionID is the next id PD would allocate.
+func (s *State) NextPartitionID() uint32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nextPID + 1
 }
 
 // Directory returns a deep copy, safe to read while the apply loop runs.
 func (s *State) Directory() *Directory {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.dir.Clone()
+	d := s.dir.Clone()
+	d.NextPID = s.nextPID + 1
+	return d
 }
 
 func (s *State) Watermark() int64 {
@@ -134,6 +165,7 @@ func (s *State) SnapshotAt() (uint64, []byte, error) {
 		Directory: snap,
 		Watermark: s.watermark,
 		Applied:   s.applied,
+		NextPid:   s.nextPID,
 	})
 	return s.applied, b, err
 }
@@ -154,10 +186,13 @@ func (s *State) Restore(data []byte) error {
 			Voters:  append([]uint64(nil), p.GetVoters()...),
 			Leader:  p.GetLeader(),
 			ConfVer: p.GetConfVer(),
+			Range:   kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
 		}
 	}
+	dir.NextPID = snap.GetNextPid() + 1
 	s.mu.Lock()
 	s.dir, s.watermark, s.applied = dir, snap.GetWatermark(), snap.GetApplied()
+	s.nextPID = snap.GetNextPid()
 	s.mu.Unlock()
 	return nil
 }
@@ -176,6 +211,10 @@ func EncodeSetWatermark(w int64) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_SetWatermark{SetWatermark: w}})
 }
 
+func EncodeAllocPartitionID(id uint32) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_AllocPartitionId{AllocPartitionId: id}})
+}
+
 func EncodeRemoveStore(id uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RemoveStore{RemoveStore: id}})
 }
@@ -188,6 +227,7 @@ func storeToPb(s *Store) *rpc.StorePb {
 		ArenaPressure:   s.ArenaPressure,
 		LastHeartbeatMs: s.LastHeartbeat.UnixMilli(),
 		ExplicitState:   int32(s.Explicit),
+		PartitionBytes:  s.PartitionBytes,
 	}
 }
 
@@ -196,9 +236,10 @@ func pbToStore(p *rpc.StorePb) *Store {
 		ID: p.GetId(), Addr: p.GetAddr(), Labels: p.GetLabels(),
 		Capacity: p.GetCapacity(), Available: p.GetAvailable(),
 		PartitionCount: int(p.GetPartitionCount()), LeaderCount: int(p.GetLeaderCount()),
-		ArenaPressure: p.GetArenaPressure(),
-		LastHeartbeat: time.UnixMilli(p.GetLastHeartbeatMs()),
-		Explicit:      StoreState(p.GetExplicitState()),
+		ArenaPressure:  p.GetArenaPressure(),
+		LastHeartbeat:  time.UnixMilli(p.GetLastHeartbeatMs()),
+		Explicit:       StoreState(p.GetExplicitState()),
+		PartitionBytes: p.GetPartitionBytes(),
 	}
 }
 
@@ -206,5 +247,6 @@ func partitionToPb(p PartitionMeta) *rpc.PartitionMetaPb {
 	return &rpc.PartitionMetaPb{
 		Id: p.ID, Voters: append([]uint64(nil), p.Voters...),
 		Leader: p.Leader, ConfVer: p.ConfVer,
+		RangeLo: p.Range.Lo, RangeHi: p.Range.Hi,
 	}
 }

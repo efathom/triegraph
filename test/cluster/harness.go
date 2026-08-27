@@ -4,6 +4,7 @@
 package clustertest
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -225,4 +226,28 @@ func Eventually(t *testing.T, what string, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// SplitPartition cuts a partition on whichever node leads it and waits for
+// every node to be hosting the result.
+func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
+	t.Helper()
+	leader := c.Leader(pid)
+	if leader == nil {
+		t.Fatalf("partition %d has no leader to split it", pid)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := leader.Split(ctx, pid, newPID, at); err != nil {
+		t.Fatalf("split partition %d at %d: %v", pid, at, err)
+	}
+	Eventually(t, fmt.Sprintf("every node to host partition %d", newPID), func() bool {
+		for _, n := range c.Nodes() {
+			r, err := n.Range(newPID)
+			if err != nil || r.Lo != at {
+				return false
+			}
+		}
+		return true
+	})
 }

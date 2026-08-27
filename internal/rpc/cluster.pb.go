@@ -144,6 +144,215 @@ func (x *Op) GetDel() bool {
 	return false
 }
 
+// ClusterCommand is one entry in a partition's Raft log.
+//
+// A oneof so the apply loop has a single exhaustive switch: an entry this
+// build does not recognise is a decode error, not a silently skipped entry,
+// which on a state machine means permanent divergence from the other
+// replicas.
+type ClusterCommand struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Cmd:
+	//
+	//	*ClusterCommand_Write
+	//	*ClusterCommand_Split
+	//	*ClusterCommand_Merge
+	Cmd           isClusterCommand_Cmd `protobuf_oneof:"cmd"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClusterCommand) Reset() {
+	*x = ClusterCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClusterCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClusterCommand) ProtoMessage() {}
+
+func (x *ClusterCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClusterCommand.ProtoReflect.Descriptor instead.
+func (*ClusterCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ClusterCommand) GetCmd() isClusterCommand_Cmd {
+	if x != nil {
+		return x.Cmd
+	}
+	return nil
+}
+
+func (x *ClusterCommand) GetWrite() *WriteBatch {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Write); ok {
+			return x.Write
+		}
+	}
+	return nil
+}
+
+func (x *ClusterCommand) GetSplit() *SplitCommand {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Split); ok {
+			return x.Split
+		}
+	}
+	return nil
+}
+
+func (x *ClusterCommand) GetMerge() *MergeCommand {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Merge); ok {
+			return x.Merge
+		}
+	}
+	return nil
+}
+
+type isClusterCommand_Cmd interface {
+	isClusterCommand_Cmd()
+}
+
+type ClusterCommand_Write struct {
+	Write *WriteBatch `protobuf:"bytes,1,opt,name=write,proto3,oneof"`
+}
+
+type ClusterCommand_Split struct {
+	Split *SplitCommand `protobuf:"bytes,2,opt,name=split,proto3,oneof"`
+}
+
+type ClusterCommand_Merge struct {
+	Merge *MergeCommand `protobuf:"bytes,3,opt,name=merge,proto3,oneof"`
+}
+
+func (*ClusterCommand_Write) isClusterCommand_Cmd() {}
+
+func (*ClusterCommand_Split) isClusterCommand_Cmd() {}
+
+func (*ClusterCommand_Merge) isClusterCommand_Cmd() {}
+
+// SplitCommand cuts a partition at a vertex id.
+//
+// Every replica applies this by deriving the new partition's rows from its
+// OWN copy of the data — no transfer. That is safe because every replica of
+// a partition holds identical bytes at a given applied index.
+type SplitCommand struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// new_pid is allocated by PD and never reused.
+	NewPid uint32 `protobuf:"varint,1,opt,name=new_pid,json=newPid,proto3" json:"new_pid,omitempty"`
+	// split_at is the first vertex id that moves. The old partition keeps
+	// [lo, split_at); the new one takes [split_at, hi).
+	SplitAt       uint64 `protobuf:"varint,2,opt,name=split_at,json=splitAt,proto3" json:"split_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SplitCommand) Reset() {
+	*x = SplitCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SplitCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SplitCommand) ProtoMessage() {}
+
+func (x *SplitCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SplitCommand.ProtoReflect.Descriptor instead.
+func (*SplitCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SplitCommand) GetNewPid() uint32 {
+	if x != nil {
+		return x.NewPid
+	}
+	return 0
+}
+
+func (x *SplitCommand) GetSplitAt() uint64 {
+	if x != nil {
+		return x.SplitAt
+	}
+	return 0
+}
+
+// MergeCommand absorbs an adjacent partition.
+type MergeCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FromPid       uint32                 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MergeCommand) Reset() {
+	*x = MergeCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MergeCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MergeCommand) ProtoMessage() {}
+
+func (x *MergeCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MergeCommand.ProtoReflect.Descriptor instead.
+func (*MergeCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *MergeCommand) GetFromPid() uint32 {
+	if x != nil {
+		return x.FromPid
+	}
+	return 0
+}
+
 var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
@@ -156,7 +365,17 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
-	"\x03del\x18\x03 \x01(\bR\x03delB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
+	"\x03del\x18\x03 \x01(\bR\x03del\"\xc9\x01\n" +
+	"\x0eClusterCommand\x128\n" +
+	"\x05write\x18\x01 \x01(\v2 .triegraph.cluster.v1.WriteBatchH\x00R\x05write\x12:\n" +
+	"\x05split\x18\x02 \x01(\v2\".triegraph.cluster.v1.SplitCommandH\x00R\x05split\x12:\n" +
+	"\x05merge\x18\x03 \x01(\v2\".triegraph.cluster.v1.MergeCommandH\x00R\x05mergeB\x05\n" +
+	"\x03cmd\"B\n" +
+	"\fSplitCommand\x12\x17\n" +
+	"\anew_pid\x18\x01 \x01(\rR\x06newPid\x12\x19\n" +
+	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\")\n" +
+	"\fMergeCommand\x12\x19\n" +
+	"\bfrom_pid\x18\x01 \x01(\rR\afromPidB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
 	file_proto_cluster_proto_rawDescOnce sync.Once
@@ -170,18 +389,24 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 	return file_proto_cluster_proto_rawDescData
 }
 
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_proto_cluster_proto_goTypes = []any{
-	(*WriteBatch)(nil), // 0: triegraph.cluster.v1.WriteBatch
-	(*Op)(nil),         // 1: triegraph.cluster.v1.Op
+	(*WriteBatch)(nil),     // 0: triegraph.cluster.v1.WriteBatch
+	(*Op)(nil),             // 1: triegraph.cluster.v1.Op
+	(*ClusterCommand)(nil), // 2: triegraph.cluster.v1.ClusterCommand
+	(*SplitCommand)(nil),   // 3: triegraph.cluster.v1.SplitCommand
+	(*MergeCommand)(nil),   // 4: triegraph.cluster.v1.MergeCommand
 }
 var file_proto_cluster_proto_depIdxs = []int32{
 	1, // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	0, // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
+	3, // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
+	4, // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -189,13 +414,18 @@ func file_proto_cluster_proto_init() {
 	if File_proto_cluster_proto != nil {
 		return
 	}
+	file_proto_cluster_proto_msgTypes[2].OneofWrappers = []any{
+		(*ClusterCommand_Write)(nil),
+		(*ClusterCommand_Split)(nil),
+		(*ClusterCommand_Merge)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
