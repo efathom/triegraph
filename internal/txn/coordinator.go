@@ -1,0 +1,286 @@
+package txn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// TSO hands out globally ordered timestamps. In production this is
+// pd.Client; every timestamp in the system comes from there.
+type TSO interface {
+	Timestamp(ctx context.Context) (uint64, error)
+}
+
+// Coordinator begins transactions. It holds NO durable state: any
+// coordinator can resolve any transaction from what is in the store
+// (spec §7.3), which is why a crashed one costs nothing but the locks it
+// left behind.
+type Coordinator struct {
+	tso       TSO
+	router    Router
+	ttlMillis uint64
+	// now is the resolver's wall clock. It is used ONLY for lock-expiry
+	// decisions, never to order anything.
+	now func() uint64
+}
+
+func NewCoordinator(tso TSO, r Router, ttlMillis uint64) *Coordinator {
+	if ttlMillis == 0 {
+		ttlMillis = 10_000
+	}
+	return &Coordinator{
+		tso: tso, router: r, ttlMillis: ttlMillis,
+		now: func() uint64 { return uint64(time.Now().UnixMilli()) },
+	}
+}
+
+// Txn accumulates mutations against a fixed snapshot.
+type Txn struct {
+	c       *Coordinator
+	startTS uint64
+
+	mu   sync.Mutex
+	muts map[string]Mutation // by key, so a repeated Set overwrites
+	done bool
+}
+
+func (c *Coordinator) Begin(ctx context.Context) (*Txn, error) {
+	ts, err := c.tso.Timestamp(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("txn: begin: %w", err)
+	}
+	return &Txn{c: c, startTS: ts, muts: map[string]Mutation{}}, nil
+}
+
+func (t *Txn) StartTS() uint64 { return t.startTS }
+
+func (t *Txn) Set(key, val []byte) {
+	t.stage(Mutation{Key: append([]byte(nil), key...), Value: append([]byte(nil), val...), Kind: KindPut})
+}
+
+func (t *Txn) Delete(key []byte) {
+	t.stage(Mutation{Key: append([]byte(nil), key...), Kind: KindDelete})
+}
+
+func (t *Txn) stage(m Mutation) {
+	t.mu.Lock()
+	// Keyed by key, so a second Set on the same key replaces the first
+	// rather than staging two versions at one start_ts.
+	t.muts[string(m.Key)] = m
+	t.mu.Unlock()
+}
+
+// Get reads at this transaction's snapshot, seeing its own staged writes.
+//
+// Reading through to the store for a key we have already written would
+// return the pre-transaction value, and every read-modify-write caller would
+// have to keep a shadow copy to compensate.
+func (t *Txn) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
+	t.mu.Lock()
+	m, staged := t.muts[string(key)]
+	t.mu.Unlock()
+	if staged {
+		if m.Kind == KindDelete {
+			return nil, false, nil
+		}
+		return m.Value, true, nil
+	}
+	return t.c.getResolving(ctx, key, t.startTS)
+}
+
+// getResolving reads a key, resolving any lock that stands in the way.
+//
+// A lock is not an error to the caller: it means some other transaction is
+// in doubt, and the answer is knowable from its primary. Only a lock whose
+// transaction is still live and unexpired makes us wait.
+func (c *Coordinator) getResolving(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {
+	const attempts = 8
+	for i := 0; i < attempts; i++ {
+		val, found, err := c.router.Get(ctx, key, readTS)
+		if err == nil {
+			return val, found, nil
+		}
+		l, lockedKey, ok := IsLocked(err)
+		if !ok {
+			return nil, false, err
+		}
+		st, rerr := c.router.Resolve(ctx, lockedKey, l, c.now())
+		if rerr != nil {
+			return nil, false, rerr
+		}
+		if st == StatusPending {
+			// The holder is alive and within its TTL. Back off; killing it
+			// would abort a transaction for being slow.
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-time.After(time.Duration(10*(i+1)) * time.Millisecond):
+			}
+		}
+	}
+	return nil, false, fmt.Errorf("txn: key %x is still locked after %d resolution attempts",
+		key, attempts)
+}
+
+// Commit makes the transaction's writes visible.
+func (t *Txn) Commit(ctx context.Context) (uint64, error) {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		return 0, errors.New("txn: already finished")
+	}
+	t.done = true
+	muts := make([]Mutation, 0, len(t.muts))
+	for _, m := range t.muts {
+		muts = append(muts, m)
+	}
+	t.mu.Unlock()
+
+	if len(muts) == 0 {
+		return t.startTS, nil
+	}
+	// Deterministic order, so two coordinators racing on the same keys
+	// prewrite them in the same sequence and one loses cleanly rather than
+	// both deadlocking on each other's first key.
+	sort.Slice(muts, func(i, j int) bool { return string(muts[i].Key) < string(muts[j].Key) })
+
+	byPID := map[uint32][]Mutation{}
+	for _, m := range muts {
+		pid, err := t.c.router.RouteKey(ctx, m.Key)
+		if err != nil {
+			return 0, err
+		}
+		byPID[pid] = append(byPID[pid], m)
+	}
+	pids := make([]uint32, 0, len(byPID))
+	for pid := range byPID {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+
+	if len(pids) == 1 {
+		return t.commit1PC(ctx, pids[0], byPID[pids[0]])
+	}
+	return t.commit2PC(ctx, pids, byPID)
+}
+
+// commit1PC is the single-partition path.
+//
+// One partition is already atomic — the whole batch is one Raft entry — so
+// there is nothing for 2PC to coordinate. Prewrite and commit still both
+// run, because the conflict check lives in prewrite.
+func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint64, error) {
+	primary := muts[0].Key
+	if err := t.c.router.Prewrite(ctx, pid, muts, primary, t.startTS, t.c.ttlMillis); err != nil {
+		return 0, err
+	}
+	commitTS, err := t.c.tso.Timestamp(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := t.c.router.Commit(ctx, pid, keysOf(muts), t.startTS, commitTS); err != nil {
+		return 0, err
+	}
+	return commitTS, nil
+}
+
+// commit2PC is Percolator.
+func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]Mutation) (uint64, error) {
+	primaryPID := pids[0]
+	primary := byPID[primaryPID][0].Key
+
+	// Phase 1: prewrite everywhere, in parallel. A conflict anywhere aborts
+	// the whole transaction.
+	//
+	// Nothing is cleaned up on failure. Percolator leaves the locks for the
+	// next reader or the TTL; an eager rollback adds a failure path whose
+	// own failure leaves precisely the state lazy resolution already
+	// handles.
+	var wg sync.WaitGroup
+	errs := make([]error, len(pids))
+	for i, pid := range pids {
+		wg.Add(1)
+		go func(i int, pid uint32) {
+			defer wg.Done()
+			errs[i] = t.c.router.Prewrite(ctx, pid, byPID[pid], primary, t.startTS, t.c.ttlMillis)
+		}(i, pid)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	// Phase 2. The commit timestamp comes AFTER every prewrite succeeded.
+	// Taking it earlier would let this transaction commit at a point before
+	// conflicts it had not yet detected, and two transactions could
+	// interleave into an order neither of them observed.
+	commitTS, err := t.c.tso.Timestamp(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	// The primary first. This is THE atomic decision point: once it
+	// returns, the transaction is committed no matter what happens next.
+	if err := t.c.router.Commit(ctx, primaryPID, keysOf(byPID[primaryPID]), t.startTS, commitTS); err != nil {
+		return 0, err
+	}
+
+	// The secondaries are roll-forward. A reader that arrives before they
+	// land resolves them from the primary, so a failure here is a delay,
+	// not a loss — which is why they are not waited on.
+	for _, pid := range pids[1:] {
+		pid := pid
+		go func() {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_ = t.c.router.Commit(cctx, pid, keysOf(byPID[pid]), t.startTS, commitTS)
+		}()
+	}
+	return commitTS, nil
+}
+
+// Rollback abandons the transaction. It is best-effort by design: anything
+// it fails to clean up is resolved by the next reader or by TTL expiry.
+func (t *Txn) Rollback(ctx context.Context) error {
+	t.mu.Lock()
+	if t.done {
+		t.mu.Unlock()
+		return nil
+	}
+	t.done = true
+	muts := make([]Mutation, 0, len(t.muts))
+	for _, m := range t.muts {
+		muts = append(muts, m)
+	}
+	t.mu.Unlock()
+
+	byPID := map[uint32][][]byte{}
+	for _, m := range muts {
+		pid, err := t.c.router.RouteKey(ctx, m.Key)
+		if err != nil {
+			continue
+		}
+		byPID[pid] = append(byPID[pid], m.Key)
+	}
+	var first error
+	for pid, keys := range byPID {
+		if err := t.c.router.Rollback(ctx, pid, keys, t.startTS); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func keysOf(muts []Mutation) [][]byte {
+	out := make([][]byte, 0, len(muts))
+	for _, m := range muts {
+		out = append(out, m.Key)
+	}
+	return out
+}
