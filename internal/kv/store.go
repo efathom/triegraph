@@ -237,6 +237,11 @@ func (x *Txn) Delete(key []byte) error {
 // Note: SetEdge is not idempotent for statistics — re-writing the same edge
 // double-counts the edge-type counter. Exactness is left to the ingest path,
 // which writes each edge once.
+// SetEdge writes both halves of an edge under one partition.
+//
+// This is correct ONLY when src and dst are in the same partition. For an
+// edge that crosses a boundary, use SetEdgeOut in the source's partition and
+// SetEdgeIn in the destination's — see those two.
 func (x *Txn) SetEdge(pid uint32, src uint64, etype uint16, dst, seq uint64, props []byte) error {
 	if err := x.Set(AdjOutKey(pid, src, etype, dst, seq), props); err != nil {
 		return err
@@ -248,6 +253,33 @@ func (x *Txn) SetEdge(pid uint32, src uint64, etype uint16, dst, seq uint64, pro
 	// Statistics are exact counts (spec §4.4); the planner reads them to
 	// pick anchors and expand directions.
 	return x.bumpCounter(EdgeTypeCountKey(pid, etype))
+}
+
+// SetEdgeOut writes only the forward half of an edge: the row owned by src.
+//
+// A cross-partition edge cannot be written with SetEdge. SetEdge puts both
+// halves under one partition id, but OwnerVID says the in-row belongs to
+// dst — so on a crossing edge that row sits in a partition that does not own
+// it, where a split will move it somewhere no lookup will find it. The two
+// halves are written separately, each in its owner's partition.
+//
+// The edge-type counter is bumped HERE and not in SetEdgeIn, so a crossing
+// edge is counted exactly once, at its source.
+func (x *Txn) SetEdgeOut(pid uint32, src uint64, etype uint16, dst, seq uint64, props []byte) error {
+	if err := x.Set(AdjOutKey(pid, src, etype, dst, seq), props); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, src)
+	return x.bumpCounter(EdgeTypeCountKey(pid, etype))
+}
+
+// SetEdgeIn writes only the reverse half: the row owned by dst.
+func (x *Txn) SetEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) error {
+	if err := x.Set(AdjInKey(pid, dst, etype, src, seq), nil); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, dst)
+	return nil
 }
 
 // RunValueLogGC is invoked by the node's janitor loop (spec §4.5).

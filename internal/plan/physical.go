@@ -25,6 +25,16 @@ type Env struct {
 	// needs a different idea (pushing the intersection to the owning
 	// partition), and that is M3's.
 	Remote exec.BatchExpander
+	// Scan, when set, answers anchor scans across the whole cluster
+	// instead of from env.PID alone. nil means single-partition.
+	//
+	// An anchor scan is the other half of making a query distributed, and
+	// it is easy to forget: an expansion starts from a vertex the directory
+	// can route, but a scan has no vertex to route by. Without this the
+	// engine finds only the anchors that happen to live in the partition
+	// the query was planned on, and returns a fraction of the answer with
+	// no error.
+	Scan   exec.VertexScanner
 	Props  exec.PropertySource
 	Labels exec.LabelSource
 	Txn    *kv.Txn
@@ -319,6 +329,9 @@ func scanVIDs(s *Scan, env Env) ([]uint64, error) {
 		return nil, fmt.Errorf(
 			"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
 			s.Var)
+	}
+	if env.Scan != nil {
+		return env.Scan.ScanLabel(s.Label)
 	}
 	return env.Txn.LabelVertices(env.PID, s.Label)
 }

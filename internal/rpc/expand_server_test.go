@@ -13,8 +13,16 @@ var errBoom = errors.New("read failed")
 // fakeLocal serves fixed adjacency, so the server's behaviour is testable
 // without a Badger instance.
 type fakeLocal struct {
-	adj map[uint64][]uint64
-	err error
+	adj    map[uint64][]uint64
+	labels []uint64
+	err    error
+}
+
+func (f *fakeLocal) LabelVertices(_ uint32, _ uint16) ([]uint64, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.labels, nil
 }
 
 func (f *fakeLocal) AdjCursor(_ uint64, _ uint32, vid uint64, _ uint16, _ bool) (index.Cursor, error) {
@@ -118,5 +126,33 @@ func TestExpandBatchCapsAHugeAdjacency(t *testing.T) {
 	}
 	if !e.GetTruncated() {
 		t.Error("a capped list is not marked truncated")
+	}
+}
+
+// A scan must report a failure rather than an empty result: an empty scan
+// is a valid answer, so a caller that took one would drop every row
+// anchored in this partition without a trace.
+func TestScanLabelReportsAFailure(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{err: errBoom})
+	if _, err := s.ScanLabel(context.Background(), &ScanLabelRequest{Pid: 1, Label: 4}); err == nil {
+		t.Fatal("a failed scan came back clean")
+	}
+}
+
+func TestScanLabelRequiresALabel(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{})
+	if _, err := s.ScanLabel(context.Background(), &ScanLabelRequest{Pid: 1}); err == nil {
+		t.Error("an unlabelled scan was accepted")
+	}
+}
+
+func TestScanLabelReturnsTheVertices(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{labels: []uint64{3, 9, 27}})
+	resp, err := s.ScanLabel(context.Background(), &ScanLabelRequest{Pid: 1, Label: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetVids()) != 3 || resp.GetVids()[2] != 27 {
+		t.Errorf("scan returned %v, want [3 9 27]", resp.GetVids())
 	}
 }

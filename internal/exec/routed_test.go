@@ -20,6 +20,13 @@ type fakeLocator struct {
 	fail     uint64 // a vid that has no route
 }
 
+func (f fakeLocator) Partitions() []Location {
+	return []Location{
+		{PID: 1, Node: 1, Local: true},
+		{PID: 2, Node: 2},
+	}
+}
+
 func (f fakeLocator) Locate(vid uint64) (Location, error) {
 	if vid == f.fail {
 		return Location{}, errors.New("no route")
@@ -173,6 +180,7 @@ func (f dialerFunc) Expansion(node uint64) (rpc.ExpansionClient, error) { return
 // the partition it was asked about.
 type fakeExpansionClient struct {
 	adj     map[uint64][]uint64
+	labels  []uint64
 	lastPID uint32
 	batches int
 }
@@ -180,6 +188,12 @@ type fakeExpansionClient struct {
 func (f *fakeExpansionClient) Expand(ctx context.Context,
 	opts ...grpc.CallOption) (rpc.Expansion_ExpandClient, error) {
 	return &fakeExpandStream{f: f}, nil
+}
+
+func (f *fakeExpansionClient) ScanLabel(ctx context.Context, in *rpc.ScanLabelRequest,
+	opts ...grpc.CallOption) (*rpc.ScanLabelResponse, error) {
+	f.lastPID = in.GetPid()
+	return &rpc.ScanLabelResponse{Vids: f.labels}, nil
 }
 
 func (f *fakeExpansionClient) ExpandBatch(ctx context.Context, in *rpc.ExpandBatchRequest,
@@ -233,3 +247,53 @@ func (s *fakeExpandStream) RecvMsg(any) error            { return nil }
 func (s *fakeExpandStream) SendMsg(any) error            { return nil }
 func (s *fakeExpandStream) Header() (metadata.MD, error) { return nil, nil }
 func (s *fakeExpandStream) Trailer() metadata.MD         { return nil }
+
+// A scan must reach EVERY partition. An anchor scan has no vertex to route
+// by, so a scanner that asked only the local partition would return the
+// anchors that happened to live where the query was planned — a short
+// result set that looks complete.
+func TestRoutedScannerAsksEveryPartition(t *testing.T) {
+	cl := &fakeExpansionClient{labels: []uint64{300, 200}}
+	sc := NewRoutedScanner(context.Background(),
+		fakeLocator{boundary: 100},
+		dialerFunc(func(uint64) (rpc.ExpansionClient, error) { return cl, nil }),
+		labelFunc(func(pid uint32, _ uint16) ([]uint64, error) {
+			if pid != 1 {
+				t.Errorf("local scan of partition %d; only 1 is local", pid)
+			}
+			return []uint64{7, 3}, nil
+		}))
+
+	got, err := sc.ScanLabel(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []uint64{3, 7, 200, 300}
+	if len(got) != len(want) {
+		t.Fatalf("scan returned %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("scan returned %v, want %v (ascending across partitions)", got, want)
+		}
+	}
+}
+
+// One partition failing fails the scan. A partial scan is worse than none:
+// it is a result set that is short but looks complete.
+func TestRoutedScannerFailsWhenAPartitionDoes(t *testing.T) {
+	sc := NewRoutedScanner(context.Background(),
+		fakeLocator{boundary: 100},
+		dialerFunc(func(uint64) (rpc.ExpansionClient, error) {
+			return nil, errors.New("node is down")
+		}),
+		labelFunc(func(uint32, uint16) ([]uint64, error) { return []uint64{1}, nil }))
+
+	if _, err := sc.ScanLabel(5); err == nil {
+		t.Fatal("a scan with an unreachable partition returned a partial answer as success")
+	}
+}
+
+type labelFunc func(pid uint32, label uint16) ([]uint64, error)
+
+func (f labelFunc) LabelVertices(pid uint32, label uint16) ([]uint64, error) { return f(pid, label) }

@@ -88,3 +88,29 @@ func TestPDLocatorReportsAnUncoveredVertex(t *testing.T) {
 }
 
 var _ exec.Locator = (*pdLocator)(nil)
+
+// A scan has no vertex to route by, so the locator must be able to name
+// every partition. Missing one means an anchor scan silently returns only
+// part of the graph.
+func TestPDLocatorListsEveryPartition(t *testing.T) {
+	d := pd.NewDirectory()
+	d.Partitions[2] = pd.PartitionMeta{ID: 2, Voters: []uint64{7, 8}, Leader: 8,
+		Range: kv.VIDRange{Lo: 100, Hi: ^uint64(0)}}
+	d.Partitions[1] = pd.PartitionMeta{ID: 1, Voters: []uint64{1, 2}, Leader: 2,
+		Range: kv.VIDRange{Lo: 0, Hi: 100}}
+	// Half-born: created but not yet assigned voters. Skipping it is what
+	// keeps queries working during a split; failing would take the whole
+	// cluster's read path down for the duration.
+	d.Partitions[3] = pd.PartitionMeta{ID: 3}
+
+	got := (&pdLocator{dir: d, self: 1}).Partitions()
+	if len(got) != 2 {
+		t.Fatalf("listed %v, want partitions 1 and 2", got)
+	}
+	if got[0].PID != 1 || !got[0].Local {
+		t.Errorf("partition 1 = %+v, want local (this node is a voter)", got[0])
+	}
+	if got[1].PID != 2 || got[1].Local || got[1].Node != 8 {
+		t.Errorf("partition 2 = %+v, want remote on its leader, node 8", got[1])
+	}
+}

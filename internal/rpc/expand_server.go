@@ -25,6 +25,8 @@ const MaxNeighboursPerVertex = 1 << 20
 // marked truncated is a slow way to test a boolean.
 type LocalStore interface {
 	AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bool) (index.Cursor, error)
+	// LabelVertices lists a label's vertices in one partition, ascending.
+	LabelVertices(pid uint32, label uint16) ([]uint64, error)
 }
 
 // ExpansionService answers adjacency requests from remote queries
@@ -192,4 +194,23 @@ func (s *ExpansionService) openCursor(o *OpenCursor) (index.Cursor, error) {
 		cs = append(cs, c)
 	}
 	return index.MergeN(cs), nil
+}
+
+// ScanLabel lists a label's vertices in one partition.
+//
+// An anchor scan has no vertex to route by, so the caller asks every
+// partition and unions the answers. A failure is reported rather than
+// returned as an empty list: an empty scan is a valid answer, and a caller
+// that took one would silently drop every row anchored in this partition.
+func (s *ExpansionService) ScanLabel(ctx context.Context, req *ScanLabelRequest) (*ScanLabelResponse, error) {
+	if req.GetLabel() == 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			"rpc: a scan needs a label; an unlabelled scan has no index to drive it")
+	}
+	vids, err := s.local.LabelVertices(req.GetPid(), uint16(req.GetLabel()))
+	if err != nil {
+		return nil, status.Errorf(codes.Internal,
+			"rpc: scan label %d in partition %d: %v", req.GetLabel(), req.GetPid(), err)
+	}
+	return &ScanLabelResponse{Vids: vids}, nil
 }

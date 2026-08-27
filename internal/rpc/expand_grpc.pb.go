@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Expansion_Expand_FullMethodName      = "/triegraph.expand.v1.Expansion/Expand"
 	Expansion_ExpandBatch_FullMethodName = "/triegraph.expand.v1.Expansion/ExpandBatch"
+	Expansion_ScanLabel_FullMethodName   = "/triegraph.expand.v1.Expansion/ScanLabel"
 )
 
 // ExpansionClient is the client API for Expansion service.
@@ -41,6 +42,13 @@ type ExpansionClient interface {
 	// requires: one request per partition per batch of boundary vertices,
 	// never one per vertex.
 	ExpandBatch(ctx context.Context, in *ExpandBatchRequest, opts ...grpc.CallOption) (*ExpandBatchResponse, error)
+	// ScanLabel lists a label's vertices in one partition.
+	//
+	// An anchor scan has no vertex to route by, so it cannot use the
+	// directory the way an expansion does — it has to ask every partition.
+	// Without this a distributed query finds anchors only where it happens to
+	// be planned, and silently returns a fraction of the answer.
+	ScanLabel(ctx context.Context, in *ScanLabelRequest, opts ...grpc.CallOption) (*ScanLabelResponse, error)
 }
 
 type expansionClient struct {
@@ -74,6 +82,16 @@ func (c *expansionClient) ExpandBatch(ctx context.Context, in *ExpandBatchReques
 	return out, nil
 }
 
+func (c *expansionClient) ScanLabel(ctx context.Context, in *ScanLabelRequest, opts ...grpc.CallOption) (*ScanLabelResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ScanLabelResponse)
+	err := c.cc.Invoke(ctx, Expansion_ScanLabel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ExpansionServer is the server API for Expansion service.
 // All implementations must embed UnimplementedExpansionServer
 // for forward compatibility.
@@ -92,6 +110,13 @@ type ExpansionServer interface {
 	// requires: one request per partition per batch of boundary vertices,
 	// never one per vertex.
 	ExpandBatch(context.Context, *ExpandBatchRequest) (*ExpandBatchResponse, error)
+	// ScanLabel lists a label's vertices in one partition.
+	//
+	// An anchor scan has no vertex to route by, so it cannot use the
+	// directory the way an expansion does — it has to ask every partition.
+	// Without this a distributed query finds anchors only where it happens to
+	// be planned, and silently returns a fraction of the answer.
+	ScanLabel(context.Context, *ScanLabelRequest) (*ScanLabelResponse, error)
 	mustEmbedUnimplementedExpansionServer()
 }
 
@@ -107,6 +132,9 @@ func (UnimplementedExpansionServer) Expand(grpc.BidiStreamingServer[ExpandReques
 }
 func (UnimplementedExpansionServer) ExpandBatch(context.Context, *ExpandBatchRequest) (*ExpandBatchResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ExpandBatch not implemented")
+}
+func (UnimplementedExpansionServer) ScanLabel(context.Context, *ScanLabelRequest) (*ScanLabelResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ScanLabel not implemented")
 }
 func (UnimplementedExpansionServer) mustEmbedUnimplementedExpansionServer() {}
 func (UnimplementedExpansionServer) testEmbeddedByValue()                   {}
@@ -154,6 +182,24 @@ func _Expansion_ExpandBatch_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Expansion_ScanLabel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ScanLabelRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ExpansionServer).ScanLabel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Expansion_ScanLabel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ExpansionServer).ScanLabel(ctx, req.(*ScanLabelRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Expansion_ServiceDesc is the grpc.ServiceDesc for Expansion service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -164,6 +210,10 @@ var Expansion_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ExpandBatch",
 			Handler:    _Expansion_ExpandBatch_Handler,
+		},
+		{
+			MethodName: "ScanLabel",
+			Handler:    _Expansion_ScanLabel_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

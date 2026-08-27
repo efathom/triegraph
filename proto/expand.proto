@@ -19,6 +19,27 @@ service Expansion {
   // requires: one request per partition per batch of boundary vertices,
   // never one per vertex.
   rpc ExpandBatch(ExpandBatchRequest) returns (ExpandBatchResponse);
+
+  // ScanLabel lists a label's vertices in one partition.
+  //
+  // An anchor scan has no vertex to route by, so it cannot use the
+  // directory the way an expansion does — it has to ask every partition.
+  // Without this a distributed query finds anchors only where it happens to
+  // be planned, and silently returns a fraction of the answer.
+  rpc ScanLabel(ScanLabelRequest) returns (ScanLabelResponse);
+}
+
+message ScanLabelRequest {
+  uint32 pid = 1;
+  uint32 label = 2;
+}
+
+message ScanLabelResponse {
+  // vids is PACKED and ascending.
+  repeated uint64 vids = 1 [packed = true];
+  // error is set when the scan failed. An empty scan is a valid answer, so
+  // a failure must never arrive as one.
+  string error = 2;
 }
 
 message ExpandRequest {

@@ -28,6 +28,21 @@ func (n *Node) AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bo
 	return n.data.NewAdjInCursor(ts, pid, vid, etype)
 }
 
+// LabelVertices lists a label's vertices in one partition, for a remote
+// anchor scan.
+func (n *Node) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
+	if !n.Hosts(pid) {
+		return nil, ErrNotHosted
+	}
+	var out []uint64
+	err := n.Read(pid, func(x *kv.Txn) error {
+		vids, err := x.LabelVertices(pid, label)
+		out = vids
+		return err
+	})
+	return out, err
+}
+
 // Store exposes the data store for read-only use by the query engine.
 func (n *Node) Store() *kv.Store { return n.data }
 

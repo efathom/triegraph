@@ -52,6 +52,40 @@ func (l *pdLocator) Locate(vid uint64) (exec.Location, error) {
 	return exec.Location{PID: p.ID, Node: node}, nil
 }
 
+// Partitions lists every partition in the directory with the node that
+// serves it, ascending by id.
+//
+// It skips a partition with no voters rather than failing: a directory
+// entry mid-creation has none yet, and refusing to scan the whole cluster
+// because one partition is half-born would make every query fail during a
+// split. Such a partition holds no rows anyway.
+func (l *pdLocator) Partitions() []exec.Location {
+	ids := make([]uint32, 0, len(l.dir.Partitions))
+	for id := range l.dir.Partitions {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]exec.Location, 0, len(ids))
+	for _, id := range ids {
+		p := l.dir.Partitions[id]
+		if len(p.Voters) == 0 {
+			continue
+		}
+		if p.HasVoter(l.self) {
+			out = append(out, exec.Location{PID: id, Node: l.self, Local: true})
+			continue
+		}
+		node := p.Leader
+		if node == 0 || !p.HasVoter(node) {
+			vs := slices.Clone(p.Voters)
+			slices.Sort(vs)
+			node = vs[0]
+		}
+		out = append(out, exec.Location{PID: id, Node: node})
+	}
+	return out
+}
+
 // peerDialer reaches other nodes over the registry's existing connections.
 type peerDialer struct{ reg *rpc.Registry }
 
@@ -179,6 +213,7 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		Labels: exec.NewKVLabelSource(txn, d.base.pid),
 		Txn:    txn, PID: d.base.pid, Params: merged, Cat: d.base.cat,
 	}
+	env.Scan = exec.NewRoutedScanner(ctx, loc, dial, clusterLabels{d.cn})
 	if d.opts.Batched {
 		env.Remote = exec.NewRoutedBatchExpander(loc, dial, local, etypes)
 	}
@@ -190,6 +225,24 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		return nil, err
 	}
 	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols, ctx: ctx}, nil
+}
+
+// clusterLabels reads a label's vertices from a partition this node serves.
+//
+// It opens its own short read transaction per partition rather than reusing
+// the query's: the query's transaction is bound to the base partition's
+// snapshot and, more to the point, Badger transactions are not
+// goroutine-safe — the scanner asks every partition concurrently.
+type clusterLabels struct{ cn *cluster.Node }
+
+func (c clusterLabels) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
+	var out []uint64
+	err := c.cn.Read(pid, func(x *kv.Txn) error {
+		vids, err := x.LabelVertices(pid, label)
+		out = vids
+		return err
+	})
+	return out, err
 }
 
 // bothSources closes the routed source and the local sources it delegated

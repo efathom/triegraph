@@ -3,6 +3,7 @@ package exec
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"triegraph/internal/index"
@@ -29,6 +30,15 @@ type Location struct {
 // to test against a function than against a directory.
 type Locator interface {
 	Locate(vid uint64) (Location, error)
+	// Partitions lists every partition in the cluster with the node that
+	// serves it, ascending by partition id.
+	//
+	// An anchor scan needs this and an expansion does not: an expansion
+	// starts from a vertex, so the directory can name one partition, but a
+	// scan has no vertex to route by and must ask them all. Leaving it out
+	// is how a distributed query comes to return only the anchors that
+	// happened to live where it was planned.
+	Partitions() []Location
 }
 
 // Dialer produces an expansion stub for a node.
@@ -40,6 +50,90 @@ type Dialer interface {
 // A node may serve several partitions, and each has its own keyspace.
 type LocalSources interface {
 	SourceFor(pid uint32) (CursorSource, bool)
+}
+
+// VertexScanner lists a label's vertices across the whole cluster.
+type VertexScanner interface {
+	ScanLabel(label uint16) ([]uint64, error)
+}
+
+// LocalLabels reads a label's vertices from a partition this node serves.
+type LocalLabels interface {
+	LabelVertices(pid uint32, label uint16) ([]uint64, error)
+}
+
+// RoutedScanner answers an anchor scan by asking every partition.
+//
+// Every partition, not every node: partitions are disjoint by vertex-id
+// range, so their answers are disjoint too and the union needs no
+// deduplication. Sorted afterwards, because the operator above binds them
+// in order and an unsorted anchor list makes a query's row order depend on
+// map iteration.
+type RoutedScanner struct {
+	ctx   context.Context
+	loc   Locator
+	dial  Dialer
+	local LocalLabels
+}
+
+var _ VertexScanner = (*RoutedScanner)(nil)
+
+func NewRoutedScanner(ctx context.Context, loc Locator, dial Dialer, local LocalLabels) *RoutedScanner {
+	return &RoutedScanner{ctx: ctx, loc: loc, dial: dial, local: local}
+}
+
+func (r *RoutedScanner) ScanLabel(label uint16) ([]uint64, error) {
+	parts := r.loc.Partitions()
+	var (
+		mu   sync.Mutex
+		out  []uint64
+		errs []error
+		wg   sync.WaitGroup
+	)
+	for _, l := range parts {
+		wg.Add(1)
+		go func(l Location) {
+			defer wg.Done()
+			vids, err := r.scanOne(l, label)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			out = append(out, vids...)
+		}(l)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		// A partial scan is worse than no scan: it is a result set that is
+		// short but looks complete.
+		return nil, errs[0]
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func (r *RoutedScanner) scanOne(l Location, label uint16) ([]uint64, error) {
+	if l.Local {
+		vids, err := r.local.LabelVertices(l.PID, label)
+		if err != nil {
+			return nil, fmt.Errorf("exec: scan partition %d: %w", l.PID, err)
+		}
+		return vids, nil
+	}
+	cl, err := r.dial.Expansion(l.Node)
+	if err != nil {
+		return nil, fmt.Errorf("exec: reach node %d: %w", l.Node, err)
+	}
+	resp, err := cl.ScanLabel(r.ctx, &rpc.ScanLabelRequest{Pid: l.PID, Label: uint32(label)})
+	if err != nil {
+		return nil, fmt.Errorf("exec: scan partition %d on node %d: %w", l.PID, l.Node, err)
+	}
+	if msg := resp.GetError(); msg != "" {
+		return nil, fmt.Errorf("exec: scan partition %d on node %d: %s", l.PID, l.Node, msg)
+	}
+	return resp.GetVids(), nil
 }
 
 // RoutedCursorSource opens a cursor wherever its vertex lives.
