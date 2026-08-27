@@ -60,6 +60,14 @@ func (s *State) Apply(index uint64, data []byte) error {
 		if c.AllocPartitionId > s.nextPID {
 			s.nextPID = c.AllocPartitionId
 		}
+	case *rpc.PdCommand_ApplySplit:
+		if err := s.applySplitLocked(c.ApplySplit); err != nil {
+			return err
+		}
+	case *rpc.PdCommand_ApplyMerge:
+		if err := s.applyMergeLocked(c.ApplyMerge); err != nil {
+			return err
+		}
 	case *rpc.PdCommand_RemoveStore:
 		delete(s.dir.Stores, c.RemoveStore)
 	default:

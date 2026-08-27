@@ -27,7 +27,22 @@ message PdCommand {
     // coarse jumps rather than per timestamp.
     int64 set_watermark = 3;
     uint64 remove_store = 4;
+    // Both ranges change in ONE command. Two commands would leave a window
+    // where the directory has two homes for every vertex above the cut.
+    ApplySplit apply_split = 6;
+    ApplyMerge apply_merge = 7;
   }
+}
+
+message ApplySplit {
+  uint32 pid = 1;
+  uint32 new_pid = 2;
+  uint64 split_at = 3;
+}
+
+message ApplyMerge {
+  uint32 into_pid = 1;
+  uint32 from_pid = 2;
 }
 
 message StorePb {

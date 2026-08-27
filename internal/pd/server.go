@@ -176,6 +176,28 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
+	// A partition the store reports that PD does not know about is a split
+	// that has already happened on disk. PD records it rather than
+	// second-guessing: the data has already moved, and a directory that
+	// disagrees is the thing that is wrong.
+	for _, pp := range req.GetPartitions() {
+		if _, known := s.n.State().Directory().Partitions[pp.GetId()]; known {
+			continue
+		}
+		parent, at, ok := s.n.State().Directory().splitParentOf(
+			kv.VIDRange{Lo: pp.GetRangeLo(), Hi: pp.GetRangeHi()})
+		if !ok {
+			continue
+		}
+		b, err := EncodeApplySplit(parent, pp.GetId(), at)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
+
 	ops := s.n.operatorsFor(sp.GetId())
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"triegraph/internal/kv"
 )
 
 var (
@@ -62,4 +64,19 @@ func (d *Directory) Coverage() error {
 		return fmt.Errorf("%w: nothing holds vertex ids at or above %d", ErrRangeGap, last.Range.Hi)
 	}
 	return nil
+}
+
+// splitParentOf finds the partition whose range a newly reported one was
+// carved out of.
+//
+// A split narrows the parent's high bound to the child's low bound and
+// leaves the high bound alone, so that shape is the signature.
+func (d *Directory) splitParentOf(r kv.VIDRange) (uint32, uint64, bool) {
+	for _, pid := range sortedPartitions(d) {
+		p := d.Partitions[pid]
+		if p.Range.Lo < r.Lo && p.Range.Hi == r.Hi {
+			return pid, r.Lo, true
+		}
+	}
+	return 0, 0, false
 }
