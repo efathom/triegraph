@@ -12,6 +12,7 @@ import (
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
+	"triegraph/internal/server"
 	"triegraph/internal/txn"
 )
 
@@ -312,4 +313,35 @@ func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
 		}
 		return true
 	})
+}
+
+// Query runs a Cypher statement on one node's distributed engine and
+// materialises the result.
+//
+// It checks Err after draining, which is the whole reason this is a helper:
+// a materialising loop that skips Err reads a failed remote expansion as an
+// empty result, and every gate that used one would pass vacuously.
+func (c *Cluster) Query(t *testing.T, p *PDCluster, nodeID uint64,
+	batched bool, q string) [][]any {
+	t.Helper()
+	d, err := server.NewDistributed(c.Node(nodeID), p.Client(),
+		server.DistributedOptions{Batched: batched})
+	if err != nil {
+		t.Fatalf("open distributed engine on node %d: %v", nodeID, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res, err := d.Run(ctx, q, nil)
+	if err != nil {
+		t.Fatalf("run %q: %v", q, err)
+	}
+	defer res.Close()
+	var rows [][]any
+	for res.Next() {
+		rows = append(rows, append([]any(nil), res.Row()...))
+	}
+	if err := res.Err(); err != nil {
+		t.Fatalf("draining %q: %v", q, err)
+	}
+	return rows
 }

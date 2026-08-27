@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
@@ -102,17 +103,32 @@ func (d peerDialer) Expansion(node uint64) (rpc.ExpansionClient, error) {
 // One per partition, built lazily and remembered for the life of the query,
 // because a KVCursorSource is bound to a single pid and a query can touch
 // several of this node's partitions.
+//
+// Locked, because RoutedBatchExpander resolves a batch's partitions
+// CONCURRENTLY. The per-vertex routed source calls this from one goroutine
+// and the lock never contends there; the batched path fans out, and without
+// the lock two partitions being resolved at once corrupt the map — which
+// crashes the process rather than returning a wrong answer, but only after
+// the batched path exists to trigger it.
+//
+// The cursor sources themselves are safe to share: each cursor opens its
+// own Badger read transaction, and KVCursorSource already locks its own
+// bookkeeping.
 type localSources struct {
 	store  *kv.Store
 	hosts  func(pid uint32) bool
 	etypes []uint16
-	built  map[uint32]*exec.KVCursorSource
+
+	mu    sync.Mutex
+	built map[uint32]*exec.KVCursorSource
 }
 
 func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 	if !l.hosts(pid) {
 		return nil, false
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if s, ok := l.built[pid]; ok {
 		return s, true
 	}
@@ -123,10 +139,13 @@ func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 
 // Close releases every source this query built.
 func (l *localSources) Close() {
-	for _, s := range l.built {
+	l.mu.Lock()
+	built := l.built
+	l.built = map[uint32]*exec.KVCursorSource{}
+	l.mu.Unlock()
+	for _, s := range built {
 		s.Close()
 	}
-	l.built = map[uint32]*exec.KVCursorSource{}
 }
 
 // DistributedOptions configures the distributed query node.
