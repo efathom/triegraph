@@ -28,13 +28,23 @@ const (
 	// RaftStreamMethod is the peer-to-peer raft stream. It lives as long as
 	// the connection between two nodes.
 	RaftStreamMethod = "/triegraph.rpc.v1.RaftTransport/Stream"
+
+	// ExpandStreamMethod is a remote cursor's conversation with the
+	// partition that owns its vertex. It lives as long as the cursor does,
+	// which for a big traversal is the whole query.
+	//
+	// ExpandBatch is deliberately NOT here: it is unary and carries a
+	// deadline like everything else. A batch that hangs must fail, and the
+	// query above it must learn.
+	ExpandStreamMethod = "/triegraph.expand.v1.Expansion/Expand"
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
 // explicit, named set is the point: a stream gets in by someone deciding it
 // belongs, not by a caller forgetting to set a timeout.
 var LongLivedStreams = map[string]bool{
-	RaftStreamMethod: true,
+	RaftStreamMethod:   true,
+	ExpandStreamMethod: true,
 }
 
 // ServerOptions is the whole server-side policy: deadline enforcement, trace

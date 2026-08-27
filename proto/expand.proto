@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package triegraph.expand.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// Expansion serves adjacency from a partition to a remote query (spec §8.6).
+service Expansion {
+  // Expand serves ONE cursor over a bidirectional stream: the client sends
+  // seeks, the server answers with the next key at or above each.
+  //
+  // A stream rather than a unary call per step because a cursor is a
+  // conversation — LTJ seeks it many times, to positions it computes from
+  // the answers. Re-establishing a call per seek would put a connection
+  // setup inside the join's inner loop.
+  rpc Expand(stream ExpandRequest) returns (stream ExpandResponse);
+
+  // ExpandBatch answers many vertices at once. This is the shape §8.6
+  // requires: one request per partition per batch of boundary vertices,
+  // never one per vertex.
+  rpc ExpandBatch(ExpandBatchRequest) returns (ExpandBatchResponse);
+}
+
+message ExpandRequest {
+  // The first message on a stream carries `open`; every later one carries
+  // `seek` or `next`. Splitting them into separate RPCs would need the
+  // server to hold cursor state keyed by an id the client invents, which is
+  // a session protocol nobody asked for.
+  oneof req {
+    OpenCursor open = 1;
+    // seek advances to the first key >= this value.
+    uint64 seek = 2;
+    // next advances one key. The value is ignored.
+    bool next = 3;
+  }
+}
+
+message OpenCursor {
+  uint32 pid = 1;
+  uint64 vid = 2;
+  // out selects forward adjacency; false is the reverse direction.
+  bool out = 3;
+  // etypes restricts which edge types participate. Empty means the planner
+  // did not constrain the type, which this engine rejects rather than
+  // scanning every type.
+  repeated uint32 etypes = 4;
+}
+
+message ExpandResponse {
+  // key is the current neighbour vid; valid only when at_end is false.
+  uint64 key = 1;
+  bool at_end = 2;
+  // error is set when the cursor failed. A failed expansion must not look
+  // like an exhausted one — that would silently truncate a result set.
+  string error = 3;
+}
+
+message ExpandBatchRequest {
+  uint32 pid = 1;
+  bool out = 2;
+  repeated uint32 etypes = 3;
+  // vids are the boundary vertices this partition owns. The caller has
+  // already grouped by partition; this list is one partition's share.
+  repeated uint64 vids = 4;
+  // limit_per_vertex caps how many neighbours come back per vertex, 0 for
+  // no cap. It exists so a query that only needs to know whether a vertex
+  // has any neighbour does not drag a hub's whole adjacency across the
+  // network.
+  uint32 limit_per_vertex = 5;
+}
+
+message ExpandBatchResponse {
+  repeated VertexExpansion expansions = 1;
+  // error is set when the whole batch failed.
+  string error = 2;
+}
+
+message VertexExpansion {
+  uint64 vid = 1;
+  // neighbours is a PACKED array, sorted and deduplicated.
+  //
+  // Packed, not `repeated Neighbor`: a hub vertex has millions of edges,
+  // and a message per edge would allocate a Go struct per edge on the hot
+  // path — which rule 1 forbids outright.
+  repeated uint64 neighbours = 2 [packed = true];
+  // truncated reports that limit_per_vertex cut this list short, so the
+  // caller can tell "no more" from "no more that I sent".
+  bool truncated = 3;
+}
