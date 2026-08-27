@@ -39,6 +39,12 @@ type Options struct {
 	NumCompactors  int
 	InMemory       bool // tests
 
+	// MemTableSize bounds the in-memory write buffer before it is flushed
+	// to an SST (spec §5.2: memory is bounded, not best-effort). It also
+	// determines when PartitionSize starts reporting anything: an unflushed
+	// partition has no tables and estimates to zero.
+	MemTableSize int64
+
 	// Managed opens the DB in externally-timestamped mode. Required for
 	// snapshot reads at an explicit ts and for incremental backup.
 	Managed bool
@@ -54,6 +60,9 @@ func (o *Options) withDefaults() Options {
 	}
 	if out.BlockCacheSize == 0 {
 		out.BlockCacheSize = 1 << 30
+	}
+	if out.MemTableSize == 0 {
+		out.MemTableSize = 64 << 20 // Badger's default, stated rather than inherited
 	}
 	return out
 }
@@ -73,6 +82,7 @@ func Open(opts Options) (*Store, error) {
 		WithValueThreshold(o.ValueThreshold).
 		WithNumCompactors(o.NumCompactors).
 		WithBlockCacheSize(o.BlockCacheSize).
+		WithMemTableSize(o.MemTableSize).
 		WithSyncWrites(false). // Raft WAL provides durability
 		WithInMemory(o.InMemory).
 		WithLogger(nil) // route through our obs layer in prod
