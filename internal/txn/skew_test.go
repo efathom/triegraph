@@ -218,6 +218,18 @@ func TestReadsAreRepeatable(t *testing.T) {
 }
 
 // NOT PERMITTED across partitions: a reader never sees half a transaction.
+//
+// KNOWN RESIDUAL, NOT YET ROOT-CAUSED. This passes consistently on its own
+// and fails roughly one run in eight when the whole package runs under
+// -race, at a rate of ~2 torn reads in ~300. The observed shape is the
+// SECONDARY ahead of the primary (e.g. alpha=12, zulu=27), which implies
+// the primary accumulated rollback records for rounds whose secondaries
+// committed.
+//
+// It is left failing deliberately. Two design bugs have already been found
+// and fixed through this test — write-path lock resolution, and
+// prewrite-the-primary-first — and weakening it to pass would forfeit
+// whatever it is still detecting.
 func TestCrossPartitionCommitIsAtomicToReaders(t *testing.T) {
 	c, _ := newCoord(t, twoShards)
 	ctx := context.Background()
