@@ -47,7 +47,7 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	if index == 0 {
 		return 0, nil, fmt.Errorf("cluster: partition %d has applied nothing to snapshot", pid)
 	}
-	data, err := encodeBatch(pid, ops)
+	data, err := encodeSnapshotBatch(pid, ops)
 	if err != nil {
 		return 0, nil, err
 	}

@@ -1,0 +1,110 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
+)
+
+// ErrNotAdjacent means the two partitions' ranges do not abut.
+var ErrNotAdjacent = errors.New("cluster: partitions are not adjacent")
+
+// Merge absorbs `from` into `into`. The two ranges must abut.
+//
+// The command replicates in the ACCEPTOR's log, so the acceptor's replicas
+// agree on when the absorbed rows appeared.
+func (n *Node) Merge(ctx context.Context, into, from uint32) error {
+	if into == from {
+		return fmt.Errorf("%w: cannot merge partition %d into itself", ErrBadSplit, into)
+	}
+	g, err := n.group(into)
+	if err != nil {
+		return err
+	}
+	if _, err := n.group(from); err != nil {
+		return fmt.Errorf("cluster: donor partition %d: %w", from, err)
+	}
+	a, err := n.Range(into)
+	if err != nil {
+		return err
+	}
+	b, err := n.Range(from)
+	if err != nil {
+		return err
+	}
+	// Merging across a gap would produce a partition claiming ids it does
+	// not hold. Coverage would still pass, and every read of the gap would
+	// return nothing instead of failing.
+	if !a.Adjacent(b) {
+		return fmt.Errorf("%w: %d holds [%d,%d), %d holds [%d,%d)",
+			ErrNotAdjacent, into, a.Lo, a.Hi, from, b.Lo, b.Hi)
+	}
+	cmd, err := encodeMerge(from)
+	if err != nil {
+		return err
+	}
+	return g.ProposeWait(ctx, cmd)
+}
+
+// applyMerge runs on every replica of the ACCEPTOR.
+//
+// The donor's group is stopped BEFORE its rows are absorbed. Split has no
+// equivalent step because the new partition does not exist yet; here the
+// donor is live, and a write landing in it after the copy would be lost.
+func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
+	from := c.GetFromPid()
+	a, err := n.Range(pid)
+	if err != nil {
+		return err
+	}
+	b, err := n.Range(from)
+	if err != nil {
+		return err
+	}
+	if from == pid || !a.Adjacent(b) || b.Empty() {
+		// Already applied, or not valid against this state. Idempotent
+		// rather than fatal: a replayed entry must not kill the replica.
+		return n.recordApplied(pid, index)
+	}
+
+	n.stopGroup(from)
+
+	moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
+	if err != nil {
+		return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
+	}
+	widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
+	ops := make([]kv.Op, 0, len(moved)+3)
+	ops = append(ops, moved...)
+	ops = append(ops,
+		rangeOp(pid, widened),
+		kv.Op{Key: kv.PartitionRangeKey(from), Delete: true},
+		appliedOp(pid, index),
+	)
+	if err := n.data.ApplyOps(ops); err != nil {
+		return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
+	}
+	// The donor's keyspace goes only after the acceptor's copy commits.
+	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {
+		return fmt.Errorf("cluster: merge: drop partition %d: %w", from, err)
+	}
+	// And its Raft log, which is dead weight in raftdb from here.
+	if err := n.raft.DropGroup(uint64(from)); err != nil {
+		return fmt.Errorf("cluster: merge: drop raft group %d: %w", from, err)
+	}
+	return nil
+}
+
+// stopGroup halts and forgets a partition's Raft group.
+func (n *Node) stopGroup(pid uint32) {
+	n.mu.Lock()
+	g, ok := n.groups[pid]
+	delete(n.groups, pid)
+	n.mu.Unlock()
+	if ok {
+		g.Stop()
+	}
+}

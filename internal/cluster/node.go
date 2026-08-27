@@ -82,6 +82,23 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
+	// Partitions created by a split are not in the static config; their
+	// range record is the evidence they exist.
+	discovered, err := n.discoverPartitions()
+	if err != nil {
+		_ = n.Close()
+		return nil, err
+	}
+	for pid, voters := range discovered {
+		if _, ok := cfg.Partitions[pid]; ok {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
+			_ = n.Close()
+			return nil, err
+		}
+	}
+
 	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{Interval: cfg.GCInterval, ValueLogGC: true})
 	return n, nil
 }
