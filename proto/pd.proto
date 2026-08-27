@@ -18,6 +18,10 @@ message PdCommand {
   oneof cmd {
     StorePb put_store = 1;
     PartitionMetaPb put_partition = 2;
+    // alloc_partition_id raises the id high-water mark. Ids are never
+    // reused: a stale route to a dead partition must fail rather than
+    // reach a live unrelated one.
+    uint32 alloc_partition_id = 5;
     // set_watermark carries the TSO bound. It is the only command on the
     // latency path of a transaction, which is why the watermark moves in
     // coarse jumps rather than per timestamp.
@@ -47,6 +51,9 @@ message PartitionMetaPb {
   repeated uint64 voters = 2;
   uint64 leader = 3;
   uint64 conf_ver = 4;
+  // The half-open vertex-id range this partition holds, [range_lo, range_hi).
+  uint64 range_lo = 5;
+  uint64 range_hi = 6;
 }
 
 // ---------------------------------------------------------------------
@@ -137,6 +144,9 @@ message PdSnapshot {
   GetDirectoryResponse directory = 1;
   int64 watermark = 2;
   uint64 applied = 3;
+  // next_pid is the id allocator's high-water mark, so a restored PD cannot
+  // hand out an id it already used.
+  uint32 next_pid = 4;
 }
 
 message GetDirectoryRequest {}

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
 
@@ -91,8 +92,15 @@ func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc
 			return nil, status.Error(codes.InvalidArgument,
 				"pd: partition id 0 is reserved for PD itself")
 		}
+		r := kv.VIDRange{Lo: pp.GetRangeLo(), Hi: pp.GetRangeHi()}
+		if r.Empty() {
+			// A caller that names no range means "the whole keyspace". A
+			// bootstrap that left it empty would produce a directory
+			// nothing routes through.
+			r = kv.FullRange()
+		}
 		b, err := EncodePutPartition(PartitionMeta{
-			ID: pp.GetId(), Voters: pp.GetVoters(), Leader: pp.GetLeader(),
+			ID: pp.GetId(), Voters: pp.GetVoters(), Leader: pp.GetLeader(), Range: r,
 		})
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -100,6 +108,12 @@ func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc
 		if err := s.n.Propose(ctx, b); err != nil {
 			return nil, toStatus(err)
 		}
+	}
+	// A bad bootstrap must fail at bootstrap. A directory that does not tile
+	// the keyspace is not something a later operation repairs.
+	if err := s.n.State().Directory().Coverage(); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"pd: the bootstrapped directory does not tile the keyspace: %v", err)
 	}
 	resp := directoryToResponse(s.n.State().Directory())
 	return &rpc.BootstrapResponse{Stores: resp.GetStores(), Partitions: resp.GetPartitions()}, nil

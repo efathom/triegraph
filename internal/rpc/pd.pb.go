@@ -93,6 +93,7 @@ type PdCommand struct {
 	//
 	//	*PdCommand_PutStore
 	//	*PdCommand_PutPartition
+	//	*PdCommand_AllocPartitionId
 	//	*PdCommand_SetWatermark
 	//	*PdCommand_RemoveStore
 	Cmd           isPdCommand_Cmd `protobuf_oneof:"cmd"`
@@ -155,6 +156,15 @@ func (x *PdCommand) GetPutPartition() *PartitionMetaPb {
 	return nil
 }
 
+func (x *PdCommand) GetAllocPartitionId() uint32 {
+	if x != nil {
+		if x, ok := x.Cmd.(*PdCommand_AllocPartitionId); ok {
+			return x.AllocPartitionId
+		}
+	}
+	return 0
+}
+
 func (x *PdCommand) GetSetWatermark() int64 {
 	if x != nil {
 		if x, ok := x.Cmd.(*PdCommand_SetWatermark); ok {
@@ -185,6 +195,13 @@ type PdCommand_PutPartition struct {
 	PutPartition *PartitionMetaPb `protobuf:"bytes,2,opt,name=put_partition,json=putPartition,proto3,oneof"`
 }
 
+type PdCommand_AllocPartitionId struct {
+	// alloc_partition_id raises the id high-water mark. Ids are never
+	// reused: a stale route to a dead partition must fail rather than
+	// reach a live unrelated one.
+	AllocPartitionId uint32 `protobuf:"varint,5,opt,name=alloc_partition_id,json=allocPartitionId,proto3,oneof"`
+}
+
 type PdCommand_SetWatermark struct {
 	// set_watermark carries the TSO bound. It is the only command on the
 	// latency path of a transaction, which is why the watermark moves in
@@ -199,6 +216,8 @@ type PdCommand_RemoveStore struct {
 func (*PdCommand_PutStore) isPdCommand_Cmd() {}
 
 func (*PdCommand_PutPartition) isPdCommand_Cmd() {}
+
+func (*PdCommand_AllocPartitionId) isPdCommand_Cmd() {}
 
 func (*PdCommand_SetWatermark) isPdCommand_Cmd() {}
 
@@ -324,11 +343,14 @@ func (x *StorePb) GetExplicitState() int32 {
 }
 
 type PartitionMetaPb struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            uint32                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
-	Voters        []uint64               `protobuf:"varint,2,rep,packed,name=voters,proto3" json:"voters,omitempty"`
-	Leader        uint64                 `protobuf:"varint,3,opt,name=leader,proto3" json:"leader,omitempty"`
-	ConfVer       uint64                 `protobuf:"varint,4,opt,name=conf_ver,json=confVer,proto3" json:"conf_ver,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Id      uint32                 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Voters  []uint64               `protobuf:"varint,2,rep,packed,name=voters,proto3" json:"voters,omitempty"`
+	Leader  uint64                 `protobuf:"varint,3,opt,name=leader,proto3" json:"leader,omitempty"`
+	ConfVer uint64                 `protobuf:"varint,4,opt,name=conf_ver,json=confVer,proto3" json:"conf_ver,omitempty"`
+	// The half-open vertex-id range this partition holds, [range_lo, range_hi).
+	RangeLo       uint64 `protobuf:"varint,5,opt,name=range_lo,json=rangeLo,proto3" json:"range_lo,omitempty"`
+	RangeHi       uint64 `protobuf:"varint,6,opt,name=range_hi,json=rangeHi,proto3" json:"range_hi,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -387,6 +409,20 @@ func (x *PartitionMetaPb) GetLeader() uint64 {
 func (x *PartitionMetaPb) GetConfVer() uint64 {
 	if x != nil {
 		return x.ConfVer
+	}
+	return 0
+}
+
+func (x *PartitionMetaPb) GetRangeLo() uint64 {
+	if x != nil {
+		return x.RangeLo
+	}
+	return 0
+}
+
+func (x *PartitionMetaPb) GetRangeHi() uint64 {
+	if x != nil {
+		return x.RangeHi
 	}
 	return 0
 }
@@ -779,10 +815,13 @@ func (x *Operator) GetConfVer() uint64 {
 
 // PdSnapshot is the state machine's whole state, for Raft snapshot install.
 type PdSnapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Directory     *GetDirectoryResponse  `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
-	Watermark     int64                  `protobuf:"varint,2,opt,name=watermark,proto3" json:"watermark,omitempty"`
-	Applied       uint64                 `protobuf:"varint,3,opt,name=applied,proto3" json:"applied,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Directory *GetDirectoryResponse  `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
+	Watermark int64                  `protobuf:"varint,2,opt,name=watermark,proto3" json:"watermark,omitempty"`
+	Applied   uint64                 `protobuf:"varint,3,opt,name=applied,proto3" json:"applied,omitempty"`
+	// next_pid is the id allocator's high-water mark, so a restored PD cannot
+	// hand out an id it already used.
+	NextPid       uint32 `protobuf:"varint,4,opt,name=next_pid,json=nextPid,proto3" json:"next_pid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -834,6 +873,13 @@ func (x *PdSnapshot) GetWatermark() int64 {
 func (x *PdSnapshot) GetApplied() uint64 {
 	if x != nil {
 		return x.Applied
+	}
+	return 0
+}
+
+func (x *PdSnapshot) GetNextPid() uint32 {
+	if x != nil {
+		return x.NextPid
 	}
 	return 0
 }
@@ -930,10 +976,11 @@ var File_proto_pd_proto protoreflect.FileDescriptor
 
 const file_proto_pd_proto_rawDesc = "" +
 	"\n" +
-	"\x0eproto/pd.proto\x12\x0ftriegraph.pd.v1\"\xe0\x01\n" +
+	"\x0eproto/pd.proto\x12\x0ftriegraph.pd.v1\"\x90\x02\n" +
 	"\tPdCommand\x127\n" +
 	"\tput_store\x18\x01 \x01(\v2\x18.triegraph.pd.v1.StorePbH\x00R\bputStore\x12G\n" +
-	"\rput_partition\x18\x02 \x01(\v2 .triegraph.pd.v1.PartitionMetaPbH\x00R\fputPartition\x12%\n" +
+	"\rput_partition\x18\x02 \x01(\v2 .triegraph.pd.v1.PartitionMetaPbH\x00R\fputPartition\x12.\n" +
+	"\x12alloc_partition_id\x18\x05 \x01(\rH\x00R\x10allocPartitionId\x12%\n" +
 	"\rset_watermark\x18\x03 \x01(\x03H\x00R\fsetWatermark\x12#\n" +
 	"\fremove_store\x18\x04 \x01(\x04H\x00R\vremoveStoreB\x05\n" +
 	"\x03cmd\"\xa6\x03\n" +
@@ -951,12 +998,14 @@ const file_proto_pd_proto_rawDesc = "" +
 	" \x01(\x05R\rexplicitState\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"l\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa2\x01\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
 	"\x06leader\x18\x03 \x01(\x04R\x06leader\x12\x19\n" +
-	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\"\x86\x01\n" +
+	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
+	"\brange_lo\x18\x05 \x01(\x04R\arangeLo\x12\x19\n" +
+	"\brange_hi\x18\x06 \x01(\x04R\arangeHi\"\x86\x01\n" +
 	"\x10BootstrapRequest\x120\n" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +
 	"\n" +
@@ -992,12 +1041,13 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x0eREMOVE_REPLICA\x10\x02\x12\x13\n" +
 	"\x0fTRANSFER_LEADER\x10\x03\x12\t\n" +
 	"\x05SPLIT\x10\x04\x12\t\n" +
-	"\x05MERGE\x10\x05\"\x89\x01\n" +
+	"\x05MERGE\x10\x05\"\xa4\x01\n" +
 	"\n" +
 	"PdSnapshot\x12C\n" +
 	"\tdirectory\x18\x01 \x01(\v2%.triegraph.pd.v1.GetDirectoryResponseR\tdirectory\x12\x1c\n" +
 	"\twatermark\x18\x02 \x01(\x03R\twatermark\x12\x18\n" +
-	"\aapplied\x18\x03 \x01(\x04R\aapplied\"\x15\n" +
+	"\aapplied\x18\x03 \x01(\x04R\aapplied\x12\x19\n" +
+	"\bnext_pid\x18\x04 \x01(\rR\anextPid\"\x15\n" +
 	"\x13GetDirectoryRequest\"\x8a\x01\n" +
 	"\x14GetDirectoryResponse\x120\n" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +
@@ -1079,6 +1129,7 @@ func file_proto_pd_proto_init() {
 	file_proto_pd_proto_msgTypes[0].OneofWrappers = []any{
 		(*PdCommand_PutStore)(nil),
 		(*PdCommand_PutPartition)(nil),
+		(*PdCommand_AllocPartitionId)(nil),
 		(*PdCommand_SetWatermark)(nil),
 		(*PdCommand_RemoveStore)(nil),
 	}

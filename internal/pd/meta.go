@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"triegraph/internal/kv"
 )
 
 // StoreState is a store's lifecycle position (spec §6.5).
@@ -80,6 +82,12 @@ type Store struct {
 
 	LastHeartbeat time.Time
 
+	// PartitionBytes is the estimated on-disk size of each partition this
+	// store holds, from its heartbeat. The scheduler reads only the
+	// LEADER's numbers — a follower midway through a snapshot install looks
+	// like a partition that shrank.
+	PartitionBytes map[uint32]uint64
+
 	// Explicit is set by an operator draining or removing a store. It wins
 	// over anything the heartbeats say — an operator draining a machine must
 	// not have it un-drained by the machine itself.
@@ -104,6 +112,12 @@ func (s *Store) StateAt(now time.Time, cfg Timeouts) StoreState {
 
 func (s *Store) clone() *Store {
 	c := *s
+	if s.PartitionBytes != nil {
+		c.PartitionBytes = make(map[uint32]uint64, len(s.PartitionBytes))
+		for k, v := range s.PartitionBytes {
+			c.PartitionBytes[k] = v
+		}
+	}
 	if s.Labels != nil {
 		c.Labels = make(map[string]string, len(s.Labels))
 		for k, v := range s.Labels {
@@ -123,6 +137,10 @@ type PartitionMeta struct {
 	// ConfVer increments on every membership change. It is what makes a
 	// stale operator detectable — see Directory.CheckEpoch.
 	ConfVer uint64
+	// Range is the half-open vertex-id range this partition holds. Split
+	// narrows it; merge widens it. The union across all partitions must
+	// always be the whole keyspace with no overlap — see Directory.Coverage.
+	Range kv.VIDRange
 }
 
 func (p PartitionMeta) HasVoter(id uint64) bool {
@@ -145,6 +163,9 @@ func (p PartitionMeta) clone() PartitionMeta {
 type Directory struct {
 	Stores     map[uint64]*Store
 	Partitions map[uint32]PartitionMeta
+	// NextPID is the id the allocator would hand out next. The scheduler
+	// reads it to name a split's new partition.
+	NextPID uint32
 }
 
 func NewDirectory() *Directory {
@@ -161,6 +182,7 @@ func (d *Directory) Clone() *Directory {
 	c := &Directory{
 		Stores:     make(map[uint64]*Store, len(d.Stores)),
 		Partitions: make(map[uint32]PartitionMeta, len(d.Partitions)),
+		NextPID:    d.NextPID,
 	}
 	for id, s := range d.Stores {
 		c.Stores[id] = s.clone()
