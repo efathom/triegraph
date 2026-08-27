@@ -21,12 +21,19 @@ type Peer struct {
 	ID   uint64
 	Addr string
 
-	conn   *grpc.ClientConn
-	client RaftTransportClient
+	conn      *grpc.ClientConn
+	client    RaftTransportClient
+	expansion ExpansionClient
 }
 
 // Client returns the raft transport stub for this peer.
 func (p *Peer) Client() RaftTransportClient { return p.client }
+
+// Expansion returns the query-expansion stub for this peer. It shares the
+// peer's single ClientConn: a second connection to the same node would
+// double the HTTP/2 sessions for no benefit, and gRPC already multiplexes
+// concurrent streams over one.
+func (p *Peer) Expansion() ExpansionClient { return p.expansion }
 
 // Registry maps node ids to addresses and owns one gRPC connection per peer.
 //
@@ -114,7 +121,10 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("rpc: connect to node %d at %s: %w", id, addr, err)
 	}
-	p := &Peer{ID: id, Addr: addr, conn: conn, client: NewRaftTransportClient(conn)}
+	p := &Peer{ID: id, Addr: addr, conn: conn,
+		client:    NewRaftTransportClient(conn),
+		expansion: NewExpansionClient(conn),
+	}
 	r.peers[id] = p
 	return p, nil
 }
