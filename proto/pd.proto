@@ -129,6 +129,10 @@ message Operator {
     // across that change, not because anything emits them.
     SPLIT = 4;
     MERGE = 5;
+    // MOVE_REPLICA is add-then-remove, sequenced so the group never drops
+    // below quorum. Remove-then-add would take a 3-voter group to 2 first,
+    // where any single failure is a lost quorum.
+    MOVE_REPLICA = 6;
   }
   Kind kind = 1;
   uint32 partition_id = 2;
@@ -137,6 +141,13 @@ message Operator {
   uint64 target = 3;
   // conf_ver is the epoch this operator was computed against.
   uint64 conf_ver = 4;
+  // split_at is the cut point for SPLIT: the first vertex id that moves.
+  uint64 split_at = 5;
+  // source is the store being vacated by MOVE_REPLICA, and the donor
+  // partition for MERGE.
+  uint64 source = 6;
+  // new_partition_id is the id PD allocated for a SPLIT.
+  uint32 new_partition_id = 7;
 }
 
 // PdSnapshot is the state machine's whole state, for Raft snapshot install.

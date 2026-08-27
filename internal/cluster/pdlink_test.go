@@ -51,8 +51,9 @@ func TestApplyOperatorNoop(t *testing.T) {
 	}
 }
 
-// SPLIT and MERGE must fail loudly rather than be silently dropped.
-func TestApplyOperatorRefusesUnimplementedKinds(t *testing.T) {
+// SPLIT and MERGE are implemented now (M2-6), but an unknown kind must
+// still be refused rather than silently dropped.
+func TestApplyOperatorRefusesAnUnknownKind(t *testing.T) {
 	n := singleNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -60,12 +61,10 @@ func TestApplyOperatorRefusesUnimplementedKinds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []rpc.Operator_Kind{rpc.Operator_SPLIT, rpc.Operator_MERGE} {
-		if err := n.ApplyOperator(ctx, &rpc.Operator{
-			Kind: k, PartitionId: 1, Target: 2, ConfVer: cv,
-		}); err == nil {
-			t.Errorf("%v was accepted; it is not implemented until M2-6", k)
-		}
+	if err := n.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_Kind(99), PartitionId: 1, ConfVer: cv,
+	}); err == nil {
+		t.Error("an unknown operator kind was accepted")
 	}
 }
 

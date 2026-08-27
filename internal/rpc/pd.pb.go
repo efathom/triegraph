@@ -32,6 +32,10 @@ const (
 	// across that change, not because anything emits them.
 	Operator_SPLIT Operator_Kind = 4
 	Operator_MERGE Operator_Kind = 5
+	// MOVE_REPLICA is add-then-remove, sequenced so the group never drops
+	// below quorum. Remove-then-add would take a 3-voter group to 2 first,
+	// where any single failure is a lost quorum.
+	Operator_MOVE_REPLICA Operator_Kind = 6
 )
 
 // Enum value maps for Operator_Kind.
@@ -43,6 +47,7 @@ var (
 		3: "TRANSFER_LEADER",
 		4: "SPLIT",
 		5: "MERGE",
+		6: "MOVE_REPLICA",
 	}
 	Operator_Kind_value = map[string]int32{
 		"NOOP":            0,
@@ -51,6 +56,7 @@ var (
 		"TRANSFER_LEADER": 3,
 		"SPLIT":           4,
 		"MERGE":           5,
+		"MOVE_REPLICA":    6,
 	}
 )
 
@@ -750,9 +756,16 @@ type Operator struct {
 	// leader.
 	Target uint64 `protobuf:"varint,3,opt,name=target,proto3" json:"target,omitempty"`
 	// conf_ver is the epoch this operator was computed against.
-	ConfVer       uint64 `protobuf:"varint,4,opt,name=conf_ver,json=confVer,proto3" json:"conf_ver,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ConfVer uint64 `protobuf:"varint,4,opt,name=conf_ver,json=confVer,proto3" json:"conf_ver,omitempty"`
+	// split_at is the cut point for SPLIT: the first vertex id that moves.
+	SplitAt uint64 `protobuf:"varint,5,opt,name=split_at,json=splitAt,proto3" json:"split_at,omitempty"`
+	// source is the store being vacated by MOVE_REPLICA, and the donor
+	// partition for MERGE.
+	Source uint64 `protobuf:"varint,6,opt,name=source,proto3" json:"source,omitempty"`
+	// new_partition_id is the id PD allocated for a SPLIT.
+	NewPartitionId uint32 `protobuf:"varint,7,opt,name=new_partition_id,json=newPartitionId,proto3" json:"new_partition_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Operator) Reset() {
@@ -809,6 +822,27 @@ func (x *Operator) GetTarget() uint64 {
 func (x *Operator) GetConfVer() uint64 {
 	if x != nil {
 		return x.ConfVer
+	}
+	return 0
+}
+
+func (x *Operator) GetSplitAt() uint64 {
+	if x != nil {
+		return x.SplitAt
+	}
+	return 0
+}
+
+func (x *Operator) GetSource() uint64 {
+	if x != nil {
+		return x.Source
+	}
+	return 0
+}
+
+func (x *Operator) GetNewPartitionId() uint32 {
+	if x != nil {
+		return x.NewPartitionId
 	}
 	return 0
 }
@@ -1029,19 +1063,23 @@ const file_proto_pd_proto_rawDesc = "" +
 	"partitions\x18\x02 \x03(\v2 .triegraph.pd.v1.PartitionMetaPbR\n" +
 	"partitions\"Q\n" +
 	"\x16StoreHeartbeatResponse\x127\n" +
-	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xf6\x01\n" +
+	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xe5\x02\n" +
 	"\bOperator\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\x12\x16\n" +
 	"\x06target\x18\x03 \x01(\x04R\x06target\x12\x19\n" +
-	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\"`\n" +
+	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
+	"\bsplit_at\x18\x05 \x01(\x04R\asplitAt\x12\x16\n" +
+	"\x06source\x18\x06 \x01(\x04R\x06source\x12(\n" +
+	"\x10new_partition_id\x18\a \x01(\rR\x0enewPartitionId\"r\n" +
 	"\x04Kind\x12\b\n" +
 	"\x04NOOP\x10\x00\x12\x0f\n" +
 	"\vADD_REPLICA\x10\x01\x12\x12\n" +
 	"\x0eREMOVE_REPLICA\x10\x02\x12\x13\n" +
 	"\x0fTRANSFER_LEADER\x10\x03\x12\t\n" +
 	"\x05SPLIT\x10\x04\x12\t\n" +
-	"\x05MERGE\x10\x05\"\xa4\x01\n" +
+	"\x05MERGE\x10\x05\x12\x10\n" +
+	"\fMOVE_REPLICA\x10\x06\"\xa4\x01\n" +
 	"\n" +
 	"PdSnapshot\x12C\n" +
 	"\tdirectory\x18\x01 \x01(\v2%.triegraph.pd.v1.GetDirectoryResponseR\tdirectory\x12\x1c\n" +
