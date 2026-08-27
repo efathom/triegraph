@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"triegraph/internal/cluster"
+	"triegraph/internal/kv"
+	"triegraph/internal/txn"
 )
 
 // Cluster is N nodes sharing one topology.
@@ -75,7 +77,67 @@ func Start(t *testing.T, nodes, parts int) *Cluster {
 	for _, pid := range pids {
 		c.WaitForLeader(t, pid)
 	}
+
+	// Give each partition the slice of the keyspace it owns. A store whose
+	// range record still says "everything" accepts everything, and M2-6's
+	// ownership check would never fire. With one partition this is the full
+	// range and nothing changes.
+	for i, pid := range pids {
+		r := ShardBounds(i, parts)
+		leader := c.Leader(pid)
+		if leader == nil {
+			c.WaitForLeader(t, pid)
+			leader = c.Leader(pid)
+		}
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := leader.SetRange(sctx, pid, r); err != nil {
+			cancel()
+			t.Fatalf("set range for partition %d: %v", pid, err)
+		}
+		cancel()
+		Eventually(t, fmt.Sprintf("partition %d's range to replicate", pid), func() bool {
+			for _, n := range c.Nodes() {
+				got, err := n.Range(pid)
+				if err != nil || got != r {
+					return false
+				}
+			}
+			return true
+		})
+	}
 	return c
+}
+
+// ShardBounds splits the keyspace into `parts` contiguous slices.
+//
+// The last one runs to the top, so the slices tile exactly however the
+// division rounds. Both the stores' range records and PD's directory derive
+// from this — two sources of truth for one boundary is precisely the
+// mismatch the epoch check exists to catch.
+func ShardBounds(i, parts int) kv.VIDRange {
+	step := (^uint64(0)) / uint64(parts)
+	lo := step * uint64(i)
+	hi := lo + step
+	if i == parts-1 {
+		hi = ^uint64(0)
+	}
+	return kv.VIDRange{Lo: lo, Hi: hi}
+}
+
+// Coordinator builds a transaction coordinator over this cluster, taking
+// timestamps from a real PD.
+func (c *Cluster) Coordinator(t *testing.T, p *PDCluster) *txn.Coordinator {
+	t.Helper()
+	leader := c.Leader(1)
+	if leader == nil {
+		c.WaitForLeader(t, 1)
+		leader = c.Leader(1)
+	}
+	return txn.NewCoordinator(
+		p.Client(),
+		&txn.ClusterRouter{Node: leader, PD: p.Client()},
+		10_000,
+	)
 }
 
 func (c *Cluster) open(t *testing.T, id uint64) {
