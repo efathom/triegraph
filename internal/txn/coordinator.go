@@ -168,6 +168,46 @@ func (t *Txn) Commit(ctx context.Context) (uint64, error) {
 	return t.commit2PC(ctx, pids, byPID)
 }
 
+// prewriteResolving stages a partition's mutations, resolving any lock that
+// blocks it and retrying.
+//
+// Without this, two transactions touching the same keys back to back
+// deadlock: the first one's secondary commit is asynchronous, so the second
+// one's prewrite meets a live lock — and the lock will not clear until that
+// commit lands, which it cannot, because the prewrite has by then taken the
+// key. Percolator's paper leaves resolution to readers; every production
+// implementation resolves on the write path too, for exactly this reason.
+func (c *Coordinator) prewriteResolving(ctx context.Context, pid uint32, muts []Mutation,
+	primary []byte, startTS uint64) error {
+	const attempts = 8
+	var last error
+	for i := 0; i < attempts; i++ {
+		err := c.router.Prewrite(ctx, pid, muts, primary, startTS, c.ttlMillis)
+		if err == nil {
+			return nil
+		}
+		last = err
+		l, lockedKey, ok := IsLocked(err)
+		if !ok {
+			return err // a write conflict is final; only locks are resolvable
+		}
+		st, rerr := c.router.Resolve(ctx, lockedKey, l, c.now())
+		if rerr != nil {
+			return rerr
+		}
+		if st == StatusPending {
+			// The holder is alive and inside its TTL. Back off rather than
+			// killing a transaction for being slow.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(5*(i+1)) * time.Millisecond):
+			}
+		}
+	}
+	return last
+}
+
 // commit1PC is the single-partition path.
 //
 // One partition is already atomic — the whole batch is one Raft entry — so
@@ -175,7 +215,7 @@ func (t *Txn) Commit(ctx context.Context) (uint64, error) {
 // run, because the conflict check lives in prewrite.
 func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint64, error) {
 	primary := muts[0].Key
-	if err := t.c.router.Prewrite(ctx, pid, muts, primary, t.startTS, t.c.ttlMillis); err != nil {
+	if err := t.c.prewriteResolving(ctx, pid, muts, primary, t.startTS); err != nil {
 		return 0, err
 	}
 	commitTS, err := t.c.tso.Timestamp(ctx)
@@ -193,20 +233,35 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	primaryPID := pids[0]
 	primary := byPID[primaryPID][0].Key
 
-	// Phase 1: prewrite everywhere, in parallel. A conflict anywhere aborts
-	// the whole transaction.
+	// Phase 1a: prewrite the PRIMARY, alone and first.
+	//
+	// This ordering is not an optimisation, it is required for correctness.
+	// A resolver asked about an in-doubt secondary looks at the primary; if
+	// the primary has neither a lock nor a record, it concludes the
+	// transaction was rolled back. Prewriting in parallel makes that
+	// conclusion WRONG — a secondary's lock can land before the primary's,
+	// and a reader arriving in that window rolls back half a transaction
+	// that then goes on to commit. Prewriting the primary first makes "a
+	// secondary lock exists" imply "the primary lock existed", which is
+	// what the resolver's rule depends on.
+	if err := t.c.prewriteResolving(ctx, primaryPID, byPID[primaryPID], primary, t.startTS); err != nil {
+		return 0, err
+	}
+
+	// Phase 1b: the secondaries, in parallel. A conflict anywhere aborts.
 	//
 	// Nothing is cleaned up on failure. Percolator leaves the locks for the
 	// next reader or the TTL; an eager rollback adds a failure path whose
 	// own failure leaves precisely the state lazy resolution already
 	// handles.
+	secondaries := pids[1:]
 	var wg sync.WaitGroup
-	errs := make([]error, len(pids))
-	for i, pid := range pids {
+	errs := make([]error, len(secondaries))
+	for i, pid := range secondaries {
 		wg.Add(1)
 		go func(i int, pid uint32) {
 			defer wg.Done()
-			errs[i] = t.c.router.Prewrite(ctx, pid, byPID[pid], primary, t.startTS, t.c.ttlMillis)
+			errs[i] = t.c.prewriteResolving(ctx, pid, byPID[pid], primary, t.startTS)
 		}(i, pid)
 	}
 	wg.Wait()

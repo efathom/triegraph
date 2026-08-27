@@ -40,7 +40,12 @@ func Prewrite(x *kv.Txn, pid uint32, muts []Mutation, primary []byte, startTS, t
 		}
 		if ok {
 			if l.StartTS != startTS {
-				return fmt.Errorf("%w: %x held by txn %d", ErrKeyLocked, m.Key, l.StartTS)
+				// Typed, so the coordinator can RESOLVE the blocker rather
+				// than just aborting. A prewrite that only aborts
+				// deadlocks against the previous transaction's
+				// asynchronous secondary commit: that commit and this
+				// prewrite each hold what the other needs.
+				return &ErrLockedAt{Lock: l, Key: append([]byte(nil), m.Key...)}
 			}
 			// Our own lock. A coordinator retrying after a timeout must not
 			// abort itself.

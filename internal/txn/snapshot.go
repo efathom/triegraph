@@ -22,6 +22,10 @@ func (e *ErrLockedAt) Error() string {
 		e.Key, e.Lock.StartTS, e.Lock.Primary)
 }
 
+// Unwrap makes ErrLockedAt match ErrKeyLocked, so a caller can test the
+// sentinel and still recover the lock it needs to resolve.
+func (e *ErrLockedAt) Unwrap() error { return ErrKeyLocked }
+
 // IsLocked extracts the lock from an in-doubt error.
 func IsLocked(err error) (Lock, []byte, bool) {
 	var e *ErrLockedAt
