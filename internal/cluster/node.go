@@ -33,6 +33,20 @@ type Node struct {
 
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
+	// writeMu serialises Simulate+propose per partition.
+	//
+	// Simulate runs a closure against the CURRENT store state and returns
+	// its effects; ProposeWait then replicates them. Between those two
+	// steps another write can apply, so a closure that READS before it
+	// writes — a uniqueness check, a Percolator prewrite — can pass its
+	// check against state that is stale by the time its own entry applies.
+	// Six concurrent writers all saw "no conflict" and all committed the
+	// same key.
+	//
+	// The cost is one in-flight write per partition. That is the honest
+	// price of making read-then-write closures sound; TiKV pays it as
+	// per-key latches, which is finer-grained and much more machinery.
+	writeMu map[uint32]*sync.Mutex
 
 	closeOnce sync.Once
 }
@@ -46,7 +60,12 @@ func Open(cfg Config) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, groups: map[uint32]*raftx.Group{}, gcOff: make(chan struct{})}
+	n := &Node{
+		cfg:     cfg,
+		groups:  map[uint32]*raftx.Group{},
+		writeMu: map[uint32]*sync.Mutex{},
+		gcOff:   make(chan struct{}),
+	}
 
 	var err error
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
@@ -139,8 +158,23 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	}
 	n.mu.Lock()
 	n.groups[pid] = g
+	if _, ok := n.writeMu[pid]; !ok {
+		n.writeMu[pid] = &sync.Mutex{}
+	}
 	n.mu.Unlock()
 	return nil
+}
+
+// writeLock returns the per-partition write latch.
+func (n *Node) writeLock(pid uint32) *sync.Mutex {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	m, ok := n.writeMu[pid]
+	if !ok {
+		m = &sync.Mutex{}
+		n.writeMu[pid] = m
+	}
+	return m
 }
 
 func (n *Node) group(pid uint32) (*raftx.Group, error) {
@@ -165,6 +199,12 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 	if err != nil {
 		return err
 	}
+	// Held across Simulate AND the propose. A closure that reads before it
+	// writes is only sound if nothing applies in between — see writeMu.
+	lk := n.writeLock(pid)
+	lk.Lock()
+	defer lk.Unlock()
+
 	ops, err := n.data.Simulate(fn)
 	if err != nil {
 		return err // the closure failed; nothing is proposed

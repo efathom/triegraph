@@ -1,0 +1,147 @@
+// Package txn implements snapshot-isolated transactions with Percolator-style
+// two-phase commit for cross-partition writes (spec §7.3).
+//
+// The isolation level is snapshot isolation, deliberately and not by
+// omission: write skew is possible (ADR-5) and is demonstrated by the
+// harness in skew_test.go. Anything worse — dirty reads, lost updates,
+// non-repeatable reads — is not.
+package txn
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// ErrCorruptRecord means a stored record does not decode. It is never
+// recoverable in place: a record this build cannot read is a record written
+// by something else.
+var ErrCorruptRecord = errors.New("txn: corrupt record")
+
+// Kind distinguishes what a record represents.
+type Kind uint8
+
+const (
+	KindPut Kind = iota + 1
+	KindDelete
+	// KindRollback marks a transaction that will never commit. It is a
+	// RECORD, not an absence: without it, "no write record" is ambiguous
+	// between "not decided yet" and "decided to abort", and a reader cannot
+	// tell a live transaction from a dead one.
+	KindRollback
+)
+
+func (k Kind) String() string {
+	switch k {
+	case KindPut:
+		return "put"
+	case KindDelete:
+		return "delete"
+	case KindRollback:
+		return "rollback"
+	}
+	return fmt.Sprintf("Kind(%d)", uint8(k))
+}
+
+func (k Kind) valid() bool { return k >= KindPut && k <= KindRollback }
+
+// Lock is the in-doubt marker on a key.
+//
+// Layout: | start_ts:8 | ttl_ms:8 | kind:1 | primary_len:2 | primary |
+type Lock struct {
+	// Primary is the key holding this transaction's decision. EVERY lock a
+	// transaction stages points at the same one; a reader that meets a lock
+	// asks the primary rather than guessing. That pointer is why
+	// coordinators need no durable state.
+	Primary []byte
+	StartTS uint64
+	Kind    Kind
+	// TTLMillis bounds how long a crashed coordinator can block others.
+	// Only the PRIMARY's TTL is ever consulted: the decision lives there,
+	// and a secondary whose primary is alive must wait however long that
+	// takes. 0 means no expiry.
+	TTLMillis uint64
+}
+
+func (l Lock) Encode() []byte {
+	b := make([]byte, 0, 19+len(l.Primary))
+	b = binary.BigEndian.AppendUint64(b, l.StartTS)
+	b = binary.BigEndian.AppendUint64(b, l.TTLMillis)
+	b = append(b, byte(l.Kind))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(l.Primary)))
+	return append(b, l.Primary...)
+}
+
+func DecodeLock(b []byte) (Lock, error) {
+	if len(b) < 19 {
+		return Lock{}, fmt.Errorf("%w: lock is %d bytes, want at least 19", ErrCorruptRecord, len(b))
+	}
+	l := Lock{
+		StartTS:   binary.BigEndian.Uint64(b[0:8]),
+		TTLMillis: binary.BigEndian.Uint64(b[8:16]),
+		Kind:      Kind(b[16]),
+	}
+	n := int(binary.BigEndian.Uint16(b[17:19]))
+	if len(b) != 19+n {
+		return Lock{}, fmt.Errorf("%w: lock claims a %d-byte primary in %d bytes",
+			ErrCorruptRecord, n, len(b))
+	}
+	if n == 0 {
+		// A lock with no primary is unresolvable: there is nowhere to ask
+		// whether the transaction committed, and the key stays stuck.
+		return Lock{}, fmt.Errorf("%w: lock names no primary", ErrCorruptRecord)
+	}
+	if !l.Kind.valid() {
+		return Lock{}, fmt.Errorf("%w: lock kind %d", ErrCorruptRecord, b[16])
+	}
+	l.Primary = append([]byte(nil), b[19:]...)
+	return l, nil
+}
+
+// IsPrimary reports whether this lock's key is its own transaction's primary
+// — how a resolver knows it has reached the decision point.
+func (l Lock) IsPrimary(userKey []byte) bool {
+	return len(l.Primary) == len(userKey) && string(l.Primary) == string(userKey)
+}
+
+// Expired reports whether the lock's TTL has elapsed at nowMillis.
+//
+// Measured from StartTS's physical component, which comes from PD — so a
+// coordinator's own clock cannot keep a dead transaction alive, and a
+// reader's cannot kill a live one early.
+func (l Lock) Expired(nowMillis uint64) bool {
+	if l.TTLMillis == 0 {
+		return false
+	}
+	startMillis := l.StartTS >> 18 // pd.LogicalBits
+	return nowMillis > startMillis+l.TTLMillis
+}
+
+// WriteRecord is a transaction's decision for one key.
+//
+// Layout: | start_ts:8 | kind:1 |
+type WriteRecord struct {
+	StartTS uint64
+	Kind    Kind
+}
+
+func (w WriteRecord) Encode() []byte {
+	b := make([]byte, 0, 9)
+	b = binary.BigEndian.AppendUint64(b, w.StartTS)
+	return append(b, byte(w.Kind))
+}
+
+func DecodeWriteRecord(b []byte) (WriteRecord, error) {
+	if len(b) != 9 {
+		return WriteRecord{}, fmt.Errorf("%w: write record is %d bytes, want 9",
+			ErrCorruptRecord, len(b))
+	}
+	w := WriteRecord{StartTS: binary.BigEndian.Uint64(b[0:8]), Kind: Kind(b[8])}
+	if !w.Kind.valid() {
+		return WriteRecord{}, fmt.Errorf("%w: write record kind %d", ErrCorruptRecord, b[8])
+	}
+	return w, nil
+}
+
+// Committed reports whether this record means the transaction committed.
+func (w WriteRecord) Committed() bool { return w.Kind != KindRollback }

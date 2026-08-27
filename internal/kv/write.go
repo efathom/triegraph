@@ -265,6 +265,33 @@ func (x *Txn) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
 	return out, nil
 }
 
+// ErrStopScan ends a scan early. It is not a failure: ScanFrom returns it
+// unwrapped so a caller can tell "I stopped" from "it broke".
+var ErrStopScan = errors.New("kv: scan stopped")
+
+// ScanFrom calls fn for each key/value under prefix, starting at seek.
+//
+// The seek is what makes an MVCC read one lookup instead of a full version
+// scan: keys carry complemented timestamps, so seeking to the read
+// timestamp lands on the newest visible version and the caller stops there.
+func (x *Txn) ScanFrom(prefix, seek []byte, fn func(k, v []byte) error) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
+		item := it.Item()
+		v, err := item.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		if err := fn(item.KeyCopy(nil), v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ScanPrefix calls fn for every key/value pair under prefix, in key order.
 // The slices passed to fn are copies and remain valid after it returns.
 func (x *Txn) ScanPrefix(prefix []byte, fn func(k, v []byte) error) error {

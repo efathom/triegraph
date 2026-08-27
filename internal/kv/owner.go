@@ -31,6 +31,20 @@ func OwnerVID(key []byte) (uint64, bool) {
 			return 0, false
 		}
 		return binary.BigEndian.Uint64(key[len(key)-8:]), true
+	case TagTxnData, TagTxnLock, TagTxnWrite:
+		// A transactional row is owned by whatever its USER key is owned
+		// by. The user key is a complete kv key, so this is one level of
+		// unwrapping, not a general recursion. Without it a split moves a
+		// vertex's data but leaves its locks behind, and the vertex is then
+		// permanently in doubt in a partition that no longer holds it.
+		inner := key[HdrLen:]
+		if Tag(key[PIDLen]) != TagTxnLock {
+			if len(inner) < 8 {
+				return 0, false
+			}
+			inner = inner[:len(inner)-8] // strip the version suffix
+		}
+		return OwnerVID(inner)
 	default:
 		// TagStats, TagApplyState, TagExtID and anything unrecognised are
 		// per-partition, not per-vertex.

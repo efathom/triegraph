@@ -28,7 +28,7 @@ func TestWriteOutsideTheRangeIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := n.narrowRangeForTest(ctx, 1, kv.VIDRange{Lo: 0, Hi: 100}); err != nil {
+	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 0, Hi: 100}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
@@ -49,7 +49,7 @@ func TestRefusedWriteCommitsNothing(t *testing.T) {
 	n := singleNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := n.narrowRangeForTest(ctx, 1, kv.VIDRange{Lo: 0, Hi: 100}); err != nil {
+	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 0, Hi: 100}); err != nil {
 		t.Fatal(err)
 	}
 	_ = n.Write(ctx, 1, func(x *kv.Txn) error {
@@ -77,7 +77,7 @@ func TestPartitionRowsAreNotRangeChecked(t *testing.T) {
 	n := singleNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := n.narrowRangeForTest(ctx, 1, kv.VIDRange{Lo: 0, Hi: 10}); err != nil {
+	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 0, Hi: 10}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
@@ -109,7 +109,7 @@ func TestRangeSurvivesRestart(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	want := kv.VIDRange{Lo: 0, Hi: 777}
-	if err := n.narrowRangeForTest(ctx, 1, want); err != nil {
+	if err := n.SetRange(ctx, 1, want); err != nil {
 		t.Fatal(err)
 	}
 	cancel()

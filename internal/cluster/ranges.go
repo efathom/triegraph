@@ -75,10 +75,14 @@ func checkRange(pid uint32, r kv.VIDRange, ops []kv.Op) error {
 	return nil
 }
 
-// narrowRangeForTest replicates a range change on its own. Production
-// narrows a range as part of a split; this is the seam that lets the guard
-// be tested without one.
-func (n *Node) narrowRangeForTest(ctx context.Context, pid uint32, r kv.VIDRange) error {
+// SetRange replicates a partition's ownership range.
+//
+// Production narrows a range only as part of a split, so this is the only
+// way to give a cluster that starts with several partitions the ranges it
+// should have had. It is deliberately not part of Open: a node's config says
+// which partitions it hosts, not which slice of the keyspace each holds —
+// that is PD's to decide, and PD is not necessarily running yet.
+func (n *Node) SetRange(ctx context.Context, pid uint32, r kv.VIDRange) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err

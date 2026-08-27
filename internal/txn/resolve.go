@@ -1,0 +1,112 @@
+package txn
+
+import (
+	"errors"
+	"fmt"
+
+	"triegraph/internal/kv"
+)
+
+// ErrStillPending means the transaction has not decided yet. The caller
+// retries rather than guessing.
+var ErrStillPending = errors.New("txn: transaction is still pending")
+
+// Status is a transaction's decision, as read from its primary.
+type Status int
+
+const (
+	StatusPending Status = iota
+	StatusCommitted
+	StatusRolledBack
+)
+
+func (s Status) String() string {
+	switch s {
+	case StatusPending:
+		return "pending"
+	case StatusCommitted:
+		return "committed"
+	case StatusRolledBack:
+		return "rolled back"
+	}
+	return "unknown"
+}
+
+// CheckPrimary determines a transaction's fate from its primary key, rolling
+// the primary back if its coordinator has been gone longer than the TTL.
+//
+// THE rule: a transaction is committed if and only if its primary has a
+// commit record. Everything else follows.
+//
+// This must run inside a WRITE closure, because the expired-TTL case writes
+// a rollback record. That write is what makes the decision final.
+func CheckPrimary(x *kv.Txn, pid uint32, primary []byte, startTS, nowMillis uint64) (Status, uint64, error) {
+	l, locked, err := ReadLock(x, pid, primary)
+	if err != nil {
+		return StatusPending, 0, err
+	}
+	if locked && l.StartTS == startTS {
+		if !l.Expired(nowMillis) {
+			// The coordinator may simply be slow. Killing it here would
+			// abort transactions for being unlucky.
+			return StatusPending, 0, nil
+		}
+		// The coordinator is presumed gone. Roll the PRIMARY back now, and
+		// note the order: this write is what makes the decision final. Once
+		// the primary has a rollback record, no coordinator can commit the
+		// transaction, because CommitKeys refuses a key whose lock is gone.
+		// Touching a secondary first would leave a window in which the
+		// coordinator wakes, commits the primary, and the transaction is
+		// torn.
+		if err := RollbackKeys(x, pid, [][]byte{primary}, startTS); err != nil {
+			return StatusPending, 0, err
+		}
+		return StatusRolledBack, 0, nil
+	}
+
+	// No lock of ours on the primary: the decision is already recorded.
+	rec, commitTS, found, err := LatestWrite(x, pid, primary, ^uint64(0))
+	if err != nil {
+		return StatusPending, 0, err
+	}
+	for found && rec.StartTS != startTS {
+		// A newer transaction's record. Walk back to ours.
+		if commitTS == 0 {
+			found = false
+			break
+		}
+		rec, commitTS, found, err = LatestWrite(x, pid, primary, commitTS-1)
+		if err != nil {
+			return StatusPending, 0, err
+		}
+	}
+	switch {
+	case !found:
+		// No lock and no record. The transaction never prewrote here, or a
+		// resolver already cleaned it. Treat as aborted: a transaction with
+		// no evidence anywhere cannot have committed.
+		return StatusRolledBack, 0, nil
+	case rec.Committed():
+		return StatusCommitted, commitTS, nil
+	default:
+		return StatusRolledBack, 0, nil
+	}
+}
+
+// ResolveOnPartition applies a decided transaction's fate to one of its keys.
+func ResolveOnPartition(x *kv.Txn, pid uint32, key []byte, l Lock, status Status, commitTS uint64) error {
+	switch status {
+	case StatusCommitted:
+		if commitTS == 0 {
+			return fmt.Errorf("txn: rolling %x forward with no commit timestamp", key)
+		}
+		// The SAME commit timestamp as the primary. A different one would
+		// place the two halves of one transaction at different points in
+		// the global order, which is a torn transaction with extra steps.
+		return CommitKeys(x, pid, [][]byte{key}, l.StartTS, commitTS)
+	case StatusRolledBack:
+		return RollbackKeys(x, pid, [][]byte{key}, l.StartTS)
+	default:
+		return fmt.Errorf("%w: %x held by transaction %d", ErrStillPending, key, l.StartTS)
+	}
+}
