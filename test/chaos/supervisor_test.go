@@ -89,3 +89,33 @@ func TestLosingQuorumIsSurvivable(t *testing.T) {
 		t.Fatal("the cluster did not recover after quorum returned")
 	}
 }
+
+// A minority partition must lose leadership; the majority must keep it.
+// This is the fault a kill cannot produce: every node stays up and each
+// side believes it is fine.
+func TestAMinorityPartitionLosesLeadership(t *testing.T) {
+	s := Start(t, 3)
+	s.WaitReady(t)
+	if !s.WaitLeader(t, 1, 30*time.Second) {
+		t.Fatal("no initial leader")
+	}
+	leader := s.LeaderID(t, 1)
+
+	var majority []uint64
+	for _, id := range s.Alive() {
+		if id != leader {
+			majority = append(majority, id)
+		}
+	}
+	// Isolate the leader. With CheckQuorum it must step down, and the two
+	// survivors must elect between themselves.
+	s.Proxy().Isolate([]uint64{leader}, majority)
+	if !s.WaitLeaderAmong(t, 1, majority, 60*time.Second) {
+		t.Fatal("the majority side never elected a leader after the old one was isolated")
+	}
+
+	s.Proxy().HealAll()
+	if !s.WaitLeader(t, 1, 60*time.Second) {
+		t.Fatal("the cluster did not settle after healing")
+	}
+}
