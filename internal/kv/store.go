@@ -237,22 +237,23 @@ func (x *Txn) Delete(key []byte) error {
 // Note: SetEdge is not idempotent for statistics — re-writing the same edge
 // double-counts the edge-type counter. Exactness is left to the ingest path,
 // which writes each edge once.
-// SetEdge writes both halves of an edge under one partition.
+// SetEdgeLocal writes both halves of an edge under ONE partition.
 //
-// This is correct ONLY when src and dst are in the same partition. For an
-// edge that crosses a boundary, use SetEdgeOut in the source's partition and
-// SetEdgeIn in the destination's — see those two.
-func (x *Txn) SetEdge(pid uint32, src uint64, etype uint16, dst, seq uint64, props []byte) error {
-	if err := x.Set(AdjOutKey(pid, src, etype, dst, seq), props); err != nil {
+// Correct only when src and dst are in the same partition — which is every
+// single-partition store, and no crossing edge. It is named for that
+// precondition because the version that was not (SetEdge) compiled, looked
+// right, and quietly put the in-row in a partition that did not own it:
+// OwnerVID says that row belongs to dst, so the next split moved it
+// somewhere no lookup would find.
+//
+// Production code writes the two halves separately, each in its owner's
+// partition. This exists for single-partition fixtures, where saying it in
+// one call is clearer than saying it in two.
+func (x *Txn) SetEdgeLocal(pid uint32, src uint64, etype uint16, dst, seq uint64, props []byte) error {
+	if err := x.SetEdgeOut(pid, src, etype, dst, seq, props); err != nil {
 		return err
 	}
-	x.touched = append(x.touched, src, dst)
-	if err := x.Set(AdjInKey(pid, dst, etype, src, seq), nil); err != nil {
-		return err
-	}
-	// Statistics are exact counts (spec §4.4); the planner reads them to
-	// pick anchors and expand directions.
-	return x.bumpCounter(EdgeTypeCountKey(pid, etype))
+	return x.SetEdgeIn(pid, dst, etype, src, seq)
 }
 
 // SetEdgeOut writes only the forward half of an edge: the row owned by src.
@@ -263,10 +264,28 @@ func (x *Txn) SetEdge(pid uint32, src uint64, etype uint16, dst, seq uint64, pro
 // it, where a split will move it somewhere no lookup will find it. The two
 // halves are written separately, each in its owner's partition.
 //
-// The edge-type counter is bumped HERE and not in SetEdgeIn, so a crossing
-// edge is counted exactly once, at its source.
+// IDEMPOTENT: the edge-type counter is bumped only when the adjacency row
+// did not already exist. cluster.Node.Write replicates effects through Raft
+// and a client whose ProposeWait timed out will retry, applying the batch
+// twice; the rows survive that because Set is idempotent, but a
+// double-counted statistic does not heal. plan.NewKVStats reads that
+// counter to choose anchors and expansion directions, so an inflated one is
+// a permanently worse plan.
+//
+// The counter is bumped HERE and not in SetEdgeIn, so a crossing edge is
+// counted exactly once, at its source.
 func (x *Txn) SetEdgeOut(pid uint32, src uint64, etype uint16, dst, seq uint64, props []byte) error {
-	if err := x.Set(AdjOutKey(pid, src, etype, dst, seq), props); err != nil {
+	key := AdjOutKey(pid, src, etype, dst, seq)
+	_, err := x.Get(key)
+	switch {
+	case err == nil:
+		// Already present. Rewrite the row — properties may have changed —
+		// but do not count it again.
+		return x.Set(key, props)
+	case !errors.Is(err, ErrNotFound):
+		return err
+	}
+	if err := x.Set(key, props); err != nil {
 		return err
 	}
 	x.touched = append(x.touched, src)
@@ -274,6 +293,9 @@ func (x *Txn) SetEdgeOut(pid uint32, src uint64, etype uint16, dst, seq uint64, 
 }
 
 // SetEdgeIn writes only the reverse half: the row owned by dst.
+//
+// Idempotent without an existence check: it writes an empty value and keeps
+// no counter, so writing it twice is already a no-op on the bytes.
 func (x *Txn) SetEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) error {
 	if err := x.Set(AdjInKey(pid, dst, etype, src, seq), nil); err != nil {
 		return err

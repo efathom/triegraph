@@ -15,7 +15,7 @@ func loadGraph(t *testing.T, edges [][3]uint64) *kv.Store {
 	t.Cleanup(func() { _ = s.Close() })
 	if err := s.Update(func(x *kv.Txn) error {
 		for _, e := range edges {
-			if err := x.SetEdge(1, e[0], uint16(e[2]), e[1], 0, nil); err != nil {
+			if err := x.SetEdgeLocal(1, e[0], uint16(e[2]), e[1], 0, nil); err != nil {
 				return err
 			}
 		}

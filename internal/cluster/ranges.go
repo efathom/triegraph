@@ -14,6 +14,27 @@ import (
 // It is RETRYABLE: refresh the directory and route again.
 var ErrOutOfRange = errors.New("cluster: vertex is outside this partition's range")
 
+// NextVertexID allocates a vertex id for a partition this node leads.
+//
+// It reads the partition's own range record rather than taking a range from
+// the caller: the caller would have to get it from PD, and a stale range
+// there produces a vid in the wrong partition — the exact failure this
+// exists to prevent. The range record is written by split and is the
+// partition's own account of what it owns.
+func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
+	r, err := n.Range(pid)
+	if err != nil {
+		return 0, err
+	}
+	var vid uint64
+	err = n.Write(ctx, pid, func(x *kv.Txn) error {
+		v, e := x.NextVertexIDIn(pid, r)
+		vid = v
+		return e
+	})
+	return vid, err
+}
+
 // Range reports the vertex-id range a partition owns.
 //
 // An absent record means the whole keyspace. That is the state every cluster

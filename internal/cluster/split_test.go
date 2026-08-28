@@ -17,7 +17,7 @@ func seedVertices(t *testing.T, n *Node, pid uint32, vids ...uint64) {
 			if err := x.CreateVertex(pid, v, []uint16{7}); err != nil {
 				return err
 			}
-			return x.SetEdge(pid, v, 3, v+1, 0, nil)
+			return x.SetEdgeLocal(pid, v, 3, v+1, 0, nil)
 		}); err != nil {
 			t.Fatalf("seed %d: %v", v, err)
 		}

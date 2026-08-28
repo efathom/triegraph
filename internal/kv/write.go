@@ -50,6 +50,48 @@ func (x *Txn) NextVertexID(pid uint32) (uint64, error) {
 	return next, nil
 }
 
+// ErrRangeExhausted means a partition has allocated every vertex id its
+// range contains.
+var ErrRangeExhausted = errors.New("kv: partition's vertex-id range is exhausted")
+
+// NextVertexIDIn allocates a fresh vid INSIDE r.
+//
+// The counter is a per-partition offset, so the id it yields is r.Lo + n.
+// That is the whole point: pd.Directory.Route names a partition by vertex-id
+// range, so a vid outside its own partition's range is written to one
+// partition and read from another — unreachable, with nothing reporting an
+// error. NextVertexID (which counts from 1 regardless of range) is correct
+// only for a single-partition store that owns the whole keyspace.
+//
+// Exhaustion is an error, never a wrap: wrapping past r.Hi would allocate an
+// id the NEXT partition owns, and the two would disagree about who holds it.
+func (x *Txn) NextVertexIDIn(pid uint32, r VIDRange) (uint64, error) {
+	if r.Empty() {
+		return 0, fmt.Errorf("kv: partition %d has an empty range [%d,%d)", pid, r.Lo, r.Hi)
+	}
+	k := NextVertexIDKey(pid)
+	var n uint64
+	if v, err := x.Get(k); err == nil {
+		if len(v) != 8 {
+			return 0, fmt.Errorf("kv: vertex counter for partition %d is %d bytes, want 8", pid, len(v))
+		}
+		n = binary.BigEndian.Uint64(v)
+	} else if !errors.Is(err, ErrNotFound) {
+		return 0, err
+	}
+
+	// r.Hi - r.Lo cannot overflow: both are uint64 and Hi > Lo, checked by
+	// Empty above.
+	if n >= r.Hi-r.Lo {
+		return 0, fmt.Errorf("%w: partition %d has issued %d ids in [%d,%d)",
+			ErrRangeExhausted, pid, n, r.Lo, r.Hi)
+	}
+	if err := x.Set(k, binary.BigEndian.AppendUint64(nil, n+1)); err != nil {
+		return 0, err
+	}
+	return r.Lo + n, nil
+}
+
 // CreateVertex writes the vertex stub (tag 0x04) and a label-index entry
 // (tag 0x05) per label, maintaining the per-label cardinality counters.
 // Idempotent for an existing vid: re-creating a vertex with a label it
@@ -243,6 +285,15 @@ func (x *Txn) ResolveExtID(pid uint32, label uint16, extID uint64) (uint64, bool
 		return 0, false, err
 	}
 	return vid, true, nil
+}
+
+// PutExtID records the internal id assigned to a source's external id.
+//
+// ResolveExtID allocates a vid on a miss; this does not. A bulk loader
+// assigns ids itself — it has to, because the id must land inside the
+// partition's range — so it needs a plain writer.
+func (x *Txn) PutExtID(pid uint32, label uint16, extID, vid uint64) error {
+	return x.Set(ExtIDKey(pid, label, extID), binary.BigEndian.AppendUint64(nil, vid))
 }
 
 // LabelVertices scans the label index (tag 0x05) ascending, returning all
