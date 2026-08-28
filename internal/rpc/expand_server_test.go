@@ -18,6 +18,14 @@ type fakeLocal struct {
 	err    error
 }
 
+// No expansion test exercises metadata, so these are zero-value stubs that
+// exist only to satisfy LocalStore.
+func (f *fakeLocal) VertexExists(uint32, uint64) (bool, error) { return false, nil }
+func (f *fakeLocal) VertexProp(uint32, uint64, uint16) ([]byte, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeLocal) VertexHasLabel(uint32, uint64, uint16) (bool, error) { return false, nil }
+
 func (f *fakeLocal) LabelVertices(_ uint32, _ uint16) ([]uint64, error) {
 	if f.err != nil {
 		return nil, f.err
