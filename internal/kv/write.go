@@ -287,6 +287,15 @@ func (x *Txn) ResolveExtID(pid uint32, label uint16, extID uint64) (uint64, bool
 	return vid, true, nil
 }
 
+// PutExtID records the internal id assigned to a source's external id.
+//
+// ResolveExtID allocates a vid on a miss; this does not. A bulk loader
+// assigns ids itself — it has to, because the id must land inside the
+// partition's range — so it needs a plain writer.
+func (x *Txn) PutExtID(pid uint32, label uint16, extID, vid uint64) error {
+	return x.Set(ExtIDKey(pid, label, extID), binary.BigEndian.AppendUint64(nil, vid))
+}
+
 // LabelVertices scans the label index (tag 0x05) ascending, returning all
 // vids holding label — the ScanAll{ByLabel} primitive (spec §8.5).
 //
