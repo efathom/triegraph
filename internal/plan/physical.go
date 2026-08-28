@@ -34,13 +34,18 @@ type Env struct {
 	// engine finds only the anchors that happen to live in the partition
 	// the query was planned on, and returns a fraction of the answer with
 	// no error.
-	Scan   exec.VertexScanner
-	Props  exec.PropertySource
-	Labels exec.LabelSource
-	Txn    *kv.Txn
-	PID    uint32
-	Params map[string]any
-	Cat    catalog.Catalog
+	Scan exec.VertexScanner
+	// Prefetch, when set, warms vertex metadata a block of rows at a time
+	// beneath every operator that reads attributes. nil means
+	// single-partition, where a metadata read is a local point get and
+	// batching would only add latency.
+	Prefetch exec.Prefetcher
+	Props    exec.PropertySource
+	Labels   exec.LabelSource
+	Txn      *kv.Txn
+	PID      uint32
+	Params   map[string]any
+	Cat      catalog.Catalog
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -87,6 +92,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if env.Labels == nil {
 			return nil, fmt.Errorf("plan: label check on %q needs a label source", t.Var)
 		}
+		in = withPrefetch(t, in, env)
 		labels := append([]uint16(nil), t.Labels...)
 		v := t.Var
 		return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
@@ -127,6 +133,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
+		in = withPrefetch(t, in, env)
 		return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
 			v, err := EvalExpr(t.Pred, r, env)
 			if err != nil {
@@ -141,6 +148,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
+		in = withPrefetch(t, in, env)
 		if t.Keep != nil {
 			// A prune, not a projection: the columns already exist.
 			return exec.NewProduce(in, append([]string(nil), t.Keep...)), nil

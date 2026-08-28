@@ -36,3 +36,25 @@ func compileExpand(t *ExpandOp, in exec.Operator, env Env) exec.Operator {
 		return exec.NewExpand(in, env.Cursors, t.From, t.To)
 	}
 }
+
+// withPrefetch wraps an operator's input so a block of rows has its vertex
+// metadata warmed before that operator reads any of it.
+//
+// Per-operator, not once at the root: a prefetch above the whole plan is
+// useless to a filter beneath it, and one below every operator would be
+// redundant. Only LabelFilter, FilterOp and ProjectOp read attributes, so
+// only they are wrapped — each over exactly the variables IT reads.
+//
+// A plan with a filter and a projection therefore makes two passes. The
+// second is mostly cache hits: CollectMetaKeys is query-wide, so the first
+// pass already fetched the columns the second one wants.
+func withPrefetch(n Node, in exec.Operator, env Env) exec.Operator {
+	if env.Prefetch == nil {
+		return in
+	}
+	vars := attrVars(n)
+	if len(vars) == 0 {
+		return in
+	}
+	return exec.NewPropertyFetch(in, env.Prefetch, vars)
+}
