@@ -2,6 +2,7 @@ package kv
 
 import (
 	"encoding/binary"
+	"errors"
 	"sort"
 	"testing"
 )
@@ -112,5 +113,142 @@ func TestCreateVertexAndFirstLabelVertex(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// openTestStore opens an in-memory store, in the shape the existing tests
+// in this file use inline.
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// A vid must land inside its partition's own range. Route(vid) names a
+// partition by range, so a vid outside its range is a row nothing can find
+// — written to one partition and read from another, with no error.
+func TestNextVertexIDInStaysInsideTheRange(t *testing.T) {
+	s := openTestStore(t)
+	r := VIDRange{Lo: 1000, Hi: 2000}
+
+	var got []uint64
+	for i := 0; i < 3; i++ {
+		if err := s.Update(func(x *Txn) error {
+			v, err := x.NextVertexIDIn(7, r)
+			got = append(got, v)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range got {
+		if !r.Contains(v) {
+			t.Errorf("allocated vid %d outside range [%d,%d)", v, r.Lo, r.Hi)
+		}
+	}
+	// Strictly increasing, so two vertices never collide.
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Errorf("allocations %v are not strictly increasing", got)
+		}
+	}
+}
+
+// Two partitions must not hand out the same id, even though both counters
+// start at zero — that is the whole failure being fixed.
+func TestNextVertexIDInSeparatesPartitions(t *testing.T) {
+	s := openTestStore(t)
+	lo := VIDRange{Lo: 0, Hi: 1000}
+	hi := VIDRange{Lo: 1000, Hi: 2000}
+
+	var a, b uint64
+	if err := s.Update(func(x *Txn) error {
+		var err error
+		if a, err = x.NextVertexIDIn(1, lo); err != nil {
+			return err
+		}
+		b, err = x.NextVertexIDIn(2, hi)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Fatalf("partitions 1 and 2 both allocated vid %d", a)
+	}
+	if !lo.Contains(a) || !hi.Contains(b) {
+		t.Errorf("vids %d and %d are not in their own ranges", a, b)
+	}
+}
+
+// A full partition is an ERROR. Wrapping past Hi would allocate an id the
+// next partition owns, and the two would then disagree about who holds it.
+func TestNextVertexIDInRefusesToLeaveTheRange(t *testing.T) {
+	s := openTestStore(t)
+	r := VIDRange{Lo: 10, Hi: 12} // room for exactly two
+
+	if err := s.Update(func(x *Txn) error {
+		for i := 0; i < 2; i++ {
+			if _, err := x.NextVertexIDIn(3, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Update(func(x *Txn) error {
+		_, e := x.NextVertexIDIn(3, r)
+		return e
+	})
+	if err == nil {
+		t.Fatal("a third allocation from a two-vertex range succeeded; " +
+			"it would collide with the next partition")
+	}
+	if !errors.Is(err, ErrRangeExhausted) {
+		t.Errorf("got %v, want ErrRangeExhausted", err)
+	}
+}
+
+// A split narrows a range. The counter keeps counting where it was, and
+// only fails once it has actually passed the new bound.
+func TestNextVertexIDInSurvivesANarrowedRange(t *testing.T) {
+	s := openTestStore(t)
+	wide := VIDRange{Lo: 0, Hi: 100}
+
+	if err := s.Update(func(x *Txn) error {
+		for i := 0; i < 5; i++ {
+			if _, err := x.NextVertexIDIn(4, wide); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A split at 50 leaves this partition [0,50): still room.
+	narrowed := VIDRange{Lo: 0, Hi: 50}
+	var v uint64
+	if err := s.Update(func(x *Txn) error {
+		var e error
+		v, e = x.NextVertexIDIn(4, narrowed)
+		return e
+	}); err != nil {
+		t.Fatalf("a narrowed range that still has room refused: %v", err)
+	}
+	if !narrowed.Contains(v) {
+		t.Errorf("vid %d is outside the narrowed range", v)
+	}
+
+	// A split at 3 leaves it full: the counter is already past.
+	if err := s.Update(func(x *Txn) error {
+		_, e := x.NextVertexIDIn(4, VIDRange{Lo: 0, Hi: 3})
+		return e
+	}); !errors.Is(err, ErrRangeExhausted) {
+		t.Errorf("a range narrower than the counter gave %v, want ErrRangeExhausted", err)
 	}
 }
