@@ -19,9 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Expansion_Expand_FullMethodName      = "/triegraph.expand.v1.Expansion/Expand"
-	Expansion_ExpandBatch_FullMethodName = "/triegraph.expand.v1.Expansion/ExpandBatch"
-	Expansion_ScanLabel_FullMethodName   = "/triegraph.expand.v1.Expansion/ScanLabel"
+	Expansion_Expand_FullMethodName          = "/triegraph.expand.v1.Expansion/Expand"
+	Expansion_ExpandBatch_FullMethodName     = "/triegraph.expand.v1.Expansion/ExpandBatch"
+	Expansion_ScanLabel_FullMethodName       = "/triegraph.expand.v1.Expansion/ScanLabel"
+	Expansion_FetchVertexMeta_FullMethodName = "/triegraph.expand.v1.Expansion/FetchVertexMeta"
 )
 
 // ExpansionClient is the client API for Expansion service.
@@ -49,6 +50,14 @@ type ExpansionClient interface {
 	// Without this a distributed query finds anchors only where it happens to
 	// be planned, and silently returns a fraction of the answer.
 	ScanLabel(ctx context.Context, in *ScanLabelRequest, opts ...grpc.CallOption) (*ScanLabelResponse, error)
+	// FetchVertexMeta returns labels and properties for many vertices in one
+	// partition.
+	//
+	// The caller names the attributes it wants, because it knows: the planner
+	// has the whole query and can see every property and label it mentions.
+	// "Send everything" would ship fifteen LDBC columns to answer a query
+	// that reads one.
+	FetchVertexMeta(ctx context.Context, in *FetchVertexMetaRequest, opts ...grpc.CallOption) (*FetchVertexMetaResponse, error)
 }
 
 type expansionClient struct {
@@ -92,6 +101,16 @@ func (c *expansionClient) ScanLabel(ctx context.Context, in *ScanLabelRequest, o
 	return out, nil
 }
 
+func (c *expansionClient) FetchVertexMeta(ctx context.Context, in *FetchVertexMetaRequest, opts ...grpc.CallOption) (*FetchVertexMetaResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FetchVertexMetaResponse)
+	err := c.cc.Invoke(ctx, Expansion_FetchVertexMeta_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ExpansionServer is the server API for Expansion service.
 // All implementations must embed UnimplementedExpansionServer
 // for forward compatibility.
@@ -117,6 +136,14 @@ type ExpansionServer interface {
 	// Without this a distributed query finds anchors only where it happens to
 	// be planned, and silently returns a fraction of the answer.
 	ScanLabel(context.Context, *ScanLabelRequest) (*ScanLabelResponse, error)
+	// FetchVertexMeta returns labels and properties for many vertices in one
+	// partition.
+	//
+	// The caller names the attributes it wants, because it knows: the planner
+	// has the whole query and can see every property and label it mentions.
+	// "Send everything" would ship fifteen LDBC columns to answer a query
+	// that reads one.
+	FetchVertexMeta(context.Context, *FetchVertexMetaRequest) (*FetchVertexMetaResponse, error)
 	mustEmbedUnimplementedExpansionServer()
 }
 
@@ -135,6 +162,9 @@ func (UnimplementedExpansionServer) ExpandBatch(context.Context, *ExpandBatchReq
 }
 func (UnimplementedExpansionServer) ScanLabel(context.Context, *ScanLabelRequest) (*ScanLabelResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ScanLabel not implemented")
+}
+func (UnimplementedExpansionServer) FetchVertexMeta(context.Context, *FetchVertexMetaRequest) (*FetchVertexMetaResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FetchVertexMeta not implemented")
 }
 func (UnimplementedExpansionServer) mustEmbedUnimplementedExpansionServer() {}
 func (UnimplementedExpansionServer) testEmbeddedByValue()                   {}
@@ -200,6 +230,24 @@ func _Expansion_ScanLabel_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Expansion_FetchVertexMeta_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FetchVertexMetaRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ExpansionServer).FetchVertexMeta(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Expansion_FetchVertexMeta_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ExpansionServer).FetchVertexMeta(ctx, req.(*FetchVertexMetaRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Expansion_ServiceDesc is the grpc.ServiceDesc for Expansion service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -214,6 +262,10 @@ var Expansion_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ScanLabel",
 			Handler:    _Expansion_ScanLabel_Handler,
+		},
+		{
+			MethodName: "FetchVertexMeta",
+			Handler:    _Expansion_FetchVertexMeta_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

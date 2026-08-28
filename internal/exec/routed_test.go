@@ -190,6 +190,13 @@ func (f *fakeExpansionClient) Expand(ctx context.Context,
 	return &fakeExpandStream{f: f}, nil
 }
 
+// Metadata is exercised by routedmeta_test.go's own client; this stub only
+// keeps fakeExpansionClient satisfying rpc.ExpansionClient.
+func (f *fakeExpansionClient) FetchVertexMeta(ctx context.Context, in *rpc.FetchVertexMetaRequest,
+	opts ...grpc.CallOption) (*rpc.FetchVertexMetaResponse, error) {
+	return &rpc.FetchVertexMetaResponse{}, nil
+}
+
 func (f *fakeExpansionClient) ScanLabel(ctx context.Context, in *rpc.ScanLabelRequest,
 	opts ...grpc.CallOption) (*rpc.ScanLabelResponse, error) {
 	f.lastPID = in.GetPid()

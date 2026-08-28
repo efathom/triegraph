@@ -21,6 +21,263 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type FetchVertexMetaRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Pid   uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Vids  []uint64               `protobuf:"varint,2,rep,packed,name=vids,proto3" json:"vids,omitempty"`
+	// props are the property ids to return, empty for none.
+	Props []uint32 `protobuf:"varint,3,rep,packed,name=props,proto3" json:"props,omitempty"`
+	// labels are the label ids to TEST, empty for none. The answer says which
+	// of these the vertex carries — not which labels it has, which would need
+	// a scan of a label-major index.
+	Labels        []uint32 `protobuf:"varint,4,rep,packed,name=labels,proto3" json:"labels,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FetchVertexMetaRequest) Reset() {
+	*x = FetchVertexMetaRequest{}
+	mi := &file_proto_expand_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FetchVertexMetaRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FetchVertexMetaRequest) ProtoMessage() {}
+
+func (x *FetchVertexMetaRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_expand_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FetchVertexMetaRequest.ProtoReflect.Descriptor instead.
+func (*FetchVertexMetaRequest) Descriptor() ([]byte, []int) {
+	return file_proto_expand_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *FetchVertexMetaRequest) GetPid() uint32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *FetchVertexMetaRequest) GetVids() []uint64 {
+	if x != nil {
+		return x.Vids
+	}
+	return nil
+}
+
+func (x *FetchVertexMetaRequest) GetProps() []uint32 {
+	if x != nil {
+		return x.Props
+	}
+	return nil
+}
+
+func (x *FetchVertexMetaRequest) GetLabels() []uint32 {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+type FetchVertexMetaResponse struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Vertices []*VertexMetaPb        `protobuf:"bytes,1,rep,name=vertices,proto3" json:"vertices,omitempty"`
+	// error is set when the whole request failed.
+	Error         string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FetchVertexMetaResponse) Reset() {
+	*x = FetchVertexMetaResponse{}
+	mi := &file_proto_expand_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FetchVertexMetaResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FetchVertexMetaResponse) ProtoMessage() {}
+
+func (x *FetchVertexMetaResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_expand_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FetchVertexMetaResponse.ProtoReflect.Descriptor instead.
+func (*FetchVertexMetaResponse) Descriptor() ([]byte, []int) {
+	return file_proto_expand_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *FetchVertexMetaResponse) GetVertices() []*VertexMetaPb {
+	if x != nil {
+		return x.Vertices
+	}
+	return nil
+}
+
+func (x *FetchVertexMetaResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+type VertexMetaPb struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Vid   uint64                 `protobuf:"varint,1,opt,name=vid,proto3" json:"vid,omitempty"`
+	// exists distinguishes "this vertex is not in this partition" from "it is
+	// here and has none of what you asked for". Without it a misrouted
+	// request is indistinguishable from a bare vertex, and a wrong route
+	// becomes a silently blank row.
+	Exists bool          `protobuf:"varint,2,opt,name=exists,proto3" json:"exists,omitempty"`
+	Props  []*PropertyPb `protobuf:"bytes,3,rep,name=props,proto3" json:"props,omitempty"`
+	// has_labels is parallel to the request's `labels`: has_labels[i] answers
+	// labels[i]. A list rather than a map because the caller already has the
+	// key list and a map would repeat it once per vertex.
+	HasLabels     []bool `protobuf:"varint,4,rep,packed,name=has_labels,json=hasLabels,proto3" json:"has_labels,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VertexMetaPb) Reset() {
+	*x = VertexMetaPb{}
+	mi := &file_proto_expand_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VertexMetaPb) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VertexMetaPb) ProtoMessage() {}
+
+func (x *VertexMetaPb) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_expand_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VertexMetaPb.ProtoReflect.Descriptor instead.
+func (*VertexMetaPb) Descriptor() ([]byte, []int) {
+	return file_proto_expand_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *VertexMetaPb) GetVid() uint64 {
+	if x != nil {
+		return x.Vid
+	}
+	return 0
+}
+
+func (x *VertexMetaPb) GetExists() bool {
+	if x != nil {
+		return x.Exists
+	}
+	return false
+}
+
+func (x *VertexMetaPb) GetProps() []*PropertyPb {
+	if x != nil {
+		return x.Props
+	}
+	return nil
+}
+
+func (x *VertexMetaPb) GetHasLabels() []bool {
+	if x != nil {
+		return x.HasLabels
+	}
+	return nil
+}
+
+type PropertyPb struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Prop  uint32                 `protobuf:"varint,1,opt,name=prop,proto3" json:"prop,omitempty"`
+	// value is exec.EncodeValue's tagged encoding, passed through unchanged.
+	//
+	// Not a protobuf oneof: that encoding is already a stable on-disk
+	// contract, and a second value format would have to agree with it
+	// forever. The server hands back the bytes it read.
+	Value         []byte `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PropertyPb) Reset() {
+	*x = PropertyPb{}
+	mi := &file_proto_expand_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PropertyPb) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PropertyPb) ProtoMessage() {}
+
+func (x *PropertyPb) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_expand_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PropertyPb.ProtoReflect.Descriptor instead.
+func (*PropertyPb) Descriptor() ([]byte, []int) {
+	return file_proto_expand_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *PropertyPb) GetProp() uint32 {
+	if x != nil {
+		return x.Prop
+	}
+	return 0
+}
+
+func (x *PropertyPb) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
 type ScanLabelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Pid           uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
@@ -31,7 +288,7 @@ type ScanLabelRequest struct {
 
 func (x *ScanLabelRequest) Reset() {
 	*x = ScanLabelRequest{}
-	mi := &file_proto_expand_proto_msgTypes[0]
+	mi := &file_proto_expand_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -43,7 +300,7 @@ func (x *ScanLabelRequest) String() string {
 func (*ScanLabelRequest) ProtoMessage() {}
 
 func (x *ScanLabelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[0]
+	mi := &file_proto_expand_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -56,7 +313,7 @@ func (x *ScanLabelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanLabelRequest.ProtoReflect.Descriptor instead.
 func (*ScanLabelRequest) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{0}
+	return file_proto_expand_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ScanLabelRequest) GetPid() uint32 {
@@ -86,7 +343,7 @@ type ScanLabelResponse struct {
 
 func (x *ScanLabelResponse) Reset() {
 	*x = ScanLabelResponse{}
-	mi := &file_proto_expand_proto_msgTypes[1]
+	mi := &file_proto_expand_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -98,7 +355,7 @@ func (x *ScanLabelResponse) String() string {
 func (*ScanLabelResponse) ProtoMessage() {}
 
 func (x *ScanLabelResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[1]
+	mi := &file_proto_expand_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -111,7 +368,7 @@ func (x *ScanLabelResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanLabelResponse.ProtoReflect.Descriptor instead.
 func (*ScanLabelResponse) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{1}
+	return file_proto_expand_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ScanLabelResponse) GetVids() []uint64 {
@@ -147,7 +404,7 @@ type ExpandRequest struct {
 
 func (x *ExpandRequest) Reset() {
 	*x = ExpandRequest{}
-	mi := &file_proto_expand_proto_msgTypes[2]
+	mi := &file_proto_expand_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -159,7 +416,7 @@ func (x *ExpandRequest) String() string {
 func (*ExpandRequest) ProtoMessage() {}
 
 func (x *ExpandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[2]
+	mi := &file_proto_expand_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -172,7 +429,7 @@ func (x *ExpandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpandRequest.ProtoReflect.Descriptor instead.
 func (*ExpandRequest) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{2}
+	return file_proto_expand_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ExpandRequest) GetReq() isExpandRequest_Req {
@@ -249,7 +506,7 @@ type OpenCursor struct {
 
 func (x *OpenCursor) Reset() {
 	*x = OpenCursor{}
-	mi := &file_proto_expand_proto_msgTypes[3]
+	mi := &file_proto_expand_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -261,7 +518,7 @@ func (x *OpenCursor) String() string {
 func (*OpenCursor) ProtoMessage() {}
 
 func (x *OpenCursor) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[3]
+	mi := &file_proto_expand_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -274,7 +531,7 @@ func (x *OpenCursor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenCursor.ProtoReflect.Descriptor instead.
 func (*OpenCursor) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{3}
+	return file_proto_expand_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *OpenCursor) GetPid() uint32 {
@@ -319,7 +576,7 @@ type ExpandResponse struct {
 
 func (x *ExpandResponse) Reset() {
 	*x = ExpandResponse{}
-	mi := &file_proto_expand_proto_msgTypes[4]
+	mi := &file_proto_expand_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -331,7 +588,7 @@ func (x *ExpandResponse) String() string {
 func (*ExpandResponse) ProtoMessage() {}
 
 func (x *ExpandResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[4]
+	mi := &file_proto_expand_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -344,7 +601,7 @@ func (x *ExpandResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpandResponse.ProtoReflect.Descriptor instead.
 func (*ExpandResponse) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{4}
+	return file_proto_expand_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ExpandResponse) GetKey() uint64 {
@@ -387,7 +644,7 @@ type ExpandBatchRequest struct {
 
 func (x *ExpandBatchRequest) Reset() {
 	*x = ExpandBatchRequest{}
-	mi := &file_proto_expand_proto_msgTypes[5]
+	mi := &file_proto_expand_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -399,7 +656,7 @@ func (x *ExpandBatchRequest) String() string {
 func (*ExpandBatchRequest) ProtoMessage() {}
 
 func (x *ExpandBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[5]
+	mi := &file_proto_expand_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -412,7 +669,7 @@ func (x *ExpandBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpandBatchRequest.ProtoReflect.Descriptor instead.
 func (*ExpandBatchRequest) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{5}
+	return file_proto_expand_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ExpandBatchRequest) GetPid() uint32 {
@@ -461,7 +718,7 @@ type ExpandBatchResponse struct {
 
 func (x *ExpandBatchResponse) Reset() {
 	*x = ExpandBatchResponse{}
-	mi := &file_proto_expand_proto_msgTypes[6]
+	mi := &file_proto_expand_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -473,7 +730,7 @@ func (x *ExpandBatchResponse) String() string {
 func (*ExpandBatchResponse) ProtoMessage() {}
 
 func (x *ExpandBatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[6]
+	mi := &file_proto_expand_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -486,7 +743,7 @@ func (x *ExpandBatchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExpandBatchResponse.ProtoReflect.Descriptor instead.
 func (*ExpandBatchResponse) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{6}
+	return file_proto_expand_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ExpandBatchResponse) GetExpansions() []*VertexExpansion {
@@ -521,7 +778,7 @@ type VertexExpansion struct {
 
 func (x *VertexExpansion) Reset() {
 	*x = VertexExpansion{}
-	mi := &file_proto_expand_proto_msgTypes[7]
+	mi := &file_proto_expand_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -533,7 +790,7 @@ func (x *VertexExpansion) String() string {
 func (*VertexExpansion) ProtoMessage() {}
 
 func (x *VertexExpansion) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_expand_proto_msgTypes[7]
+	mi := &file_proto_expand_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -546,7 +803,7 @@ func (x *VertexExpansion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VertexExpansion.ProtoReflect.Descriptor instead.
 func (*VertexExpansion) Descriptor() ([]byte, []int) {
-	return file_proto_expand_proto_rawDescGZIP(), []int{7}
+	return file_proto_expand_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *VertexExpansion) GetVid() uint64 {
@@ -574,7 +831,25 @@ var File_proto_expand_proto protoreflect.FileDescriptor
 
 const file_proto_expand_proto_rawDesc = "" +
 	"\n" +
-	"\x12proto/expand.proto\x12\x13triegraph.expand.v1\":\n" +
+	"\x12proto/expand.proto\x12\x13triegraph.expand.v1\"x\n" +
+	"\x16FetchVertexMetaRequest\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x16\n" +
+	"\x04vids\x18\x02 \x03(\x04B\x02\x10\x01R\x04vids\x12\x18\n" +
+	"\x05props\x18\x03 \x03(\rB\x02\x10\x01R\x05props\x12\x1a\n" +
+	"\x06labels\x18\x04 \x03(\rB\x02\x10\x01R\x06labels\"n\n" +
+	"\x17FetchVertexMetaResponse\x12=\n" +
+	"\bvertices\x18\x01 \x03(\v2!.triegraph.expand.v1.VertexMetaPbR\bvertices\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\x92\x01\n" +
+	"\fVertexMetaPb\x12\x10\n" +
+	"\x03vid\x18\x01 \x01(\x04R\x03vid\x12\x16\n" +
+	"\x06exists\x18\x02 \x01(\bR\x06exists\x125\n" +
+	"\x05props\x18\x03 \x03(\v2\x1f.triegraph.expand.v1.PropertyPbR\x05props\x12!\n" +
+	"\n" +
+	"has_labels\x18\x04 \x03(\bB\x02\x10\x01R\thasLabels\"6\n" +
+	"\n" +
+	"PropertyPb\x12\x12\n" +
+	"\x04prop\x18\x01 \x01(\rR\x04prop\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\":\n" +
 	"\x10ScanLabelRequest\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\rR\x05label\"A\n" +
@@ -612,11 +887,12 @@ const file_proto_expand_proto_rawDesc = "" +
 	"\n" +
 	"neighbours\x18\x02 \x03(\x04B\x02\x10\x01R\n" +
 	"neighbours\x12\x1c\n" +
-	"\ttruncated\x18\x03 \x01(\bR\ttruncated2\xa0\x02\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated2\x8e\x03\n" +
 	"\tExpansion\x12U\n" +
 	"\x06Expand\x12\".triegraph.expand.v1.ExpandRequest\x1a#.triegraph.expand.v1.ExpandResponse(\x010\x01\x12`\n" +
 	"\vExpandBatch\x12'.triegraph.expand.v1.ExpandBatchRequest\x1a(.triegraph.expand.v1.ExpandBatchResponse\x12Z\n" +
-	"\tScanLabel\x12%.triegraph.expand.v1.ScanLabelRequest\x1a&.triegraph.expand.v1.ScanLabelResponseB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
+	"\tScanLabel\x12%.triegraph.expand.v1.ScanLabelRequest\x1a&.triegraph.expand.v1.ScanLabelResponse\x12l\n" +
+	"\x0fFetchVertexMeta\x12+.triegraph.expand.v1.FetchVertexMetaRequest\x1a,.triegraph.expand.v1.FetchVertexMetaResponseB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
 	file_proto_expand_proto_rawDescOnce sync.Once
@@ -630,31 +906,39 @@ func file_proto_expand_proto_rawDescGZIP() []byte {
 	return file_proto_expand_proto_rawDescData
 }
 
-var file_proto_expand_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_proto_expand_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_proto_expand_proto_goTypes = []any{
-	(*ScanLabelRequest)(nil),    // 0: triegraph.expand.v1.ScanLabelRequest
-	(*ScanLabelResponse)(nil),   // 1: triegraph.expand.v1.ScanLabelResponse
-	(*ExpandRequest)(nil),       // 2: triegraph.expand.v1.ExpandRequest
-	(*OpenCursor)(nil),          // 3: triegraph.expand.v1.OpenCursor
-	(*ExpandResponse)(nil),      // 4: triegraph.expand.v1.ExpandResponse
-	(*ExpandBatchRequest)(nil),  // 5: triegraph.expand.v1.ExpandBatchRequest
-	(*ExpandBatchResponse)(nil), // 6: triegraph.expand.v1.ExpandBatchResponse
-	(*VertexExpansion)(nil),     // 7: triegraph.expand.v1.VertexExpansion
+	(*FetchVertexMetaRequest)(nil),  // 0: triegraph.expand.v1.FetchVertexMetaRequest
+	(*FetchVertexMetaResponse)(nil), // 1: triegraph.expand.v1.FetchVertexMetaResponse
+	(*VertexMetaPb)(nil),            // 2: triegraph.expand.v1.VertexMetaPb
+	(*PropertyPb)(nil),              // 3: triegraph.expand.v1.PropertyPb
+	(*ScanLabelRequest)(nil),        // 4: triegraph.expand.v1.ScanLabelRequest
+	(*ScanLabelResponse)(nil),       // 5: triegraph.expand.v1.ScanLabelResponse
+	(*ExpandRequest)(nil),           // 6: triegraph.expand.v1.ExpandRequest
+	(*OpenCursor)(nil),              // 7: triegraph.expand.v1.OpenCursor
+	(*ExpandResponse)(nil),          // 8: triegraph.expand.v1.ExpandResponse
+	(*ExpandBatchRequest)(nil),      // 9: triegraph.expand.v1.ExpandBatchRequest
+	(*ExpandBatchResponse)(nil),     // 10: triegraph.expand.v1.ExpandBatchResponse
+	(*VertexExpansion)(nil),         // 11: triegraph.expand.v1.VertexExpansion
 }
 var file_proto_expand_proto_depIdxs = []int32{
-	3, // 0: triegraph.expand.v1.ExpandRequest.open:type_name -> triegraph.expand.v1.OpenCursor
-	7, // 1: triegraph.expand.v1.ExpandBatchResponse.expansions:type_name -> triegraph.expand.v1.VertexExpansion
-	2, // 2: triegraph.expand.v1.Expansion.Expand:input_type -> triegraph.expand.v1.ExpandRequest
-	5, // 3: triegraph.expand.v1.Expansion.ExpandBatch:input_type -> triegraph.expand.v1.ExpandBatchRequest
-	0, // 4: triegraph.expand.v1.Expansion.ScanLabel:input_type -> triegraph.expand.v1.ScanLabelRequest
-	4, // 5: triegraph.expand.v1.Expansion.Expand:output_type -> triegraph.expand.v1.ExpandResponse
-	6, // 6: triegraph.expand.v1.Expansion.ExpandBatch:output_type -> triegraph.expand.v1.ExpandBatchResponse
-	1, // 7: triegraph.expand.v1.Expansion.ScanLabel:output_type -> triegraph.expand.v1.ScanLabelResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	2,  // 0: triegraph.expand.v1.FetchVertexMetaResponse.vertices:type_name -> triegraph.expand.v1.VertexMetaPb
+	3,  // 1: triegraph.expand.v1.VertexMetaPb.props:type_name -> triegraph.expand.v1.PropertyPb
+	7,  // 2: triegraph.expand.v1.ExpandRequest.open:type_name -> triegraph.expand.v1.OpenCursor
+	11, // 3: triegraph.expand.v1.ExpandBatchResponse.expansions:type_name -> triegraph.expand.v1.VertexExpansion
+	6,  // 4: triegraph.expand.v1.Expansion.Expand:input_type -> triegraph.expand.v1.ExpandRequest
+	9,  // 5: triegraph.expand.v1.Expansion.ExpandBatch:input_type -> triegraph.expand.v1.ExpandBatchRequest
+	4,  // 6: triegraph.expand.v1.Expansion.ScanLabel:input_type -> triegraph.expand.v1.ScanLabelRequest
+	0,  // 7: triegraph.expand.v1.Expansion.FetchVertexMeta:input_type -> triegraph.expand.v1.FetchVertexMetaRequest
+	8,  // 8: triegraph.expand.v1.Expansion.Expand:output_type -> triegraph.expand.v1.ExpandResponse
+	10, // 9: triegraph.expand.v1.Expansion.ExpandBatch:output_type -> triegraph.expand.v1.ExpandBatchResponse
+	5,  // 10: triegraph.expand.v1.Expansion.ScanLabel:output_type -> triegraph.expand.v1.ScanLabelResponse
+	1,  // 11: triegraph.expand.v1.Expansion.FetchVertexMeta:output_type -> triegraph.expand.v1.FetchVertexMetaResponse
+	8,  // [8:12] is the sub-list for method output_type
+	4,  // [4:8] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_proto_expand_proto_init() }
@@ -662,7 +946,7 @@ func file_proto_expand_proto_init() {
 	if File_proto_expand_proto != nil {
 		return
 	}
-	file_proto_expand_proto_msgTypes[2].OneofWrappers = []any{
+	file_proto_expand_proto_msgTypes[6].OneofWrappers = []any{
 		(*ExpandRequest_Open)(nil),
 		(*ExpandRequest_Seek)(nil),
 		(*ExpandRequest_Next)(nil),
@@ -673,7 +957,7 @@ func file_proto_expand_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_expand_proto_rawDesc), len(file_proto_expand_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

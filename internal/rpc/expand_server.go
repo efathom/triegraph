@@ -27,6 +27,14 @@ type LocalStore interface {
 	AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bool) (index.Cursor, error)
 	// LabelVertices lists a label's vertices in one partition, ascending.
 	LabelVertices(pid uint32, label uint16) ([]uint64, error)
+	// VertexExists reports whether the vertex stub (tag 0x04) is here. It
+	// is the only row that says a vertex belongs to this partition at all.
+	VertexExists(pid uint32, vid uint64) (bool, error)
+	// VertexProp returns a property's stored bytes, still in
+	// exec.EncodeValue's encoding. ok is false when it is unset.
+	VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
+	// VertexHasLabel is a point lookup in the label index (tag 0x05).
+	VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error)
 }
 
 // ExpansionService answers adjacency requests from remote queries

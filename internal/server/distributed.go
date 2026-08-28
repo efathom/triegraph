@@ -151,6 +151,9 @@ func (l *localSources) Close() {
 // DistributedOptions configures the distributed query node.
 type DistributedOptions struct {
 	PlanCacheSize int
+	// MetaCacheSize bounds the per-query vertex-metadata cache. 0 takes
+	// exec.DefaultMetaCacheSize.
+	MetaCacheSize int
 	// Batched selects the ExpandRemote path. Off means every expansion goes
 	// through the routed cursor source, which is slower and equivalent —
 	// the switch exists so the two can be compared on the same data, which
@@ -236,6 +239,25 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	if d.opts.Batched {
 		env.Remote = exec.NewRoutedBatchExpander(loc, dial, local, etypes)
 	}
+
+	// Vertex metadata: labels and properties, wherever the vertex lives.
+	//
+	// Without this the partition-bound sources set above answer for the
+	// base partition only — a remote property reads null, and a remote
+	// label check reads FALSE, which does not blank a column but removes
+	// the row.
+	//
+	// A query that reads no attributes gets none of this. There would be
+	// nothing for it to do, and the allocation is pure cost on a pure
+	// traversal; the partition-bound sources stay in place and are never
+	// called, which keeps that a no-op rather than a second branch.
+	if keys := plan.CollectMetaKeys(lp, d.base.cat); !keys.Empty() {
+		fetcher := exec.NewMetaFetcher(ctx, loc, dial, clusterMeta{d.cn}, keys,
+			exec.NewMetaCache(d.opts.MetaCacheSize))
+		env.Props = exec.NewRoutedPropertySource(fetcher)
+		env.Labels = exec.NewRoutedLabelSource(fetcher)
+		env.Prefetch = fetcher
+	}
 	op, err := plan.Compile(lp, env)
 	if err != nil {
 		txn.Discard()
@@ -262,6 +284,23 @@ func (c clusterLabels) LabelVertices(pid uint32, label uint16) ([]uint64, error)
 		return err
 	})
 	return out, err
+}
+
+// clusterMeta reads vertex metadata from whichever partition this node
+// serves. Each method opens its own short read transaction; the query's own
+// transaction is bound to the base partition, and this reads several.
+type clusterMeta struct{ cn *cluster.Node }
+
+var _ exec.LocalMeta = clusterMeta{}
+
+func (c clusterMeta) VertexExists(pid uint32, vid uint64) (bool, error) {
+	return c.cn.VertexExists(pid, vid)
+}
+func (c clusterMeta) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
+	return c.cn.VertexProp(pid, vid, prop)
+}
+func (c clusterMeta) VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error) {
+	return c.cn.VertexHasLabel(pid, vid, label)
 }
 
 // bothSources closes the routed source and the local sources it delegated

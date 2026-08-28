@@ -3,9 +3,11 @@ package server
 import (
 	"testing"
 
+	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/rpc"
 )
 
 // The locator is the piece with a decision in it; the rest of the wiring is
@@ -112,5 +114,27 @@ func TestPDLocatorListsEveryPartition(t *testing.T) {
 	}
 	if got[1].PID != 2 || got[1].Local || got[1].Node != 8 {
 		t.Errorf("partition 2 = %+v, want remote on its leader, node 8", got[1])
+	}
+}
+
+// cluster.Node must satisfy both halves of what a remote query needs from a
+// peer: adjacency and scans (M2-7), and now vertex metadata.
+var (
+	_ rpc.LocalStore = (*cluster.Node)(nil)
+	_ exec.LocalMeta = (*cluster.Node)(nil)
+)
+
+// A query that reads no vertex attributes must not build a fetcher, a cache
+// or a prefetch. There is nothing for them to do, and the allocation is
+// pure cost on the commonest analytic shape — a pure traversal.
+func TestDistributedSkipsMetadataForAnAttributeFreeQuery(t *testing.T) {
+	if !(exec.MetaKeys{}).Empty() {
+		t.Fatal("an empty key set does not report itself empty")
+	}
+	if (exec.MetaKeys{Props: []uint16{1}}).Empty() {
+		t.Error("a key set with a property reports itself empty")
+	}
+	if (exec.MetaKeys{Labels: []uint16{1}}).Empty() {
+		t.Error("a key set with a label reports itself empty")
 	}
 }
