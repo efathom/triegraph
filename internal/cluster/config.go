@@ -6,6 +6,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"time"
 )
@@ -26,6 +27,18 @@ type Config struct {
 	NodeID uint64 `json:"node_id"`
 	// Addr is this node's gRPC listen address.
 	Addr string `json:"addr"`
+	// Listener, when set, is used instead of dialling Addr — the node
+	// takes ownership and closes it. It is not serialisable and never
+	// appears in a config file.
+	//
+	// It exists because reserving a port and binding it later is a race:
+	// between the reservation closing its listener and the server opening
+	// one, anything on the host can take that port — including this
+	// process's own outbound loopback connections, which draw from the
+	// same ephemeral range. A caller that must know the address before the
+	// server starts (every multi-node test harness, since peers need each
+	// other's addresses up front) can bind first and hand the socket over.
+	Listener net.Listener `json:"-"`
 	// Peers maps every node id in the cluster to its gRPC address,
 	// including this node.
 	Peers map[uint64]string `json:"peers"`

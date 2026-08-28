@@ -31,12 +31,17 @@ func Start(t *testing.T, nodes, parts int) *Cluster {
 		t.Fatalf("Start(%d, %d): both must be positive", nodes, parts)
 	}
 
+	// Every node's Peers map must be complete before ANY node starts, so
+	// the addresses are reserved up front — and the sockets are held open
+	// until each node takes its own, which is what keeps the reservation
+	// from being a race.
 	ids := make([]uint64, 0, nodes)
 	peers := map[uint64]string{}
+	lis := map[uint64]net.Listener{}
 	for i := 1; i <= nodes; i++ {
 		id := uint64(i)
 		ids = append(ids, id)
-		peers[id] = freePort(t)
+		peers[id], lis[id] = reservePort(t)
 	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
@@ -54,6 +59,7 @@ func Start(t *testing.T, nodes, parts int) *Cluster {
 		c.cfgs[id] = cluster.Config{
 			NodeID:     id,
 			Addr:       peers[id],
+			Listener:   lis[id],
 			Peers:      peers,
 			Partitions: pmap,
 			RaftDir:    t.TempDir(),
@@ -147,28 +153,34 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	if err != nil {
 		t.Fatalf("open node %d: %v", id, err)
 	}
+	// The node owns the reserved listener now and will close it. Clear it
+	// so a Restart binds Addr afresh rather than handing over a socket that
+	// has already been closed.
+	cfg := c.cfgs[id]
+	cfg.Listener = nil
+	c.cfgs[id] = cfg
 	c.nodes[id] = n
 }
 
-// freePort reserves a loopback address by binding and immediately releasing
-// it.
+// reservePort binds a loopback port and KEEPS the socket, returning both
+// the address and the listener for the server to take over.
 //
-// This is a time-of-check race in principle: another process could take the
-// port between the close and the node's own Listen. In practice the window
-// is microseconds and the alternative — letting each node bind :0 and
-// discovering its address afterwards — does not work here, because every
-// node's Peers map must be complete before ANY node starts.
-func freePort(t *testing.T) string {
+// Not "pick a port, close it, bind it again later": between the close and
+// the rebind anything on the host can take that port, this process's own
+// outbound loopback dials included — every node in these tests opens gRPC
+// connections drawn from the same ephemeral range. That race turned up as a
+// CI failure ("bind: address already in use") once M2-4 added two more
+// clusters to the package and pushed the number of reservations up.
+//
+// The caller must hand the listener to cluster.Config.Listener or
+// pd.Config.Listener, which take ownership and close it.
+func reservePort(t *testing.T) (string, net.Listener) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
+	return l.Addr().String(), l
 }
 
 func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }

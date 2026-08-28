@@ -83,7 +83,9 @@ func Open(cfg Config) (*Node, error) {
 
 	// The listener comes up before the groups: a peer may Step a message at
 	// us the instant our first outbound heartbeat lands.
-	if n.lis, err = net.Listen("tcp", cfg.Addr); err != nil {
+	if cfg.Listener != nil {
+		n.lis = cfg.Listener
+	} else if n.lis, err = net.Listen("tcp", cfg.Addr); err != nil {
 		_ = n.Close()
 		return nil, fmt.Errorf("cluster: listen on %s: %w", cfg.Addr, err)
 	}
