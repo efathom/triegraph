@@ -40,6 +40,12 @@ type Config struct {
 	Timeouts     Timeouts
 	// Clock is PD's clock, injectable for tests.
 	Clock Clock
+	// Listener, when set, is used instead of dialling Addr — the node
+	// takes ownership and closes it. See cluster.Config.Listener for why
+	// this exists: reserving a port and binding it later is a race against
+	// every other consumer of the ephemeral range, this process's own
+	// loopback dials included.
+	Listener net.Listener
 }
 
 func (c Config) validate() error {
@@ -138,7 +144,9 @@ func Open(cfg Config) (*Node, error) {
 		return nil, err
 	}
 
-	if n.lis, err = net.Listen("tcp", cfg.Addr); err != nil {
+	if cfg.Listener != nil {
+		n.lis = cfg.Listener
+	} else if n.lis, err = net.Listen("tcp", cfg.Addr); err != nil {
 		_ = n.Close()
 		return nil, fmt.Errorf("pd: listen on %s: %w", cfg.Addr, err)
 	}

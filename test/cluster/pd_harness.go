@@ -1,6 +1,7 @@
 package clustertest
 
 import (
+	"net"
 	"testing"
 	"time"
 
@@ -17,14 +18,18 @@ type PDCluster struct {
 // StartPD brings up a PD cluster and waits for it to elect.
 func StartPD(t *testing.T, nodes int) *PDCluster {
 	t.Helper()
+	// Reserved with their sockets held open — see reservePort. PD peers
+	// need each other's addresses before any of them starts, so the
+	// addresses cannot come from binding :0 and reading back.
 	addrs := map[uint64]string{}
+	lis := map[uint64]net.Listener{}
 	for i := 1; i <= nodes; i++ {
-		addrs[uint64(i)] = freePort(t)
+		addrs[uint64(i)], lis[uint64(i)] = reservePort(t)
 	}
 	c := &PDCluster{cfgs: map[uint64]pd.Config{}, nodes: map[uint64]*pd.Node{}}
 	for id := range addrs {
 		c.cfgs[id] = pd.Config{
-			NodeID: id, Addr: addrs[id], Peers: addrs,
+			NodeID: id, Addr: addrs[id], Listener: lis[id], Peers: addrs,
 			RaftDir: t.TempDir(), TickMS: 20,
 			// Short enough that a test exercises several window extensions,
 			// long enough that it is not one Raft write per timestamp.
@@ -51,6 +56,11 @@ func (c *PDCluster) open(t *testing.T, id uint64) {
 	if err != nil {
 		t.Fatalf("open PD %d: %v", id, err)
 	}
+	// The node owns the reserved listener now and will close it. Clear it
+	// so Restart binds Addr afresh rather than handing over a closed socket.
+	cfg := c.cfgs[id]
+	cfg.Listener = nil
+	c.cfgs[id] = cfg
 	c.nodes[id] = n
 }
 
