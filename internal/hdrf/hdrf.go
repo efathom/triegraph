@@ -78,6 +78,13 @@ func (p *Partitioner) Assign(u, v uint64) int {
 	return best
 }
 
+// resetDegrees clears the partial-degree map. See Placer.ResetDegrees.
+func (p *Partitioner) resetDegrees() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deg = make(map[uint64]uint32)
+}
+
 // cREP is the replication bonus: prefer partitions already holding u or v,
 // weighted so that the higher-degree endpoint is replicated more willingly.
 func (p *Partitioner) cREP(u, v uint64, du, dv uint32, pid int) float64 {
