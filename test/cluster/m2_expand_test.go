@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"triegraph/internal/catalog"
+	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 )
@@ -44,7 +45,15 @@ type crossGraph struct {
 	out   map[uint64][]uint64
 	label uint16
 	etype uint16
+	// nameProp is the id of a "name" property carried by every vertex. The
+	// M2-7 fixture had no properties at all, which is exactly why its gates
+	// could not have caught a remote property returning null.
+	nameProp uint16
 }
+
+// nameOf is the value seeded on a vertex — derived, so the expected answer
+// cannot drift from what was written.
+func (g crossGraph) nameOf(vid uint64) string { return fmt.Sprintf("v-%d", vid) }
 
 func buildCrossGraph(n int) crossGraph {
 	g := crossGraph{out: map[uint64][]uint64{}}
@@ -89,6 +98,28 @@ func (g crossGraph) twoHop() map[[2]uint64]int {
 	return want
 }
 
+// oneHopTargets is the brute-force multiset of `b` bindings alone: every
+// destination, once per edge that reaches it.
+func (g crossGraph) oneHopTargets() map[[2]uint64]int {
+	want := map[[2]uint64]int{}
+	for _, bs := range g.out {
+		for _, b := range bs {
+			want[[2]uint64{b, 0}]++
+		}
+	}
+	return want
+}
+
+// tallyOne counts rows whose first column is a vertex id, ignoring the rest.
+func tallyOne(t *testing.T, rows [][]any) map[[2]uint64]int {
+	t.Helper()
+	got := map[[2]uint64]int{}
+	for _, r := range rows {
+		got[[2]uint64{toVID(t, r[0]), 0}]++
+	}
+	return got
+}
+
 // oneHop is the brute-force answer for a single expansion.
 func (g crossGraph) oneHop() map[[2]uint64]int {
 	want := map[[2]uint64]int{}
@@ -121,6 +152,9 @@ func (g *crossGraph) seed(t *testing.T, c *Cluster) {
 		if g.etype, err = cat.EnsureEdgeType("KNOWS"); err != nil {
 			t.Fatalf("ensure edge type: %v", err)
 		}
+		if g.nameProp, err = cat.EnsureProp("name"); err != nil {
+			t.Fatalf("ensure property: %v", err)
+		}
 	}
 
 	for _, v := range g.verts {
@@ -129,6 +163,12 @@ func (g *crossGraph) seed(t *testing.T, c *Cluster) {
 			return x.CreateVertex(pid, v, []uint16{g.label})
 		}); err != nil {
 			t.Fatalf("seed vertex %d: %v", v, err)
+		}
+		if err := c.Leader(pid).Write(ctx, pid, func(x *kv.Txn) error {
+			return x.Set(kv.VertexPropKey(pid, v, g.nameProp),
+				exec.EncodeValue(exec.Str(g.nameOf(v))))
+		}); err != nil {
+			t.Fatalf("seed property of %d: %v", v, err)
 		}
 	}
 	for src, dsts := range g.out {
