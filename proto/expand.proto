@@ -27,6 +27,56 @@ service Expansion {
   // Without this a distributed query finds anchors only where it happens to
   // be planned, and silently returns a fraction of the answer.
   rpc ScanLabel(ScanLabelRequest) returns (ScanLabelResponse);
+
+  // FetchVertexMeta returns labels and properties for many vertices in one
+  // partition.
+  //
+  // The caller names the attributes it wants, because it knows: the planner
+  // has the whole query and can see every property and label it mentions.
+  // "Send everything" would ship fifteen LDBC columns to answer a query
+  // that reads one.
+  rpc FetchVertexMeta(FetchVertexMetaRequest) returns (FetchVertexMetaResponse);
+}
+
+message FetchVertexMetaRequest {
+  uint32 pid = 1;
+  repeated uint64 vids = 2 [packed = true];
+  // props are the property ids to return, empty for none.
+  repeated uint32 props = 3 [packed = true];
+  // labels are the label ids to TEST, empty for none. The answer says which
+  // of these the vertex carries — not which labels it has, which would need
+  // a scan of a label-major index.
+  repeated uint32 labels = 4 [packed = true];
+}
+
+message FetchVertexMetaResponse {
+  repeated VertexMetaPb vertices = 1;
+  // error is set when the whole request failed.
+  string error = 2;
+}
+
+message VertexMetaPb {
+  uint64 vid = 1;
+  // exists distinguishes "this vertex is not in this partition" from "it is
+  // here and has none of what you asked for". Without it a misrouted
+  // request is indistinguishable from a bare vertex, and a wrong route
+  // becomes a silently blank row.
+  bool exists = 2;
+  repeated PropertyPb props = 3;
+  // has_labels is parallel to the request's `labels`: has_labels[i] answers
+  // labels[i]. A list rather than a map because the caller already has the
+  // key list and a map would repeat it once per vertex.
+  repeated bool has_labels = 4 [packed = true];
+}
+
+message PropertyPb {
+  uint32 prop = 1;
+  // value is exec.EncodeValue's tagged encoding, passed through unchanged.
+  //
+  // Not a protobuf oneof: that encoding is already a stable on-disk
+  // contract, and a second value format would have to agree with it
+  // forever. The server hands back the bytes it read.
+  bytes value = 2;
 }
 
 message ScanLabelRequest {
