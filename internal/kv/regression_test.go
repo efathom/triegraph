@@ -158,7 +158,7 @@ func TestAdjCursorCollapsesParallelEdges(t *testing.T) {
 		for _, e := range []struct{ dst, seq uint64 }{
 			{5, 0}, {5, 1}, {5, 2}, {8, 0}, {13, 0}, {13, 1},
 		} {
-			if err := x.SetEdge(pid, src, etype, e.dst, e.seq, nil); err != nil {
+			if err := x.SetEdgeLocal(pid, src, etype, e.dst, e.seq, nil); err != nil {
 				return err
 			}
 		}
@@ -195,7 +195,7 @@ func TestAdjCursorSeekIntoParallelEdgeRun(t *testing.T) {
 	const pid, src, etype = uint32(1), uint64(100), uint16(7)
 	if err := s.Update(func(x *Txn) error {
 		for _, e := range []struct{ dst, seq uint64 }{{5, 0}, {9, 0}, {9, 1}, {9, 2}, {12, 0}} {
-			if err := x.SetEdge(pid, src, etype, e.dst, e.seq, nil); err != nil {
+			if err := x.SetEdgeLocal(pid, src, etype, e.dst, e.seq, nil); err != nil {
 				return err
 			}
 		}

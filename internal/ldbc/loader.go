@@ -373,7 +373,10 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 				if err != nil {
 					return err
 				}
-				if err := x.SetEdge(l.pid, from, eid, to, 0, nil); err != nil {
+				if err := x.SetEdgeOut(l.pid, from, eid, to, 0, nil); err != nil {
+					return err
+				}
+				if err := x.SetEdgeIn(l.pid, to, eid, from, 0); err != nil {
 					return err
 				}
 				rep.Edges++

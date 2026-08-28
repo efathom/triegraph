@@ -430,7 +430,10 @@ func (w *writer) Edge(src uint64, etype string, dst uint64) error {
 	if err != nil {
 		return err
 	}
-	return w.txn.SetEdge(w.pid, src, eid, dst, 0, nil)
+	if err := w.txn.SetEdgeOut(w.pid, src, eid, dst, 0, nil); err != nil {
+		return err
+	}
+	return w.txn.SetEdgeIn(w.pid, dst, eid, src, 0)
 }
 
 func anyValue(a any) exec.Value {

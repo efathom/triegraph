@@ -12,7 +12,7 @@ func seedPartition(t *testing.T, s *Store, pid uint32, vids ...uint64) {
 			if err := x.CreateVertex(pid, v, []uint16{7}); err != nil {
 				return err
 			}
-			if err := x.SetEdge(pid, v, 3, v+1000, 0, nil); err != nil {
+			if err := x.SetEdgeLocal(pid, v, 3, v+1000, 0, nil); err != nil {
 				return err
 			}
 			if err := x.Set(VertexPropKey(pid, v, 1), []byte("p")); err != nil {
@@ -63,7 +63,7 @@ func TestExtractRangeMovesInEdgesOfMovedVertices(t *testing.T) {
 	defer func() { _ = s.Close() }()
 
 	// An edge 10 -> 50: the out-row is owned by 10, the in-row by 50.
-	if err := s.Update(func(x *Txn) error { return x.SetEdge(1, 10, 3, 50, 0, nil) }); err != nil {
+	if err := s.Update(func(x *Txn) error { return x.SetEdgeLocal(1, 10, 3, 50, 0, nil) }); err != nil {
 		t.Fatal(err)
 	}
 	ops, err := s.ExtractRange(1, 50, ^uint64(0), 2)

@@ -26,7 +26,7 @@ func TestCompileRunsAgainstStore(t *testing.T) {
 				return err
 			}
 		}
-		return x.SetEdge(pid, 1, knows, 2, 0, nil)
+		return x.SetEdgeLocal(pid, 1, knows, 2, 0, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}

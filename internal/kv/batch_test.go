@@ -62,7 +62,7 @@ func TestApplyOpsIsDeterministicAcrossStores(t *testing.T) {
 		if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
 			return err
 		}
-		return x.SetEdge(1, vid, 3, vid+1, 0, nil)
+		return x.SetEdgeLocal(1, vid, 3, vid+1, 0, nil)
 	})
 	if err != nil {
 		t.Fatal(err)

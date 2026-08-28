@@ -17,7 +17,7 @@ func TestAdjCursorEndToEnd(t *testing.T) {
 	edges := []uint64{2, 5, 9, 40}
 	err = s.Update(func(tx *Txn) error {
 		for i, dst := range edges {
-			if err := tx.SetEdge(pid, src, etype, dst, uint64(i+1), nil); err != nil {
+			if err := tx.SetEdgeLocal(pid, src, etype, dst, uint64(i+1), nil); err != nil {
 				return err
 			}
 		}
@@ -68,12 +68,12 @@ func TestAdjCursorLTJIntersect(t *testing.T) {
 
 	err := s.Update(func(tx *Txn) error {
 		for i, d := range []uint64{1, 3, 7, 8, 20} {
-			if err := tx.SetEdge(1, 10, 0, d, uint64(i), nil); err != nil {
+			if err := tx.SetEdgeLocal(1, 10, 0, d, uint64(i), nil); err != nil {
 				return err
 			}
 		}
 		for i, d := range []uint64{3, 8, 9, 20, 30} {
-			if err := tx.SetEdge(1, 20, 0, d, uint64(i), nil); err != nil {
+			if err := tx.SetEdgeLocal(1, 20, 0, d, uint64(i), nil); err != nil {
 				return err
 			}
 		}

@@ -30,7 +30,7 @@ func TestKVStatsReportsRecordedCardinalities(t *testing.T) {
 		// 300 KNOWS edges over 100 people => avg out-degree 3.
 		for v := uint64(1); v <= 100; v++ {
 			for k := uint64(0); k < 3; k++ {
-				if err := x.SetEdge(pid, v, knows, (v+k)%100+1, k, nil); err != nil {
+				if err := x.SetEdgeLocal(pid, v, knows, (v+k)%100+1, k, nil); err != nil {
 					return err
 				}
 			}
