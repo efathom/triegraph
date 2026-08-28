@@ -1,8 +1,10 @@
 // Command triegraphd is the unified server binary (spec §3.1, plan §9.3).
 //
-// M0 status: serves the obs HTTP admin surface (/metrics, optionally
-// /debug/pprof). Role startup (--role=pd|coordinator|storage|learner) lands
-// with M1/M2.
+// Three shapes today. `--role=pd` runs a Placement Driver replica.
+// `--role=storage` with `--cluster-config` runs a Raft member, and — given
+// `--pd` — a Bolt surface that queries the whole cluster. `--role=storage`
+// without a cluster config runs the single-node engine of M1.
+// `--role=coordinator` and `--role=learner` are not implemented.
 package main
 
 import (
@@ -51,7 +53,11 @@ func run() int {
 	boltAddr := flag.String("bolt", "127.0.0.1:7687", "Bolt listen address")
 	dataDir := flag.String("data", "", "storage directory (empty = in-memory)")
 	clusterCfg := flag.String("cluster-config", "",
-		"cluster topology JSON; starts this node as a Raft member (no Bolt surface yet)")
+		"cluster topology JSON; starts this node as a Raft member")
+	batchExpand := flag.Bool("expand-batched", true,
+		"batch cross-partition expansion (spec §8.6). Off falls back to a "+
+			"round trip per remote vertex: equivalent, much slower, and the "+
+			"escape hatch if the batched operator is ever suspected")
 	pdConfig := flag.String("pd-config", "", "PD topology JSON (use with --role=pd)")
 	pdAddrs := flag.String("pd", "", "comma-separated PD addresses this store reports to")
 	flag.Parse()
@@ -59,7 +65,7 @@ func run() int {
 	shutdown := obs.InitTracer("triegraphd")
 	obs.MustRegister()
 
-	// M1 serves only the storage role. Other roles log a clear "not
+	// Only the pd and storage roles exist. Others log a clear "not
 	// implemented" and exit non-zero rather than silently doing nothing.
 	//
 	// The Bolt surface has NO authentication in M1: HELLO is accepted
@@ -75,16 +81,19 @@ func run() int {
 	}
 
 	if *role != "storage" {
-		log.Printf("triegraphd: role %q is not implemented in M1 (only --role=storage)", *role)
+		log.Printf("triegraphd: role %q is not implemented (only --role=pd and --role=storage)", *role)
 		return 2
 	}
 
-	// Cluster mode serves raft and the obs surface only. The query engine
-	// plans against a single partition and cannot route to another
-	// (ExpandRemote is M2-7), so a Bolt listener here would answer from
-	// whichever partition happens to be local and present it as complete.
 	if *clusterCfg != "" {
-		return runCluster(*clusterCfg, *pdAddrs, *httpAddr, *enablePprof)
+		return runCluster(clusterOptions{
+			cfgPath:  *clusterCfg,
+			pdList:   *pdAddrs,
+			httpAddr: *httpAddr,
+			boltAddr: *boltAddr,
+			pprof:    *enablePprof,
+			batched:  *batchExpand,
+		})
 	}
 
 	node, err := server.Open(server.Options{Dir: *dataDir, PID: 1, InMemory: *dataDir == ""})
@@ -170,9 +179,22 @@ func run() int {
 	return exit
 }
 
+// clusterOptions is what runCluster needs. A struct rather than six
+// positional parameters, four of which are strings — a caller that
+// transposed httpAddr and boltAddr would compile cleanly and bind the
+// query port to the admin address.
+type clusterOptions struct {
+	cfgPath  string
+	pdList   string
+	httpAddr string
+	boltAddr string
+	pprof    bool
+	batched  bool
+}
+
 // runCluster starts this node as a Raft member and blocks until signalled.
-func runCluster(cfgPath, pdList, httpAddr string, pprof bool) int {
-	cfg, err := cluster.LoadConfig(cfgPath)
+func runCluster(opts clusterOptions) int {
+	cfg, err := cluster.LoadConfig(opts.cfgPath)
 	if err != nil {
 		log.Printf("triegraphd: %v", err)
 		return 2
@@ -197,34 +219,60 @@ func runCluster(cfgPath, pdList, httpAddr string, pprof bool) int {
 	sort.Slice(hosted, func(i, j int) bool { return hosted[i] < hosted[j] })
 	log.Printf("triegraphd: node %d listening on %s, hosting partitions %v",
 		cfg.NodeID, cfg.Addr, hosted)
-	log.Printf("triegraphd: cluster mode serves Raft only; the Bolt query surface is single-node until M2-7")
 
-	if pdList != "" {
-		addrs := map[uint64]string{}
-		for i, a := range strings.Split(pdList, ",") {
-			addrs[uint64(i+1)] = strings.TrimSpace(a)
-		}
-		c, err := pd.NewClient(addrs, pd.ClientOptions{})
-		if err != nil {
-			log.Printf("triegraphd: PD client: %v", err)
-			return 2
-		}
-		defer func() { _ = c.Close() }()
-
-		// Bootstrap from the static file, then heartbeat. Bootstrap is
-		// idempotent, so a first boot and a restart are the same path —
-		// which is what makes the static config a fallback rather than a
-		// parallel system.
-		bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if _, err := c.Bootstrap(bctx, bootstrapFromConfig(cfg)); err != nil {
-			log.Printf("triegraphd: PD bootstrap: %v", err)
-		}
-		bcancel()
-		node.StartPDLink(c, cfg.HeartbeatInterval)
-		log.Printf("triegraphd: reporting to PD at %v", addrs)
+	// The Bolt surface needs PD. Not as a convenience — routing IS the
+	// directory: without it nothing can say which partition owns a vertex,
+	// and a query would answer from whichever partitions happen to be local
+	// and present the result as complete. A short result set that looks
+	// successful is the one failure this whole milestone is written against,
+	// so the query port stays shut rather than serving one.
+	if opts.pdList == "" {
+		log.Printf("triegraphd: no --pd; serving Raft and the admin surface only " +
+			"(the Bolt query surface needs PD's directory to route)")
+		return serveUntilSignal(opts.httpAddr, opts.pprof, nil)
 	}
 
-	return serveObsUntilSignal(httpAddr, pprof)
+	addrs := map[uint64]string{}
+	for i, a := range strings.Split(opts.pdList, ",") {
+		addrs[uint64(i+1)] = strings.TrimSpace(a)
+	}
+	c, err := pd.NewClient(addrs, pd.ClientOptions{})
+	if err != nil {
+		log.Printf("triegraphd: PD client: %v", err)
+		return 2
+	}
+	defer func() { _ = c.Close() }()
+
+	// Bootstrap from the static file, then heartbeat. Bootstrap is
+	// idempotent, so a first boot and a restart are the same path — which
+	// is what makes the static config a fallback rather than a parallel
+	// system.
+	bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if _, err := c.Bootstrap(bctx, bootstrapFromConfig(cfg)); err != nil {
+		log.Printf("triegraphd: PD bootstrap: %v", err)
+	}
+	bcancel()
+	node.StartPDLink(c, cfg.HeartbeatInterval)
+	log.Printf("triegraphd: reporting to PD at %v", addrs)
+
+	dist, err := server.NewDistributed(node, c, server.DistributedOptions{Batched: opts.batched})
+	if err != nil {
+		log.Printf("triegraphd: distributed query engine: %v", err)
+		return 1
+	}
+	bsrv := bolt.NewServer(opts.boltAddr, dist)
+	if err := bsrv.Listen(); err != nil {
+		log.Printf("triegraphd: bolt listen: %v", err)
+		return 1
+	}
+	// Same warning as single-node mode, and it matters more here: this
+	// listener can now read every partition in the cluster, not just the
+	// one on this disk. HELLO is accepted without credentials, so the
+	// default bind is loopback and widening it needs M5's mTLS and RBAC.
+	log.Printf("triegraphd: Bolt listening on %s (UNAUTHENTICATED; batched expansion=%v)",
+		bsrv.Addr(), opts.batched)
+
+	return serveUntilSignal(opts.httpAddr, opts.pprof, bsrv)
 }
 
 // bootstrapFromConfig turns the static topology into a bootstrap request.
@@ -262,13 +310,13 @@ func runPD(cfgPath, httpAddr string, pprof bool) int {
 	}()
 	log.Printf("triegraphd: PD node %d listening on %s (peers %v)",
 		cfg.NodeID, cfg.Addr, cfg.Peers)
-	return serveObsUntilSignal(httpAddr, pprof)
+	return serveUntilSignal(httpAddr, pprof, nil)
 }
 
-// serveObsUntilSignal runs the admin surface and blocks until SIGTERM.
-// Shared by both cluster roles, which differ only in what they started
-// before calling it.
-func serveObsUntilSignal(httpAddr string, pprof bool) int {
+// serveUntilSignal runs the admin surface, optionally a Bolt listener, and
+// blocks until SIGTERM. Shared by both cluster roles, which differ only in
+// what they started before calling it; PD passes a nil bsrv.
+func serveUntilSignal(httpAddr string, pprof bool, bsrv *bolt.Server) int {
 	mux := obs.MetricsMux(obs.MuxOptions{Pprof: pprof})
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -287,9 +335,25 @@ func serveObsUntilSignal(httpAddr string, pprof bool) int {
 		}
 	}()
 
+	boltCtx, boltCancel := context.WithCancel(context.Background())
+	defer boltCancel()
+	if bsrv != nil {
+		go func() {
+			if err := bsrv.Serve(boltCtx); err != nil {
+				log.Printf("triegraphd: bolt serve: %v", err)
+			}
+		}()
+	}
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
+
+	// Bolt goes first. Cancelling closes the listener and every live
+	// session, so no query is still reading the store when the caller's
+	// deferred node.Close runs — a query mid-flight against a closing
+	// Badger instance is a panic, not an error.
+	boltCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
