@@ -142,7 +142,7 @@ func (c *Cluster) Coordinator(t *testing.T, p *PDCluster) *txn.Coordinator {
 	}
 	return txn.NewCoordinator(
 		p.Client(),
-		&txn.ClusterRouter{Node: leader, PD: p.Client()},
+		&cluster.TxnRouter{Node: leader, PD: p.Client()},
 		10_000,
 	)
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 	"triegraph/internal/txn"
@@ -169,7 +170,7 @@ func TestAnotherCoordinatorResolvesADeadOne(t *testing.T) {
 	a := key(ShardBounds(0, 2).Lo + 1)
 	b := key(ShardBounds(1, 2).Lo + 1)
 	leader := cl.Leader(1)
-	router := &txn.ClusterRouter{Node: leader, PD: p.Client()}
+	router := &cluster.TxnRouter{Node: leader, PD: p.Client()}
 
 	// Stage a cross-partition transaction by hand and commit ONLY the
 	// primary — exactly the state a coordinator that died in phase 2 leaves.

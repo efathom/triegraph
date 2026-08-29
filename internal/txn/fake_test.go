@@ -86,7 +86,7 @@ func (f *fakeRouter) Resolve(_ context.Context, key []byte, l Lock, nowMillis ui
 	}
 	pid := f.route(key)
 	return st, f.s.Update(func(x *kv.Txn) error {
-		return ResolveOnPartition(x, pid, key, l, st, commitTS)
+		return ResolveOnPartition(x, pid, key, l.StartTS, st, commitTS)
 	})
 }
 

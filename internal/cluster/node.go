@@ -10,6 +10,7 @@ import (
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/raftdb"
@@ -197,6 +198,18 @@ func (n *Node) group(pid uint32) (*raftx.Group, error) {
 // committing. What crosses the wire is the list of key/value ops it produced
 // — see kv.Simulate. Running fn on every replica instead would have each of
 // them allocate their own vertex ids and diverge on the first CREATE.
+//
+// THE CONSTRAINT THIS IMPOSES: fn reads whatever THIS node has applied, and
+// writeLock only excludes writers on this node. A closure that reads before
+// it writes is therefore sound against local contention and NOT against a
+// coordinator on another node, which sees its own state, passes its own
+// check, and proposes ops that land on top. Use WriteTxn for a step whose
+// correctness depends on what it read.
+//
+// internal/ingest and NextVertexID are still on this path and still read
+// before they write: two nodes ingesting at once can allocate the same
+// vertex id. Nothing in the tree does that today, and it is recorded in
+// IMPLEMENTATION-STATUS.md rather than fixed here.
 func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
 	g, err := n.group(pid)
 	if err != nil {
@@ -227,6 +240,38 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 		return err
 	}
 	b, err := encodeBatch(pid, ops)
+	if err != nil {
+		return err
+	}
+	return g.ProposeWait(ctx, b)
+}
+
+// WriteTxn replicates a transactional step as a COMMAND rather than as its
+// effects, and returns the state machine's verdict.
+//
+// Write simulates its closure on THIS node and ships the resulting Sets, so
+// a read-then-write closure decides from whatever this node has applied.
+// That is sound only against writers on this same node, which is what
+// writeLock covers. Every check internal/txn makes — prewrite's conflict
+// check, commit's and rollback's lock checks — is read-then-write and is
+// contended by coordinators on every other node, so those steps travel as
+// commands and run at apply time, in log order, on state every replica
+// agrees about.
+//
+// There is deliberately no writeLock here. Ordering comes from the Raft log,
+// which is the only ordering that means anything across nodes, and holding a
+// local latch as well would serialise this node's transactions for nothing.
+//
+// A rejection — a write conflict, another transaction's lock — comes back as
+// the error, because raftx acks what Apply returned to the proposer. It is a
+// verdict, not a fault: every replica reaches it identically from the same
+// bytes.
+func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
+	g, err := n.group(pid)
+	if err != nil {
+		return err
+	}
+	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
 	if err != nil {
 		return err
 	}

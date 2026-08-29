@@ -21,6 +21,123 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// TxnOp names the step. UNSPECIFIED is rejected rather than defaulted: a
+// command this build does not recognise must not apply as something else.
+type TxnOp int32
+
+const (
+	TxnOp_TXN_OP_UNSPECIFIED TxnOp = 0
+	TxnOp_TXN_OP_PREWRITE    TxnOp = 1
+	TxnOp_TXN_OP_COMMIT      TxnOp = 2
+	TxnOp_TXN_OP_ROLLBACK    TxnOp = 3
+	// CHECK_PRIMARY makes a transaction's fate FINAL: if the primary's lock
+	// has outlived its TTL it writes the rollback record. The decision is then
+	// read back locally, because the proposer has applied its own entry by the
+	// time the propose returns and a decision, once made, never changes.
+	TxnOp_TXN_OP_CHECK_PRIMARY TxnOp = 4
+	// RESOLVE applies a decided transaction's fate to one of its other keys.
+	TxnOp_TXN_OP_RESOLVE TxnOp = 5
+)
+
+// Enum value maps for TxnOp.
+var (
+	TxnOp_name = map[int32]string{
+		0: "TXN_OP_UNSPECIFIED",
+		1: "TXN_OP_PREWRITE",
+		2: "TXN_OP_COMMIT",
+		3: "TXN_OP_ROLLBACK",
+		4: "TXN_OP_CHECK_PRIMARY",
+		5: "TXN_OP_RESOLVE",
+	}
+	TxnOp_value = map[string]int32{
+		"TXN_OP_UNSPECIFIED":   0,
+		"TXN_OP_PREWRITE":      1,
+		"TXN_OP_COMMIT":        2,
+		"TXN_OP_ROLLBACK":      3,
+		"TXN_OP_CHECK_PRIMARY": 4,
+		"TXN_OP_RESOLVE":       5,
+	}
+)
+
+func (x TxnOp) Enum() *TxnOp {
+	p := new(TxnOp)
+	*p = x
+	return p
+}
+
+func (x TxnOp) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnOp) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_cluster_proto_enumTypes[0].Descriptor()
+}
+
+func (TxnOp) Type() protoreflect.EnumType {
+	return &file_proto_cluster_proto_enumTypes[0]
+}
+
+func (x TxnOp) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnOp.Descriptor instead.
+func (TxnOp) EnumDescriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{0}
+}
+
+// TxnStatus mirrors txn.Status, values included: pending is the zero value
+// there too, so a status field that never got set means "undecided" rather
+// than a wrong decision.
+type TxnStatus int32
+
+const (
+	TxnStatus_TXN_STATUS_PENDING     TxnStatus = 0
+	TxnStatus_TXN_STATUS_COMMITTED   TxnStatus = 1
+	TxnStatus_TXN_STATUS_ROLLED_BACK TxnStatus = 2
+)
+
+// Enum value maps for TxnStatus.
+var (
+	TxnStatus_name = map[int32]string{
+		0: "TXN_STATUS_PENDING",
+		1: "TXN_STATUS_COMMITTED",
+		2: "TXN_STATUS_ROLLED_BACK",
+	}
+	TxnStatus_value = map[string]int32{
+		"TXN_STATUS_PENDING":     0,
+		"TXN_STATUS_COMMITTED":   1,
+		"TXN_STATUS_ROLLED_BACK": 2,
+	}
+)
+
+func (x TxnStatus) Enum() *TxnStatus {
+	p := new(TxnStatus)
+	*p = x
+	return p
+}
+
+func (x TxnStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_cluster_proto_enumTypes[1].Descriptor()
+}
+
+func (TxnStatus) Type() protoreflect.EnumType {
+	return &file_proto_cluster_proto_enumTypes[1]
+}
+
+func (x TxnStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnStatus.Descriptor instead.
+func (TxnStatus) EnumDescriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{1}
+}
+
 // WriteBatch is the replicated command: the key/value EFFECTS one write
 // produced, not the code that produced it (see internal/kv.Simulate).
 //
@@ -157,6 +274,7 @@ type ClusterCommand struct {
 	//	*ClusterCommand_Write
 	//	*ClusterCommand_Split
 	//	*ClusterCommand_Merge
+	//	*ClusterCommand_Txn
 	Cmd           isClusterCommand_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -226,6 +344,15 @@ func (x *ClusterCommand) GetMerge() *MergeCommand {
 	return nil
 }
 
+func (x *ClusterCommand) GetTxn() *TxnCommand {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Txn); ok {
+			return x.Txn
+		}
+	}
+	return nil
+}
+
 type isClusterCommand_Cmd interface {
 	isClusterCommand_Cmd()
 }
@@ -242,11 +369,17 @@ type ClusterCommand_Merge struct {
 	Merge *MergeCommand `protobuf:"bytes,3,opt,name=merge,proto3,oneof"`
 }
 
+type ClusterCommand_Txn struct {
+	Txn *TxnCommand `protobuf:"bytes,4,opt,name=txn,proto3,oneof"`
+}
+
 func (*ClusterCommand_Write) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Split) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Merge) isClusterCommand_Cmd() {}
+
+func (*ClusterCommand_Txn) isClusterCommand_Cmd() {}
 
 // SplitCommand cuts a partition at a vertex id.
 //
@@ -353,6 +486,214 @@ func (x *MergeCommand) GetFromPid() uint32 {
 	return 0
 }
 
+// TxnCommand is a transactional step replicated as the COMMAND, not as its
+// effects.
+//
+// WriteBatch replicates effects because a write closure allocates vertex ids
+// and cannot be replayed. These steps are the opposite case: every one of
+// them is a pure function of the partition's state and the fields below, so
+// replaying them on each replica produces identical bytes — and replaying
+// them is the only way to make their checks sound.
+//
+// Prewrite's write-write check, CommitKeys' lock check and RollbackKeys' lock
+// check are all read-then-write. Simulated on the proposing node they run
+// against whatever THAT node has applied, and the resulting blind Sets then
+// overwrite whatever a concurrent proposer on another node decided from the
+// same stale view. Applied as commands they run in Raft log order, on state
+// every replica agrees about, which is what makes them atomic.
+//
+// A rejection — a write conflict, someone else's lock — is a return value,
+// not a fault: every replica rejects identically from the same bytes, and
+// raftx hands the error back to the proposer.
+type TxnCommand struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Op    TxnOp                  `protobuf:"varint,1,opt,name=op,proto3,enum=triegraph.cluster.v1.TxnOp" json:"op,omitempty"`
+	// pid is checked against the partition applying it, so a misrouted
+	// command is detectable rather than silently applied to the wrong
+	// keyspace. Same reasoning as WriteBatch.pid.
+	Pid uint32 `protobuf:"varint,2,opt,name=pid,proto3" json:"pid,omitempty"`
+	// PREWRITE.
+	Muts    []*TxnMutation `protobuf:"bytes,3,rep,name=muts,proto3" json:"muts,omitempty"`
+	Primary []byte         `protobuf:"bytes,4,opt,name=primary,proto3" json:"primary,omitempty"`
+	TtlMs   uint64         `protobuf:"varint,5,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	// COMMIT, ROLLBACK, RESOLVE: the keys to decide.
+	Keys     [][]byte `protobuf:"bytes,6,rep,name=keys,proto3" json:"keys,omitempty"`
+	StartTs  uint64   `protobuf:"varint,7,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
+	CommitTs uint64   `protobuf:"varint,8,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	// CHECK_PRIMARY: the resolver's wall clock, carried in the command rather
+	// than read at apply time. A replica that consulted its OWN clock could
+	// find a lock expired that another replica found live, and the two would
+	// write different records from the same entry.
+	NowMs uint64 `protobuf:"varint,9,opt,name=now_ms,json=nowMs,proto3" json:"now_ms,omitempty"`
+	// RESOLVE: the fate read from the primary.
+	Status        TxnStatus `protobuf:"varint,10,opt,name=status,proto3,enum=triegraph.cluster.v1.TxnStatus" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnCommand) Reset() {
+	*x = TxnCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnCommand) ProtoMessage() {}
+
+func (x *TxnCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnCommand.ProtoReflect.Descriptor instead.
+func (*TxnCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *TxnCommand) GetOp() TxnOp {
+	if x != nil {
+		return x.Op
+	}
+	return TxnOp_TXN_OP_UNSPECIFIED
+}
+
+func (x *TxnCommand) GetPid() uint32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *TxnCommand) GetMuts() []*TxnMutation {
+	if x != nil {
+		return x.Muts
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetPrimary() []byte {
+	if x != nil {
+		return x.Primary
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetTtlMs() uint64 {
+	if x != nil {
+		return x.TtlMs
+	}
+	return 0
+}
+
+func (x *TxnCommand) GetKeys() [][]byte {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetStartTs() uint64 {
+	if x != nil {
+		return x.StartTs
+	}
+	return 0
+}
+
+func (x *TxnCommand) GetCommitTs() uint64 {
+	if x != nil {
+		return x.CommitTs
+	}
+	return 0
+}
+
+func (x *TxnCommand) GetNowMs() uint64 {
+	if x != nil {
+		return x.NowMs
+	}
+	return 0
+}
+
+func (x *TxnCommand) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_TXN_STATUS_PENDING
+}
+
+// TxnMutation is one key's intended change.
+type TxnMutation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Key   []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Val   []byte                 `protobuf:"bytes,2,opt,name=val,proto3" json:"val,omitempty"`
+	// kind is txn.Kind's value — the same byte the lock and write records
+	// carry on disk, so the wire and the store agree by construction.
+	Kind          uint32 `protobuf:"varint,3,opt,name=kind,proto3" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnMutation) Reset() {
+	*x = TxnMutation{}
+	mi := &file_proto_cluster_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnMutation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnMutation) ProtoMessage() {}
+
+func (x *TxnMutation) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnMutation.ProtoReflect.Descriptor instead.
+func (*TxnMutation) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *TxnMutation) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *TxnMutation) GetVal() []byte {
+	if x != nil {
+		return x.Val
+	}
+	return nil
+}
+
+func (x *TxnMutation) GetKind() uint32 {
+	if x != nil {
+		return x.Kind
+	}
+	return 0
+}
+
 var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
@@ -365,17 +706,46 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
-	"\x03del\x18\x03 \x01(\bR\x03del\"\xc9\x01\n" +
+	"\x03del\x18\x03 \x01(\bR\x03del\"\xff\x01\n" +
 	"\x0eClusterCommand\x128\n" +
 	"\x05write\x18\x01 \x01(\v2 .triegraph.cluster.v1.WriteBatchH\x00R\x05write\x12:\n" +
 	"\x05split\x18\x02 \x01(\v2\".triegraph.cluster.v1.SplitCommandH\x00R\x05split\x12:\n" +
-	"\x05merge\x18\x03 \x01(\v2\".triegraph.cluster.v1.MergeCommandH\x00R\x05mergeB\x05\n" +
+	"\x05merge\x18\x03 \x01(\v2\".triegraph.cluster.v1.MergeCommandH\x00R\x05merge\x124\n" +
+	"\x03txn\x18\x04 \x01(\v2 .triegraph.cluster.v1.TxnCommandH\x00R\x03txnB\x05\n" +
 	"\x03cmd\"B\n" +
 	"\fSplitCommand\x12\x17\n" +
 	"\anew_pid\x18\x01 \x01(\rR\x06newPid\x12\x19\n" +
 	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\")\n" +
 	"\fMergeCommand\x12\x19\n" +
-	"\bfrom_pid\x18\x01 \x01(\rR\afromPidB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
+	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\"\xcf\x02\n" +
+	"\n" +
+	"TxnCommand\x12+\n" +
+	"\x02op\x18\x01 \x01(\x0e2\x1b.triegraph.cluster.v1.TxnOpR\x02op\x12\x10\n" +
+	"\x03pid\x18\x02 \x01(\rR\x03pid\x125\n" +
+	"\x04muts\x18\x03 \x03(\v2!.triegraph.cluster.v1.TxnMutationR\x04muts\x12\x18\n" +
+	"\aprimary\x18\x04 \x01(\fR\aprimary\x12\x15\n" +
+	"\x06ttl_ms\x18\x05 \x01(\x04R\x05ttlMs\x12\x12\n" +
+	"\x04keys\x18\x06 \x03(\fR\x04keys\x12\x19\n" +
+	"\bstart_ts\x18\a \x01(\x04R\astartTs\x12\x1b\n" +
+	"\tcommit_ts\x18\b \x01(\x04R\bcommitTs\x12\x15\n" +
+	"\x06now_ms\x18\t \x01(\x04R\x05nowMs\x127\n" +
+	"\x06status\x18\n" +
+	" \x01(\x0e2\x1f.triegraph.cluster.v1.TxnStatusR\x06status\"E\n" +
+	"\vTxnMutation\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
+	"\x03val\x18\x02 \x01(\fR\x03val\x12\x12\n" +
+	"\x04kind\x18\x03 \x01(\rR\x04kind*\x8a\x01\n" +
+	"\x05TxnOp\x12\x16\n" +
+	"\x12TXN_OP_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fTXN_OP_PREWRITE\x10\x01\x12\x11\n" +
+	"\rTXN_OP_COMMIT\x10\x02\x12\x13\n" +
+	"\x0fTXN_OP_ROLLBACK\x10\x03\x12\x18\n" +
+	"\x14TXN_OP_CHECK_PRIMARY\x10\x04\x12\x12\n" +
+	"\x0eTXN_OP_RESOLVE\x10\x05*Y\n" +
+	"\tTxnStatus\x12\x16\n" +
+	"\x12TXN_STATUS_PENDING\x10\x00\x12\x18\n" +
+	"\x14TXN_STATUS_COMMITTED\x10\x01\x12\x1a\n" +
+	"\x16TXN_STATUS_ROLLED_BACK\x10\x02B\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
 	file_proto_cluster_proto_rawDescOnce sync.Once
@@ -389,24 +759,33 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 	return file_proto_cluster_proto_rawDescData
 }
 
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_proto_cluster_proto_goTypes = []any{
-	(*WriteBatch)(nil),     // 0: triegraph.cluster.v1.WriteBatch
-	(*Op)(nil),             // 1: triegraph.cluster.v1.Op
-	(*ClusterCommand)(nil), // 2: triegraph.cluster.v1.ClusterCommand
-	(*SplitCommand)(nil),   // 3: triegraph.cluster.v1.SplitCommand
-	(*MergeCommand)(nil),   // 4: triegraph.cluster.v1.MergeCommand
+	(TxnOp)(0),             // 0: triegraph.cluster.v1.TxnOp
+	(TxnStatus)(0),         // 1: triegraph.cluster.v1.TxnStatus
+	(*WriteBatch)(nil),     // 2: triegraph.cluster.v1.WriteBatch
+	(*Op)(nil),             // 3: triegraph.cluster.v1.Op
+	(*ClusterCommand)(nil), // 4: triegraph.cluster.v1.ClusterCommand
+	(*SplitCommand)(nil),   // 5: triegraph.cluster.v1.SplitCommand
+	(*MergeCommand)(nil),   // 6: triegraph.cluster.v1.MergeCommand
+	(*TxnCommand)(nil),     // 7: triegraph.cluster.v1.TxnCommand
+	(*TxnMutation)(nil),    // 8: triegraph.cluster.v1.TxnMutation
 }
 var file_proto_cluster_proto_depIdxs = []int32{
-	1, // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
-	0, // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
-	3, // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
-	4, // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	3, // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
+	2, // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
+	5, // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
+	6, // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
+	7, // 4: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
+	0, // 5: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
+	8, // 6: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	1, // 7: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
+	8, // [8:8] is the sub-list for method output_type
+	8, // [8:8] is the sub-list for method input_type
+	8, // [8:8] is the sub-list for extension type_name
+	8, // [8:8] is the sub-list for extension extendee
+	0, // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -418,19 +797,21 @@ func file_proto_cluster_proto_init() {
 		(*ClusterCommand_Write)(nil),
 		(*ClusterCommand_Split)(nil),
 		(*ClusterCommand_Merge)(nil),
+		(*ClusterCommand_Txn)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   5,
+			NumEnums:      2,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_proto_cluster_proto_goTypes,
 		DependencyIndexes: file_proto_cluster_proto_depIdxs,
+		EnumInfos:         file_proto_cluster_proto_enumTypes,
 		MessageInfos:      file_proto_cluster_proto_msgTypes,
 	}.Build()
 	File_proto_cluster_proto = out.File

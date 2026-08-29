@@ -197,3 +197,117 @@ func TestLatestWriteRespectsTheReadTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// REGRESSION: committing a key whose transaction was ROLLED BACK must fail.
+//
+// CommitKeys read the lock and nothing else: no lock meant "already decided,
+// one way or the other", and it skipped the key and reported success. The two
+// cases are not interchangeable. Rolled forward by a resolver is done; rolled
+// back is the transaction being dead, and saying "committed" to that is how a
+// cross-partition transaction tears.
+//
+// The sequence is ordinary under a nemesis. A coordinator is stopped long
+// enough for its primary lock to outlive its TTL, a resolver rolls the
+// primary back — which is what MAKES that decision final — and the
+// coordinator then wakes and commits. commit2PC treats the primary's commit
+// as THE atomic decision point ("once it returns, the transaction is
+// committed no matter what happens next") and rolls its secondaries forward
+// on the strength of it. So the secondaries land and the primary does not.
+func TestCommittingARolledBackTransactionFails(t *testing.T) {
+	s := testStore(t)
+	k := []byte("k")
+	const startTS, commitTS = 100, 200
+
+	if err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v1")}, k, startTS, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A resolver decides the transaction is gone.
+	if err := write(t, s, func(x *kv.Txn) error {
+		return RollbackKeys(x, 1, [][]byte{k}, startTS)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The coordinator wakes up and commits anyway.
+	err := write(t, s, func(x *kv.Txn) error {
+		return CommitKeys(x, 1, [][]byte{k}, startTS, commitTS)
+	})
+	if err == nil {
+		t.Error("committing a rolled-back transaction reported SUCCESS — " +
+			"a 2PC coordinator takes that as the decision point and rolls its " +
+			"secondaries forward, so the transaction tears")
+	}
+	// And it must not have resurrected the value.
+	if _, found, gerr := get(t, s, "k", ^uint64(0)); gerr != nil || found {
+		t.Errorf("after a refused commit: found %v, %v; want gone", found, gerr)
+	}
+}
+
+// A commit that a resolver already rolled FORWARD is not an error: same
+// transaction, same commit timestamp, already recorded. Re-asserting it would
+// be the only thing to do and there is nothing to re-assert.
+func TestCommittingAnAlreadyRolledForwardTransactionSucceeds(t *testing.T) {
+	s := testStore(t)
+	k := []byte("k")
+	const startTS, commitTS = 100, 200
+
+	if err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v1")}, k, startTS, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(t, s, func(x *kv.Txn) error {
+		return CommitKeys(x, 1, [][]byte{k}, startTS, commitTS)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The coordinator's own commit arrives after the resolver's.
+	if err := write(t, s, func(x *kv.Txn) error {
+		return CommitKeys(x, 1, [][]byte{k}, startTS, commitTS)
+	}); err != nil {
+		t.Errorf("re-committing an already-committed transaction: %v", err)
+	}
+	val, found, gerr := get(t, s, "k", ^uint64(0))
+	if gerr != nil || !found || string(val) != "v1" {
+		t.Errorf("after the second commit: %q,%v,%v; want v1", val, found, gerr)
+	}
+}
+
+// REGRESSION: rolling back a key whose transaction already COMMITTED must not
+// destroy the committed version.
+//
+// RollbackKeys deleted DataKey(start_ts) whenever no lock of another
+// transaction was present — including when a commit record for that very
+// start_ts already existed. The write record survives and still points at the
+// version that has just been deleted, so the next read of that key fails with
+// "has a commit record for start_ts N but no version". In the chaos harness
+// that error is what stops a worker writing its balance snapshot at all.
+func TestRollingBackACommittedTransactionIsRefused(t *testing.T) {
+	s := testStore(t)
+	k := []byte("k")
+	const startTS, commitTS = 100, 200
+
+	if err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v1")}, k, startTS, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(t, s, func(x *kv.Txn) error {
+		return CommitKeys(x, 1, [][]byte{k}, startTS, commitTS)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A resolver that decided the other way arrives late.
+	if err := write(t, s, func(x *kv.Txn) error {
+		return RollbackKeys(x, 1, [][]byte{k}, startTS)
+	}); err == nil {
+		t.Error("rolling back a committed transaction reported success")
+	}
+	val, found, gerr := get(t, s, "k", ^uint64(0))
+	if gerr != nil || !found || string(val) != "v1" {
+		t.Errorf("after the refused rollback: %q,%v,%v; want v1 — the committed "+
+			"version was destroyed while its commit record still points at it",
+			val, found, gerr)
+	}
+}

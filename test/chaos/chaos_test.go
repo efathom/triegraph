@@ -83,13 +83,15 @@ func TestNemesisLosesNothing(t *testing.T) {
 
 	// INVARIANT: conservation. A changed total means a transaction applied
 	// partially, applied twice, or was acknowledged and lost.
-	bal, err := c.FinalBalances(t, 90*time.Second)
+	bal, readTS, err := c.FinalBalances(t, 90*time.Second)
 	if err != nil {
 		t.Fatalf("reading final balances: %v", err)
 	}
+	t.Logf("final balances read at read_ts %d", readTS)
+	var unexplained []uint64
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
-		explainDrift(t, ops, bal, accounts)
+		unexplained = explainDrift(t, ops, bal, accounts, readTS)
 		dumpEvents(t, events)
 	}
 
@@ -110,6 +112,75 @@ func TestNemesisLosesNothing(t *testing.T) {
 		t.Errorf("%v", err)
 		dumpEvents(t, events)
 	}
+
+	// Only now can the stores be read: a running node holds the Badger
+	// directory lock. This is the last chance — the temp directories go
+	// with the test.
+	if len(unexplained) > 0 {
+		dumpAccounts(t, c, unexplained, digests, readTS, bal)
+	}
+}
+
+// dumpAccounts prints the raw transactional state of the accounts the
+// operation log cannot account for.
+//
+// The total says a number is wrong. This says WHICH of the three shapes it
+// is: a transfer still locked and never committed, a transfer rolled back
+// after its commit record was written, or a commit record whose version has
+// been deleted underneath it. Guessing between them from a total costs a
+// three-minute run per guess.
+func dumpAccounts(t *testing.T, c *Cluster, ids []uint64, digests map[uint64]Digest,
+	readTS uint64, bal map[uint64]int64) {
+	t.Helper()
+	// The most advanced replica. A lagging one differs for a reason that
+	// has nothing to do with the bug and would only mislead.
+	var best uint64
+	for id, d := range digests {
+		if best == 0 || d.Applied > digests[best].Applied {
+			best = id
+		}
+	}
+	if best == 0 {
+		return
+	}
+	t.Logf("raw state on node %d, the most advanced replica (applied %d):",
+		best, digests[best].Applied)
+	const maxAccounts = 6
+	for i, id := range ids {
+		if i >= maxAccounts {
+			t.Logf("  ... and %d more accounts not shown", len(ids)-maxAccounts)
+			break
+		}
+		for _, pid := range []uint32{1, 2} {
+			st, err := DumpKey(c.DataDir(best), pid, AccountKey(id), 24)
+			if err != nil {
+				t.Logf("  account %d, partition %d: %v", id, pid, err)
+				continue
+			}
+			if !st.Locked && len(st.Versions) == 0 {
+				continue // the key does not live in this partition
+			}
+			t.Logf("  account %d, partition %d: %s", id, pid, st)
+			// THE question this whole dump exists for. If the read agrees
+			// with the store at its own timestamp, the read is sound and the
+			// committed state itself is wrong — a torn transaction. If it
+			// disagrees, the bug is in the read path instead, and those are
+			// very different places to look.
+			want, ok := st.VisibleAt(readTS)
+			switch {
+			case !ok:
+				t.Logf("      (the version visible at read_ts %d is older than "+
+					"the %d dumped, so the chain does not say)", readTS, len(st.Versions))
+			case want == bal[id]:
+				t.Logf("      read %d agrees with the store at read_ts — "+
+					"the COMMITTED STATE is what is wrong", bal[id])
+			default:
+				t.Errorf("      READ DISAGREES WITH THE STORE: read %d, but at "+
+					"read_ts %d this key holds %d — the bug is in the read path",
+					bal[id], readTS, want)
+			}
+		}
+	}
 }
 
 func dumpEvents(t *testing.T, events []Event) {
@@ -128,7 +199,7 @@ func dumpEvents(t *testing.T, events []Event) {
 // amount of an UNKNOWN transfer is explained: that transfer's fate was
 // genuinely undecided when its coordinator died. An account that differs by
 // anything else is the bug.
-func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int) {
+func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int, readTS uint64) []uint64 {
 	t.Helper()
 	expect := map[uint64]int64{}
 	for _, id := range AccountIDs(accounts) {
@@ -141,15 +212,28 @@ func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int) {
 	for _, op := range ops {
 		final[opKey{op.Node, op.Seq}] = op
 	}
+	// Only what the SNAPSHOT could see. The balances are one read at one
+	// timestamp; a transfer committed above it is not missing, it simply
+	// happened after the photograph was taken. Counting those was worth 122
+	// "differing" accounts in a run whose total was out by 4.
 	var unknown []Op
+	var afterSnapshot int
 	for _, op := range final {
 		switch op.Status {
 		case StatusCommitted:
+			if readTS != 0 && op.CommitTS > readTS {
+				afterSnapshot++
+				continue
+			}
 			expect[op.From] -= op.Amount
 			expect[op.To] += op.Amount
 		case StatusUnknown:
 			unknown = append(unknown, op)
 		}
+	}
+	if afterSnapshot > 0 {
+		t.Logf("%d committed transfers land above the read timestamp and are "+
+			"not in this snapshot", afterSnapshot)
 	}
 
 	// Which amounts could an undecided transfer explain?
@@ -161,7 +245,8 @@ func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int) {
 	}
 
 	t.Logf("%d transfers left UNDECIDED by a killed coordinator", len(unknown))
-	var explained, unexplained int
+	var explained int
+	var unexplained []uint64
 	for _, id := range AccountIDs(accounts) {
 		got, want := bal[id], expect[id]
 		if got == want {
@@ -173,12 +258,13 @@ func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int) {
 			t.Logf("  account %d: %+d — explained by an undecided transfer", id, delta)
 			continue
 		}
-		unexplained++
+		unexplained = append(unexplained, id)
 		t.Errorf("  account %d: have %d, replay says %d (%+d) — "+
 			"NOT explained by any undecided transfer", id, got, want, delta)
 	}
 	t.Logf("accounts differing: %d explained by undecided transfers, %d NOT",
-		explained, unexplained)
+		explained, len(unexplained))
+	return unexplained
 }
 
 // canExplain reports whether delta equals some subset sum of the undecided

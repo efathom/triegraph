@@ -15,6 +15,14 @@ var (
 	// ErrKeyLocked means another transaction holds the key. The caller may
 	// resolve the lock and retry.
 	ErrKeyLocked = errors.New("txn: key is locked by another transaction")
+	// ErrAlreadyRolledBack means the transaction was rolled back before it
+	// got to commit — by a resolver that found its lock past the TTL. It is
+	// FINAL: the rollback record is what made the decision, and no later
+	// commit may contradict it.
+	ErrAlreadyRolledBack = errors.New("txn: transaction was already rolled back")
+	// ErrAlreadyCommitted means a rollback arrived for a transaction that
+	// has already committed this key. Also final, in the other direction.
+	ErrAlreadyCommitted = errors.New("txn: transaction has already committed")
 )
 
 // Mutation is one key's intended change.
@@ -26,11 +34,17 @@ type Mutation struct {
 
 // Prewrite stages locks and versions for a transaction on one partition.
 //
-// It is a CLOSURE run by cluster.Node.Write, which means the conflict check
-// below executes once, on the leader, and only its effects replicate. That
-// matters: the check is a read-then-write, and if every replica evaluated it
-// against its own local state, two replicas could reach different answers
-// and diverge. Plan 1 built Simulate for exactly this.
+// It runs at APPLY time, on every replica, from a replicated TxnCommand.
+//
+// It used to run as a closure through cluster.Node.Write, and the comment
+// here claimed that meant it "executes once, on the leader". It did not:
+// Node.Write simulates on whichever node the coordinator is sitting on,
+// against whatever that node has applied, latched only against writers on
+// that same node. So the two checks below — someone else holds the key,
+// someone committed under us — were each decided from one node's private
+// view, and two coordinators on two nodes both passed and the second
+// overwrote the first. Running here instead puts every check in Raft log
+// order, on state every replica agrees about.
 func Prewrite(x *kv.Txn, pid uint32, muts []Mutation, primary []byte, startTS, ttlMillis uint64) error {
 	for _, m := range muts {
 		// Conflict 1: someone else holds the key.
@@ -84,6 +98,15 @@ func Prewrite(x *kv.Txn, pid uint32, muts []Mutation, primary []byte, startTS, t
 // two, a crash between them leaves a committed key that still looks locked —
 // forever, because the resolver would find a commit record and a lock and
 // have no rule for that.
+//
+// A key with NO lock is not self-explanatory, and treating it as one was a
+// bug. The lock is gone either because a resolver rolled us FORWARD, which
+// is this commit already done, or because a resolver rolled us BACK, which
+// means the transaction is dead. The decision is in the write record; read it
+// rather than guessing. Reporting success for the second case is how a
+// cross-partition transaction tears: commit2PC treats the primary's commit as
+// the point of no return and rolls its secondaries forward on the strength of
+// it, so the secondaries land while the primary stays rolled back.
 func CommitKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS, commitTS uint64) error {
 	for _, k := range keys {
 		l, ok, err := ReadLock(x, pid, k)
@@ -91,10 +114,23 @@ func CommitKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS, commitTS uint64) 
 			return err
 		}
 		if !ok {
-			// Already committed by a resolver rolling us forward, or
-			// already rolled back. Either way the decision is made and
-			// re-asserting it here would overwrite it.
-			continue
+			st, ts, derr := recordedDecision(x, pid, k, startTS)
+			if derr != nil {
+				return derr
+			}
+			if st != StatusCommitted {
+				return fmt.Errorf("%w: %x, transaction %d", ErrAlreadyRolledBack, k, startTS)
+			}
+			if ts != commitTS {
+				// A resolver rolls a key forward at the PRIMARY's commit
+				// timestamp, which is this one. A different one means two
+				// timestamps for one transaction, which is a torn
+				// transaction however it got here.
+				return fmt.Errorf(
+					"txn: %x was committed at %d but this commit carries %d for transaction %d",
+					k, ts, commitTS, startTS)
+			}
+			continue // already rolled forward, at our timestamp
 		}
 		if l.StartTS != startTS {
 			return fmt.Errorf("%w: committing %x for txn %d but it is held by txn %d",
@@ -116,6 +152,13 @@ func CommitKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS, commitTS uint64) 
 // The record is the point. Without it "no write record" is ambiguous between
 // undecided and aborted, and a later reader would wait on a transaction that
 // is never coming back.
+//
+// The mirror of CommitKeys' rule applies: a key with no lock has already been
+// decided, and if that decision was COMMIT this rollback must refuse. It used
+// to proceed — and, worse, delete DataKey(start_ts) — while the commit record
+// still pointed at that version, so the next read of the key failed with "has
+// a commit record but no version". A destroyed committed value is the most
+// expensive way to lose a write.
 func RollbackKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS uint64) error {
 	for _, k := range keys {
 		l, ok, err := ReadLock(x, pid, k)
@@ -124,6 +167,17 @@ func RollbackKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS uint64) error {
 		}
 		if ok && l.StartTS != startTS {
 			continue // someone else's lock: not ours to roll back
+		}
+		if !ok {
+			st, _, derr := recordedDecision(x, pid, k, startTS)
+			if derr != nil {
+				return derr
+			}
+			if st == StatusCommitted {
+				return fmt.Errorf("%w: %x, transaction %d", ErrAlreadyCommitted, k, startTS)
+			}
+			// Already rolled back, or never prewrote here. Writing the
+			// record again says the same thing.
 		}
 		// The rollback record is written at start_ts, not at a commit
 		// timestamp — an aborted transaction never got one.

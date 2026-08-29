@@ -73,7 +73,7 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 
 	c := &Cluster{Supervisor: s, pd: pdc, accounts: accounts}
 	// PD must know the topology before any worker tries to route a key:
-	// ClusterRouter.RouteKey asks the directory, and an empty directory
+	// TxnRouter.RouteKey asks the directory, and an empty directory
 	// fails every transaction. Bootstrapping from the supervisor keeps it
 	// out of the workers, where N of them racing to do it would be N-1
 	// wasted round trips.
@@ -181,18 +181,16 @@ func (c *Cluster) WaitConverged(t *testing.T, d time.Duration) {
 // cannot open one Badger directory: the supervisor cannot read balances
 // itself while a worker holds the store, and a worker has no RPC surface to
 // ask. This is the only graceful stop in the harness.
-func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64, error) {
+func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64, uint64, error) {
 	t.Helper()
-	// Quiesce first. ClusterRouter.Get reads the local store with NO read
-	// barrier — raftx.ReadIndexWait exists and the transaction path does
-	// not call it — so a snapshot read served by a lagging replica silently
-	// omits commits at or below its own read timestamp, and the totals come
-	// back torn. Measured: a run whose node 1 was 2870 entries behind
-	// reported a drift of -43 for exactly this reason.
+	// Quiesce first. This used to be a workaround for a real gap:
+	// the router's Get read the local store with no barrier, and a run
+	// whose node 1 was 2870 entries behind reported a drift of -43 for
+	// exactly that reason. TxnRouter.Get takes a barrier now, so the read
+	// itself no longer needs the workload stopped.
 	//
-	// With the workload stopped every replica converges, and then any of
-	// them answers correctly. That is a workaround for a real gap, not a
-	// fix, and the gap is recorded in the plan's "what this leaves open".
+	// It stays because the DIGEST does. Replicas can only be compared byte
+	// for byte once nothing is being written to them.
 	for _, id := range c.Alive() {
 		c.signal(id, syscall.SIGUSR1)
 	}
@@ -207,13 +205,13 @@ func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64
 		for time.Now().Before(deadline) {
 			b, err := os.ReadFile(path)
 			if err == nil {
-				var bal map[uint64]int64
-				if err := json.Unmarshal(b, &bal); err != nil {
+				var snap Snapshot
+				if err := json.Unmarshal(b, &snap); err != nil {
 					lastErr = err
 					break
 				}
 				delete(c.procs, id)
-				return bal, nil
+				return snap.Balances, snap.ReadTS, nil
 			}
 			if !c.Running(id) {
 				break
@@ -224,9 +222,9 @@ func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64
 		t.Logf("node %d did not produce a balance snapshot; trying another", id)
 	}
 	if lastErr != nil {
-		return nil, lastErr
+		return nil, 0, lastErr
 	}
-	return nil, errNoSnapshot
+	return nil, 0, errNoSnapshot
 }
 
 // bootstrapPD publishes the storage topology so the directory can route.
@@ -297,11 +295,9 @@ func (c *Cluster) WaitQuiesced(t *testing.T, d time.Duration) {
 			if still >= 2 {
 				// Settled. The extra wait is NOT cosmetic: a node the
 				// nemesis restarted seconds before the end may still be
-				// replaying its log, and ClusterRouter.Get has no read
-				// barrier — a snapshot read served by a replica that has
-				// not caught up silently omits commits at or below its own
-				// read timestamp. Long enough to let a restarted follower
-				// finish catching up.
+				// replaying its log, and the byte-for-byte replica
+				// comparison needs it caught up. Long enough for a restarted
+				// follower to finish.
 				time.Sleep(30 * time.Second)
 				return
 			}

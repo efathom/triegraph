@@ -32,12 +32,10 @@
 //     seed, which reset balances underneath them. Fixed with a marker file
 //     the seeder writes and the others wait for.
 //   - The final balance read was served by whichever node was lowest
-//     numbered, which in one run was 2870 entries behind. ClusterRouter.Get
-//     reads the local store with NO read barrier — raftx.ReadIndexWait
-//     exists and the transaction path does not call it — so a snapshot read
-//     on a lagging replica silently omits commits at or below its own read
-//     timestamp. Worked around by quiescing the workload first. THAT IS A
-//     SECOND REAL GAP and it is not fixed.
+//     numbered, which in one run was 2870 entries behind, and the read had
+//     no barrier — so it silently omitted commits at or below its own read
+//     timestamp. Worked around by quiescing first; fixed properly since,
+//     TxnRouter.Get takes a read barrier.
 //
 // Neither explains a violation with all replicas converged and identical,
 // which is what run 2 above shows. The exact mechanism in 2PC has not been

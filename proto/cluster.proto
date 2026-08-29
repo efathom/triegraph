@@ -37,6 +37,7 @@ message ClusterCommand {
     WriteBatch write = 1;
     SplitCommand split = 2;
     MergeCommand merge = 3;
+    TxnCommand txn = 4;
   }
 }
 
@@ -56,4 +57,85 @@ message SplitCommand {
 // MergeCommand absorbs an adjacent partition.
 message MergeCommand {
   uint32 from_pid = 1;
+}
+
+// TxnCommand is a transactional step replicated as the COMMAND, not as its
+// effects.
+//
+// WriteBatch replicates effects because a write closure allocates vertex ids
+// and cannot be replayed. These steps are the opposite case: every one of
+// them is a pure function of the partition's state and the fields below, so
+// replaying them on each replica produces identical bytes — and replaying
+// them is the only way to make their checks sound.
+//
+// Prewrite's write-write check, CommitKeys' lock check and RollbackKeys' lock
+// check are all read-then-write. Simulated on the proposing node they run
+// against whatever THAT node has applied, and the resulting blind Sets then
+// overwrite whatever a concurrent proposer on another node decided from the
+// same stale view. Applied as commands they run in Raft log order, on state
+// every replica agrees about, which is what makes them atomic.
+//
+// A rejection — a write conflict, someone else's lock — is a return value,
+// not a fault: every replica rejects identically from the same bytes, and
+// raftx hands the error back to the proposer.
+message TxnCommand {
+  TxnOp op = 1;
+  // pid is checked against the partition applying it, so a misrouted
+  // command is detectable rather than silently applied to the wrong
+  // keyspace. Same reasoning as WriteBatch.pid.
+  uint32 pid = 2;
+
+  // PREWRITE.
+  repeated TxnMutation muts = 3;
+  bytes primary = 4;
+  uint64 ttl_ms = 5;
+
+  // COMMIT, ROLLBACK, RESOLVE: the keys to decide.
+  repeated bytes keys = 6;
+
+  uint64 start_ts = 7;
+  uint64 commit_ts = 8;
+
+  // CHECK_PRIMARY: the resolver's wall clock, carried in the command rather
+  // than read at apply time. A replica that consulted its OWN clock could
+  // find a lock expired that another replica found live, and the two would
+  // write different records from the same entry.
+  uint64 now_ms = 9;
+
+  // RESOLVE: the fate read from the primary.
+  TxnStatus status = 10;
+}
+
+// TxnOp names the step. UNSPECIFIED is rejected rather than defaulted: a
+// command this build does not recognise must not apply as something else.
+enum TxnOp {
+  TXN_OP_UNSPECIFIED = 0;
+  TXN_OP_PREWRITE = 1;
+  TXN_OP_COMMIT = 2;
+  TXN_OP_ROLLBACK = 3;
+  // CHECK_PRIMARY makes a transaction's fate FINAL: if the primary's lock
+  // has outlived its TTL it writes the rollback record. The decision is then
+  // read back locally, because the proposer has applied its own entry by the
+  // time the propose returns and a decision, once made, never changes.
+  TXN_OP_CHECK_PRIMARY = 4;
+  // RESOLVE applies a decided transaction's fate to one of its other keys.
+  TXN_OP_RESOLVE = 5;
+}
+
+// TxnStatus mirrors txn.Status, values included: pending is the zero value
+// there too, so a status field that never got set means "undecided" rather
+// than a wrong decision.
+enum TxnStatus {
+  TXN_STATUS_PENDING = 0;
+  TXN_STATUS_COMMITTED = 1;
+  TXN_STATUS_ROLLED_BACK = 2;
+}
+
+// TxnMutation is one key's intended change.
+message TxnMutation {
+  bytes key = 1;
+  bytes val = 2;
+  // kind is txn.Kind's value — the same byte the lock and write records
+  // carry on disk, so the wire and the store agree by construction.
+  uint32 kind = 3;
 }
