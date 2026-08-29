@@ -11,11 +11,13 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -59,7 +61,10 @@ func run() int {
 			"round trip per remote vertex: equivalent, much slower, and the "+
 			"escape hatch if the batched operator is ever suspected")
 	pdConfig := flag.String("pd-config", "", "PD topology JSON (use with --role=pd)")
-	pdAddrs := flag.String("pd", "", "comma-separated PD addresses this store reports to")
+	pdAddrs := flag.String("pd", "",
+		"comma-separated PD addresses this store reports to, as `id=host:port` "+
+			"(bare addresses are numbered from 1 in the order given, which is "+
+			"only right if that order matches the PD node ids)")
 	flag.Parse()
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -232,9 +237,10 @@ func runCluster(opts clusterOptions) int {
 		return serveUntilSignal(opts.httpAddr, opts.pprof, nil)
 	}
 
-	addrs := map[uint64]string{}
-	for i, a := range strings.Split(opts.pdList, ",") {
-		addrs[uint64(i+1)] = strings.TrimSpace(a)
+	addrs, err := parsePDAddrs(opts.pdList)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 2
 	}
 	c, err := pd.NewClient(addrs, pd.ClientOptions{})
 	if err != nil {
@@ -273,6 +279,53 @@ func runCluster(opts clusterOptions) int {
 		bsrv.Addr(), opts.batched)
 
 	return serveUntilSignal(opts.httpAddr, opts.pprof, bsrv)
+}
+
+// parsePDAddrs turns the --pd flag into the id-to-address map the client
+// needs.
+//
+// Entries are `id=host:port`. Bare addresses are still accepted and numbered
+// from 1 in the order given, because that is what every existing deployment
+// passes — but they are only correct when the list happens to be in PD node
+// id order, and nothing checks that. A transposed list produced a client
+// that worked and was permanently wrong about which node was the leader: it
+// records the answering node under a neighbour's id, so the remembered
+// leader is never the one tried first and every call pays an extra hop.
+//
+// Ids must be distinct and non-zero. Two addresses under one id would leave
+// the client believing a PD it never contacted was reachable at the wrong
+// place.
+func parsePDAddrs(list string) (map[uint64]string, error) {
+	addrs := map[uint64]string{}
+	for i, raw := range strings.Split(list, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, fmt.Errorf("--pd entry %d is empty", i+1)
+		}
+		id := uint64(i + 1)
+		addr := entry
+		if eq := strings.Index(entry, "="); eq >= 0 {
+			parsed, err := strconv.ParseUint(strings.TrimSpace(entry[:eq]), 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("--pd entry %q: node id: %w", entry, err)
+			}
+			id, addr = parsed, strings.TrimSpace(entry[eq+1:])
+		}
+		if id == 0 {
+			return nil, fmt.Errorf("--pd entry %q: node id 0 is not valid", entry)
+		}
+		if addr == "" {
+			return nil, fmt.Errorf("--pd entry %q names no address", entry)
+		}
+		if prev, dup := addrs[id]; dup {
+			return nil, fmt.Errorf("--pd names node %d twice (%s and %s)", id, prev, addr)
+		}
+		addrs[id] = addr
+	}
+	if len(addrs) == 0 {
+		return nil, errors.New("--pd names no PD addresses")
+	}
+	return addrs, nil
 }
 
 // bootstrapFromConfig turns the static topology into a bootstrap request.
