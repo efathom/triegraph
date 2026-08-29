@@ -183,6 +183,10 @@ func (k KeyState) String() string {
 		switch {
 		case v.Kind == txn.KindRollback:
 			b.WriteString(" (a hole: reads walk past it)")
+		case v.Kind == txn.KindDelete:
+			// A delete has no data key by definition. Reporting it as a
+			// destroyed version cried wolf on correct state.
+			b.WriteString(" (a committed delete: no version is expected)")
 		case !v.HasData:
 			b.WriteString("  <-- COMMITTED BUT ITS VERSION IS GONE")
 		default:
@@ -192,13 +196,36 @@ func (k KeyState) String() string {
 	return b.String()
 }
 
+// Visibility is what the version chain says about one read timestamp.
+type Visibility int
+
+const (
+	// VisibleUnknown: the answer lies further back than the versions
+	// dumped, so the chain does not say.
+	VisibleUnknown Visibility = iota
+	// VisibleValue: a committed version was found and its data is present.
+	VisibleValue
+	// VisibleDeleted: the newest committed record is a delete, so the key
+	// legitimately has no value at this timestamp.
+	VisibleDeleted
+	// VisibleDestroyed: a commit record was found and the version it names
+	// is GONE. This is corruption, and it is the single most valuable thing
+	// this dump can find.
+	VisibleDestroyed
+)
+
 // VisibleAt reports the value a snapshot read at readTS should have
 // returned: the newest commit record at or below it, walking past rollback
 // records the way a reader does.
 //
-// found is false when the answer lies further back than the versions dumped,
-// in which case the chain simply does not say.
-func (k KeyState) VisibleAt(readTS uint64) (int64, bool) {
+// Three outcomes, not two. The previous version returned (value, HasData),
+// which folded "the chain does not reach back this far" together with "the
+// chain reaches it and the version has been destroyed" into one false — and
+// the caller's not-found branch then skipped the read-versus-store
+// comparison in exactly the case the comparison exists for. A committed
+// KindDelete hit the same path: it has no data key by definition, so it both
+// printed the corruption warning and reported that the chain was silent.
+func (k KeyState) VisibleAt(readTS uint64) (int64, Visibility) {
 	for _, v := range k.Versions {
 		if v.CommitTS > readTS {
 			continue
@@ -206,9 +233,17 @@ func (k KeyState) VisibleAt(readTS uint64) (int64, bool) {
 		if v.Kind == txn.KindRollback {
 			continue // a hole, not an answer
 		}
-		return v.Value, v.HasData
+		switch {
+		case v.Kind == txn.KindDelete:
+			// No data key is CORRECT here; the delete is the answer.
+			return 0, VisibleDeleted
+		case !v.HasData:
+			return 0, VisibleDestroyed
+		default:
+			return v.Value, VisibleValue
+		}
 	}
-	return 0, false
+	return 0, VisibleUnknown
 }
 
 // DumpKey reads one key's raw transactional state from a stopped node.

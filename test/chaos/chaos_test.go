@@ -166,11 +166,21 @@ func dumpAccounts(t *testing.T, c *Cluster, ids []uint64, digests map[uint64]Dig
 			// committed state itself is wrong — a torn transaction. If it
 			// disagrees, the bug is in the read path instead, and those are
 			// very different places to look.
-			want, ok := st.VisibleAt(readTS)
+			want, vis := st.VisibleAt(readTS)
 			switch {
-			case !ok:
+			case vis == VisibleUnknown:
 				t.Logf("      (the version visible at read_ts %d is older than "+
 					"the %d dumped, so the chain does not say)", readTS, len(st.Versions))
+			case vis == VisibleDestroyed:
+				// The find this dump exists for, and the one the old
+				// two-valued VisibleAt reported as "the chain does not say".
+				t.Errorf("      CORRUPTION: at read_ts %d this key's newest commit "+
+					"record names a version that is GONE — the read returned %d, but "+
+					"the committed value it points at no longer exists",
+					readTS, bal[id])
+			case vis == VisibleDeleted:
+				t.Logf("      (a committed delete is visible at read_ts %d; "+
+					"the read returned %d)", readTS, bal[id])
 			case want == bal[id]:
 				t.Logf("      read %d agrees with the store at read_ts — "+
 					"the COMMITTED STATE is what is wrong", bal[id])
