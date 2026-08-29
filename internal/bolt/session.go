@@ -92,12 +92,29 @@ func (c *conn) serve() error {
 
 // begin opens an explicit transaction.
 //
-// M1 is a single node with snapshot reads per statement, so a transaction
-// is a scoping construct rather than an isolation boundary — real
-// multi-statement SI lands with M2-5. Accepting BEGIN matters anyway: the
-// driver APIs everyone actually uses (executeRead, readTransaction, the
-// managed-transaction helpers) send it, and rejecting it makes the server
-// reachable only through bare auto-commit run().
+// It is a NO-OP, and that is a known false promise rather than an oversight.
+// Accepting BEGIN matters: the driver APIs everyone actually uses
+// (executeRead, executeWrite, readTransaction, the managed-transaction
+// helpers) send it, and rejecting it makes the server reachable only through
+// bare auto-commit run(). So it is accepted and nothing happens.
+//
+// What that costs, stated plainly:
+//
+//   - Reads inside an explicit transaction are per-statement snapshots, not
+//     one snapshot. Two reads of the same key in one transaction can differ.
+//   - Writes inside an explicit transaction are auto-committed one statement
+//     at a time, and COMMIT then reports success for an atomicity that was
+//     never provided. A driver's managed write transaction is acknowledged
+//     as having committed atomically; it did not.
+//
+// M2-5 built real snapshot isolation and Percolator 2PC, but this surface
+// cannot reach them yet, and two owned gaps are why. internal/exec still
+// reads the DIRECT keyspace rather than txn's, so there is no transactional
+// read to scope; and in cluster mode a query reads remote partitions live at
+// each replica's own applied index, so even pinning a local snapshot would
+// scope only the base partition. Both are recorded in
+// IMPLEMENTATION-STATUS.md as unclaimed. Closing either one alone does not
+// make an honest transaction here; closing both does.
 func (c *conn) begin() error {
 	if c.inTx {
 		return c.fail("Neo.ClientError.Request.Invalid", "already in a transaction")
