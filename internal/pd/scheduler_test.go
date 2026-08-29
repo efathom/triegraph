@@ -161,3 +161,145 @@ func TestPlanIsEmptyWhenHealthy(t *testing.T) {
 		t.Errorf("a healthy cluster produced %v", kinds(ops))
 	}
 }
+
+// GATE: an operator whose effect has landed must free its partition.
+//
+// This is the regression test for the defect that made the whole control
+// plane inert. Ack was the only thing that cleared the in-flight map and
+// nothing outside a test ever called it, so the first operator PD issued for
+// a partition excluded that partition from every later pass — repair, split,
+// merge and leader balance alike — until a PD failover replaced the
+// Scheduler. The scheduler must retire an operator from the evidence in the
+// directory, because that is the signal no caller can forget to send.
+func TestPlanRetiresAnOperatorTheDirectoryShowsIsDone(t *testing.T) {
+	now := time.Now()
+	s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+	d := dirWith(t, now, []uint64{1, 2, 3}, map[uint32][]uint64{1: {1, 2}})
+
+	first := s.Plan(d, now)
+	if len(first) != 1 || first[0].GetKind() != rpc.Operator_ADD_REPLICA {
+		t.Fatalf("first pass = %v, want one ADD_REPLICA", kinds(first))
+	}
+	if again := s.Plan(d, now); len(again) != 0 {
+		t.Fatalf("second pass scheduled %v while one is in flight", kinds(again))
+	}
+
+	// The store ran it: the new voter now appears in the directory, and the
+	// membership change bumped the epoch.
+	p := d.Partitions[1]
+	d.Partitions[1] = PartitionMeta{
+		ID: 1, Voters: append(append([]uint64(nil), p.Voters...), first[0].GetTarget()),
+		Leader: p.Leader, ConfVer: p.ConfVer + 1,
+	}
+
+	// Nothing more to do for this partition — but crucially, the slot is
+	// free, which the next case proves.
+	if ops := s.Plan(d, now); len(ops) != 0 {
+		t.Fatalf("a fully replicated partition still produced %v", kinds(ops))
+	}
+	// Lose a voter again. A wedged scheduler answers with nothing here.
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1}, Leader: 1, ConfVer: 3}
+	if ops := s.Plan(d, now); len(ops) != 1 {
+		t.Fatalf("after its operator landed the partition scheduled %v, want a repair — "+
+			"the slot was never released", kinds(ops))
+	}
+}
+
+// An operator PD has moved past can never complete, so it must not hold a
+// slot. cluster.ApplyOperator refuses an operator whose conf_ver no longer
+// matches the group's, so waiting for one is waiting forever.
+func TestPlanRetiresASupersededOperator(t *testing.T) {
+	now := time.Now()
+	s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+	d := dirWith(t, now, []uint64{1, 2, 3}, map[uint32][]uint64{1: {1, 2}})
+
+	if ops := s.Plan(d, now); len(ops) != 1 {
+		t.Fatalf("first pass = %v, want one operator", kinds(ops))
+	}
+	// A membership change from somewhere else. The partition is still
+	// under-replicated, but the epoch the operator carries is stale.
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2}, Leader: 1, ConfVer: 9}
+	if ops := s.Plan(d, now); len(ops) != 1 {
+		t.Fatalf("a superseded operator kept the slot: got %v", kinds(ops))
+	}
+}
+
+// An operator nobody ever ran must age out. It can be issued and never
+// executed — the store that should run it restarts, or the heartbeat
+// carrying it is the one that fails — and the partition must not be excluded
+// from scheduling for the life of the PD leader because of it.
+func TestPlanExpiresALostOperator(t *testing.T) {
+	now := time.Now()
+	s := NewScheduler(SchedulerConfig{
+		Replicas: 3, MaxOpsPerStore: 2, MaxOperatorAge: time.Minute,
+	})
+	d := dirWith(t, now, []uint64{1, 2, 3}, map[uint32][]uint64{1: {1, 2}})
+
+	if ops := s.Plan(d, now); len(ops) != 1 {
+		t.Fatalf("first pass = %v, want one operator", kinds(ops))
+	}
+	// Keep the stores heartbeating as time moves, or they age into
+	// Disconnected and the scheduler declines to place a replica for a
+	// reason that has nothing to do with the operator's age.
+	beat := func(at time.Time) {
+		for _, st := range d.Stores {
+			st.LastHeartbeat = at
+		}
+	}
+
+	beat(now.Add(59 * time.Second))
+	if ops := s.Plan(d, now.Add(59*time.Second)); len(ops) != 0 {
+		t.Errorf("an operator inside its age was re-issued: %v", kinds(ops))
+	}
+	beat(now.Add(61 * time.Second))
+	if ops := s.Plan(d, now.Add(61*time.Second)); len(ops) != 1 {
+		t.Fatalf("a lost operator never expired: got %v", kinds(ops))
+	}
+}
+
+// An operator goes to exactly one store, and that store is the leader.
+//
+// Every operator ends in a proposal to the partition's Raft group, and the
+// leader is the one replica that can make all of them. Broadcasting to every
+// voter had all three run the same instruction, two of them losing the epoch
+// check; worse, an ADD_REPLICA could reach a store that was not a voter and
+// had no group to propose to.
+func TestOperatorsGoToTheLeaderAlone(t *testing.T) {
+	now := time.Now()
+	d := dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {1, 2}})
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2}, Leader: 2, ConfVer: 1}
+
+	var got []uint64
+	for _, store := range []uint64{1, 2, 3, 4} {
+		// A fresh scheduler each time: Plan records what it issued, and the
+		// question here is who each store would be handed, not what survives
+		// one pass.
+		s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+		if ops := s.OperatorsFor(store, d, now); len(ops) > 0 {
+			got = append(got, store)
+		}
+	}
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("operator delivered to stores %v, want only the leader (2)", got)
+	}
+}
+
+// With no leader known, delivery still picks exactly one store, and picks it
+// deterministically — two heartbeats arriving in either order must agree
+// about who was asked.
+func TestOperatorsFallBackToTheLowestVoter(t *testing.T) {
+	now := time.Now()
+	d := dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {3, 2}})
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{3, 2}, Leader: 0, ConfVer: 1}
+
+	var got []uint64
+	for _, store := range []uint64{1, 2, 3, 4} {
+		s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+		if ops := s.OperatorsFor(store, d, now); len(ops) > 0 {
+			got = append(got, store)
+		}
+	}
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("operator delivered to stores %v, want only the lowest voter (2)", got)
+	}
+}
