@@ -217,6 +217,13 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	cmd := exec.Command(s.bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own process group, so a kill reaches this node and nothing else.
+	//
+	// The cost: if the TEST process dies abruptly its children survive,
+	// because they are no longer in its group. Observed — killing a chaos
+	// run left eight orphaned daemons holding ports and CPU, which then
+	// contaminated the next run. StopAll runs from t.Cleanup and covers
+	// every ordinary exit; a SIGKILLed test binary is the case that leaks,
+	// and `pkill -f chaos-worker` is the cleanup.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("spawn node %d: %v", id, err)
