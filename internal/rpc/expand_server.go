@@ -35,6 +35,11 @@ type LocalStore interface {
 	VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
 	// VertexHasLabel is a point lookup in the label index (tag 0x05).
 	VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error)
+	// PartitionCounters reads one partition's cardinality counters for the
+	// cost model. The four maps are label id, edge-type id, out-source and
+	// in-source counts; the scalar is the vertex population.
+	PartitionCounters(pid uint32) (labels, etypes, outSrc, inSrc map[uint16]uint64,
+		vertices uint64, err error)
 }
 
 // ExpansionService answers adjacency requests from remote queries
@@ -221,4 +226,42 @@ func (s *ExpansionService) ScanLabel(ctx context.Context, req *ScanLabelRequest)
 			"rpc: scan label %d in partition %d: %v", req.GetLabel(), req.GetPid(), err)
 	}
 	return &ScanLabelResponse{Vids: vids}, nil
+}
+
+// PartitionStats returns one partition's counters for a remote cost model.
+//
+// Raw counts, never derived ratios: counts add across partitions and ratios
+// do not, so the caller sums these and computes average degrees once over
+// the whole. See the message comment in proto/expand.proto.
+//
+// An error travels in the response rather than as a gRPC status, matching
+// ScanLabel. Zero counters are a legitimate answer for an empty partition,
+// so a failure that arrived as one would not merely be missing — it would
+// make an unreadable partition look like the cheapest thing in the cluster
+// to anchor a query on.
+func (s *ExpansionService) PartitionStats(_ context.Context, req *PartitionStatsRequest) (*PartitionStatsResponse, error) {
+	labels, etypes, outSrc, inSrc, vertices, err := s.local.PartitionCounters(req.GetPid())
+	if err != nil {
+		return &PartitionStatsResponse{Error: err.Error()}, nil
+	}
+	return &PartitionStatsResponse{
+		LabelCounts:     widen(labels),
+		EtypeCounts:     widen(etypes),
+		OutSourceCounts: widen(outSrc),
+		InSourceCounts:  widen(inSrc),
+		Vertices:        vertices,
+	}, nil
+}
+
+// widen converts a uint16-keyed counter map to the uint32 keys a protobuf
+// map requires — proto3 has no uint16 key type.
+func widen(m map[uint16]uint64) map[uint32]uint64 {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[uint32]uint64, len(m))
+	for k, v := range m {
+		out[uint32(k)] = v
+	}
+	return out
 }

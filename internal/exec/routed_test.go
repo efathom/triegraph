@@ -197,6 +197,13 @@ func (f *fakeExpansionClient) FetchVertexMeta(ctx context.Context, in *rpc.Fetch
 	return &rpc.FetchVertexMetaResponse{}, nil
 }
 
+// Statistics are gathered by server.Distributed, not by anything in exec;
+// this stub only keeps fakeExpansionClient satisfying rpc.ExpansionClient.
+func (f *fakeExpansionClient) PartitionStats(ctx context.Context, in *rpc.PartitionStatsRequest,
+	opts ...grpc.CallOption) (*rpc.PartitionStatsResponse, error) {
+	return &rpc.PartitionStatsResponse{}, nil
+}
+
 func (f *fakeExpansionClient) ScanLabel(ctx context.Context, in *rpc.ScanLabelRequest,
 	opts ...grpc.CallOption) (*rpc.ScanLabelResponse, error) {
 	f.lastPID = in.GetPid()
