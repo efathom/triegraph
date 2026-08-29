@@ -2,6 +2,9 @@ package pd
 
 import (
 	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,5 +108,137 @@ func bootstrapReq() *rpc.BootstrapRequest {
 	return &rpc.BootstrapRequest{
 		Stores:     []*rpc.StorePb{{Id: 1, Addr: "s1"}},
 		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1}}},
+	}
+}
+
+// REGRESSION: two timestamps taken one after the other by the SAME caller
+// must increase, however many other callers are competing for the lease.
+//
+// Timestamp released c.mu around the lease RPC, so every caller that arrived
+// with the batch exhausted fetched a window of its own and then installed it
+// over whatever another caller had already installed. The windows are
+// disjoint — the oracle is correctly serialised — so nothing was ever issued
+// twice, and that is why this went unnoticed: what breaks is ORDER. A caller
+// serving from a window installed at 200 can be rewound to a window starting
+// at 100 by a slower caller that leased earlier, and then hands out
+// timestamps below ones already issued.
+//
+// Below a start_ts already handed out is the damaging case. Prewrite's
+// conflict check asks whether the key was committed AFTER our start_ts, so a
+// commit that lands with a LOWER timestamp than a live transaction's snapshot
+// is invisible to both the read and the check, and the transaction overwrites
+// it while reporting success. Measured in test/cluster: 72 transactions
+// reported success and the counter they incremented read 71.
+//
+// Program order inside one goroutine is the only ordering a test can assert
+// without a global clock, and it is enough: these two calls are strictly
+// ordered, so the second timestamp must be the larger one.
+func TestConcurrentCallersNeverSeeTimeGoBackwards(t *testing.T) {
+	n := singlePD(t)
+	// A small lease means frequent refills, and a refill is when callers
+	// collide. With the default 10k window a short test never refills at all.
+	c, err := NewClient(n.cfg.Peers, ClientOptions{LeaseSize: 2, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	const callers = 8
+	var wg sync.WaitGroup
+	bad := make([]string, callers)
+	for g := 0; g < callers; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				first, err := c.Timestamp(ctx)
+				if err != nil {
+					bad[g] = err.Error()
+					return
+				}
+				second, err := c.Timestamp(ctx)
+				if err != nil {
+					bad[g] = err.Error()
+					return
+				}
+				if second <= first {
+					bad[g] = fmt.Sprintf(
+						"TIME WENT BACKWARDS: one caller took %d and then %d — "+
+							"a timestamp was issued at or below one already handed out",
+						first, second)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	for _, b := range bad {
+		if b != "" {
+			t.Fatal(b)
+		}
+	}
+}
+
+// REGRESSION: concurrent callers must share ONE refill, not race to fetch a
+// window each and overwrite one another's.
+//
+// Timestamp released c.mu around the lease RPC. Every caller that arrived
+// with the batch exhausted therefore fetched a window of its own and then
+// installed it over whatever another caller had already installed: all but
+// one window is thrown away, and the discarded ones may have been partly
+// handed out. The oracle serialises correctly, so nothing is issued twice —
+// what is lost is the batching the lease exists for, and, when a slower
+// caller installs an older window over a newer one, the ORDER.
+//
+// The lease-RPC count is the direct measure: one window's worth of
+// timestamps should cost one RPC no matter how many goroutines are asking.
+func TestConcurrentCallersShareOneLease(t *testing.T) {
+	n := singlePD(t)
+	const (
+		lease   = 64
+		callers = 8
+		each    = 400
+	)
+	c, err := NewClient(n.cfg.Peers, ClientOptions{LeaseSize: lease, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var failed atomic.Value
+	for g := 0; g < callers; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if _, err := c.Timestamp(ctx); err != nil {
+					failed.Store(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err, _ := failed.Load().(error); err != nil {
+		t.Fatal(err)
+	}
+
+	ideal := callers * each / lease
+	got := c.leaseRPCs()
+	t.Logf("%d timestamps over %d-wide leases: %d RPCs, ideal %d",
+		callers*each, lease, got, ideal)
+	// Generous: a handful of extra refills is ordinary raciness at a window
+	// boundary. An RPC per CALLER per boundary is the bug.
+	if got > uint64(2*ideal) {
+		t.Errorf("%d lease RPCs for %d timestamps, ideal %d — callers are "+
+			"fetching a window each at every refill and discarding all but one",
+			got, callers*each, ideal)
 	}
 }
