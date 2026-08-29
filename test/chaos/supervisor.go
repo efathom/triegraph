@@ -11,10 +11,42 @@
 // Note what SIGKILL does NOT test: the OS page cache survives process
 // death, so data written and not fsynced is still there. Losing that needs
 // a machine crash, which needs hardware or a fault-injecting filesystem.
+//
+// # What this harness found
+//
+// TestNemesisLosesNothing FAILS its bank-invariant assertion, roughly one
+// run in three. That is the harness working, not the harness being broken.
+//
+//	BANK INVARIANT VIOLATED: total is 127981, want 128000 (drift -19)
+//	node 1..6: applied 3821, 4657 rows, e4b49604d849   [all six identical]
+//
+// Every replica agreed byte-for-byte at the same applied index, so Raft
+// replicated faithfully and the committed state itself is wrong: value was
+// destroyed above the replication layer, in internal/txn's 2PC. Drift has
+// been seen in both directions (-43, -19, +14 across runs).
+//
+// Two harness confounds were ruled out first, each by fixing it and
+// re-running:
+//
+//   - Workers transferred while the seeding worker was still retrying its
+//     seed, which reset balances underneath them. Fixed with a marker file
+//     the seeder writes and the others wait for.
+//   - The final balance read was served by whichever node was lowest
+//     numbered, which in one run was 2870 entries behind. ClusterRouter.Get
+//     reads the local store with NO read barrier — raftx.ReadIndexWait
+//     exists and the transaction path does not call it — so a snapshot read
+//     on a lagging replica silently omits commits at or below its own read
+//     timestamp. Worked around by quiescing the workload first. THAT IS A
+//     SECOND REAL GAP and it is not fixed.
+//
+// Neither explains a violation with all replicas converged and identical,
+// which is what run 2 above shows. The exact mechanism in 2PC has not been
+// isolated.
 package chaos
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -47,7 +79,17 @@ type Supervisor struct {
 	dir   string
 	proxy *LinkProxy
 	role  string
+	// cfgFlag is --cluster-config for storage nodes and --pd-config for PD.
+	cfgFlag string
+	// extraArgs adds per-node flags, for a worker that needs to know where
+	// PD is and where to write its logs.
+	extraArgs func(id uint64) []string
+	// parts is how many partitions every node hosts.
+	parts int
 }
+
+// errNoSnapshot means no worker produced a final balance reading.
+var errNoSnapshot = errors.New("chaos: no worker wrote a balance snapshot")
 
 // BuildDaemon compiles cmd/triegraphd once per test binary.
 func BuildDaemon(t *testing.T) string {
@@ -64,11 +106,12 @@ func BuildDaemon(t *testing.T) string {
 func Start(t *testing.T, n int) *Supervisor {
 	t.Helper()
 	s := &Supervisor{
-		bin:   BuildDaemon(t),
-		specs: map[uint64]NodeSpec{},
-		procs: map[uint64]*exec.Cmd{},
-		dir:   t.TempDir(),
-		role:  "storage",
+		bin:     BuildDaemon(t),
+		specs:   map[uint64]NodeSpec{},
+		procs:   map[uint64]*exec.Cmd{},
+		dir:     t.TempDir(),
+		role:    "storage",
+		cfgFlag: "--cluster-config",
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)
@@ -126,7 +169,13 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 		}
 		peers[strconv.FormatUint(v, 10)] = s.proxy.Addr(id, v)
 	}
-	parts := map[string]any{"1": map[string]any{"voters": voters}}
+	// Two partitions, so accounts spread across both and most transfers
+	// take the 2PC path. One partition would exercise 1PC only, which is
+	// not the code this harness exists to break.
+	parts := map[string]any{}
+	for p := 1; p <= s.partitions(); p++ {
+		parts[strconv.Itoa(p)] = map[string]any{"voters": voters}
+	}
 	cfg := map[string]any{
 		"node_id":    id,
 		"addr":       s.specs[id].BindAddr,
@@ -158,10 +207,14 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(s.bin,
-		"--role="+s.role,
-		"--cluster-config", s.configPath(id),
-		"--http", s.specs[id].HTTPAddr)
+	args := []string{s.cfgFlag, s.configPath(id), "--http", s.specs[id].HTTPAddr}
+	if s.role != "" {
+		args = append([]string{"--role=" + s.role}, args...)
+	}
+	if s.extraArgs != nil {
+		args = append(args, s.extraArgs(id)...)
+	}
+	cmd := exec.Command(s.bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// Its own process group, so a kill reaches this node and nothing else.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -434,3 +487,85 @@ func reservePort(t *testing.T) (string, net.Listener) {
 	}
 	return l.Addr().String(), l
 }
+
+// StartPD brings up a PD cluster of n nodes.
+//
+// PD peers dial each other directly rather than through the link proxy: the
+// nemesis breaks the storage cluster, and a PD that failed over at the same
+// time would make every result ambiguous. PD failover has its own gate in
+// test/cluster.
+func StartPD(t *testing.T, n int) *Supervisor {
+	t.Helper()
+	s := &Supervisor{
+		bin:     BuildDaemon(t),
+		specs:   map[uint64]NodeSpec{},
+		procs:   map[uint64]*exec.Cmd{},
+		dir:     t.TempDir(),
+		role:    "pd",
+		cfgFlag: "--pd-config",
+	}
+	for i := 1; i <= n; i++ {
+		id := uint64(i)
+		s.ids = append(s.ids, id)
+		s.specs[id] = s.makeSpec(t, id)
+	}
+	for _, id := range s.ids {
+		s.writePDConfig(t, id)
+	}
+	for _, id := range s.ids {
+		s.spawn(t, id)
+	}
+	t.Cleanup(s.StopAll)
+	return s
+}
+
+func (s *Supervisor) writePDConfig(t *testing.T, id uint64) {
+	t.Helper()
+	peers := map[string]string{}
+	for _, v := range s.ids {
+		peers[strconv.FormatUint(v, 10)] = s.specs[v].BindAddr
+	}
+	cfg := map[string]any{
+		"node_id":  id,
+		"addr":     s.specs[id].BindAddr,
+		"peers":    peers,
+		"raft_dir": filepath.Join(s.specs[id].Dir, "raft"),
+		"tick_ms":  20,
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.configPath(id), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Partitions is how many partitions each node hosts. Storage clusters get
+// two; PD is its own single group and never uses this.
+func (s *Supervisor) partitions() int {
+	if s.parts < 1 {
+		return 1
+	}
+	return s.parts
+}
+
+// AddrList is the comma-separated peer list a --pd flag wants.
+func (s *Supervisor) AddrList() string {
+	parts := make([]string, 0, len(s.ids))
+	for _, id := range s.AllIDs() {
+		parts = append(parts, s.specs[id].BindAddr)
+	}
+	return strings.Join(parts, ",")
+}
+
+// DataDir is where a node's data store lives, for the post-run digest.
+func (s *Supervisor) DataDir(id uint64) string {
+	return filepath.Join(s.specs[id].Dir, "data")
+}
+
+// Dir is a node's working directory.
+func (s *Supervisor) Dir(id uint64) string { return s.specs[id].Dir }
+
+// ConfigPath is a node's config file, for a worker that joins as that node.
+func (s *Supervisor) ConfigPath(id uint64) string { return s.configPath(id) }
