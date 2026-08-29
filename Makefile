@@ -49,7 +49,7 @@ PROTOC_URL ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(P
 GENDIRS     := internal/rpc internal/cypher/parser
 VETFLAGS    ?= -unreachable=false
 
-.PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci \
+.PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci chaos \
 	bench bench-gc fuzz-parser clean
 
 all: build
@@ -147,6 +147,17 @@ grammar:
 # The grammar half is NOT regenerated — `make grammar` downloads two .g4 files
 # from a third-party mirror on every run, so wiring it into `ci` would make
 # every build depend on someone else's uptime. It stays a dirty-tree check.
+# chaos runs the nemesis harness against real processes. NOT part of `ci`:
+# it spawns six daemons and takes ~2 minutes, or 30 with CHAOS_MINUTES=30,
+# which is the M2 exit criterion.
+#
+# It is expected to FAIL its bank-invariant assertion today — the harness
+# found a real defect in internal/txn's 2PC path (see test/chaos's package
+# doc). The divergence assertion passes.
+.PHONY: chaos
+chaos:
+	$(GO) test -tags chaos ./test/chaos/ -v -timeout 45m
+
 drift-check: proto
 	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
 	  git diff --exit-code -- $(GENDIRS) || { \
