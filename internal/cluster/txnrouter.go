@@ -7,6 +7,7 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/rpc"
 	"triegraph/internal/txn"
 )
 
@@ -99,17 +100,39 @@ func (r *TxnRouter) RouteKey(ctx context.Context, key []byte) (uint32, error) {
 	return p.ID, nil
 }
 
+// writeTxn replicates one step and invalidates the routing cache if the
+// partition says the key was not its to hold.
+//
+// ErrOutOfRange is retryable BY CONSTRUCTION: it means a split moved the
+// vertex, the data is intact, and the only thing wrong is this client's map.
+// But retryable is only true if something corrects the map — and nothing
+// did, so a coordinator re-routed against the same stale directory and
+// failed identically forever. Invalidating here is what turns a permanent
+// failure back into the transient one it was always described as.
+//
+// The transaction still fails. That is deliberate: its mutations were
+// grouped by partition before any of them were sent, so a split invalidates
+// the grouping and not merely one step. The caller retries the transaction,
+// which re-routes against the directory this just corrected.
+func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
+	err := r.Node.WriteTxn(ctx, pid, c)
+	if err != nil && pd.IsStaleRoute(err) {
+		r.PD.InvalidateDirectory()
+	}
+	return err
+}
+
 func (r *TxnRouter) Prewrite(ctx context.Context, pid uint32, muts []txn.Mutation,
 	primary []byte, startTS, ttl uint64) error {
-	return r.Node.WriteTxn(ctx, pid, txn.PrewriteCommand(pid, muts, primary, startTS, ttl))
+	return r.writeTxn(ctx, pid, txn.PrewriteCommand(pid, muts, primary, startTS, ttl))
 }
 
 func (r *TxnRouter) Commit(ctx context.Context, pid uint32, keys [][]byte, startTS, commitTS uint64) error {
-	return r.Node.WriteTxn(ctx, pid, txn.CommitCommand(pid, keys, startTS, commitTS))
+	return r.writeTxn(ctx, pid, txn.CommitCommand(pid, keys, startTS, commitTS))
 }
 
 func (r *TxnRouter) Rollback(ctx context.Context, pid uint32, keys [][]byte, startTS uint64) error {
-	return r.Node.WriteTxn(ctx, pid, txn.RollbackCommand(pid, keys, startTS))
+	return r.writeTxn(ctx, pid, txn.RollbackCommand(pid, keys, startTS))
 }
 
 // Resolve reads the primary's fate and applies it to the key.
@@ -129,7 +152,7 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 	if err != nil {
 		return txn.StatusPending, err
 	}
-	if err := r.Node.WriteTxn(ctx, primaryPID,
+	if err := r.writeTxn(ctx, primaryPID,
 		txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
 		return txn.StatusPending, err
 	}
@@ -156,7 +179,7 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 	if err != nil {
 		return st, err
 	}
-	return st, r.Node.WriteTxn(ctx, pid, txn.ResolveCommand(pid, key, l.StartTS, st, commitTS))
+	return st, r.writeTxn(ctx, pid, txn.ResolveCommand(pid, key, l.StartTS, st, commitTS))
 }
 
 func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {

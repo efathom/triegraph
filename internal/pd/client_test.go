@@ -242,3 +242,122 @@ func TestConcurrentCallersShareOneLease(t *testing.T) {
 			got, callers*each, ideal)
 	}
 }
+
+// GATE: the directory refreshes on its own.
+//
+// This is the regression test for the defect that made a split invisible.
+// Directory() cached its first answer for the life of the client and only
+// RefreshDirectory went to the network — and nothing in production called
+// RefreshDirectory, so a client that started before a split routed against
+// the pre-split map forever. The query path then answered from the
+// partitions it still knew about and reported success, which is the exact
+// short-but-successful result this milestone is written against.
+func TestDirectoryRefreshesAfterItsTTL(t *testing.T) {
+	n := singlePD(t)
+	c, err := NewClient(n.cfg.Peers, ClientOptions{
+		Timeout: 5 * time.Second, DirectoryTTL: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Bootstrap(ctx, bootstrapReq()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := c.directoryRPCs()
+	// Inside the TTL: still cached, because a read barrier per query would
+	// put PD on the hot path of every request.
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.directoryRPCs() != before {
+		t.Error("a read inside the TTL went to the network")
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.directoryRPCs() == before {
+		t.Fatal("the directory was never re-read: a split would stay invisible forever")
+	}
+}
+
+// An explicit invalidation must be honoured on the next read, without
+// waiting out the TTL. This is what a write refused for being out of range
+// triggers, and the retry that follows has to see the corrected map.
+func TestInvalidateDirectoryForcesTheNextRead(t *testing.T) {
+	n := singlePD(t)
+	c := clientFor(t, n)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if _, err := c.Bootstrap(ctx, bootstrapReq()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := c.directoryRPCs()
+	c.InvalidateDirectory()
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.directoryRPCs() == before {
+		t.Error("InvalidateDirectory did not force the next read to the network")
+	}
+	// And the invalidation is spent: the refreshed copy is cached again.
+	after := c.directoryRPCs()
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c.directoryRPCs() != after {
+		t.Error("the invalidation was sticky; every read now goes to the network")
+	}
+}
+
+// A PD that has gone away must not fail queries that route perfectly well
+// from the copy already in hand — up to MaxDirectoryAge, past which an
+// answer computed from this map can no longer be vouched for.
+func TestDirectoryIsServedStaleWhilePDIsBrieflyUnreachable(t *testing.T) {
+	n := singlePD(t)
+	c, err := NewClient(n.cfg.Peers, ClientOptions{
+		Timeout:      300 * time.Millisecond,
+		DirectoryTTL: time.Millisecond,
+		// Long enough that the stale copy is still inside it.
+		MaxDirectoryAge: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Bootstrap(ctx, bootstrapReq()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// PD goes away. The TTL has already expired, so this read must attempt a
+	// refresh, fail, and fall back rather than fail the caller.
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	d, err := c.Directory(ctx)
+	if err != nil {
+		t.Fatalf("an unreachable PD failed a read that the cache could answer: %v", err)
+	}
+	if len(d.Partitions) == 0 {
+		t.Error("the fallback returned an empty directory")
+	}
+}
