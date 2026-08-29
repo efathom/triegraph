@@ -97,8 +97,22 @@ func recordedDecision(x *kv.Txn, pid uint32, key []byte, startTS uint64) (Status
 		return StatusPending, 0, err
 	}
 	for found && rec.StartTS != startTS {
-		// A newer transaction's record. Walk back to ours.
-		if commitTS == 0 {
+		// A newer transaction's record. Walk back to ours — but only as far
+		// as our own start timestamp.
+		//
+		// Nothing of ours can be recorded below it: a commit record sits at
+		// a commit timestamp, which checkCommitTS guarantees is above the
+		// start, and a rollback record sits at exactly the start. So a
+		// record older than startTS proves ours is not here, and every scan
+		// past that point is wasted work.
+		//
+		// The bound is what keeps this off the critical path. CommitKeys and
+		// RollbackKeys call this whenever a key carries no lock, and they run
+		// on the partition's single apply goroutine — so on a hot key with a
+		// long version history (there is no MVCC GC yet, so histories only
+		// grow) an unbounded walk blocked every other command on the
+		// partition behind one resolver's roll-forward.
+		if commitTS <= startTS {
 			found = false
 			break
 		}
@@ -125,7 +139,8 @@ func ResolveOnPartition(x *kv.Txn, pid uint32, key []byte, startTS uint64, statu
 	switch status {
 	case StatusCommitted:
 		if commitTS == 0 {
-			return fmt.Errorf("txn: rolling %x forward with no commit timestamp", key)
+			return fmt.Errorf("%w: rolling %x forward with no commit timestamp",
+				ErrMalformedCommand, key)
 		}
 		// The SAME commit timestamp as the primary. A different one would
 		// place the two halves of one transaction at different points in
