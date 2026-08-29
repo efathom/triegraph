@@ -133,6 +133,16 @@ func (r *ClusterRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]b
 		found bool
 		gerr  error
 	)
+	// A read barrier first. Node.Read is LOCAL, and a replica that has not
+	// applied a commit at or below readTS would silently omit it — the read
+	// would return a snapshot that never existed. Worse, a transfer is
+	// read-modify-write: a stale base is written back, and prewrite does
+	// not object because its conflict check looks for commits AFTER
+	// start_ts while the missed one committed before. That is a lost
+	// update, and it is how value disappears from a bank workload.
+	if err := r.Node.ReadBarrier(ctx, pid); err != nil {
+		return nil, false, err
+	}
 	if err := r.Node.Read(pid, func(x *kv.Txn) error {
 		val, found, gerr = Get(x, pid, key, readTS)
 		return nil

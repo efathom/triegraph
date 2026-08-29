@@ -685,6 +685,19 @@ func (g *Group) LeaderID() uint64 {
 	return g.lead
 }
 
+// AppliedIndex is the RAFT-LOG index this group has applied.
+//
+// Not the data store's applied index, which cluster.Node reads: that one
+// advances only when a data command applies, so it legitimately lags
+// whenever the newest committed entries are raft's own — the empty entry a
+// leader appends on election, or a conf change. Comparing a read barrier
+// against the data index would therefore wait for an index that never
+// arrives.
+//
+// Everything a data command wrote at or below this index is durable before
+// it advances: Apply runs inside the loop that then records this.
+func (g *Group) AppliedIndex() uint64 { return g.st.Applied() }
+
 // ConfState returns the group's membership as of the last applied conf
 // change, or an empty state if none has been applied (production:
 // persisted in snapshot metadata).

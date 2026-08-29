@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"triegraph/internal/kv"
 )
@@ -13,6 +14,13 @@ import (
 // the vertex — the caller acted on a directory this partition has moved past.
 // It is RETRYABLE: refresh the directory and route again.
 var ErrOutOfRange = errors.New("cluster: vertex is outside this partition's range")
+
+// ReadBarrierTimeout bounds one linearizable read barrier.
+//
+// Five seconds is several election timeouts at the default tick, so a
+// barrier that fails has met something worse than an ordinary leader
+// change.
+const ReadBarrierTimeout = 5 * time.Second
 
 // NextVertexID allocates a vertex id for a partition this node leads.
 //
@@ -33,6 +41,56 @@ func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
 		return e
 	})
 	return vid, err
+}
+
+// ReadBarrier blocks until this node has applied everything the group had
+// committed when the barrier was issued.
+//
+// raftx.ReadIndexWait answers with an index and stops there — its own doc
+// says waiting for the local applied index to reach it is the state
+// machine's job, and this is the state machine. Without this a "snapshot"
+// read means whatever the replica that answered happens to hold, which is
+// not what snapshot isolation promises: a replica that has not applied a
+// commit at or below the read timestamp silently omits it.
+//
+// The cost is one raft round trip per read. That is the price of a
+// linearizable barrier and it is what TiKV pays for the same guarantee.
+//
+// The barrier is bounded by ReadBarrierTimeout rather than by the caller's
+// whole context. raft DROPS read requests when there is no leader and a
+// leader that has lost quorum stops answering, both without an error — so an
+// unbounded wait turns a momentarily leaderless partition into a hang for
+// however long the caller was willing to wait. Failing fast lets the caller
+// retry against a directory that may have moved on.
+func (n *Node) ReadBarrier(ctx context.Context, pid uint32) error {
+	g, err := n.group(pid)
+	if err != nil {
+		return err
+	}
+	bctx, cancel := context.WithTimeout(ctx, ReadBarrierTimeout)
+	defer cancel()
+	idx, err := g.ReadIndexWait(bctx)
+	if err != nil {
+		return fmt.Errorf("cluster: read barrier on partition %d: %w", pid, err)
+	}
+	for {
+		// The RAFT-log applied index, not the data store's. The data index
+		// advances only when a data command applies, so it lags whenever
+		// the newest committed entries are raft's own — the empty entry a
+		// leader appends on election, or a conf change — and a barrier
+		// compared against it waits for an index that never arrives.
+		// Measured: "partition 1 applied 116, waiting for 117" on a healthy
+		// cluster whose entry 117 was an election no-op.
+		if g.AppliedIndex() >= idx {
+			return nil
+		}
+		select {
+		case <-bctx.Done():
+			return fmt.Errorf("cluster: partition %d applied %d, waiting for %d: %w",
+				pid, g.AppliedIndex(), idx, bctx.Err())
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }
 
 // Range reports the vertex-id range a partition owns.
