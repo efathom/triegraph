@@ -96,3 +96,61 @@ func TestASnapshotReadIsNeverServedStale(t *testing.T) {
 			"600 was committed before that timestamp", rd.StartTS(), got)
 	}
 }
+
+// A transaction reading many keys must not pay a raft round trip per key.
+//
+// The barrier is cached per (read timestamp, partition): it proves the local
+// replica has applied everything committed when it was issued, and the
+// replica only moves forward, so a later read at the SAME timestamp is still
+// complete. Without the cache a 128-key read was 128 round trips where one
+// per partition would do — slow enough to blow a 90-second budget on a
+// cluster that had just healed, which is how it was found.
+func TestManyReadsInOneTransactionShareOneBarrier(t *testing.T) {
+	c := Start(t, 3, 2)
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(2)); err != nil {
+		t.Fatal(err)
+	}
+	c.WaitForLeader(t, 1)
+	c.WaitForLeader(t, 2)
+	coord := txn.NewCoordinator(p.Client(),
+		&txn.ClusterRouter{Node: c.Node(1), PD: p.Client()}, 10_000)
+
+	const n = 128
+	ids := make([]uint64, n)
+	step := (^uint64(0)) / uint64(n)
+	for i := range ids {
+		ids[i] = uint64(i)*step + 1
+	}
+	for _, id := range ids {
+		tx, err := coord.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.Set(balKey(id), encBalance(1))
+		if _, err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rd, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	for _, id := range ids {
+		if _, _, err := rd.Get(ctx, balKey(id)); err != nil {
+			t.Fatalf("read %d: %v", id, err)
+		}
+	}
+	elapsed := time.Since(started)
+	t.Logf("%d reads in one transaction took %s", n, elapsed)
+	// Generous: the point is to catch a per-key round trip, not to pin a
+	// latency number to a laptop.
+	if elapsed > 20*time.Second {
+		t.Errorf("%d reads took %s — that is a raft round trip per key, "+
+			"not one barrier per partition", n, elapsed)
+	}
+}
