@@ -3,6 +3,7 @@ package txn
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
@@ -42,6 +43,61 @@ type Router interface {
 type ClusterRouter struct {
 	Node *cluster.Node
 	PD   *pd.Client
+
+	// barriers remembers which (read timestamp, partition) pairs have
+	// already had a read barrier established.
+	//
+	// Without this every Get pays a raft round trip, so a transaction
+	// reading N keys pays N barriers where one per partition would do.
+	// Measured: a 128-account balance read took long enough to blow a
+	// 90-second budget on a cluster that had just healed.
+	//
+	// Caching per READ TIMESTAMP is what makes it sound. A barrier proves
+	// the local replica has applied everything committed when it was
+	// issued; the replica only moves forward, so a later read at the SAME
+	// timestamp is still complete. A different transaction has a different
+	// timestamp and establishes its own.
+	barrierMu sync.Mutex
+	barriers  map[barrierKey]struct{}
+}
+
+// barrierKey identifies one transaction's barrier on one partition.
+type barrierKey struct {
+	readTS uint64
+	pid    uint32
+}
+
+// maxBarrierEntries bounds the cache.
+//
+// It is cleared wholesale rather than evicted one at a time: entries are
+// only ever an optimisation, so losing them costs a round trip and never an
+// answer. A long-lived router would otherwise accumulate one entry per
+// transaction per partition forever.
+const maxBarrierEntries = 4096
+
+// barrier establishes a read barrier for a transaction on a partition, at
+// most once per (readTS, pid).
+func (r *ClusterRouter) barrier(ctx context.Context, pid uint32, readTS uint64) error {
+	k := barrierKey{readTS: readTS, pid: pid}
+	r.barrierMu.Lock()
+	_, done := r.barriers[k]
+	r.barrierMu.Unlock()
+	if done {
+		return nil
+	}
+	if err := r.Node.ReadBarrier(ctx, pid); err != nil {
+		return err
+	}
+	r.barrierMu.Lock()
+	defer r.barrierMu.Unlock()
+	if r.barriers == nil {
+		r.barriers = map[barrierKey]struct{}{}
+	}
+	if len(r.barriers) >= maxBarrierEntries {
+		r.barriers = map[barrierKey]struct{}{}
+	}
+	r.barriers[k] = struct{}{}
+	return nil
 }
 
 var _ Router = (*ClusterRouter)(nil)
@@ -140,7 +196,7 @@ func (r *ClusterRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]b
 	// not object because its conflict check looks for commits AFTER
 	// start_ts while the missed one committed before. That is a lost
 	// update, and it is how value disappears from a bank workload.
-	if err := r.Node.ReadBarrier(ctx, pid); err != nil {
+	if err := r.barrier(ctx, pid, readTS); err != nil {
 		return nil, false, err
 	}
 	if err := r.Node.Read(pid, func(x *kv.Txn) error {
