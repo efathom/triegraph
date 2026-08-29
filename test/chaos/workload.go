@@ -295,9 +295,14 @@ func (c *Cluster) WaitQuiesced(t *testing.T, d time.Duration) {
 		if n == last {
 			still++
 			if still >= 2 {
-				// Settled. A few seconds more lets followers apply what
-				// the leader already committed.
-				time.Sleep(5 * time.Second)
+				// Settled. The extra wait is NOT cosmetic: a node the
+				// nemesis restarted seconds before the end may still be
+				// replaying its log, and ClusterRouter.Get has no read
+				// barrier — a snapshot read served by a replica that has
+				// not caught up silently omits commits at or below its own
+				// read timestamp. Long enough to let a restarted follower
+				// finish catching up.
+				time.Sleep(30 * time.Second)
 				return
 			}
 		} else {

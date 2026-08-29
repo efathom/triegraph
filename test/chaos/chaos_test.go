@@ -89,6 +89,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 	}
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
+		explainDrift(t, ops, bal, accounts)
 		dumpEvents(t, events)
 	}
 
@@ -117,4 +118,83 @@ func dumpEvents(t *testing.T, events []Event) {
 	for _, e := range events {
 		t.Log("  " + e.String())
 	}
+}
+
+// explainDrift localises a conservation violation.
+//
+// For each account it replays the operation log — start balance, plus
+// credits, minus debits, counting only COMMITTED transfers — and compares
+// against what the database holds. An account that differs by exactly the
+// amount of an UNKNOWN transfer is explained: that transfer's fate was
+// genuinely undecided when its coordinator died. An account that differs by
+// anything else is the bug.
+func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int) {
+	t.Helper()
+	expect := map[uint64]int64{}
+	for _, id := range AccountIDs(accounts) {
+		expect[id] = StartingBalance
+	}
+	// The log holds two records per attempt: an UNKNOWN written before, and
+	// the outcome written after. Keep the last status seen per (node, seq).
+	type opKey struct{ node, seq uint64 }
+	final := map[opKey]Op{}
+	for _, op := range ops {
+		final[opKey{op.Node, op.Seq}] = op
+	}
+	var unknown []Op
+	for _, op := range final {
+		switch op.Status {
+		case StatusCommitted:
+			expect[op.From] -= op.Amount
+			expect[op.To] += op.Amount
+		case StatusUnknown:
+			unknown = append(unknown, op)
+		}
+	}
+
+	// Which amounts could an undecided transfer explain?
+	credits := map[uint64][]int64{}
+	debits := map[uint64][]int64{}
+	for _, op := range unknown {
+		debits[op.From] = append(debits[op.From], op.Amount)
+		credits[op.To] = append(credits[op.To], op.Amount)
+	}
+
+	t.Logf("%d transfers left UNDECIDED by a killed coordinator", len(unknown))
+	var explained, unexplained int
+	for _, id := range AccountIDs(accounts) {
+		got, want := bal[id], expect[id]
+		if got == want {
+			continue
+		}
+		delta := got - want
+		if canExplain(delta, credits[id], debits[id]) {
+			explained++
+			t.Logf("  account %d: %+d — explained by an undecided transfer", id, delta)
+			continue
+		}
+		unexplained++
+		t.Errorf("  account %d: have %d, replay says %d (%+d) — "+
+			"NOT explained by any undecided transfer", id, got, want, delta)
+	}
+	t.Logf("accounts differing: %d explained by undecided transfers, %d NOT",
+		explained, unexplained)
+}
+
+// canExplain reports whether delta equals some subset sum of the undecided
+// credits minus a subset of the undecided debits. Bounded search: the
+// undecided set per account is small.
+func canExplain(delta int64, credits, debits []int64) bool {
+	sums := map[int64]bool{0: true}
+	for _, c := range credits {
+		for v := range sums {
+			sums[v+c] = true
+		}
+	}
+	for _, d := range debits {
+		for v := range sums {
+			sums[v-d] = true
+		}
+	}
+	return sums[delta]
 }
