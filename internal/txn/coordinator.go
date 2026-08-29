@@ -222,10 +222,37 @@ func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint6
 	if err != nil {
 		return 0, err
 	}
+	if err := t.checkCommitTS(commitTS); err != nil {
+		return 0, err
+	}
 	if err := t.c.router.Commit(ctx, pid, keysOf(muts), t.startTS, commitTS); err != nil {
 		return 0, err
 	}
 	return commitTS, nil
+}
+
+// checkCommitTS refuses a commit timestamp that is not above our own start.
+//
+// It cannot happen from a correct oracle — the commit timestamp is requested
+// strictly after the start timestamp — and it is checked anyway because of
+// what it costs when it does. A commit landing BELOW a live transaction's
+// snapshot is invisible to that transaction's read AND to prewrite's
+// conflict check, which asks only whether a key was committed after our
+// start_ts. The overwrite is then allowed and reports success: a lost update
+// with nothing anywhere to show for it.
+//
+// Measured before pd.Client.Timestamp was made to refill under one lock: a
+// transaction committing 30 timestamps BELOW its own start, and a bank ledger
+// out by one. Failing here turns that back into an error a caller can see.
+func (t *Txn) checkCommitTS(commitTS uint64) error {
+	if commitTS > t.startTS {
+		return nil
+	}
+	return fmt.Errorf(
+		"txn: commit timestamp %d is not above start timestamp %d — the "+
+			"timestamp oracle went backwards, and a commit below a live "+
+			"snapshot is a lost update that no conflict check can catch",
+		commitTS, t.startTS)
 }
 
 // commit2PC is Percolator.
@@ -277,6 +304,9 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	// interleave into an order neither of them observed.
 	commitTS, err := t.c.tso.Timestamp(ctx)
 	if err != nil {
+		return 0, err
+	}
+	if err := t.checkCommitTS(commitTS); err != nil {
 		return 0, err
 	}
 

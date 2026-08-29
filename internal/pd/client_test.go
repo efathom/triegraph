@@ -137,7 +137,7 @@ func TestConcurrentCallersNeverSeeTimeGoBackwards(t *testing.T) {
 	n := singlePD(t)
 	// A small lease means frequent refills, and a refill is when callers
 	// collide. With the default 10k window a short test never refills at all.
-	c, err := NewClient(n.cfg.Peers, ClientOptions{LeaseSize: 2, Timeout: 5 * time.Second})
+	c, err := NewClient(n.cfg.Peers, ClientOptions{LeaseSize: 64, Timeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

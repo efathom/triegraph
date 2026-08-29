@@ -140,6 +140,51 @@ func TestATransactionalReadModifyWriteIsAtomicAcrossNodes(t *testing.T) {
 	}
 }
 
+// diagnoseDrift finds the transaction whose write went missing.
+//
+// Every committed transfer recorded what it READ. Replayed in commit-timestamp
+// order, each one's base must equal what the previous committed transfer on
+// that key left behind — that is what snapshot isolation's write-write check
+// is supposed to guarantee. The first transfer whose base disagrees is the
+// lost update, and the transaction it failed to see is named beside it.
+func diagnoseDrift(t *testing.T, c *Cluster, p *PDCluster,
+	log []doneTransfer, ids []uint64, parts int) {
+	t.Helper()
+	sort.Slice(log, func(i, j int) bool { return log[i].commitTS < log[j].commitTS })
+	// What the last committed transfer left on each key.
+	left := map[uint64]int64{}
+	lastBy := map[uint64]doneTransfer{}
+	for _, id := range ids {
+		left[id] = 1000
+	}
+	for _, d := range log {
+		for _, side := range []struct {
+			id   uint64
+			was  int64
+			then int64
+		}{
+			{d.from, d.fromWas, d.fromWas - d.amount},
+			{d.to, d.toWas, d.toWas + d.amount},
+		} {
+			if side.was != left[side.id] {
+				prev := lastBy[side.id]
+				t.Errorf("LOST UPDATE on account %d: txn start %d commit %d read %d, "+
+					"but the last commit on that key (start %d commit %d) left %d",
+					side.id, d.startTS, d.commitTS, side.was,
+					prev.startTS, prev.commitTS, left[side.id])
+			}
+			left[side.id] = side.then
+			lastBy[side.id] = d
+		}
+	}
+	var total int64
+	for _, v := range left {
+		total += v
+	}
+	t.Logf("replaying %d committed transfers in commit order gives a total of %d",
+		len(log), total)
+}
+
 // GATE: the bank invariant, in process, with NO faults at all.
 //
 // This is test/chaos's conservation check with the nemesis removed and the
@@ -160,6 +205,14 @@ func TestConcurrentCoordinatorsConserveTheTotal(t *testing.T) {
 	// possible in a way 1PC simply cannot be.
 	t.Run("one partition", func(t *testing.T) { conserveTotal(t, 1) })
 	t.Run("two partitions", func(t *testing.T) { conserveTotal(t, 2) })
+}
+
+// doneTransfer is one committed transfer and the balances it read.
+type doneTransfer struct {
+	startTS, commitTS uint64
+	from, to          uint64
+	amount            int64
+	fromWas, toWas    int64
 }
 
 func conserveTotal(t *testing.T, parts int) {
@@ -202,6 +255,11 @@ func conserveTotal(t *testing.T, parts int) {
 		}
 	}
 
+	var (
+		logMu sync.Mutex
+		log   []doneTransfer
+	)
+
 	transfer := func(co *txn.Coordinator, from, to uint64, amount int64) error {
 		tx, err := co.Begin(ctx)
 		if err != nil {
@@ -225,9 +283,16 @@ func conserveTotal(t *testing.T, parts int) {
 		if !ok {
 			return fmt.Errorf("account %d does not exist", to)
 		}
-		tx.Set(key(from), encBalance(decBalance(fb)-amount))
-		tx.Set(key(to), encBalance(decBalance(tb)+amount))
-		_, err = tx.Commit(ctx)
+		fw, tw := decBalance(fb), decBalance(tb)
+		tx.Set(key(from), encBalance(fw-amount))
+		tx.Set(key(to), encBalance(tw+amount))
+		cts, err := tx.Commit(ctx)
+		if err == nil {
+			logMu.Lock()
+			log = append(log, doneTransfer{startTS: tx.StartTS(), commitTS: cts,
+				from: from, to: to, amount: amount, fromWas: fw, toWas: tw})
+			logMu.Unlock()
+		}
 		return err
 	}
 
@@ -304,6 +369,7 @@ func conserveTotal(t *testing.T, parts int) {
 				t.Logf("  account %d: %d", id, decBalance(b))
 			}
 		}
+		diagnoseDrift(t, c, p, log, ids, parts)
 		t.Errorf("BANK INVARIANT VIOLATED with no faults: the total is %d, want %d "+
 			"(drift %+d) — a transaction applied to only some of its keys",
 			total, want, total-want)
