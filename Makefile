@@ -63,8 +63,12 @@ test:
 race:
 	$(GO) test -race ./...
 
+# Two passes, because a build tag hides files from the toolchain entirely.
+# The second covers test/chaos, which is tagged `chaos` and was therefore
+# invisible to vet and to the linter alike.
 vet:
 	$(GO) vet $(VETFLAGS) ./...
+	$(GO) vet $(VETFLAGS) -tags chaos ./test/chaos/...
 
 # Generated code is excluded; everything hand-written must be gofmt-clean.
 # `gofmt -l` prints offending files and exits 0, so the exit status has to

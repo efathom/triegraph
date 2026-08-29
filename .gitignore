@@ -1,6 +1,11 @@
 # Build artifacts
 /bench
 /triegraphd
+# The chaos worker. test/chaos/workload.go builds it into a temp directory
+# on demand, so a copy here is never the one that runs — and being a native
+# binary, a committed one is wrong for every platform but the one that made
+# it. A 24 MB Mach-O executable was tracked here for exactly that reason.
+/worker
 *.test
 *.out
 
