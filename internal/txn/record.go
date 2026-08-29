@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"triegraph/internal/hlc"
 )
 
 // ErrCorruptRecord means a stored record does not decode. It is never
@@ -109,12 +111,27 @@ func (l Lock) IsPrimary(userKey []byte) bool {
 // Measured from StartTS's physical component, which comes from PD — so a
 // coordinator's own clock cannot keep a dead transaction alive, and a
 // reader's cannot kill a live one early.
+//
+// The layout comes from internal/hlc rather than a bare shift here. This
+// package deliberately imports no other cluster package, and the previous
+// version paid for that with a duplicated `>> 18` and a comment naming the
+// constant it was copying — a pair that the compiler could not keep equal.
+// hlc is a leaf, so importing it costs nothing and closes that gap.
+//
+// The addition is saturating. A lock carrying an absurd TTL would otherwise
+// wrap to a small sum and read as expired, which is the one direction that
+// loses data: a resolver would roll back a transaction that is very much
+// alive.
 func (l Lock) Expired(nowMillis uint64) bool {
 	if l.TTLMillis == 0 {
 		return false
 	}
-	startMillis := l.StartTS >> 18 // pd.LogicalBits
-	return nowMillis > startMillis+l.TTLMillis
+	startMillis := uint64(hlc.Physical(l.StartTS))
+	deadline := startMillis + l.TTLMillis
+	if deadline < startMillis {
+		return false // overflowed: treat as never expiring
+	}
+	return nowMillis > deadline
 }
 
 // WriteRecord is a transaction's decision for one key.

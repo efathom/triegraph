@@ -5,23 +5,28 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"triegraph/internal/hlc"
 )
 
-// Timestamps are hybrid-logical: physical milliseconds in the high bits,
-// a logical counter in the low 18 (spec §7.2).
+// Timestamps are hybrid-logical: physical milliseconds in the high bits, a
+// logical counter in the low LogicalBits (spec §7.2).
+//
+// The layout itself lives in internal/hlc, because internal/txn has to read
+// the physical component back out of a lock's start timestamp and must not
+// import this package to do it. These are aliases so that pd.Encode and
+// friends keep working; there is only one definition.
 const (
-	LogicalBits = 18
+	LogicalBits = hlc.LogicalBits
 	// MaxLogical is the largest logical counter, so one millisecond holds
 	// MaxLogical+1 = 262144 distinct timestamps.
-	MaxLogical = 1<<LogicalBits - 1
+	MaxLogical = hlc.MaxLogical
 )
 
-func Encode(physical int64, logical uint32) uint64 {
-	return uint64(physical)<<LogicalBits | uint64(logical&MaxLogical)
-}
+func Encode(physical int64, logical uint32) uint64 { return hlc.Encode(physical, logical) }
 
-func Physical(ts uint64) int64 { return int64(ts >> LogicalBits) }
-func Logical(ts uint64) uint32 { return uint32(ts & MaxLogical) }
+func Physical(ts uint64) int64 { return hlc.Physical(ts) }
+func Logical(ts uint64) uint32 { return hlc.Logical(ts) }
 
 // Clock is the wall clock, injectable so a test can move it backwards.
 type Clock interface{ NowMilli() int64 }
