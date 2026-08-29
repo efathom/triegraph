@@ -3,6 +3,15 @@
 # file only pins the linter set so `make lint` and CI agree.
 version: "2"
 
+run:
+  # test/chaos is behind a build tag, and without naming it here the linter
+  # simply does not see those files. That is ~2,000 lines — a process
+  # supervisor, a TCP proxy that severs links, a nemesis, an operation log —
+  # and it is the code whose job is to be believed about whether the cluster
+  # lost data. `make chaos` proves it compiles; this is what analyses it.
+  build-tags:
+    - chaos
+
 linters:
   enable:
     - errcheck

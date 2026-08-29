@@ -16,6 +16,13 @@ type metaLocal struct {
 	err    error
 }
 
+// Statistics are not what this fixture is about; the stub satisfies
+// LocalStore and nothing here reads it.
+func (m *metaLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map[uint16]uint64,
+	vertices uint64, err error) {
+	return nil, nil, nil, nil, 0, nil
+}
+
 func (m *metaLocal) AdjCursor(uint64, uint32, uint64, uint16, bool) (index.Cursor, error) {
 	return index.NewSliceCursor(nil), nil
 }

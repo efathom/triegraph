@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 	"triegraph/internal/txn"
 )
@@ -71,7 +72,10 @@ func (n *Node) recordApplied(pid uint32, index uint64) error {
 func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 	var cmd rpc.ClusterCommand
 	if err := proto.Unmarshal(data, &cmd); err != nil {
-		return fmt.Errorf("cluster: partition %d: undecodable command at %d: %w", pid, index, err)
+		// A verdict: these are the log's bytes, so every replica fails to
+		// decode them identically.
+		return raftx.Reject(fmt.Errorf(
+			"cluster: partition %d: undecodable command at %d: %w", pid, index, err))
 	}
 	switch c := cmd.GetCmd().(type) {
 	case *rpc.ClusterCommand_Write:
@@ -83,15 +87,16 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 	case *rpc.ClusterCommand_Txn:
 		return n.applyTxn(pid, index, c.Txn)
 	}
-	return fmt.Errorf("cluster: partition %d: unrecognised command at index %d", pid, index)
+	return raftx.Reject(fmt.Errorf(
+		"cluster: partition %d: unrecognised command at index %d", pid, index))
 }
 
 // applyWrite is the state machine: it runs on every replica, including the
 // one that produced the batch, and must produce identical bytes on all.
 func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	if wb.GetPid() != pid {
-		return fmt.Errorf("cluster: batch for partition %d applied to partition %d",
-			wb.GetPid(), pid)
+		return raftx.Reject(fmt.Errorf(
+			"cluster: batch for partition %d applied to partition %d", wb.GetPid(), pid))
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {
@@ -124,12 +129,19 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		return verdict
 	})
 	if verdict != nil {
-		// The index still has to advance. Without it a restart would replay
-		// this entry, reject it identically, and have gained nothing.
-		if aerr := n.recordApplied(pid, index); aerr != nil {
-			return aerr
+		// Not every error out of ApplyCommand is a verdict, and the
+		// difference is the whole safety argument. Prewrite, CommitKeys and
+		// recordedDecision all read locks and write records before they
+		// decide, so a Badger read failure surfaces here looking exactly
+		// like a write conflict. Reporting one as the other means this
+		// replica records the applied index, writes nothing, and diverges
+		// permanently from the replicas that committed — with the applied
+		// indexes still agreeing, so nothing catches it.
+		if !txn.IsRejection(verdict) {
+			return fmt.Errorf("cluster: partition %d: transactional step at %d: %w",
+				pid, index, verdict)
 		}
-		return verdict
+		return n.rejectTxn(pid, index, verdict)
 	}
 	if err != nil {
 		return err
@@ -142,11 +154,35 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		return err
 	}
 	if err := checkRange(pid, r, ops); err != nil {
-		return err
+		// A verdict like any other: the range is replicated state, so every
+		// replica reaches this from the same entry. It goes through the same
+		// path as a write conflict, applied index included — the previous
+		// version returned here directly, leaving the data store's applied
+		// index behind until some later command advanced it.
+		return n.rejectTxn(pid, index, err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
 	// land or neither does.
 	return n.data.ApplyOps(append(ops, appliedOp(pid, index)))
+}
+
+// rejectTxn records a rejected step's applied index and marks the reason as
+// a verdict for the apply loop.
+//
+// The index still has to advance. Without it a restart would replay this
+// entry, reject it identically, and have gained nothing — and the entry would
+// pin the partition's data index behind the log's for as long as nothing else
+// was written.
+//
+// Recording it is itself a store write, so it can fail on its own account.
+// That failure is NOT a verdict and is returned unwrapped, which stops the
+// group: a replica that cannot record how far it has applied is a replica
+// that will replay from the wrong place.
+func (n *Node) rejectTxn(pid uint32, index uint64, verdict error) error {
+	if err := n.recordApplied(pid, index); err != nil {
+		return fmt.Errorf("cluster: partition %d: record applied index %d: %w", pid, index, err)
+	}
+	return raftx.Reject(verdict)
 }
 
 // readAppliedIndex reads the Raft index this partition's DATA reflects.

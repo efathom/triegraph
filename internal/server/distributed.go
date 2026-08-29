@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
@@ -151,6 +152,15 @@ func (l *localSources) Close() {
 // DistributedOptions configures the distributed query node.
 type DistributedOptions struct {
 	PlanCacheSize int
+	// StatsTTL is how long a summed cluster-wide statistics set is reused
+	// before it is gathered again. 0 takes thirty seconds.
+	//
+	// Gathering costs one round trip per partition, and it happens on a plan
+	// cache miss — so a workload of many distinct query shapes would
+	// otherwise pay the fan-out on each of them. Cardinalities move slowly
+	// and the cost model is a heuristic, so a set half a minute old chooses
+	// the same anchors as a fresh one.
+	StatsTTL time.Duration
 	// MetaCacheSize bounds the per-query vertex-metadata cache. 0 takes
 	// exec.DefaultMetaCacheSize.
 	MetaCacheSize int
@@ -172,6 +182,11 @@ type Distributed struct {
 	pc   *pd.Client
 	base *Node
 	opts DistributedOptions
+
+	// statsMu guards the summed cluster statistics and when they were taken.
+	statsMu sync.Mutex
+	stats   plan.Stats
+	statsAt time.Time
 }
 
 func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*Distributed, error) {
@@ -183,16 +198,158 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	if err != nil {
 		return nil, err
 	}
+	if opts.StatsTTL <= 0 {
+		opts.StatsTTL = 30 * time.Second
+	}
 	return &Distributed{cn: cn, pc: pc, base: base, opts: opts}, nil
 }
 
 // Explain plans a query and renders it without executing.
-func (d *Distributed) Explain(query string) (string, error) { return d.base.Explain(query) }
+//
+// It plans against the same cluster-wide statistics Run does, and shares the
+// same plan cache. Rendering a plan built from one partition's counters
+// would describe a query the cluster does not actually run — and would then
+// leave that plan in the cache for Run to reuse.
+func (d *Distributed) Explain(query string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), statsGatherTimeout)
+	defer cancel()
+	lp, _, err := d.base.planWith(query, d.statsProvider(ctx))
+	if err != nil {
+		return "", err
+	}
+	return plan.Explain(lp), nil
+}
+
+// statsGatherTimeout bounds one cluster-wide statistics gather.
+//
+// Short, because statistics are a heuristic: a planner that waited on a slow
+// partition would make plan quality into an availability problem. The gather
+// is best-effort past this point and falls back to what it has.
+const statsGatherTimeout = 5 * time.Second
+
+// statsProvider returns the plan-time statistics hook for one query.
+//
+// It is a closure rather than a value because plan calls it only on a cache
+// MISS — a repeated query shape must not pay a fan-out to reuse a plan it
+// already has.
+func (d *Distributed) statsProvider(ctx context.Context) func() (plan.Stats, error) {
+	return func() (plan.Stats, error) { return d.clusterStats(ctx) }
+}
+
+// clusterStats sums every partition's counters into one view of the graph.
+//
+// The counters kv writes are PER PARTITION, so planning from the base
+// partition's copy chose anchors and expansion directions from 1/N of the
+// graph — silently, because a badly chosen anchor still returns the right
+// rows, just after reading far more than it needed to. Summing is valid
+// because partitions are disjoint by vertex-id range and every counter here
+// is a count; the ratios the cost model wants are derived once, afterwards.
+//
+// Best-effort by design. A partition that cannot be reached is skipped
+// rather than failing the query: statistics change which plan is chosen,
+// never which rows come back, and making plan quality an availability
+// dependency would be a much worse trade. If NOTHING answers, the base
+// partition's own counters are used, which is exactly the old behaviour and
+// still produces a working plan.
+func (d *Distributed) clusterStats(ctx context.Context) (plan.Stats, error) {
+	d.statsMu.Lock()
+	if d.stats != nil && time.Since(d.statsAt) < d.opts.StatsTTL {
+		s := d.stats
+		d.statsMu.Unlock()
+		return s, nil
+	}
+	d.statsMu.Unlock()
+
+	dir, err := d.pc.Directory(ctx)
+	if err != nil {
+		return d.base.localStats()
+	}
+	loc := &pdLocator{dir: dir, self: d.cn.ID()}
+	dial := peerDialer{reg: d.cn.Peers()}
+
+	parts := loc.Partitions()
+	var (
+		mu     sync.Mutex
+		merged = plan.NewCounters()
+		got    int
+		wg     sync.WaitGroup
+	)
+	for _, l := range parts {
+		wg.Add(1)
+		go func(l exec.Location) {
+			defer wg.Done()
+			c, err := d.countersOf(ctx, l, dial)
+			if err != nil {
+				return // skipped, not fatal — see the doc comment
+			}
+			mu.Lock()
+			merged.Merge(c)
+			got++
+			mu.Unlock()
+		}(l)
+	}
+	wg.Wait()
+
+	if got == 0 {
+		return d.base.localStats()
+	}
+	stats := plan.StatsOf(merged)
+	d.statsMu.Lock()
+	d.stats, d.statsAt = stats, time.Now()
+	d.statsMu.Unlock()
+	return stats, nil
+}
+
+// countersOf reads one partition's counters, locally or over the wire.
+func (d *Distributed) countersOf(ctx context.Context, l exec.Location,
+	dial peerDialer) (plan.Counters, error) {
+	if l.Local {
+		labels, etypes, outSrc, inSrc, vertices, err := d.cn.PartitionCounters(l.PID)
+		if err != nil {
+			return plan.Counters{}, err
+		}
+		return plan.Counters{
+			Labels: labels, ETypes: etypes, OutSrc: outSrc, InSrc: inSrc,
+			Vertices: vertices,
+		}, nil
+	}
+	cl, err := dial.Expansion(l.Node)
+	if err != nil {
+		return plan.Counters{}, err
+	}
+	resp, err := cl.PartitionStats(ctx, &rpc.PartitionStatsRequest{Pid: l.PID})
+	if err != nil {
+		return plan.Counters{}, err
+	}
+	if e := resp.GetError(); e != "" {
+		// Never mistaken for an empty partition: zero counters would tell
+		// the planner it had found the cheapest thing in the cluster to
+		// anchor on.
+		return plan.Counters{}, fmt.Errorf("server: partition %d statistics: %s", l.PID, e)
+	}
+	return plan.Counters{
+		Labels:   narrow(resp.GetLabelCounts()),
+		ETypes:   narrow(resp.GetEtypeCounts()),
+		OutSrc:   narrow(resp.GetOutSourceCounts()),
+		InSrc:    narrow(resp.GetInSourceCounts()),
+		Vertices: resp.GetVertices(),
+	}, nil
+}
+
+// narrow converts the uint32 keys a protobuf map requires back to the label
+// and edge-type ids they are. proto3 has no uint16 key type.
+func narrow(m map[uint32]uint64) map[uint16]uint64 {
+	out := make(map[uint16]uint64, len(m))
+	for k, v := range m {
+		out[uint16(k)] = v
+	}
+	return out
+}
 
 // Run plans a query and executes it across the cluster.
 func (d *Distributed) Run(ctx context.Context, query string,
 	params map[string]any) (bolt.Result, error) {
-	lp, lit, err := d.base.plan(query)
+	lp, lit, err := d.base.planWith(query, d.statsProvider(ctx))
 	if err != nil {
 		return nil, err
 	}

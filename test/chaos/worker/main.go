@@ -97,7 +97,7 @@ func run(c cfg) error {
 	}
 	defer func() { _ = pc.Close() }()
 
-	l, err := chaos.NewOpLog(c.oplog)
+	l, resumeSeq, err := chaos.NewOpLog(c.oplog)
 	if err != nil {
 		return err
 	}
@@ -204,7 +204,11 @@ func run(c cfg) error {
 
 	r := rand.New(rand.NewSource(c.seed))
 	ids := chaos.AccountIDs(c.accounts)
-	var seq uint64
+	// Continue above whatever this node's previous life reached. Starting
+	// from zero makes the new life's records collide with the old ones in
+	// the replay's (node, seq) map, silently erasing every committed
+	// transfer the earlier life made.
+	seq := resumeSeq
 	for {
 		select {
 		case <-stopped:

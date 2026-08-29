@@ -501,9 +501,13 @@ func (g *Group) drainReady() error {
 
 		// 3. Apply committed entries.
 		//
-		//    Apply's error is deliberately NOT fatal. A state machine that
-		//    rejects a write rejects it identically on every replica, from
-		//    the same bytes — that is data, not a fault.
+		//    An apply error is one of two things, and they are not
+		//    interchangeable. A REJECTION — marked by the state machine with
+		//    Reject — is reached identically on every replica from the same
+		//    bytes; that is data, and it goes back to the proposer. Anything
+		//    else was seen only here, so acking it would report a decision
+		//    the cluster never made while this replica quietly diverged. It
+		//    stops the group instead.
 		var lastApplied uint64
 		for _, e := range rd.CommittedEntries {
 			switch e.GetType() {
@@ -521,6 +525,13 @@ func (g *Group) drainReady() error {
 					var aerr error
 					if len(payload) > 0 {
 						aerr = g.cfg.Apply(e.GetIndex(), payload)
+					}
+					if aerr != nil && !IsRejection(aerr) {
+						// Not a verdict: this replica could not apply an entry
+						// the others did. Waiters learn through stoppedErr,
+						// which reports this rather than a bare "stopped".
+						return fmt.Errorf("raftx: partition %d: apply index %d: %w",
+							g.cfg.PartitionID, e.GetIndex(), aerr)
 					}
 					// Only this node's own proposals have waiters here; every
 					// replica applies the entry, but only the proposer has a

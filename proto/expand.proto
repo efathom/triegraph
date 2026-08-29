@@ -36,6 +36,49 @@ service Expansion {
   // "Send everything" would ship fifteen LDBC columns to answer a query
   // that reads one.
   rpc FetchVertexMeta(FetchVertexMetaRequest) returns (FetchVertexMetaResponse);
+
+  // PartitionStats returns one partition's cardinality counters, for the
+  // cost model.
+  //
+  // Same reason ScanLabel exists. The counters kv writes are PER PARTITION,
+  // so a planner reading one partition's copy chooses anchors and expansion
+  // directions from a fraction of the graph — and it does so silently,
+  // because a bad plan is still a correct answer. Summing across the
+  // directory is what makes the cost model mean what M1-3 claims it means.
+  rpc PartitionStats(PartitionStatsRequest) returns (PartitionStatsResponse);
+}
+
+message PartitionStatsRequest {
+  uint32 pid = 1;
+}
+
+// PartitionStatsResponse carries the raw counters, not derived ratios.
+//
+// Counts are additive across partitions and ratios are not: summing
+// per-partition average degrees would weight a partition holding ten
+// vertices the same as one holding ten million. The caller sums these and
+// derives the ratios once, over the whole.
+//
+// Keys are uint32 because a protobuf map key cannot be uint16; they are
+// label and edge-type ids and always fit.
+message PartitionStatsResponse {
+  // label_counts is vertices carrying each label, counted once per
+  // (vertex, label) pair.
+  map<uint32, uint64> label_counts = 1;
+  // etype_counts is edges of each type.
+  map<uint32, uint64> etype_counts = 2;
+  // out_source_counts is distinct vertices having an out-edge of each type,
+  // and in_source_counts the same for the reverse direction. These are the
+  // denominators that make average degree the fan-out an expansion actually
+  // sees rather than one averaged over vertices with no such edge at all.
+  map<uint32, uint64> out_source_counts = 3;
+  map<uint32, uint64> in_source_counts = 4;
+  // vertices is this partition's vertex population.
+  uint64 vertices = 5;
+  // error is set when the counters could not be read. Zero counters are a
+  // valid answer for an empty partition, so a failure must never arrive as
+  // one — it would look like a partition worth anchoring on.
+  string error = 6;
 }
 
 message FetchVertexMetaRequest {

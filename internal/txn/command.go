@@ -74,13 +74,18 @@ func ResolveCommand(pid uint32, key []byte, startTS uint64, st Status, commitTS 
 // ApplyCommand executes one replicated step against a partition.
 //
 // It runs on EVERY replica, from the same bytes and the same state, and must
-// therefore be a pure function of the two. Its error is a return value, not a
-// fault: a write conflict is reached identically everywhere, and raftx hands
-// it back to the proposer.
+// therefore be a pure function of the two.
+//
+// Its error is TWO kinds of thing, and the caller must tell them apart with
+// IsRejection. A verdict — a write conflict, another transaction's lock, a
+// command this build cannot parse — is reached identically on every replica
+// and is data to hand back to the proposer. Anything else came from the local
+// store, was seen only here, and must stop the group rather than be reported
+// as a decision the cluster made.
 func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 	if c.GetPid() != pid {
-		return fmt.Errorf("txn: command for partition %d applied to partition %d",
-			c.GetPid(), pid)
+		return fmt.Errorf("%w: command for partition %d applied to partition %d",
+			ErrMalformedCommand, c.GetPid(), pid)
 	}
 	switch c.GetOp() {
 	case rpc.TxnOp_TXN_OP_PREWRITE:
@@ -88,7 +93,12 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 		for _, m := range c.GetMuts() {
 			k := Kind(m.GetKind())
 			if !k.valid() {
-				return fmt.Errorf("%w: mutation kind %d", ErrCorruptRecord, m.GetKind())
+				// ErrMalformedCommand, not ErrCorruptRecord: these bytes came
+				// off the Raft log, so every replica reads the same invalid
+				// kind and rejects identically. ErrCorruptRecord is for bytes
+				// read back from the local store, where one replica's answer
+				// says nothing about another's.
+				return fmt.Errorf("%w: mutation kind %d", ErrMalformedCommand, m.GetKind())
 			}
 			muts = append(muts, Mutation{Key: m.GetKey(), Value: m.GetVal(), Kind: k})
 		}
@@ -106,7 +116,8 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 		return err
 	case rpc.TxnOp_TXN_OP_RESOLVE:
 		if len(c.GetKeys()) != 1 {
-			return fmt.Errorf("txn: resolve names %d keys, want exactly 1", len(c.GetKeys()))
+			return fmt.Errorf("%w: resolve names %d keys, want exactly 1",
+				ErrMalformedCommand, len(c.GetKeys()))
 		}
 		return ResolveOnPartition(x, pid, c.GetKeys()[0], c.GetStartTs(),
 			DecodeStatus(c.GetStatus()), c.GetCommitTs())
@@ -114,7 +125,7 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 	// Not defaulted to anything. A command this build does not recognise
 	// must not apply as something else: every replica would have to make the
 	// same wrong guess, and one that did not would diverge silently.
-	return fmt.Errorf("txn: unrecognised command %v", c.GetOp())
+	return fmt.Errorf("%w: unrecognised operation %v", ErrMalformedCommand, c.GetOp())
 }
 
 func encodeStatus(s Status) rpc.TxnStatus {

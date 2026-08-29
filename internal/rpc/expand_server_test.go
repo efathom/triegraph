@@ -13,9 +13,19 @@ var errBoom = errors.New("read failed")
 // fakeLocal serves fixed adjacency, so the server's behaviour is testable
 // without a Badger instance.
 type fakeLocal struct {
-	adj    map[uint64][]uint64
-	labels []uint64
-	err    error
+	adj      map[uint64][]uint64
+	labels   []uint64
+	counters map[uint16]uint64 // label counts, for PartitionStats
+	vertices uint64
+	err      error
+}
+
+func (f *fakeLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map[uint16]uint64,
+	vertices uint64, err error) {
+	if f.err != nil {
+		return nil, nil, nil, nil, 0, f.err
+	}
+	return f.counters, nil, nil, nil, f.vertices, nil
 }
 
 // No expansion test exercises metadata, so these are zero-value stubs that
@@ -162,5 +172,37 @@ func TestScanLabelReturnsTheVertices(t *testing.T) {
 	}
 	if len(resp.GetVids()) != 3 || resp.GetVids()[2] != 27 {
 		t.Errorf("scan returned %v, want [3 9 27]", resp.GetVids())
+	}
+}
+
+// Counters cross the wire as counts, and a failure to read them must NOT
+// arrive as zeros. An unreadable partition reported as empty is the cheapest
+// thing in the cluster to anchor a query on, so the planner would choose it
+// every time.
+func TestPartitionStatsCarriesCountsAndDistinguishesFailure(t *testing.T) {
+	s := NewExpansionService(&fakeLocal{
+		counters: map[uint16]uint64{7: 42}, vertices: 99,
+	})
+	resp, err := s.PartitionStats(context.Background(), &PartitionStatsRequest{Pid: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetError() != "" {
+		t.Fatalf("PartitionStats reported %q", resp.GetError())
+	}
+	if got := resp.GetLabelCounts()[7]; got != 42 {
+		t.Errorf("label 7 count = %d, want 42", got)
+	}
+	if resp.GetVertices() != 99 {
+		t.Errorf("vertices = %d, want 99", resp.GetVertices())
+	}
+
+	failing := NewExpansionService(&fakeLocal{err: errors.New("disk is gone")})
+	resp, err = failing.PartitionStats(context.Background(), &PartitionStatsRequest{Pid: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetError() == "" {
+		t.Fatal("a partition that could not be read reported as an empty one")
 	}
 }

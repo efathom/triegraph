@@ -51,12 +51,38 @@ type OpLog struct {
 	f *os.File
 }
 
-func NewOpLog(path string) (*OpLog, error) {
+// NewOpLog opens a worker's log and reports the highest sequence number
+// already in it, so the caller resumes above its previous life.
+//
+// The resume point is returned rather than left to the caller to remember
+// BECAUSE the caller cannot remember: it is a fresh process. A worker
+// counted from zero on every start while the log was opened O_APPEND at a
+// path keyed only by node id, and the replay de-duplicates on (node, seq) —
+// so a restarted worker's operations 1..N overwrote the previous life's
+// 1..N in the reconstruction. The nemesis restarts nodes routinely and a
+// worker completes hundreds of operations per life, so hundreds of
+// COMMITTED transfers vanished from the replay and the checker reported
+// per-account drift on a database that had lost nothing. The exit gate
+// cannot be believed while a harness artefact is indistinguishable from the
+// data loss it exists to detect.
+func NewOpLog(path string) (*OpLog, uint64, error) {
+	// Read before opening for append: a failure here must not leave a
+	// half-initialised log behind.
+	prior, err := ReadOpLog(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	var high uint64
+	for _, op := range prior {
+		if op.Seq > high {
+			high = op.Seq
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return &OpLog{f: f}, nil
+	return &OpLog{f: f}, high, nil
 }
 
 // Append writes one record and syncs it.

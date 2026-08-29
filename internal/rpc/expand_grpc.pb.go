@@ -23,6 +23,7 @@ const (
 	Expansion_ExpandBatch_FullMethodName     = "/triegraph.expand.v1.Expansion/ExpandBatch"
 	Expansion_ScanLabel_FullMethodName       = "/triegraph.expand.v1.Expansion/ScanLabel"
 	Expansion_FetchVertexMeta_FullMethodName = "/triegraph.expand.v1.Expansion/FetchVertexMeta"
+	Expansion_PartitionStats_FullMethodName  = "/triegraph.expand.v1.Expansion/PartitionStats"
 )
 
 // ExpansionClient is the client API for Expansion service.
@@ -58,6 +59,15 @@ type ExpansionClient interface {
 	// "Send everything" would ship fifteen LDBC columns to answer a query
 	// that reads one.
 	FetchVertexMeta(ctx context.Context, in *FetchVertexMetaRequest, opts ...grpc.CallOption) (*FetchVertexMetaResponse, error)
+	// PartitionStats returns one partition's cardinality counters, for the
+	// cost model.
+	//
+	// Same reason ScanLabel exists. The counters kv writes are PER PARTITION,
+	// so a planner reading one partition's copy chooses anchors and expansion
+	// directions from a fraction of the graph — and it does so silently,
+	// because a bad plan is still a correct answer. Summing across the
+	// directory is what makes the cost model mean what M1-3 claims it means.
+	PartitionStats(ctx context.Context, in *PartitionStatsRequest, opts ...grpc.CallOption) (*PartitionStatsResponse, error)
 }
 
 type expansionClient struct {
@@ -111,6 +121,16 @@ func (c *expansionClient) FetchVertexMeta(ctx context.Context, in *FetchVertexMe
 	return out, nil
 }
 
+func (c *expansionClient) PartitionStats(ctx context.Context, in *PartitionStatsRequest, opts ...grpc.CallOption) (*PartitionStatsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PartitionStatsResponse)
+	err := c.cc.Invoke(ctx, Expansion_PartitionStats_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ExpansionServer is the server API for Expansion service.
 // All implementations must embed UnimplementedExpansionServer
 // for forward compatibility.
@@ -144,6 +164,15 @@ type ExpansionServer interface {
 	// "Send everything" would ship fifteen LDBC columns to answer a query
 	// that reads one.
 	FetchVertexMeta(context.Context, *FetchVertexMetaRequest) (*FetchVertexMetaResponse, error)
+	// PartitionStats returns one partition's cardinality counters, for the
+	// cost model.
+	//
+	// Same reason ScanLabel exists. The counters kv writes are PER PARTITION,
+	// so a planner reading one partition's copy chooses anchors and expansion
+	// directions from a fraction of the graph — and it does so silently,
+	// because a bad plan is still a correct answer. Summing across the
+	// directory is what makes the cost model mean what M1-3 claims it means.
+	PartitionStats(context.Context, *PartitionStatsRequest) (*PartitionStatsResponse, error)
 	mustEmbedUnimplementedExpansionServer()
 }
 
@@ -165,6 +194,9 @@ func (UnimplementedExpansionServer) ScanLabel(context.Context, *ScanLabelRequest
 }
 func (UnimplementedExpansionServer) FetchVertexMeta(context.Context, *FetchVertexMetaRequest) (*FetchVertexMetaResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FetchVertexMeta not implemented")
+}
+func (UnimplementedExpansionServer) PartitionStats(context.Context, *PartitionStatsRequest) (*PartitionStatsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PartitionStats not implemented")
 }
 func (UnimplementedExpansionServer) mustEmbedUnimplementedExpansionServer() {}
 func (UnimplementedExpansionServer) testEmbeddedByValue()                   {}
@@ -248,6 +280,24 @@ func _Expansion_FetchVertexMeta_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Expansion_PartitionStats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PartitionStatsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ExpansionServer).PartitionStats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Expansion_PartitionStats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ExpansionServer).PartitionStats(ctx, req.(*PartitionStatsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Expansion_ServiceDesc is the grpc.ServiceDesc for Expansion service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -266,6 +316,10 @@ var Expansion_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FetchVertexMeta",
 			Handler:    _Expansion_FetchVertexMeta_Handler,
+		},
+		{
+			MethodName: "PartitionStats",
+			Handler:    _Expansion_PartitionStats_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -231,12 +231,6 @@ func (x *Txn) Delete(key []byte) error {
 	return x.t.Delete(key)
 }
 
-// SetEdge writes both adjacency directions (the vertex-cut edge
-// double-write, spec §4.2 tags 0x01/0x02) and bumps the edge-type counter.
-//
-// Note: SetEdge is not idempotent for statistics — re-writing the same edge
-// double-counts the edge-type counter. Exactness is left to the ingest path,
-// which writes each edge once.
 // SetEdgeLocal writes both halves of an edge under ONE partition.
 //
 // Correct only when src and dst are in the same partition — which is every

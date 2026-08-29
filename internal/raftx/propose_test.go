@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,19 +52,70 @@ func TestProposeWaitReturnsAfterApply(t *testing.T) {
 	}
 }
 
-// A state machine that rejects a write must reach the caller. It is not a
-// group failure: every replica rejects the same bytes the same way.
-func TestProposeWaitSurfacesTheApplyError(t *testing.T) {
+// A state machine that REJECTS a write must reach the caller. It is not a
+// group failure: every replica rejects the same bytes the same way, so the
+// error is a decision the cluster made and the group carries on.
+func TestProposeWaitSurfacesARejection(t *testing.T) {
 	boom := errors.New("constraint violation")
+	g := startSingleNode(t,
+		func(uint64, []byte) error { return Reject(boom) }, &recordingTransport{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := g.ProposeWait(ctx, []byte("bad"))
+	if !errors.Is(err, boom) {
+		t.Errorf("ProposeWait = %v, want the apply error", err)
+	}
+	// The wrapper must be transparent: a caller matching on the message,
+	// which is what an error that has crossed a process boundary has to do,
+	// still sees what the state machine said.
+	if err == nil || err.Error() != boom.Error() {
+		t.Errorf("ProposeWait error message = %q, want %q", err, boom)
+	}
+	if err := g.Err(); err != nil {
+		t.Errorf("a rejection stopped the group: %v", err)
+	}
+}
+
+// An UNMARKED apply error is a fault, and a fault must stop the group.
+//
+// This is the other half of the rejection contract and the more important
+// one. An error the state machine did not mark is one it cannot promise the
+// other replicas also hit — a failed store read, a bad disk. Acking it would
+// tell the proposer the cluster rejected its write while this replica alone
+// quietly skipped it, and because the applied indexes still agree afterwards,
+// nothing would ever trigger a catch-up. Stopping is loud, recoverable by
+// restart, and cannot diverge.
+func TestAnUnmarkedApplyErrorStopsTheGroup(t *testing.T) {
+	boom := errors.New("badger: read error")
 	g := startSingleNode(t, func(uint64, []byte) error { return boom }, &recordingTransport{})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := g.ProposeWait(ctx, []byte("bad")); !errors.Is(err, boom) {
-		t.Errorf("ProposeWait = %v, want the apply error", err)
+		t.Errorf("ProposeWait = %v, want the underlying fault", err)
 	}
-	if err := g.Err(); err != nil {
-		t.Errorf("an apply error stopped the group: %v", err)
+	// Err reports the fault rather than a bare "stopped", so an operator is
+	// told the disk failed instead of being told the group went away.
+	gerr := g.Err()
+	if !errors.Is(gerr, boom) {
+		t.Fatalf("Err = %v, want the apply fault that stopped the group", gerr)
+	}
+	if !strings.Contains(gerr.Error(), "apply index") {
+		t.Errorf("Err = %q, want it to name the index that could not be applied", gerr)
+	}
+}
+
+// Reject(nil) is nil, so a state machine can wrap unconditionally.
+func TestRejectPassesNilThrough(t *testing.T) {
+	if err := Reject(nil); err != nil {
+		t.Errorf("Reject(nil) = %v, want nil", err)
+	}
+	if IsRejection(nil) {
+		t.Error("IsRejection(nil) is true")
+	}
+	if IsRejection(errors.New("plain")) {
+		t.Error("an unwrapped error reported as a rejection")
 	}
 }
 

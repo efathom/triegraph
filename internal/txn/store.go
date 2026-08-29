@@ -127,8 +127,8 @@ func CommitKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS, commitTS uint64) 
 				// timestamps for one transaction, which is a torn
 				// transaction however it got here.
 				return fmt.Errorf(
-					"txn: %x was committed at %d but this commit carries %d for transaction %d",
-					k, ts, commitTS, startTS)
+					"%w: %x was committed at %d but this commit carries %d for transaction %d",
+					ErrMalformedCommand, k, ts, commitTS, startTS)
 			}
 			continue // already rolled forward, at our timestamp
 		}

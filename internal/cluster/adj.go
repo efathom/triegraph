@@ -5,6 +5,7 @@ import (
 
 	"triegraph/internal/index"
 	"triegraph/internal/kv"
+	"triegraph/internal/plan"
 	"triegraph/internal/rpc"
 )
 
@@ -133,4 +134,28 @@ func (n *Node) Hosts(pid uint32) bool {
 	defer n.mu.RUnlock()
 	_, ok := n.groups[pid]
 	return ok
+}
+
+// PartitionCounters reads one partition's cardinality counters for a remote
+// cost model.
+//
+// Hosted-check first, like every other read here. A partition this node does
+// not hold has no counters, and answering with zeros would tell the planner
+// it had found an empty partition rather than that it had asked the wrong
+// node — and an "empty" partition looks like the cheapest thing in the
+// cluster to anchor on.
+func (n *Node) PartitionCounters(pid uint32) (labels, etypes, outSrc, inSrc map[uint16]uint64,
+	vertices uint64, err error) {
+	if !n.Hosts(pid) {
+		return nil, nil, nil, nil, 0, ErrNotHosted
+	}
+	var c plan.Counters
+	if err := n.Read(pid, func(x *kv.Txn) error {
+		var rerr error
+		c, rerr = plan.ReadCounters(x, pid)
+		return rerr
+	}); err != nil {
+		return nil, nil, nil, nil, 0, err
+	}
+	return c.Labels, c.ETypes, c.OutSrc, c.InSrc, c.Vertices, nil
 }

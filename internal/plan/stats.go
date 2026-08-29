@@ -30,51 +30,132 @@ type KVStats struct {
 	vertices float64
 }
 
-func NewKVStats(x *kv.Txn, pid uint32) (*KVStats, error) {
-	s := &KVStats{
-		labels: map[uint16]float64{}, etypes: map[uint16]float64{},
-		outSrc: map[uint16]float64{}, inSrc: map[uint16]float64{},
+// Counters is the raw, additive form of a partition's statistics.
+//
+// Counts add across partitions; ratios do not. Summing per-partition average
+// degrees would weight a partition holding ten vertices the same as one
+// holding ten million, so the derived quantities are computed once, over the
+// merged whole — which is what StatsOf does.
+//
+// This type exists because the counters kv writes are PER PARTITION. A
+// planner reading a single partition's copy chooses anchors and expansion
+// directions from a fraction of the graph, and does it silently: a badly
+// chosen anchor still returns the right rows, just after reading far more of
+// the graph than it needed to.
+type Counters struct {
+	Labels   map[uint16]uint64 // vertices carrying each label
+	ETypes   map[uint16]uint64 // edges of each type
+	OutSrc   map[uint16]uint64 // distinct vertices with an out-edge of the type
+	InSrc    map[uint16]uint64 // distinct vertices with an in-edge of the type
+	Vertices uint64
+}
+
+func NewCounters() Counters {
+	return Counters{
+		Labels: map[uint16]uint64{}, ETypes: map[uint16]uint64{},
+		OutSrc: map[uint16]uint64{}, InSrc: map[uint16]uint64{},
 	}
+}
+
+// Merge adds another partition's counters into this one.
+func (c *Counters) Merge(o Counters) {
+	if c.Labels == nil {
+		*c = NewCounters()
+	}
+	for k, v := range o.Labels {
+		c.Labels[k] += v
+	}
+	for k, v := range o.ETypes {
+		c.ETypes[k] += v
+	}
+	for k, v := range o.OutSrc {
+		c.OutSrc[k] += v
+	}
+	for k, v := range o.InSrc {
+		c.InSrc[k] += v
+	}
+	c.Vertices += o.Vertices
+}
+
+// ReadCounters reads one partition's counters from the store.
+func ReadCounters(x *kv.Txn, pid uint32) (Counters, error) {
+	c := NewCounters()
 	// Label counts are per (vertex, label), so a multi-label vertex is
 	// counted once per label. The vertex total therefore comes from the
 	// vertex-id counter, not from summing them — summing over-counts
 	// multi-label vertices and misses unlabelled ones entirely.
 	if err := x.ForEachLabelCount(pid, func(label uint16, n uint64) error {
-		s.labels[label] = float64(n)
+		c.Labels[label] = n
 		return nil
 	}); err != nil {
-		return nil, err
+		return Counters{}, err
 	}
-	// The vertex-id counter is the authority when writes went through the
-	// allocator. A vertex created with an explicit id does not bump it, so
-	// the largest label count is used as a floor: both are lower bounds on
-	// the true population, and the larger one is the better estimate.
 	n, err := x.VertexCount(pid)
+	if err != nil {
+		return Counters{}, err
+	}
+	c.Vertices = n
+	if err := x.ForEachEdgeTypeCount(pid, func(etype uint16, n uint64) error {
+		c.ETypes[etype] = n
+		return nil
+	}); err != nil {
+		return Counters{}, err
+	}
+	if err := x.ForEachOutSourceCount(pid, func(etype uint16, n uint64) error {
+		c.OutSrc[etype] = n
+		return nil
+	}); err != nil {
+		return Counters{}, err
+	}
+	if err := x.ForEachInSourceCount(pid, func(etype uint16, n uint64) error {
+		c.InSrc[etype] = n
+		return nil
+	}); err != nil {
+		return Counters{}, err
+	}
+	return c, nil
+}
+
+// StatsOf turns merged counters into the cost model's view.
+//
+// The vertex-id counter is the authority when writes went through the
+// allocator. A vertex created with an explicit id does not bump it, so the
+// largest label count is used as a floor: both are lower bounds on the true
+// population, and the larger one is the better estimate.
+func StatsOf(c Counters) *KVStats {
+	s := &KVStats{
+		labels: map[uint16]float64{}, etypes: map[uint16]float64{},
+		outSrc: map[uint16]float64{}, inSrc: map[uint16]float64{},
+	}
+	for k, v := range c.Labels {
+		s.labels[k] = float64(v)
+	}
+	for k, v := range c.ETypes {
+		s.etypes[k] = float64(v)
+	}
+	for k, v := range c.OutSrc {
+		s.outSrc[k] = float64(v)
+	}
+	for k, v := range c.InSrc {
+		s.inSrc[k] = float64(v)
+	}
+	s.vertices = float64(c.Vertices)
+	for _, n := range s.labels {
+		if n > s.vertices {
+			s.vertices = n
+		}
+	}
+	return s
+}
+
+// NewKVStats reads ONE partition's counters. It is the single-node path;
+// a cluster sums ReadCounters over the directory and calls StatsOf.
+func NewKVStats(x *kv.Txn, pid uint32) (*KVStats, error) {
+	c, err := ReadCounters(x, pid)
 	if err != nil {
 		return nil, err
 	}
-	s.vertices = float64(n)
-	for _, c := range s.labels {
-		if c > s.vertices {
-			s.vertices = c
-		}
-	}
-	if err := x.ForEachEdgeTypeCount(pid, func(etype uint16, n uint64) error {
-		s.etypes[etype] = float64(n)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := x.ForEachOutSourceCount(pid, func(etype uint16, n uint64) error {
-		s.outSrc[etype] = float64(n)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return s, x.ForEachInSourceCount(pid, func(etype uint16, n uint64) error {
-		s.inSrc[etype] = float64(n)
-		return nil
-	})
+	return StatsOf(c), nil
 }
 
 func (s *KVStats) LabelCount(l uint16) float64 {

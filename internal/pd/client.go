@@ -27,6 +27,29 @@ type ClientOptions struct {
 	// Timeout bounds each individual RPC. Every call needs one — spec §11.4
 	// is enforced by an interceptor and a missing deadline is refused.
 	Timeout time.Duration
+	// DirectoryTTL is how long a cached directory may be served before it is
+	// re-read from PD. 0 takes five seconds, which is the store heartbeat
+	// interval — the rate at which PD's own picture can change.
+	//
+	// There used to be no TTL at all: the directory was fetched once and
+	// cached for the life of the client, and nothing in production ever
+	// called RefreshDirectory. A split therefore went unnoticed forever. The
+	// query path silently returned short answers, because the partition the
+	// rows moved to was not in the snapshot and so was never asked; the
+	// transactional path routed writes to the partition that no longer owned
+	// them, which the range check rejected as retryable — and the retry read
+	// the same stale map and failed the same way.
+	DirectoryTTL time.Duration
+	// MaxDirectoryAge is how stale a directory may get before the client
+	// refuses to answer from it at all. 0 takes one minute.
+	//
+	// The two bounds serve different failures. Past the TTL the cache is
+	// merely due a refresh, and if PD is briefly unreachable, serving the
+	// existing copy is much better than failing every query. Past this one
+	// PD has been unreachable long enough that a split could have happened
+	// and completed unseen, and an answer computed from this map cannot be
+	// vouched for. Refusing is the only honest response left.
+	MaxDirectoryAge time.Duration
 }
 
 func (o ClientOptions) withDefaults() ClientOptions {
@@ -35,6 +58,12 @@ func (o ClientOptions) withDefaults() ClientOptions {
 	}
 	if o.Timeout == 0 {
 		o.Timeout = 3 * time.Second
+	}
+	if o.DirectoryTTL == 0 {
+		o.DirectoryTTL = 5 * time.Second
+	}
+	if o.MaxDirectoryAge == 0 {
+		o.MaxDirectoryAge = time.Minute
 	}
 	return o
 }
@@ -52,13 +81,15 @@ type Client struct {
 	// the window cannot simply be refilled under mu.
 	refill sync.Mutex
 
-	mu     sync.Mutex
-	conns  map[uint64]*grpc.ClientConn
-	leader uint64
-	next   uint64 // next timestamp in the leased window
-	remain uint32 // how many are left in it
-	dir    *Directory
-	closed bool
+	mu       sync.Mutex
+	conns    map[uint64]*grpc.ClientConn
+	leader   uint64
+	next     uint64 // next timestamp in the leased window
+	remain   uint32 // how many are left in it
+	dir      *Directory
+	dirAt    time.Time
+	dirStale bool // an explicit invalidation: refresh on the next read
+	closed   bool
 
 	leaseCalls atomic.Uint64
 	dirCalls   atomic.Uint64
@@ -115,12 +146,32 @@ func (c *Client) Timestamp(ctx context.Context) (uint64, error) {
 		return ts, nil
 	}
 
-	first, n, err := c.lease(ctx)
+	first, n, servedBy, err := c.lease(ctx)
 	if err != nil {
 		return 0, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Install only if the leader has not moved underneath us.
+	//
+	// setLeader discards the window on a leader CHANGE, and it fires from
+	// every successful call — so a Directory or Heartbeat that observes a
+	// failover between the lease RPC returning and this line would zero the
+	// window, and installing here regardless would write the now
+	// pre-failover window straight back over that invalidation. That is the
+	// case setLeader exists to prevent, arriving through the back door.
+	//
+	// Discarding the whole window is right, not just its first timestamp.
+	// The successor leader recovers at its persisted watermark, above
+	// everything the old leader ever issued, so every timestamp in this
+	// window is below ones the new leader is already handing out. Serving
+	// one means going backwards, and a commit below a live snapshot is a
+	// lost update that no conflict check can see.
+	if c.leader != servedBy {
+		return 0, fmt.Errorf(
+			"pd: timestamp lease from node %d was superseded by node %d before it could "+
+				"be used; retry against the new leader", servedBy, c.leader)
+	}
 	c.next, c.remain = first+1, n-1
 	return first, nil
 }
@@ -139,43 +190,76 @@ func (c *Client) fromWindow() (uint64, bool) {
 	return ts, true
 }
 
-func (c *Client) lease(ctx context.Context) (uint64, uint32, error) {
-	var first uint64
-	var n uint32
-	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+// lease fetches a window and reports which PD served it. The server's
+// identity is part of the answer: a window is only usable while that node is
+// still the leader this client believes in.
+func (c *Client) lease(ctx context.Context) (first uint64, n uint32, servedBy uint64, err error) {
+	servedBy, err = c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
 		c.leaseCalls.Add(1)
-		resp, err := cl.Tso(ctx, &rpc.TsoRequest{Count: c.opts.LeaseSize})
-		if err != nil {
-			return err
+		resp, rerr := cl.Tso(ctx, &rpc.TsoRequest{Count: c.opts.LeaseSize})
+		if rerr != nil {
+			return rerr
 		}
 		first, n = resp.GetFirst(), resp.GetCount()
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	if n == 0 {
-		return 0, 0, errors.New("pd: PD returned an empty timestamp lease")
+		return 0, 0, 0, errors.New("pd: PD returned an empty timestamp lease")
 	}
-	return first, n, nil
+	return first, n, servedBy, nil
 }
 
-// Directory returns the cached directory, fetching it once if absent.
+// Directory returns a directory no older than DirectoryTTL.
+//
+// Routing IS the directory, so how fresh this is decides whether a query
+// answers about the whole graph or only the part of it this client still
+// remembers. A cache with no expiry made "the caller will call
+// RefreshDirectory" the contract, and no caller ever did.
+//
+// When PD cannot be reached, an existing copy is served up to
+// MaxDirectoryAge and the fetch error is swallowed: a momentary PD outage
+// must not fail queries that route perfectly well. Past that age the error
+// is returned instead, because by then the map could have changed in ways
+// this client would present as a complete answer.
 func (c *Client) Directory(ctx context.Context) (*Directory, error) {
+	now := time.Now()
 	c.mu.Lock()
-	if c.dir != nil {
-		d := c.dir.Clone()
-		c.mu.Unlock()
-		return d, nil
-	}
+	dir, at, stale := c.dir, c.dirAt, c.dirStale
 	c.mu.Unlock()
-	return c.RefreshDirectory(ctx)
+
+	if dir != nil && !stale && now.Sub(at) < c.opts.DirectoryTTL {
+		return dir.Clone(), nil
+	}
+	fresh, err := c.RefreshDirectory(ctx)
+	if err == nil {
+		return fresh, nil
+	}
+	if dir != nil && now.Sub(at) < c.opts.MaxDirectoryAge {
+		return dir.Clone(), nil
+	}
+	return nil, err
+}
+
+// InvalidateDirectory marks the cached directory for refresh on the next
+// read, without going to the network here.
+//
+// Called when something proves the map is wrong — a write refused because
+// the vertex is outside the partition's range. Deferring the fetch keeps the
+// error path cheap and off the caller's latency: the retry that follows will
+// read through and pay for it once.
+func (c *Client) InvalidateDirectory() {
+	c.mu.Lock()
+	c.dirStale = true
+	c.mu.Unlock()
 }
 
 // RefreshDirectory re-reads from PD. Call it when an epoch check fails.
 func (c *Client) RefreshDirectory(ctx context.Context) (*Directory, error) {
 	var resp *rpc.GetDirectoryResponse
-	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
 		c.dirCalls.Add(1)
 		r, err := cl.GetDirectory(ctx, &rpc.GetDirectoryRequest{})
 		resp = r
@@ -198,14 +282,14 @@ func (c *Client) RefreshDirectory(ctx context.Context) (*Directory, error) {
 		}
 	}
 	c.mu.Lock()
-	c.dir = d
+	c.dir, c.dirAt, c.dirStale = d, time.Now(), false
 	c.mu.Unlock()
 	return d.Clone(), nil
 }
 
 func (c *Client) Heartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequest) ([]*rpc.Operator, error) {
 	var ops []*rpc.Operator
-	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
 		resp, err := cl.StoreHeartbeat(ctx, req)
 		if err != nil {
 			return err
@@ -218,7 +302,7 @@ func (c *Client) Heartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequest) 
 
 func (c *Client) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc.BootstrapResponse, error) {
 	var out *rpc.BootstrapResponse
-	err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
 		r, err := cl.Bootstrap(ctx, req)
 		out = r
 		return err
@@ -231,7 +315,7 @@ func (c *Client) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc
 // It tries the remembered leader, follows a redirect hint if one comes back,
 // and otherwise sweeps every PD once. One sweep per call: retrying forever
 // turns a dead cluster into a hung caller.
-func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.PdClient) error) error {
+func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.PdClient) error) (uint64, error) {
 	var lastErr error
 	for _, id := range c.tryOrder() {
 		cl, err := c.clientFor(id)
@@ -244,7 +328,7 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 		cancel()
 		if err == nil {
 			c.setLeader(id)
-			return nil
+			return id, nil
 		}
 		lastErr = err
 		// A redirect names the node that can answer; jump straight there
@@ -257,17 +341,17 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 					cancel()
 					if err == nil {
 						c.setLeader(hinted)
-						return nil
+						return hinted, nil
 					}
 					lastErr = err
 				}
 			}
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return 0, ctx.Err()
 		}
 	}
-	return fmt.Errorf("pd: no PD could serve the request: %w", lastErr)
+	return 0, fmt.Errorf("pd: no PD could serve the request: %w", lastErr)
 }
 
 // tryOrder puts the remembered leader first.

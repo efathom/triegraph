@@ -126,6 +126,31 @@ func (n *Node) PID() uint32 { return n.pid }
 // the plan, and every later caller with the same query shape silently gets
 // the first caller's answers.
 func (n *Node) plan(query string) (plan.Node, map[string]any, error) {
+	return n.planWith(query, n.localStats)
+}
+
+// localStats reads the counters of the ONE partition this node serves.
+//
+// Correct for a single-node store, which owns the whole keyspace. A cluster
+// must not use it: the counters kv writes are per partition, so planning a
+// distributed query from these picks anchors and expansion directions from a
+// fraction of the graph. server.Distributed supplies a summed set instead.
+func (n *Node) localStats() (plan.Stats, error) {
+	var stats plan.Stats
+	err := n.store.ViewAt(0, func(x *kv.Txn) error {
+		var e error
+		stats, e = plan.NewKVStats(x, n.pid)
+		return e
+	})
+	return stats, err
+}
+
+// planWith is plan with the statistics supplied by the caller.
+//
+// The provider is called only on a cache MISS, which is what keeps a
+// cluster-wide statistics fan-out off the hot path: a repeated query shape
+// reuses the plan and asks nobody anything.
+func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.Node, map[string]any, error) {
 	st, err := cypher.Parse(query)
 	if err != nil {
 		return nil, nil, err
@@ -141,12 +166,8 @@ func (n *Node) plan(query string) (plan.Node, map[string]any, error) {
 	}
 	n.mu.Unlock()
 
-	var stats plan.Stats
-	if err := n.store.ViewAt(0, func(x *kv.Txn) error {
-		var e error
-		stats, e = plan.NewKVStats(x, n.pid)
-		return e
-	}); err != nil {
+	stats, err := statsOf()
+	if err != nil {
 		return nil, nil, err
 	}
 	// Plan the NORMALIZED statement, whose literals are now $np parameters,
