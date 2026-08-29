@@ -46,6 +46,12 @@ type Client struct {
 	addrs map[uint64]string
 	ids   []uint64
 
+	// refill serialises lease RPCs. It is ALWAYS taken before mu and never
+	// while mu is held: callLeader reaches back into mu through tryOrder and
+	// setLeader, so holding mu across the RPC would deadlock, and that is why
+	// the window cannot simply be refilled under mu.
+	refill sync.Mutex
+
 	mu     sync.Mutex
 	conns  map[uint64]*grpc.ClientConn
 	leader uint64
@@ -79,16 +85,35 @@ func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
 }
 
 // Timestamp returns one timestamp, from the local lease when possible.
+//
+// Exactly one caller refills. This used to release mu and let every caller
+// that found the window empty fetch a window of its own, then install it over
+// whatever another caller had already installed. The oracle serialises
+// correctly so nothing was ever issued twice — what broke was ORDER. A caller
+// serving from a window installed at 400 could be rewound to a window
+// starting at 100 by a slower caller that had leased earlier, and then handed
+// out timestamps below ones already given away.
+//
+// Below an already-issued start_ts is the damaging case, and it is not
+// theoretical: a transaction was measured committing at a timestamp 30 LOWER
+// than its own start timestamp. Prewrite's conflict check asks whether a key
+// was committed AFTER our start_ts, so a commit landing beneath a live
+// transaction's snapshot is invisible both to its read and to that check, and
+// the transaction overwrites it while reporting success. That is a lost
+// update, and in the bank workload it is the drift of one or two that
+// survived every other fix.
 func (c *Client) Timestamp(ctx context.Context) (uint64, error) {
-	c.mu.Lock()
-	if c.remain > 0 {
-		ts := c.next
-		c.next++
-		c.remain--
-		c.mu.Unlock()
+	if ts, ok := c.fromWindow(); ok {
 		return ts, nil
 	}
-	c.mu.Unlock()
+
+	c.refill.Lock()
+	defer c.refill.Unlock()
+	// Someone else may have refilled while we waited for the lock, in which
+	// case there is nothing to fetch.
+	if ts, ok := c.fromWindow(); ok {
+		return ts, nil
+	}
 
 	first, n, err := c.lease(ctx)
 	if err != nil {
@@ -98,6 +123,20 @@ func (c *Client) Timestamp(ctx context.Context) (uint64, error) {
 	defer c.mu.Unlock()
 	c.next, c.remain = first+1, n-1
 	return first, nil
+}
+
+// fromWindow hands out the next leased timestamp, if the window still holds
+// one.
+func (c *Client) fromWindow() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.remain == 0 {
+		return 0, false
+	}
+	ts := c.next
+	c.next++
+	c.remain--
+	return ts, true
 }
 
 func (c *Client) lease(ctx context.Context) (uint64, uint32, error) {

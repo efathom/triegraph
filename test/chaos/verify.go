@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/txn"
 )
 
 // Digest summarises one replica's copy of one partition.
@@ -131,4 +133,131 @@ func CompareReplicas(digests map[uint64]Digest) error {
 		}
 	}
 	return nil
+}
+
+// VersionState is one write record and the version it points at.
+type VersionState struct {
+	CommitTS uint64
+	StartTS  uint64
+	Kind     txn.Kind
+	// HasData is whether the version this record PROMISES still exists. A
+	// commit record without one is not a stale read, it is a destroyed
+	// write, and the two need telling apart.
+	HasData bool
+	Value   int64
+}
+
+// KeyState is everything one replica holds for one transactional key.
+//
+// The digest answers "do the replicas agree". This answers "agree about
+// WHAT", which is the question a conservation violation actually raises: an
+// account reading its seed value could be a transfer that never committed, a
+// transfer rolled back after it committed, or a commit record whose version
+// was deleted underneath it. Those are three different bugs and the total
+// alone cannot tell them apart.
+//
+// It exists because the evidence is otherwise gone. A nemesis run costs
+// three minutes, fails perhaps one time in six, and deletes its stores with
+// the temp directory when it ends.
+type KeyState struct {
+	Locked   bool
+	Lock     txn.Lock
+	Versions []VersionState
+}
+
+func (k KeyState) String() string {
+	var b strings.Builder
+	if k.Locked {
+		fmt.Fprintf(&b, "LOCKED by txn %d (primary %x, ttl %dms)",
+			k.Lock.StartTS, k.Lock.Primary, k.Lock.TTLMillis)
+	} else {
+		b.WriteString("unlocked")
+	}
+	if len(k.Versions) == 0 {
+		b.WriteString("; no write records")
+		return b.String()
+	}
+	b.WriteString("; newest first:")
+	for _, v := range k.Versions {
+		fmt.Fprintf(&b, "\n      commit_ts %d start_ts %d %s", v.CommitTS, v.StartTS, v.Kind)
+		switch {
+		case v.Kind == txn.KindRollback:
+			b.WriteString(" (a hole: reads walk past it)")
+		case !v.HasData:
+			b.WriteString("  <-- COMMITTED BUT ITS VERSION IS GONE")
+		default:
+			fmt.Fprintf(&b, " = %d", v.Value)
+		}
+	}
+	return b.String()
+}
+
+// VisibleAt reports the value a snapshot read at readTS should have
+// returned: the newest commit record at or below it, walking past rollback
+// records the way a reader does.
+//
+// found is false when the answer lies further back than the versions dumped,
+// in which case the chain simply does not say.
+func (k KeyState) VisibleAt(readTS uint64) (int64, bool) {
+	for _, v := range k.Versions {
+		if v.CommitTS > readTS {
+			continue
+		}
+		if v.Kind == txn.KindRollback {
+			continue // a hole, not an answer
+		}
+		return v.Value, v.HasData
+	}
+	return 0, false
+}
+
+// DumpKey reads one key's raw transactional state from a stopped node.
+//
+// Stopped, necessarily: a running node holds the Badger directory lock, so
+// this can only be called after the cluster is down — which is also when the
+// replica digests are taken.
+func DumpKey(dir string, pid uint32, key []byte, max int) (KeyState, error) {
+	s, err := kv.Open(kv.Options{Dir: dir})
+	if err != nil {
+		return KeyState{}, fmt.Errorf("chaos: reopen %s: %w", dir, err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var st KeyState
+	err = s.ViewAt(0, func(x *kv.Txn) error {
+		l, locked, err := txn.ReadLock(x, pid, key)
+		if err != nil {
+			return err
+		}
+		st.Locked, st.Lock = locked, l
+
+		prefix := kv.WritePrefix(pid, key)
+		serr := x.ScanFrom(prefix, kv.WriteSeek(pid, key, ^uint64(0)), func(k, v []byte) error {
+			if len(st.Versions) >= max {
+				return kv.ErrStopScan
+			}
+			_, cts, ok := kv.ParseVersionedKey(k)
+			if !ok {
+				return nil
+			}
+			rec, derr := txn.DecodeWriteRecord(v)
+			if derr != nil {
+				return derr
+			}
+			vs := VersionState{CommitTS: cts, StartTS: rec.StartTS, Kind: rec.Kind}
+			if b, gerr := x.Get(kv.DataKey(pid, key, rec.StartTS)); gerr == nil {
+				vs.HasData = true
+				if len(b) == 8 {
+					vs.Value = int64(binary.BigEndian.Uint64(b))
+				}
+			}
+			st.Versions = append(st.Versions, vs)
+			return nil
+		})
+		if serr != nil && !errors.Is(serr, kv.ErrStopScan) {
+			return serr
+		}
+		return nil
+	})
+	return st, err
 }

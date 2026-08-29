@@ -27,6 +27,17 @@ type Op struct {
 	To     uint64 `json:"to"`
 	Amount int64  `json:"amount"`
 	Status string `json:"status"`
+	// CommitTS is when this transfer became visible, and it is what makes
+	// the log comparable to the final balances. Those balances are ONE
+	// snapshot at one read timestamp; the log is the whole run. Replaying
+	// every committed transfer against a snapshot that does not include the
+	// last of them leaves a per-account difference for each, and they cancel
+	// to nothing in the total while looking exactly like lost value per
+	// account. Measured: 122 accounts "differing" in a run whose total was
+	// out by 4.
+	//
+	// Zero for anything that did not commit.
+	CommitTS uint64 `json:"commit_ts,omitempty"`
 }
 
 // OpLog is an append-only record of what a worker attempted.

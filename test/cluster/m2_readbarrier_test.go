@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
 	"triegraph/internal/txn"
 )
@@ -49,7 +50,7 @@ func TestASnapshotReadIsNeverServedStale(t *testing.T) {
 	}
 
 	writer := txn.NewCoordinator(p.Client(),
-		&txn.ClusterRouter{Node: c.Node(leader), PD: p.Client()}, 10_000)
+		&cluster.TxnRouter{Node: c.Node(leader), PD: p.Client()}, 10_000)
 	key := balKey(1)
 	setTo := func(v int64) {
 		tx, err := writer.Begin(ctx)
@@ -74,7 +75,7 @@ func TestASnapshotReadIsNeverServedStale(t *testing.T) {
 
 	// Read through the node that just came back, before it can catch up.
 	stale := txn.NewCoordinator(p.Client(),
-		&txn.ClusterRouter{Node: c.Node(lagger), PD: p.Client()}, 10_000)
+		&cluster.TxnRouter{Node: c.Node(lagger), PD: p.Client()}, 10_000)
 	rd, err := stale.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +117,7 @@ func TestManyReadsInOneTransactionShareOneBarrier(t *testing.T) {
 	c.WaitForLeader(t, 1)
 	c.WaitForLeader(t, 2)
 	coord := txn.NewCoordinator(p.Client(),
-		&txn.ClusterRouter{Node: c.Node(1), PD: p.Client()}, 10_000)
+		&cluster.TxnRouter{Node: c.Node(1), PD: p.Client()}, 10_000)
 
 	const n = 128
 	ids := make([]uint64, n)

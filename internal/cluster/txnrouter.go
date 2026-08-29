@@ -1,0 +1,189 @@
+package cluster
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/pd"
+	"triegraph/internal/txn"
+)
+
+// TxnRouter is the cluster's implementation of txn.Router: it routes through
+// PD's directory and replicates each step through Raft.
+//
+// It lives here rather than in internal/txn because the steps are applied by
+// this package's state machine — internal/txn owns what a step MEANS, this
+// package owns when it runs. The dependency only goes one way.
+type TxnRouter struct {
+	Node *Node
+	PD   *pd.Client
+
+	// barriers remembers which (read timestamp, partition) pairs have
+	// already had a read barrier established.
+	//
+	// Without this every Get pays a raft round trip, so a transaction
+	// reading N keys pays N barriers where one per partition would do.
+	// Measured: a 128-account balance read took long enough to blow a
+	// 90-second budget on a cluster that had just healed.
+	//
+	// Caching per READ TIMESTAMP is what makes it sound. A barrier proves
+	// the local replica has applied everything committed when it was
+	// issued; the replica only moves forward, so a later read at the SAME
+	// timestamp is still complete. A different transaction has a different
+	// timestamp and establishes its own.
+	barrierMu sync.Mutex
+	barriers  map[barrierKey]struct{}
+}
+
+var _ txn.Router = (*TxnRouter)(nil)
+
+// barrierKey identifies one transaction's barrier on one partition.
+type barrierKey struct {
+	readTS uint64
+	pid    uint32
+}
+
+// maxBarrierEntries bounds the cache.
+//
+// It is cleared wholesale rather than evicted one at a time: entries are
+// only ever an optimisation, so losing them costs a round trip and never an
+// answer. A long-lived router would otherwise accumulate one entry per
+// transaction per partition forever.
+const maxBarrierEntries = 4096
+
+// barrier establishes a read barrier for a transaction on a partition, at
+// most once per (readTS, pid).
+func (r *TxnRouter) barrier(ctx context.Context, pid uint32, readTS uint64) error {
+	k := barrierKey{readTS: readTS, pid: pid}
+	r.barrierMu.Lock()
+	_, done := r.barriers[k]
+	r.barrierMu.Unlock()
+	if done {
+		return nil
+	}
+	if err := r.Node.ReadBarrier(ctx, pid); err != nil {
+		return err
+	}
+	r.barrierMu.Lock()
+	defer r.barrierMu.Unlock()
+	if r.barriers == nil {
+		r.barriers = map[barrierKey]struct{}{}
+	}
+	if len(r.barriers) >= maxBarrierEntries {
+		r.barriers = map[barrierKey]struct{}{}
+	}
+	r.barriers[k] = struct{}{}
+	return nil
+}
+
+// RouteKey asks PD which partition holds a key.
+//
+// The key's OWNING VERTEX decides, not the key's bytes: a transactional row
+// belongs wherever its user key's vertex lives, and that is what a split
+// moves it with.
+func (r *TxnRouter) RouteKey(ctx context.Context, key []byte) (uint32, error) {
+	vid, ok := kv.OwnerVID(key)
+	if !ok {
+		return 0, fmt.Errorf("txn: key %x belongs to no vertex, so it cannot be routed", key)
+	}
+	d, err := r.PD.Directory(ctx)
+	if err != nil {
+		return 0, err
+	}
+	p, err := d.Route(vid)
+	if err != nil {
+		return 0, err
+	}
+	return p.ID, nil
+}
+
+func (r *TxnRouter) Prewrite(ctx context.Context, pid uint32, muts []txn.Mutation,
+	primary []byte, startTS, ttl uint64) error {
+	return r.Node.WriteTxn(ctx, pid, txn.PrewriteCommand(pid, muts, primary, startTS, ttl))
+}
+
+func (r *TxnRouter) Commit(ctx context.Context, pid uint32, keys [][]byte, startTS, commitTS uint64) error {
+	return r.Node.WriteTxn(ctx, pid, txn.CommitCommand(pid, keys, startTS, commitTS))
+}
+
+func (r *TxnRouter) Rollback(ctx context.Context, pid uint32, keys [][]byte, startTS uint64) error {
+	return r.Node.WriteTxn(ctx, pid, txn.RollbackCommand(pid, keys, startTS))
+}
+
+// Resolve reads the primary's fate and applies it to the key.
+//
+// Three steps, and the first two cannot be one: CHECK_PRIMARY must be
+// replicated, because an expired lock is rolled back by writing a record,
+// and that write is what makes the decision final. The answer, though, is
+// then in this node's own state machine — the command has applied locally by
+// the time WriteTxn returns — so reading it back costs nothing and needs no
+// barrier. A decision never changes once made, so even a read that races
+// ahead can only turn pending into decided.
+//
+// The third step is a different partition, hence a different Raft group and
+// a different log, so it is necessarily its own command.
+func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMillis uint64) (txn.Status, error) {
+	primaryPID, err := r.RouteKey(ctx, l.Primary)
+	if err != nil {
+		return txn.StatusPending, err
+	}
+	if err := r.Node.WriteTxn(ctx, primaryPID,
+		txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
+		return txn.StatusPending, err
+	}
+
+	var (
+		st       txn.Status
+		commitTS uint64
+		serr     error
+	)
+	if err := r.Node.Read(primaryPID, func(x *kv.Txn) error {
+		st, commitTS, serr = txn.PrimaryStatus(x, primaryPID, l.Primary, l.StartTS)
+		return nil
+	}); err != nil {
+		return txn.StatusPending, err
+	}
+	if serr != nil {
+		return txn.StatusPending, serr
+	}
+	if st == txn.StatusPending {
+		return st, nil
+	}
+
+	pid, err := r.RouteKey(ctx, key)
+	if err != nil {
+		return st, err
+	}
+	return st, r.Node.WriteTxn(ctx, pid, txn.ResolveCommand(pid, key, l.StartTS, st, commitTS))
+}
+
+func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {
+	pid, err := r.RouteKey(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	var (
+		val   []byte
+		found bool
+		gerr  error
+	)
+	// A read barrier first. Node.Read is LOCAL, and a replica that has not
+	// applied a commit at or below readTS would silently omit it — the read
+	// would return a snapshot that never existed. Worse, a transfer is
+	// read-modify-write: a stale base is written back, and prewrite does
+	// not object because its conflict check looks for commits AFTER
+	// start_ts while the missed one committed before. That is a lost
+	// update, and it is how value disappears from a bank workload.
+	if err := r.barrier(ctx, pid, readTS); err != nil {
+		return nil, false, err
+	}
+	if err := r.Node.Read(pid, func(x *kv.Txn) error {
+		val, found, gerr = txn.Get(x, pid, key, readTS)
+		return nil
+	}); err != nil {
+		return nil, false, err
+	}
+	return val, found, gerr
+}

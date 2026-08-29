@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/txn"
 )
 
 func writeStore(t *testing.T, dir string, rows map[string]string, applied uint64) {
@@ -107,5 +108,63 @@ func TestNoComparableReplicasIsAnError(t *testing.T) {
 	if err := CompareReplicas(map[uint64]Digest{1: da, 2: db}); err == nil {
 		t.Error("two replicas at different indexes were reported as verified; " +
 			"nothing was actually compared")
+	}
+}
+
+// DumpKey has to work on the one run in seven that fails, so it is checked
+// here rather than discovered there.
+func TestDumpKeyReportsWhatAKeyHolds(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "n1")
+	s, err := kv.Open(kv.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := AccountKey(1)
+	// A committed version, then a live lock on top of it — the two states a
+	// stuck account can be in.
+	if err := s.Update(func(x *kv.Txn) error {
+		return txn.Prewrite(x, 1, []txn.Mutation{{Key: key, Value: encodeBalance(1000), Kind: txn.KindPut}},
+			key, 100, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(x *kv.Txn) error {
+		return txn.CommitKeys(x, 1, [][]byte{key}, 100, 200)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(x *kv.Txn) error {
+		return txn.Prewrite(x, 1, []txn.Mutation{{Key: key, Value: encodeBalance(994), Kind: txn.KindPut}},
+			key, 300, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := DumpKey(dir, 1, key, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Locked || st.Lock.StartTS != 300 {
+		t.Errorf("lock = %v (start_ts %d), want the pending transaction 300",
+			st.Locked, st.Lock.StartTS)
+	}
+	if len(st.Versions) != 1 {
+		t.Fatalf("%d write records, want 1: %s", len(st.Versions), st)
+	}
+	v := st.Versions[0]
+	if v.CommitTS != 200 || v.StartTS != 100 || !v.HasData || v.Value != 1000 {
+		t.Errorf("version = %+v, want commit 200 / start 100 / present / 1000", v)
+	}
+	t.Logf("rendered as:\n  %s", st)
+
+	// And a key that lives in another partition reports nothing, which is
+	// what dumpAccounts uses to decide which partition to print.
+	if other, err := DumpKey(dir, 2, key, 8); err != nil {
+		t.Fatal(err)
+	} else if other.Locked || len(other.Versions) != 0 {
+		t.Errorf("partition 2 reported state for a partition 1 key: %s", other)
 	}
 }

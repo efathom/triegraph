@@ -5,6 +5,7 @@ package chaos
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"triegraph/internal/kv"
@@ -66,44 +67,84 @@ func Seed(ctx context.Context, c *txn.Coordinator, accounts int, each int64) err
 	return nil
 }
 
-// Transfer moves amount from one account to another in ONE transaction.
+// Transfer moves amount from one account to another in ONE transaction and
+// reports what the operation log should record.
 //
 // Read both, write both, commit. If the two accounts are in different
 // partitions this is the 2PC path, which is the point.
-func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount int64) error {
+//
+// The status is the reason this returns more than an error. An error from
+// Commit does NOT mean the transaction did not commit: the primary's commit
+// entry can replicate and apply while the coordinator's wait for it dies
+// with a killed node, a severed link or a deadline. Recording that as
+// ABORTED tells the checker a transfer never happened when the database has
+// it, and the replay then disagrees with the ledger by the amount of every
+// such transfer — noise that looks exactly like a lost write and buries the
+// real one. Under a nemesis this is the COMMON case, not a corner.
+//
+// Only errors that prove nothing was committed are aborts. Everything else
+// at commit time is UNKNOWN, which the log already treats as a real answer.
+func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount int64) (string, uint64, error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
-		return err
+		// Nothing was staged, so nothing can have committed.
+		return StatusAborted, 0, err
 	}
 	fb, ok, err := tx.Get(ctx, AccountKey(from))
 	if err != nil {
-		return err
+		return StatusAborted, 0, err
 	}
 	if !ok {
-		return fmt.Errorf("chaos: account %d does not exist", from)
+		return StatusAborted, 0, fmt.Errorf("chaos: account %d does not exist", from)
 	}
 	tb, ok, err := tx.Get(ctx, AccountKey(to))
 	if err != nil {
-		return err
+		return StatusAborted, 0, err
 	}
 	if !ok {
-		return fmt.Errorf("chaos: account %d does not exist", to)
+		return StatusAborted, 0, fmt.Errorf("chaos: account %d does not exist", to)
 	}
 	fv, err := decodeBalance(fb)
 	if err != nil {
-		return err
+		return StatusAborted, 0, err
 	}
 	tv, err := decodeBalance(tb)
 	if err != nil {
-		return err
+		return StatusAborted, 0, err
 	}
 	// Balances may go negative. Refusing would make the workload's
 	// behaviour depend on read skew, and conservation — the property under
 	// test — does not care about the sign.
 	tx.Set(AccountKey(from), encodeBalance(fv-amount))
 	tx.Set(AccountKey(to), encodeBalance(tv+amount))
-	_, err = tx.Commit(ctx)
-	return err
+	commitTS, err := tx.Commit(ctx)
+	if err != nil {
+		return commitStatus(err), 0, err
+	}
+	return StatusCommitted, commitTS, nil
+}
+
+// commitStatus decides whether a failed commit is a definite abort or a
+// genuine unknown.
+//
+// The three sentinels below are refusals by the state machine, reached
+// before anything of this transaction could be made visible: a write
+// conflict and a blocking lock are both raised by prewrite, and a rolled-back
+// transaction has a rollback record that no later commit can override. Each
+// means the transaction certainly did not commit.
+//
+// Anything else — a deadline, a dropped raft proposal, a transport error, a
+// killed node — leaves the outcome genuinely unknown, because the entry may
+// have applied with nobody left to hear the answer.
+func commitStatus(err error) string {
+	switch {
+	case errors.Is(err, txn.ErrWriteConflict),
+		errors.Is(err, txn.ErrKeyLocked),
+		errors.Is(err, txn.ErrAlreadyRolledBack):
+		return StatusAborted
+	default:
+		return StatusUnknown
+	}
 }
 
 // ReadBalances reads every account in ONE transaction, so the totals come
@@ -112,27 +153,38 @@ func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount i
 // Reading them one at a time would let a transfer land between two reads and
 // produce a total that was never real — the checker would then report a
 // violation the system did not commit.
-func ReadBalances(ctx context.Context, c *txn.Coordinator, accounts int) (map[uint64]int64, error) {
+// It also returns the read timestamp, which is what makes the balances
+// comparable to the operation log: a transfer committed ABOVE it is simply
+// not in this snapshot, and counting it would report a loss that never
+// happened.
+func ReadBalances(ctx context.Context, c *txn.Coordinator, accounts int) (map[uint64]int64, uint64, error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make(map[uint64]int64, accounts)
 	for _, id := range AccountIDs(accounts) {
 		b, ok, err := tx.Get(ctx, AccountKey(id))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !ok {
 			continue // absent; CheckConservationOf catches the count
 		}
 		v, err := decodeBalance(b)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out[id] = v
 	}
-	return out, nil
+	return out, tx.StartTS(), nil
+}
+
+// Snapshot is what a worker writes on the way out: the ledger, and the
+// timestamp it was read at.
+type Snapshot struct {
+	ReadTS   uint64           `json:"read_ts"`
+	Balances map[uint64]int64 `json:"balances"`
 }
 
 // CheckConservation reports whether the total is unchanged.

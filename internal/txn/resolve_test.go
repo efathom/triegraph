@@ -79,10 +79,18 @@ func TestCheckPrimaryRollsBackAnExpiredLock(t *testing.T) {
 		t.Fatalf("status = %v past the TTL, want rolled back", st)
 	}
 	// And it is DURABLE: a coordinator waking up must not be able to commit.
-	if err := s.Update(func(x *kv.Txn) error {
+	//
+	// It must also be TOLD. This assertion used to accept a silent skip —
+	// CommitKeys returning nil having written nothing — and that was the
+	// hole: commit2PC reads a successful primary commit as the point of no
+	// return and rolls its secondaries forward, so "quietly did nothing"
+	// and "committed" are the same answer to the caller and the transaction
+	// tears.
+	err := s.Update(func(x *kv.Txn) error {
 		return CommitKeys(x, 1, [][]byte{[]byte("p")}, start, 900<<18)
-	}); err != nil {
-		t.Fatal(err)
+	})
+	if !errors.Is(err, ErrAlreadyRolledBack) {
+		t.Errorf("committing after the rollback = %v, want ErrAlreadyRolledBack", err)
 	}
 	if st, _ := checkPrimary(t, s, "p", start, nowFor(start, 6000)); st != StatusRolledBack {
 		t.Error("a coordinator committed a primary that had already been rolled back")
@@ -112,7 +120,7 @@ func TestResolveRollsASecondaryForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Update(func(x *kv.Txn) error {
-		return ResolveOnPartition(x, 1, []byte("sec"), l, StatusCommitted, commit)
+		return ResolveOnPartition(x, 1, []byte("sec"), l.StartTS, StatusCommitted, commit)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +147,7 @@ func TestResolveRollsASecondaryBack(t *testing.T) {
 		return nil
 	})
 	if err := s.Update(func(x *kv.Txn) error {
-		return ResolveOnPartition(x, 1, []byte("sec"), l, StatusRolledBack, 0)
+		return ResolveOnPartition(x, 1, []byte("sec"), l.StartTS, StatusRolledBack, 0)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -151,8 +159,7 @@ func TestResolveRollsASecondaryBack(t *testing.T) {
 func TestResolveRefusesAPendingTransaction(t *testing.T) {
 	s := testStore(t)
 	err := s.Update(func(x *kv.Txn) error {
-		return ResolveOnPartition(x, 1, []byte("sec"),
-			Lock{Primary: []byte("p"), StartTS: 1, Kind: KindPut}, StatusPending, 0)
+		return ResolveOnPartition(x, 1, []byte("sec"), 1, StatusPending, 0)
 	})
 	if !errors.Is(err, ErrStillPending) {
 		t.Errorf("resolving a pending transaction = %v, want ErrStillPending", err)

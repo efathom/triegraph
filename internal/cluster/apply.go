@@ -9,6 +9,7 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
+	"triegraph/internal/txn"
 )
 
 // encodeBatch marshals a write's effects as the replicated command.
@@ -79,6 +80,8 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 		return n.applySplit(pid, index, c.Split)
 	case *rpc.ClusterCommand_Merge:
 		return n.applyMerge(pid, index, c.Merge)
+	case *rpc.ClusterCommand_Txn:
+		return n.applyTxn(pid, index, c.Txn)
 	}
 	return fmt.Errorf("cluster: partition %d: unrecognised command at index %d", pid, index)
 }
@@ -98,6 +101,52 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	// one Badger write batch, so either both land or neither does.
 	ops = append(ops, appliedOp(pid, index))
 	return n.data.ApplyOps(ops)
+}
+
+// applyTxn runs one transactional step against this replica's copy.
+//
+// The command, not its effects: the step reads before it writes, so running
+// it here — in log order, on state every replica agrees about — is what
+// makes its check atomic. See internal/txn/command.go for why the effects
+// form was not.
+//
+// Two outcomes, both normal. Either the step succeeds and its writes land
+// with the applied index in one batch, or it is REJECTED — a write conflict,
+// another transaction's lock — and nothing lands but the applied index. The
+// rejection is identical on every replica, which is exactly why it is safe
+// to report it to the proposer instead of treating it as a fault.
+func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
+	var verdict error
+	ops, err := n.data.Simulate(func(x *kv.Txn) error {
+		verdict = txn.ApplyCommand(x, pid, c)
+		// Returned so Simulate discards the partial effects of a step that
+		// gave up half way through its keys.
+		return verdict
+	})
+	if verdict != nil {
+		// The index still has to advance. Without it a restart would replay
+		// this entry, reject it identically, and have gained nothing.
+		if aerr := n.recordApplied(pid, index); aerr != nil {
+			return aerr
+		}
+		return verdict
+	}
+	if err != nil {
+		return err
+	}
+	// Same stale-routing guard Write applies, and better placed: here it is
+	// checked against the range as of this entry rather than as of whenever
+	// the proposer happened to look.
+	r, err := n.Range(pid)
+	if err != nil {
+		return err
+	}
+	if err := checkRange(pid, r, ops); err != nil {
+		return err
+	}
+	// The applied index rides in the SAME batch as the data, so either both
+	// land or neither does.
+	return n.data.ApplyOps(append(ops, appliedOp(pid, index)))
 }
 
 // readAppliedIndex reads the Raft index this partition's DATA reflects.

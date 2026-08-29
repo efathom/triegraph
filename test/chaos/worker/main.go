@@ -6,9 +6,9 @@
 // One process, because there is no alternative: plan.Compile builds
 // exec.NewKVWriteSource(env.Txn) and Distributed.Run hands it a READ
 // transaction, so MERGE over the distributed engine fails; and
-// txn.ClusterRouter writes by passing a closure to Node.Write, which cannot
-// cross a process boundary. Until the cluster grows a write RPC, a
-// transactional workload has to live inside a node.
+// cluster.TxnRouter writes by calling Node.WriteTxn directly, and there is
+// no RPC that does the same from outside. Until the cluster grows a write
+// RPC, a transactional workload has to live inside a node.
 package main
 
 import (
@@ -103,7 +103,7 @@ func run(c cfg) error {
 	}
 	defer func() { _ = l.Close() }()
 
-	coord := txn.NewCoordinator(pc, &txn.ClusterRouter{Node: node, PD: pc}, 10_000)
+	coord := txn.NewCoordinator(pc, &cluster.TxnRouter{Node: node, PD: pc}, 10_000)
 
 	// SIGTERM is the ONE graceful stop in this harness, and it exists to
 	// produce a reading: two processes cannot open one Badger directory, so
@@ -111,12 +111,11 @@ func run(c cfg) error {
 	// store. Every other stop is a SIGKILL.
 	// SIGUSR1 stops the workload without stopping the node.
 	//
-	// The supervisor needs the cluster QUIESCED before it reads final
-	// balances: ClusterRouter.Get reads the local store with no read
-	// barrier (raftx.ReadIndexWait exists and the transaction path does not
-	// use it), so a snapshot read served by a lagging replica is missing
-	// commits at or below its own read timestamp. With writes stopped every
-	// replica converges and any of them can answer correctly.
+	// The supervisor still quiesces the cluster before reading final
+	// balances. Not for the read's sake — TxnRouter.Get takes a read barrier
+	// now, so any replica answers correctly — but for the digest that
+	// follows it: replicas can only be compared byte for byte once they have
+	// stopped moving.
 	quiesce := make(chan os.Signal, 1)
 	signal.Notify(quiesce, syscall.SIGUSR1)
 	stopped := make(chan struct{})
@@ -139,7 +138,25 @@ func run(c cfg) error {
 		os.Exit(0)
 	}()
 
-	if c.doSeed {
+	// A RESTARTED seeder must not seed again.
+	//
+	// --seed-accounts is a command-line flag, so the worker the nemesis
+	// killed and restarted comes back still carrying it. Re-running the seed
+	// sets all 128 balances back to their starting value in the MIDDLE of
+	// the run: every transfer committed before that point is erased, and the
+	// total afterwards is whatever the interleaving happened to leave.
+	//
+	// This is what a large negative drift has been. Measured at -217, -227
+	// and -251 across three campaigns, each time with the newest version of
+	// every account being a `put = 1000` with consecutive timestamps in
+	// account order — the seeding loop's own signature — and each time it
+	// was the database that got the blame. It needs the nemesis to kill one
+	// specific node out of six, which is the one-run-in-six it was seen at.
+	//
+	// The marker is the durable record that seeding already happened. It
+	// lives in the cluster's base directory rather than any node's, so it
+	// survives precisely the restart that causes this.
+	if c.doSeed && !exists(c.marker) {
 		// Retried, not fatal. This worker starts at the same moment as the
 		// rest of the cluster, so its first attempts race the very first
 		// leader election — and a worker that exited on that would take a
@@ -169,9 +186,10 @@ func run(c cfg) error {
 			}
 		}
 	} else if c.marker != "" {
-		// Wait for the seeder. A transfer against an unseeded account fails
-		// anyway; the point is to not transfer against a ledger that is
-		// about to be reset.
+		// Wait for the seeder — or, for a seeder that has already seeded and
+		// been restarted, return at once. A transfer against an unseeded
+		// account fails anyway; the point is to not transfer against a
+		// ledger that is about to be reset.
 		deadline := time.Now().Add(5 * time.Minute)
 		for {
 			if _, err := os.Stat(c.marker); err == nil {
@@ -214,17 +232,17 @@ func run(c cfg) error {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		terr := chaos.Transfer(ctx, coord, from, to, amount)
+		// Not fatal whatever it returns. Under a nemesis most failures are
+		// the cluster being unavailable for a moment, and a worker that
+		// exited on one would remove a node the test did not choose to
+		// remove.
+		//
+		// Transfer decides between ABORTED and UNKNOWN itself, because only
+		// it knows how far the transaction got. A commit whose wait died
+		// with a killed node is UNKNOWN, not aborted.
+		status, commitTS, _ := chaos.Transfer(ctx, coord, from, to, amount)
 		cancel()
-
-		op.Status = chaos.StatusCommitted
-		if terr != nil {
-			// Aborted, not fatal. Under a nemesis most failures are the
-			// cluster being unavailable for a moment, and a worker that
-			// exited on one would remove a node the test did not choose to
-			// remove.
-			op.Status = chaos.StatusAborted
-		}
+		op.Status, op.CommitTS = status, commitTS
 		if err := l.Append(op); err != nil {
 			return err
 		}
@@ -232,15 +250,25 @@ func run(c cfg) error {
 	}
 }
 
+// exists reports whether a path is present. An empty path is never present,
+// so a worker run without a marker still seeds.
+func exists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 func writeSnapshot(ctx context.Context, coord *txn.Coordinator, c cfg) error {
 	if c.snapshot == "" {
 		return nil
 	}
-	bal, err := chaos.ReadBalances(ctx, coord, c.accounts)
+	bal, readTS, err := chaos.ReadBalances(ctx, coord, c.accounts)
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(bal)
+	b, err := json.Marshal(chaos.Snapshot{ReadTS: readTS, Balances: bal})
 	if err != nil {
 		return err
 	}
