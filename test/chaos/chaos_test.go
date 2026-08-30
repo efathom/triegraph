@@ -85,7 +85,15 @@ func TestNemesisLosesNothing(t *testing.T) {
 	// partially, applied twice, or was acknowledged and lost.
 	bal, readTS, err := c.FinalBalances(t, 90*time.Second)
 	if err != nil {
-		t.Fatalf("reading final balances: %v", err)
+		// Before Fatalf, because t.TempDir removes every log during cleanup.
+		// A run that dies here has not evaluated conservation OR divergence,
+		// so the gate's verdict is "inconclusive" — and without this it is an
+		// inconclusive verdict with no evidence, which costs another
+		// 30 minutes per guess.
+		c.DumpLogs(t, 40)
+		dumpEvents(t, events)
+		t.Fatalf("reading final balances: %v — the run is INCONCLUSIVE: "+
+			"neither the bank invariant nor replica divergence was checked", err)
 	}
 	t.Logf("final balances read at read_ts %d", readTS)
 	var unexplained []uint64
@@ -93,6 +101,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
 		unexplained = explainDrift(t, ops, bal, accounts, readTS)
 		dumpEvents(t, events)
+		c.DumpLogs(t, 20)
 	}
 
 	// DIVERGENCE: every replica at the same applied index holds the same
@@ -111,6 +120,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 	if err := CompareReplicas(digests); err != nil {
 		t.Errorf("%v", err)
 		dumpEvents(t, events)
+		c.DumpLogs(t, 20)
 	}
 
 	// Only now can the stores be read: a running node holds the Badger
