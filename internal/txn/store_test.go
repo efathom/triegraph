@@ -127,6 +127,46 @@ func TestPrewriteAllowsAnOlderCommit(t *testing.T) {
 	}
 }
 
+// A commit record can sit UNDER a rollback hole in the chain: a transaction
+// aborts and its rollback record is written at start_ts (LOW), while a later
+// transaction's commit lands ABOVE it at commit_ts (HIGH). The write-conflict
+// check reads the NEWEST record and asks whether commitTS > our start. If the
+// newest record is the LOW rollback, the check reads the wrong record and the
+// HIGH commit beneath it goes unseen — a lost update.
+func TestPrewriteSeesACommitBuriedUnderARollback(t *testing.T) {
+	s := testStore(t)
+	k := []byte("k")
+	// T1 aborts: its rollback record sits at start_ts 100.
+	if err := write(t, s, func(x *kv.Txn) error {
+		if err := Prewrite(x, 1, []Mutation{put("k", "v1")}, k, 100, 3000); err != nil {
+			return err
+		}
+		return RollbackKeys(x, 1, [][]byte{k}, 100)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// T2 commits at 500 — ABOVE the rollback's 100.
+	if err := write(t, s, func(x *kv.Txn) error {
+		if err := Prewrite(x, 1, []Mutation{put("k", "v2")}, k, 400, 3000); err != nil {
+			return err
+		}
+		return CommitKeys(x, 1, [][]byte{k}, 400, 500)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// T3 started at 450, BEFORE T2's commit at 500. Its prewrite must
+	// conflict: T2 committed under it. But the newest record is T1's
+	// rollback at 100 — if the check reads only that, it passes and T3
+	// overwrites T2.
+	err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v3")}, k, 450, 3000)
+	})
+	if !errors.Is(err, ErrWriteConflict) {
+		t.Errorf("prewrite over a commit buried under a rollback = %v, "+
+			"want ErrWriteConflict — the commit went unseen", err)
+	}
+}
+
 // A coordinator retrying after a timeout must not abort itself.
 func TestPrewriteIsIdempotentForItsOwnLock(t *testing.T) {
 	s := testStore(t)

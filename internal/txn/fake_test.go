@@ -115,18 +115,22 @@ func (f *fakeRouter) commitCount() int {
 	return f.commits
 }
 
-// waitForQuiet blocks until no goroutine holds the router, so a test can
+// waitForQuiet blocks until the commit count stops moving, so a test can
 // observe the state after the coordinator's fire-and-forget secondary
-// commits have settled. It polls: there is no WaitGroup on the fake.
+// commits have settled. A single idle instant is not enough — a goroutine
+// can be between scheduling and Commit — so it requires two consecutive
+// stable readings a beat apart.
 func (f *fakeRouter) waitForQuiet(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
+	last := -1
 	for time.Now().Before(deadline) {
-		if f.mu.TryLock() {
-			f.mu.Unlock()
+		n := f.commitCount()
+		if n == last && n >= 0 {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		last = n
+		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatal("the router never went quiet; a commit goroutine is still running")
+	t.Fatal("commits never settled; a secondary-commit goroutine is still running")
 }
