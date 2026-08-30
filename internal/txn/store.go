@@ -68,9 +68,21 @@ func Prewrite(x *kv.Txn, pid uint32, muts []Mutation, primary []byte, startTS, t
 		// Conflict 2: someone committed under us since our snapshot. This
 		// is the write-write check that makes the isolation level snapshot
 		// isolation rather than read-committed.
-		if _, commitTS, found, err := LatestWrite(x, pid, m.Key, ^uint64(0)); err != nil {
+		rec, commitTS, found, err := LatestWrite(x, pid, m.Key, ^uint64(0))
+		if err != nil {
 			return err
-		} else if found && commitTS > startTS {
+		}
+		// Conflict 3: WE were already rolled back. The two checks above
+		// both miss it: our lock is gone and a rollback is not a commit, so
+		// without this the key prewrites again and the transaction is
+		// resurrected over its own abort. commit2PC prewrites the primary
+		// first, so a primary rolled back past its TTL would be re-staged
+		// here and then committed in phase 2 — a torn transaction. The
+		// rollback record is what makes the abort final; honour it.
+		if found && rec.StartTS == startTS && rec.Kind == KindRollback {
+			return fmt.Errorf("%w: %x, transaction %d", ErrAlreadyRolledBack, m.Key, startTS)
+		}
+		if found && commitTS > startTS {
 			return fmt.Errorf("%w: %x was committed at %d, after our start %d",
 				ErrWriteConflict, m.Key, commitTS, startTS)
 		}

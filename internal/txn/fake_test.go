@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"triegraph/internal/kv"
 )
@@ -112,4 +113,20 @@ func (f *fakeRouter) commitCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.commits
+}
+
+// waitForQuiet blocks until no goroutine holds the router, so a test can
+// observe the state after the coordinator's fire-and-forget secondary
+// commits have settled. It polls: there is no WaitGroup on the fake.
+func (f *fakeRouter) waitForQuiet(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.mu.TryLock() {
+			f.mu.Unlock()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the router never went quiet; a commit goroutine is still running")
 }

@@ -311,3 +311,46 @@ func TestRollingBackACommittedTransactionIsRefused(t *testing.T) {
 			val, found, gerr)
 	}
 }
+
+// REGRESSION: prewriting a key whose transaction was already ROLLED BACK
+// must not resurrect it.
+//
+// Prewrite's conflict checks ask "does someone else hold the key" and "did
+// someone commit under us" — and neither sees a rollback. The lock is gone
+// and a rollback record is not a commit, so both checks pass and the key is
+// prewritten AGAIN at the same start_ts. The commit that then follows sees
+// its own fresh lock and succeeds, committing a transaction that was
+// already decided dead.
+//
+// This is the torn-transfer mechanism. In commit2PC the primary is
+// prewritten first; if a resolver rolled it back past its TTL, phase 1a
+// quietly re-stages it, phase 2 commits it, and the secondaries follow —
+// the whole transaction lands on top of its own rollback record.
+func TestPrewriteOverARollbackIsAConflict(t *testing.T) {
+	s := testStore(t)
+	k := []byte("k")
+	const startTS = 100
+
+	if err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v1")}, k, startTS, 3000)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The coordinator dies; a resolver rolls the primary back.
+	if err := write(t, s, func(x *kv.Txn) error {
+		return RollbackKeys(x, 1, [][]byte{k}, startTS)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The coordinator wakes and retries the same transaction.
+	err := write(t, s, func(x *kv.Txn) error {
+		return Prewrite(x, 1, []Mutation{put("k", "v1")}, k, startTS, 3000)
+	})
+	if err == nil {
+		t.Error("prewriting over a rollback record succeeded — the transaction " +
+			"is resurrected, and commit2PC will commit it over its own abort")
+	}
+	if !errors.Is(err, ErrAlreadyRolledBack) {
+		t.Errorf("prewrite over a rollback = %v, want ErrAlreadyRolledBack", err)
+	}
+}
