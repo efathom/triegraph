@@ -1,6 +1,50 @@
 package kv
 
-import badger "github.com/dgraph-io/badger/v4"
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	badger "github.com/dgraph-io/badger/v4"
+)
+
+// MaxBlockedWriteWait bounds how long a write waits out a DropPrefix.
+//
+// Badger blocks writes STORE-WIDE while DropPrefix runs, and this store holds
+// every partition on the node — so a merge dropping one partition's keyspace
+// makes concurrent applies on unrelated partitions fail with
+// badger.ErrBlockedWrites. It is transient by construction: the drop
+// finishes.
+//
+// Treating it as anything but transient is expensive in both directions. It
+// used to be returned to raftx unmarked, which acked it to the proposer as a
+// verdict while the applied index advanced anyway — so the entry's data was
+// silently dropped on THIS replica while the others applied it, which is
+// divergence, and the most likely explanation for the chaos gate's
+// long-standing intermittent conservation failures. Once raftx learned to
+// stop a group on an unmarked error it became the other extreme: partition 2
+// STOPPED and will not recover, mid-run, because an unrelated partition was
+// being merged.
+const MaxBlockedWriteWait = 30 * time.Second
+
+// retryWhileBlocked runs fn until it stops reporting blocked writes.
+//
+// fn is re-invoked whole rather than retried in place: a Badger WriteBatch is
+// consumed by Flush, so a retry needs a fresh one.
+func retryWhileBlocked(fn func() error) error {
+	const step = 5 * time.Millisecond
+	deadline := time.Now().Add(MaxBlockedWriteWait)
+	for {
+		err := fn()
+		if !errors.Is(err, badger.ErrBlockedWrites) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("kv: writes stayed blocked for %s: %w", MaxBlockedWriteWait, err)
+		}
+		time.Sleep(step)
+	}
+}
 
 // Op is one replicated key/value effect.
 type Op struct {
@@ -44,20 +88,22 @@ func (s *Store) ApplyOps(ops []Op) error {
 	if s.managed {
 		return ErrManaged
 	}
-	wb := s.db.NewWriteBatch()
-	defer wb.Cancel()
-	for _, op := range ops {
-		var err error
-		if op.Delete {
-			err = wb.Delete(op.Key)
-		} else {
-			err = wb.Set(op.Key, op.Val)
+	return retryWhileBlocked(func() error {
+		wb := s.db.NewWriteBatch()
+		defer wb.Cancel()
+		for _, op := range ops {
+			var err error
+			if op.Delete {
+				err = wb.Delete(op.Key)
+			} else {
+				err = wb.Set(op.Key, op.Val)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-	}
-	return wb.Flush()
+		return wb.Flush()
+	})
 }
 
 // ApplyOpsAt is ApplyOps at an explicit commit timestamp, for a managed store.
@@ -70,20 +116,22 @@ func (s *Store) ApplyOpsAt(commitTs uint64, ops []Op) error {
 	if len(ops) == 0 {
 		return nil
 	}
-	t := s.db.NewTransactionAt(commitTs, true)
-	defer t.Discard()
-	for _, op := range ops {
-		var err error
-		if op.Delete {
-			err = t.Delete(op.Key)
-		} else {
-			err = t.Set(op.Key, op.Val)
+	return retryWhileBlocked(func() error {
+		t := s.db.NewTransactionAt(commitTs, true)
+		defer t.Discard()
+		for _, op := range ops {
+			var err error
+			if op.Delete {
+				err = t.Delete(op.Key)
+			} else {
+				err = t.Set(op.Key, op.Val)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-	}
-	return t.CommitAt(commitTs, nil)
+		return t.CommitAt(commitTs, nil)
+	})
 }
 
 // DropPrefix removes every key under prefix.
