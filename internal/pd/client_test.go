@@ -256,6 +256,7 @@ func TestDirectoryRefreshesAfterItsTTL(t *testing.T) {
 	n := singlePD(t)
 	c, err := NewClient(n.cfg.Peers, ClientOptions{
 		Timeout: 5 * time.Second, DirectoryTTL: 50 * time.Millisecond,
+		DirectoryRetryInterval: time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -271,8 +272,8 @@ func TestDirectoryRefreshesAfterItsTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := c.directoryRPCs()
-	// Inside the TTL: still cached, because a read barrier per query would
-	// put PD on the hot path of every request.
+	// Inside the TTL: still cached, because a network round trip per query
+	// would put PD on the hot path of every request.
 	if _, err := c.Directory(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -284,9 +285,78 @@ func TestDirectoryRefreshesAfterItsTTL(t *testing.T) {
 	if _, err := c.Directory(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The refresh is asynchronous — the caller is answered from the copy it
+	// already has — so it lands shortly after, not during the call.
+	deadline := time.Now().Add(5 * time.Second)
+	for c.directoryRPCs() == before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if c.directoryRPCs() == before {
 		t.Fatal("the directory was never re-read: a split would stay invisible forever")
 	}
+}
+
+// GATE: an unreachable PD must not put a sweep on the read path.
+//
+// This is the regression test for the defect that aborted a 30-minute nemesis
+// run before it checked a single invariant. Directory is called once per key
+// by TxnRouter.RouteKey, and refreshing synchronously meant every one of a
+// 128-key read paid a full sweep of the PD cluster — Timeout per node — once
+// the cached copy went stale and PD stopped answering. Six workers all failed
+// to produce a balance snapshot inside a sixty-second budget.
+//
+// While a usable copy is held, routing answers from it and the refresh
+// happens in the background.
+func TestAnUnreachablePDDoesNotBlockRouting(t *testing.T) {
+	n := singlePD(t)
+	c, err := NewClient(n.cfg.Peers, ClientOptions{
+		// A timeout long enough that even ONE synchronous sweep would blow
+		// the budget asserted below.
+		Timeout:                5 * time.Second,
+		DirectoryTTL:           10 * time.Millisecond,
+		DirectoryRetryInterval: 50 * time.Millisecond,
+		MaxDirectoryAge:        time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.Bootstrap(ctx, bootstrapReq()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Directory(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// PD goes away, and the cached copy goes stale.
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// What a balance read does: one Directory call per account, in sequence.
+	const keys = 128
+	start := time.Now()
+	for i := 0; i < keys; i++ {
+		d, err := c.Directory(ctx)
+		if err != nil {
+			t.Fatalf("routing key %d failed with a usable directory in hand: %v", i, err)
+		}
+		if len(d.Partitions) == 0 {
+			t.Fatalf("routing key %d got an empty directory", i)
+		}
+	}
+	elapsed := time.Since(start)
+	// Generous: even one synchronous 5s sweep would fail this, and the
+	// previous behaviour would have taken many minutes.
+	if elapsed > 3*time.Second {
+		t.Fatalf("%d routing lookups against an unreachable PD took %v — "+
+			"the refresh is on the caller's critical path", keys, elapsed)
+	}
+	t.Logf("%d lookups against a dead PD in %v", keys, elapsed)
 }
 
 // An explicit invalidation must be honoured on the next read, without
