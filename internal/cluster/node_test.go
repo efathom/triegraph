@@ -200,3 +200,46 @@ func TestConfigValidation(t *testing.T) {
 		t.Errorf("Validate rejected a good config: %v", err)
 	}
 }
+
+// The log-truncation floor must come from the DATA store, because that is
+// what recovery replays from. raftdb's own applied index is an upper bound a
+// crash can leave above the state machine, and truncating on it alone
+// discards entries a restarted node still needs — see
+// raftdb.TestGCKeepsEntriesARecoveringNodeMustReplay for what that costs.
+func TestGCFloorTracksTheDataStoresAppliedIndex(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Apply something, so the partition's index is past zero and the
+	// assertion has content.
+	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+		v, err := x.NextVertexID(1)
+		if err != nil {
+			return err
+		}
+		return x.CreateVertex(1, v, []uint16{7})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want, err := n.readAppliedIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want == 0 {
+		t.Fatal("the data store still reports applied index 0, so this asserts nothing")
+	}
+	if got := n.appliedFloor(1); got != want {
+		t.Errorf("appliedFloor(1) = %d, want the data store's applied index %d", got, want)
+	}
+}
+
+// An unknown partition must yield a floor of zero, which keeps the whole log
+// rather than risking truncation on an index nobody vouched for.
+func TestGCFloorForAnUnknownPartitionKeepsEverything(t *testing.T) {
+	n := singleNode(t)
+	if got := n.appliedFloor(99); got != 0 {
+		t.Errorf("appliedFloor(99) = %d, want 0 so nothing is discarded", got)
+	}
+}

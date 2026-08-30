@@ -73,6 +73,20 @@ type GCConfig struct {
 	// ValueLogGC also runs Badger's value-log reclaim, which is what actually
 	// returns disk space after entries are deleted.
 	ValueLogGC bool
+	// AppliedFloor reports the lowest index a group must still be able to
+	// replay from — the applied index of the STATE MACHINE, not of this log.
+	//
+	// The two disagree after a crash. This store records the applied index
+	// with SyncWrites on while the data store runs with it off, so a kill can
+	// lose data writes whose index was already fsynced here, leaving this
+	// store's index above what the state machine holds. Recovery replays from
+	// the state machine's honest index, so truncating on ours alone can
+	// discard entries the node is about to need, and KeepEntries is the only
+	// thing standing in the way. Once the crash gap exceeds it the node can no
+	// longer recover from its own log and needs a snapshot.
+	//
+	// Nil means no floor is known and only KeepEntries applies.
+	AppliedFloor func(group uint64) uint64
 }
 
 func (c GCConfig) withDefaults() GCConfig {
@@ -124,6 +138,12 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 			continue // nothing safely discardable yet
 		}
 		target := applied - cfg.KeepEntries
+		// Never past what the state machine can replay from.
+		if cfg.AppliedFloor != nil {
+			if floor := cfg.AppliedFloor(s.group); floor < target {
+				target = floor
+			}
+		}
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue
