@@ -38,6 +38,14 @@ type Op struct {
 	//
 	// Zero for anything that did not commit.
 	CommitTS uint64 `json:"commit_ts,omitempty"`
+
+	// FromWas and ToWas are the balances this transfer READ before writing,
+	// recorded only on commit. They are what let a replay catch a lost
+	// update rather than merely measure it: a transfer that committed with a
+	// base BELOW what an earlier-committed transfer left behind is the stale
+	// read itself, named by timestamp instead of inferred from a total.
+	FromWas int64 `json:"from_was,omitempty"`
+	ToWas   int64 `json:"to_was,omitempty"`
 }
 
 // OpLog is an append-only record of what a worker attempted.

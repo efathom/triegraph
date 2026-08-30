@@ -256,7 +256,8 @@ func run(c cfg) error {
 		// Transfer decides between ABORTED and UNKNOWN itself, because only
 		// it knows how far the transaction got. A commit whose wait died
 		// with a killed node is UNKNOWN, not aborted.
-		status, commitTS, _ := chaos.Transfer(ctx, coord, from, to, amount)
+		status, commitTS, _ := chaos.TransferObserved(ctx, coord, from, to, amount,
+			func(fromWas, toWas int64) { op.FromWas, op.ToWas = fromWas, toWas })
 		cancel()
 		op.Status, op.CommitTS = status, commitTS
 		if err := l.Append(op); err != nil {
