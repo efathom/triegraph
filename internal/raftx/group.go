@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -422,9 +423,20 @@ func (g *Group) loop() {
 		// tick to persist a proposal's entries puts a TickMS-sized floor
 		// under write latency that has nothing to do with the network.
 		if err := g.drainReady(); err != nil {
-			// The group cannot continue. Stopping here — rather than
-			// logging and looping — is the point: raft's safety argument
-			// assumes a node that cannot persist also stops talking.
+			// The group cannot continue. Stopping — rather than logging and
+			// looping — is the point: raft's safety argument assumes a node
+			// that cannot persist also stops talking.
+			//
+			// But it is LOGGED as well as recorded. A stopped group is
+			// otherwise completely silent: the process stays up, the port
+			// stays open, connections stay established, and the only symptom
+			// is that this partition answers nothing ever again. Three PD
+			// replicas died this way within the same instant and left no
+			// trace at all — the cluster ran on for an hour with no
+			// timestamp oracle, and the failure surfaced a layer away as
+			// workers unable to begin a transaction.
+			log.Printf("raftx: partition %d STOPPED and will not recover: %v",
+				g.cfg.PartitionID, err)
 			g.mu.Lock()
 			g.failErr = err
 			g.mu.Unlock()

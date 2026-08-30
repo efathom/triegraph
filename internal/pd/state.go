@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -38,7 +39,14 @@ func (s *State) Apply(index uint64, data []byte) error {
 		// Not a command this build wrote. Refusing is the only safe answer:
 		// skipping it leaves this replica permanently one command behind
 		// every other, which is divergence, not a delay.
-		return fmt.Errorf("pd: undecodable command at index %d: %w", index, err)
+		//
+		// Marked as a REJECTION. Every error out of this state machine is
+		// deterministic — the bytes come off the Raft log and every replica
+		// decodes them identically — so raftx must report it to the proposer
+		// rather than treat it as a local fault and stop the group. Without
+		// the marking it stopped all three PD replicas at the same instant,
+		// which leaves the cluster with no timestamp oracle and no directory.
+		return raftx.Reject(fmt.Errorf("pd: undecodable command at index %d: %w", index, err))
 	}
 
 	s.mu.Lock()
@@ -62,16 +70,16 @@ func (s *State) Apply(index uint64, data []byte) error {
 		}
 	case *rpc.PdCommand_ApplySplit:
 		if err := s.applySplitLocked(c.ApplySplit); err != nil {
-			return err
+			return raftx.Reject(err)
 		}
 	case *rpc.PdCommand_ApplyMerge:
 		if err := s.applyMergeLocked(c.ApplyMerge); err != nil {
-			return err
+			return raftx.Reject(err)
 		}
 	case *rpc.PdCommand_RemoveStore:
 		delete(s.dir.Stores, c.RemoveStore)
 	default:
-		return fmt.Errorf("pd: unrecognised command at index %d", index)
+		return raftx.Reject(fmt.Errorf("pd: unrecognised command at index %d", index))
 	}
 
 	s.applied = index

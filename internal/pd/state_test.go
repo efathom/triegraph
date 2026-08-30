@@ -3,6 +3,11 @@ package pd
 import (
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/raftx"
+	"triegraph/internal/rpc"
 )
 
 func TestApplyPutStoreAndPartition(t *testing.T) {
@@ -149,4 +154,46 @@ func TestRemoveStore(t *testing.T) {
 	if _, ok := s.Directory().Stores[1]; ok {
 		t.Error("the store survived removal")
 	}
+}
+
+// GATE: every error PD's state machine returns is a VERDICT, never a fault.
+//
+// raftx stops a group on an apply error it was not told is deterministic,
+// which is right for a failed disk and catastrophic here: every error below
+// is computed from bytes that came off the Raft log, so all three PD replicas
+// reach it at the same instant and the cluster is left with no timestamp
+// oracle and no directory. The symptom surfaces a layer away — workers unable
+// to begin a transaction — and the groups themselves die silently.
+//
+// This is the regression test for exactly that, which aborted a 30-minute
+// exit-gate run after PD lost quorum permanently ~6 minutes in.
+func TestApplyErrorsAreRejectionsNotFaults(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"undecodable command", []byte{0xff, 0xfe, 0xfd}},
+		{"recognised envelope, no command inside", mustMarshal(t, &rpc.PdCommand{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewState()
+			err := s.Apply(1, tc.data)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !raftx.IsRejection(err) {
+				t.Fatalf("Apply returned an UNMARKED error, which stops the group "+
+					"on every replica at once: %v", err)
+			}
+		})
+	}
+}
+
+func mustMarshal(t *testing.T, m proto.Message) []byte {
+	t.Helper()
+	b, err := proto.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
