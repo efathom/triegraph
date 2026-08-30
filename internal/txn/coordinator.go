@@ -241,9 +241,7 @@ func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint6
 // start_ts. The overwrite is then allowed and reports success: a lost update
 // with nothing anywhere to show for it.
 //
-// Measured before pd.Client.Timestamp was made to refill under one lock: a
-// transaction committing 30 timestamps BELOW its own start, and a bank ledger
-// out by one. Failing here turns that back into an error a caller can see.
+// Failing here turns an oracle regression into an error a caller can see.
 func (t *Txn) checkCommitTS(commitTS uint64) error {
 	if commitTS > t.startTS {
 		return nil

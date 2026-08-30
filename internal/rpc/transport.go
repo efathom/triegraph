@@ -57,6 +57,20 @@ type Transport struct {
 
 // NewTransport starts one sender goroutine per peer.
 func NewTransport(reg *Registry, opts TransportOptions) *Transport {
+	return newTransport(reg, opts, false)
+}
+
+// newTransport builds the transport with its send loops either running or
+// parked from the outset.
+//
+// Starting them parked is not the same as pausing them afterwards. The loops
+// are live the moment their goroutines start, and one that has already
+// reached its blocking receive takes the next message queued no matter what
+// a flag set later says — it is not looking at the flag, it is asleep on the
+// channel. A test that means to inspect a queue therefore has to pause the
+// loops BEFORE they can reach that receive, and here is the only point where
+// that is still true.
+func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport {
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Transport{
@@ -67,6 +81,9 @@ func NewTransport(reg *Registry, opts TransportOptions) *Transport {
 		ctx:    ctx,
 		cancel: cancel,
 	}
+	// Stored before a single loop starts, so the first thing each one does
+	// is check this and park.
+	t.paused.Store(paused)
 	for _, id := range reg.IDs() {
 		q := make(chan *GroupMessage, opts.QueueDepth)
 		t.queues[id] = q
@@ -269,10 +286,16 @@ func (t *Transport) dropped() uint64 { return t.drops.Load() }
 // without a live peer on the other end.
 func (t *Transport) queueFor(peer uint64) chan *GroupMessage { return t.queues[peer] }
 
-// pauseSenders stops the send loops from draining, so a test can fill a
-// queue deterministically.
-func (t *Transport) pauseSenders() {
-	t.paused.Store(true)
-	// Give the loops a moment to observe the flag before the queue fills.
-	time.Sleep(10 * time.Millisecond)
+// newPausedTransport builds a transport whose send loops are parked before
+// they start, so a test can fill a queue and then look at it without racing
+// the goroutines whose job is to empty it.
+//
+// This replaces a pauseSenders() that set the flag after NewTransport had
+// already returned and slept 10ms hoping the loops would notice. A loop
+// blocked on its queue receive never notices, and no sleep makes it notice:
+// it wakes only when a message arrives, and then it has already taken the
+// message. That race made TestForGroupTagsMessages fail with "nothing was
+// queued" whenever a sender won the start-up scramble.
+func newPausedTransport(reg *Registry, opts TransportOptions) *Transport {
+	return newTransport(reg, opts, true)
 }

@@ -119,6 +119,10 @@ type Group struct {
 	pendMu  sync.Mutex
 	pending map[uint64]chan error
 
+	// applied is what the STATE MACHINE has applied, which is not always
+	// what the Raft store recorded. See AppliedIndex.
+	applied atomic.Uint64
+
 	readMu  sync.Mutex
 	readers map[string]chan uint64
 
@@ -178,6 +182,10 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	if applied == 0 {
 		applied = st.Applied()
 	}
+	// Seed the reported index from the SAME value raft replays from. The
+	// store's own copy is an upper bound that a crash can leave above the
+	// state machine, and AppliedIndex is what read barriers poll.
+	g.applied.Store(applied)
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -490,6 +498,13 @@ func (g *Group) drainReady() error {
 				return fmt.Errorf("raftx: partition %d: persist snapshot at %d: %w",
 					g.cfg.PartitionID, idx, err)
 			}
+			// A snapshot moves the state machine wholesale. Without this a
+			// follower caught up by one would report the index it had
+			// before, and every read barrier on it would wait for an index
+			// no entry is ever going to carry.
+			if idx > g.applied.Load() {
+				g.applied.Store(idx)
+			}
 		}
 		if len(rd.Entries) > 0 {
 			if err := g.st.Append(rd.Entries); err != nil {
@@ -567,6 +582,9 @@ func (g *Group) drainReady() error {
 				return fmt.Errorf("raftx: partition %d: persist applied index %d: %w",
 					g.cfg.PartitionID, lastApplied, err)
 			}
+			// After Apply and after the store, so a barrier that observes
+			// this has the data behind it.
+			g.applied.Store(lastApplied)
 		}
 
 		if err := g.maybeSnapshot(); err != nil {
@@ -717,9 +735,20 @@ func (g *Group) LeaderID() uint64 {
 // against the data index would therefore wait for an index that never
 // arrives.
 //
-// Everything a data command wrote at or below this index is durable before
+// Everything a data command wrote at or below this index is visible before
 // it advances: Apply runs inside the loop that then records this.
-func (g *Group) AppliedIndex() uint64 { return g.st.Applied() }
+//
+// It is tracked here rather than read back from the Storage because the two
+// disagree after a crash. The data store runs with SyncWrites off — the Raft
+// log is its durability — so a kill can lose data writes whose applied index
+// raftdb has already fsynced, and internal/cluster recovers by passing the
+// index it read back out of kvdb as GroupConfig.Applied. Answering from the
+// store would report those un-replayed entries as applied, and since
+// cluster.Node.ReadBarrier polls this to decide when a linearizable read may
+// proceed, the barrier would admit reads against a data store still missing
+// them: a snapshot that omits commits made seconds before it, which is a
+// lost update as soon as the reader writes what it read back.
+func (g *Group) AppliedIndex() uint64 { return g.applied.Load() }
 
 // ConfState returns the group's membership as of the last applied conf
 // change, or an empty state if none has been applied (production:

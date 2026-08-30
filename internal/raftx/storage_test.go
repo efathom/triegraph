@@ -169,3 +169,104 @@ func TestNilStorageDefaultsToMemory(t *testing.T) {
 		t.Errorf("default storage is %T, want *memStorage", g.st)
 	}
 }
+
+// A restart that hands StartGroup a LOWER applied index than the Raft store
+// recorded must report the lower one, and must not report the entries it is
+// about to replay as applied until they have actually been applied.
+//
+// This is the crash the kvdb/raftdb split makes routine. The data store runs
+// with SyncWrites off — the Raft log is its durability — so a SIGKILL can
+// lose data writes whose applied index raftdb has already fsynced. That is
+// why GroupConfig.Applied exists and why internal/cluster reads its own
+// applied index back out of kvdb: raftdb's copy is an upper bound, not the
+// recovery authority.
+//
+// AppliedIndex is not a report for humans. cluster.Node.ReadBarrier polls it
+// to decide when a linearizable read may proceed, so a group that answers
+// with raftdb's inflated number lets a read through against a data store that
+// is still missing the entries being replayed — a snapshot that silently
+// omits commits made before it, which is the lost update a bank workload
+// records as vanished value.
+func TestAppliedIndexDoesNotOutrunAReplayAfterCrashRecovery(t *testing.T) {
+	dir := t.TempDir()
+
+	db, st := openGroupStorage(t, dir)
+	first := &applyLog{}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1,
+		Self:        1,
+		Peers:       []raft.Peer{{ID: 1}},
+		Storage:     st,
+		Apply:       first.apply,
+		Transport:   &recordingTransport{},
+		TickMS:      1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "leader elected", func() bool { return g.LeaderID() == 1 })
+	for _, s := range []string{"a", "b", "c"} {
+		if err := g.Propose([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "three entries applied", func() bool { return first.count() == 3 })
+	g.Stop()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, st2 := openGroupStorage(t, dir)
+	t.Cleanup(func() { _ = db2.Close() })
+
+	// What raftdb fsynced, and what the data store actually holds. The gap
+	// is the writes the crash took with it.
+	recorded := st2.Applied()
+	if recorded < 2 {
+		t.Fatalf("persisted applied index is %d, too small to model a crash", recorded)
+	}
+	const lost = 2
+	honest := recorded - lost
+
+	// Apply blocks, so the replay cannot finish while the assertion runs.
+	// Without this the loop would repair the index microseconds later and
+	// the window this test is about would close before it could be observed.
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	replayed := &applyLog{}
+	g2, err := StartGroup(GroupConfig{
+		PartitionID: 1,
+		Self:        1,
+		Storage:     st2,
+		// What the state machine actually holds, which is the recovery
+		// authority GroupConfig.Applied documents.
+		Applied: honest,
+		Apply: func(i uint64, b []byte) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return replayed.apply(i, b)
+		},
+		Transport: &recordingTransport{},
+		TickMS:    1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { close(release); g2.Stop() })
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replay never reached Apply, so nothing was verified")
+	}
+
+	if got := g2.AppliedIndex(); got > honest {
+		t.Errorf("AppliedIndex() = %d while entries above %d are still replaying "+
+			"(raftdb recorded %d before the crash) — a read barrier polling this "+
+			"would admit a read against data that is missing those entries",
+			got, honest, recorded)
+	}
+}
