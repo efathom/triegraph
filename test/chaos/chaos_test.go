@@ -91,6 +91,9 @@ func TestNemesisLosesNothing(t *testing.T) {
 		// inconclusive verdict with no evidence, which costs another
 		// 30 minutes per guess.
 		c.DumpLogs(t, 40)
+		c.DumpGoroutines(t)
+		c.pd.DumpLogs(t, 40)
+		c.pd.DumpGoroutines(t)
 		dumpEvents(t, events)
 		t.Fatalf("reading final balances: %v — the run is INCONCLUSIVE: "+
 			"neither the bank invariant nor replica divergence was checked", err)
@@ -102,6 +105,8 @@ func TestNemesisLosesNothing(t *testing.T) {
 		unexplained = explainDrift(t, ops, bal, accounts, readTS)
 		dumpEvents(t, events)
 		c.DumpLogs(t, 20)
+		c.DumpGoroutines(t)
+		c.pd.DumpGoroutines(t)
 	}
 
 	// DIVERGENCE: every replica at the same applied index holds the same

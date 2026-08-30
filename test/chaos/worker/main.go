@@ -19,6 +19,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -37,6 +38,7 @@ func main() {
 	oplog := flag.String("oplog", "", "where to append the operation log")
 	snapshot := flag.String("snapshot", "", "where to write final balances on SIGTERM")
 	httpAddr := flag.String("http", "127.0.0.1:0", "readiness address")
+	pprof := flag.Bool("pprof", false, "serve /debug/pprof/ on the admin address")
 	accounts := flag.Int("accounts", 64, "number of bank accounts")
 	seed := flag.Int64("seed", 1, "workload seed")
 	seedAccounts := flag.Bool("seed-accounts", false,
@@ -47,7 +49,7 @@ func main() {
 
 	if err := run(cfg{
 		path: *cfgPath, pdList: *pdList, oplog: *oplog, snapshot: *snapshot,
-		httpAddr: *httpAddr, accounts: *accounts, seed: *seed, doSeed: *seedAccounts,
+		httpAddr: *httpAddr, pprof: *pprof, accounts: *accounts, seed: *seed, doSeed: *seedAccounts,
 		marker: *readyMarker,
 	}); err != nil {
 		log.Printf("worker: %v", err)
@@ -61,6 +63,7 @@ type cfg struct {
 	oplog    string
 	snapshot string
 	httpAddr string
+	pprof    bool
 	accounts int
 	seed     int64
 	doSeed   bool
@@ -84,6 +87,15 @@ func run(c cfg) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	if c.pprof {
+		// Test-only surface: lets the harness read goroutine stacks off a
+		// live node when the gate fails, instead of guessing from the logs.
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
 	srv := &http.Server{Addr: c.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.ListenAndServe() }()
 

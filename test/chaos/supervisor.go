@@ -46,6 +46,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -206,7 +207,7 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := []string{s.cfgFlag, s.configPath(id), "--http", s.specs[id].HTTPAddr}
+	args := []string{s.cfgFlag, s.configPath(id), "--http", s.specs[id].HTTPAddr, "--pprof"}
 	if s.role != "" {
 		args = append([]string{"--role=" + s.role}, args...)
 	}
@@ -645,5 +646,37 @@ func (s *Supervisor) DumpLogs(t *testing.T, tail int) {
 				t.Logf("    %s", ln)
 			}
 		}
+	}
+}
+
+// DumpGoroutines fetches a full goroutine dump from every live node and
+// logs it, and must be called BEFORE the test fails and BEFORE the nodes
+// are stopped.
+//
+// The leaderless-PD blocker is undiagnosable from logs alone: the nodes
+// are healthy, the links are up, messages are sent and never arrive. The
+// one artifact that settles it is the stack — either a goroutine is parked
+// in Group.Step on the group's reqc (the receive path is wedged) or it is
+// not. Nodes are spawned with --pprof precisely so this can be read here.
+//
+// The dump is logged in full rather than summarised: the interesting
+// goroutine is not known ahead of time, and a summary that guesses wrong
+// costs another 30-minute run.
+func (s *Supervisor) DumpGoroutines(t *testing.T) {
+	t.Helper()
+	cl := &http.Client{Timeout: 10 * time.Second}
+	for _, id := range s.Alive() {
+		resp, err := cl.Get("http://" + s.specs[id].HTTPAddr + "/debug/pprof/goroutine?debug=2")
+		if err != nil {
+			t.Logf("node %d: goroutine dump unavailable: %v", id, err)
+			continue
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Logf("node %d: reading goroutine dump: %v", id, err)
+			continue
+		}
+		t.Logf("node %d: goroutine dump (%d bytes):\n%s", id, len(b), b)
 	}
 }
