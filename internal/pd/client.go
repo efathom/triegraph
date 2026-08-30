@@ -19,11 +19,6 @@ import (
 
 // ClientOptions tunes the client.
 type ClientOptions struct {
-	// LeaseSize is how many timestamps to take per TSO RPC. Spec §7.2
-	// suggests 10k: large enough that PD is nowhere near the transaction
-	// hot path, small enough that a client crash wastes a millisecond of
-	// timestamp space rather than a second.
-	LeaseSize uint32
 	// Timeout bounds each individual RPC. Every call needs one — spec §11.4
 	// is enforced by an interceptor and a missing deadline is refused.
 	Timeout time.Duration
@@ -67,9 +62,6 @@ type ClientOptions struct {
 }
 
 func (o ClientOptions) withDefaults() ClientOptions {
-	if o.LeaseSize == 0 {
-		o.LeaseSize = 10_000
-	}
 	if o.Timeout == 0 {
 		o.Timeout = 3 * time.Second
 	}
@@ -85,29 +77,21 @@ func (o ClientOptions) withDefaults() ClientOptions {
 	return o
 }
 
-// Client talks to the PD cluster: leader tracking, a timestamp lease cache,
-// and a directory cache.
+// Client talks to the PD cluster: leader tracking, timestamp allocation, and
+// a directory cache.
 type Client struct {
 	opts  ClientOptions
 	addrs map[uint64]string
 	ids   []uint64
 
-	// refill serialises lease RPCs. It is ALWAYS taken before mu and never
-	// while mu is held: callLeader reaches back into mu through tryOrder and
-	// setLeader, so holding mu across the RPC would deadlock, and that is why
-	// the window cannot simply be refilled under mu.
-	refill sync.Mutex
-	// dirRefresh serialises directory RPCs, under the same discipline as
-	// refill. One caller goes to the network; everyone else is served from
-	// the existing copy rather than queueing behind it, which is what the
-	// backoff check before this lock is for.
+	// dirRefresh serialises directory RPCs. One caller goes to the network;
+	// everyone else is served from the existing copy rather than queueing
+	// behind it, which is what the backoff check before this lock is for.
 	dirRefresh sync.Mutex
 
 	mu     sync.Mutex
 	conns  map[uint64]*grpc.ClientConn
 	leader uint64
-	next   uint64 // next timestamp in the leased window
-	remain uint32 // how many are left in it
 	dir    *Directory
 	dirAt  time.Time // when the cached copy was successfully fetched
 	// dirTry is when a refresh was last ATTEMPTED, successful or not. It is
@@ -116,8 +100,7 @@ type Client struct {
 	dirStale bool // an explicit invalidation: refresh on the next read
 	closed   bool
 
-	leaseCalls atomic.Uint64
-	dirCalls   atomic.Uint64
+	dirCalls atomic.Uint64
 }
 
 func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
@@ -140,88 +123,32 @@ func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
 	}, nil
 }
 
-// Timestamp returns one timestamp, from the local lease when possible.
+// Timestamp returns one globally ordered timestamp.
 //
-// Exactly one caller refills. This used to release mu and let every caller
-// that found the window empty fetch a window of its own, then install it over
-// whatever another caller had already installed. The oracle serialises
-// correctly so nothing was ever issued twice — what broke was ORDER. A caller
-// serving from a window installed at 400 could be rewound to a window
-// starting at 100 by a slower caller that had leased earlier, and then handed
-// out timestamps below ones already given away.
-//
-// Below an already-issued start_ts is the damaging case, and it is not
-// theoretical: a transaction was measured committing at a timestamp 30 LOWER
-// than its own start timestamp. Prewrite's conflict check asks whether a key
-// was committed AFTER our start_ts, so a commit landing beneath a live
-// transaction's snapshot is invisible both to its read and to that check, and
-// the transaction overwrites it while reporting success. That is a lost
-// update, and in the bank workload it is the drift of one or two that
-// survived every other fix.
+// It deliberately allocates one timestamp per RPC instead of retaining a
+// client-side range. Ranges are unique but not ordered by use: client A can
+// retain an old range while client B begins and commits from a newer one, then
+// A can commit below B. Percolator's conflict check would treat B as older
+// than A's snapshot and allow A to overwrite it. Allocating the commit
+// timestamp at the point of use keeps it above every timestamp PD has already
+// handed out; batching belongs at PD's request queue, not in independent
+// client caches.
 func (c *Client) Timestamp(ctx context.Context) (uint64, error) {
-	if ts, ok := c.fromWindow(); ok {
-		return ts, nil
-	}
-
-	c.refill.Lock()
-	defer c.refill.Unlock()
-	// Someone else may have refilled while we waited for the lock, in which
-	// case there is nothing to fetch.
-	if ts, ok := c.fromWindow(); ok {
-		return ts, nil
-	}
-
-	first, n, servedBy, err := c.lease(ctx)
+	first, n, _, err := c.allocateTimestamp(ctx)
 	if err != nil {
 		return 0, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Install only if the leader has not moved underneath us.
-	//
-	// setLeader discards the window on a leader CHANGE, and it fires from
-	// every successful call — so a Directory or Heartbeat that observes a
-	// failover between the lease RPC returning and this line would zero the
-	// window, and installing here regardless would write the now
-	// pre-failover window straight back over that invalidation. That is the
-	// case setLeader exists to prevent, arriving through the back door.
-	//
-	// Discarding the whole window is right, not just its first timestamp.
-	// The successor leader recovers at its persisted watermark, above
-	// everything the old leader ever issued, so every timestamp in this
-	// window is below ones the new leader is already handing out. Serving
-	// one means going backwards, and a commit below a live snapshot is a
-	// lost update that no conflict check can see.
-	if c.leader != servedBy {
-		return 0, fmt.Errorf(
-			"pd: timestamp lease from node %d was superseded by node %d before it could "+
-				"be used; retry against the new leader", servedBy, c.leader)
+	if n != 1 {
+		return 0, fmt.Errorf("pd: PD returned %d timestamps for a single allocation", n)
 	}
-	c.next, c.remain = first+1, n-1
 	return first, nil
 }
 
-// fromWindow hands out the next leased timestamp, if the window still holds
-// one.
-func (c *Client) fromWindow() (uint64, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.remain == 0 {
-		return 0, false
-	}
-	ts := c.next
-	c.next++
-	c.remain--
-	return ts, true
-}
-
-// lease fetches a window and reports which PD served it. The server's
-// identity is part of the answer: a window is only usable while that node is
-// still the leader this client believes in.
-func (c *Client) lease(ctx context.Context) (first uint64, n uint32, servedBy uint64, err error) {
+// allocateTimestamp asks PD for one timestamp and reports which node served
+// it. The identity lets callLeader remember where to send the next request.
+func (c *Client) allocateTimestamp(ctx context.Context) (first uint64, n uint32, servedBy uint64, err error) {
 	servedBy, err = c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
-		c.leaseCalls.Add(1)
-		resp, rerr := cl.Tso(ctx, &rpc.TsoRequest{Count: c.opts.LeaseSize})
+		resp, rerr := cl.Tso(ctx, &rpc.TsoRequest{Count: 1})
 		if rerr != nil {
 			return rerr
 		}
@@ -232,7 +159,7 @@ func (c *Client) lease(ctx context.Context) (first uint64, n uint32, servedBy ui
 		return 0, 0, 0, err
 	}
 	if n == 0 {
-		return 0, 0, 0, errors.New("pd: PD returned an empty timestamp lease")
+		return 0, 0, 0, errors.New("pd: PD returned no timestamp")
 	}
 	return first, n, servedBy, nil
 }
@@ -469,16 +396,10 @@ func (c *Client) tryOrder() []uint64 {
 	return out
 }
 
-// setLeader records who answered. A CHANGE discards the timestamp lease:
-// the window is probably still valid, but a client that cannot tell whether
-// its window predates a failover cannot reason about it, and 10k timestamps
-// is a cheap thing to throw away for that certainty.
+// setLeader records who answered so the next call tries that node first.
 func (c *Client) setLeader(id uint64) {
 	c.mu.Lock()
-	if c.leader != id {
-		c.leader = id
-		c.next, c.remain = 0, 0
-	}
+	c.leader = id
 	c.mu.Unlock()
 }
 
@@ -530,7 +451,6 @@ func (c *Client) Close() error {
 
 // --- test seams ---------------------------------------------------------
 
-func (c *Client) leaseRPCs() uint64     { return c.leaseCalls.Load() }
 func (c *Client) directoryRPCs() uint64 { return c.dirCalls.Load() }
 func (c *Client) knownLeader() uint64 {
 	c.mu.Lock()

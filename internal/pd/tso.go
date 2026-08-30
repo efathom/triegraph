@@ -104,8 +104,9 @@ func (t *TSO) Next() (uint64, error) { return t.alloc(1) }
 
 // Lease reserves n consecutive timestamps and returns the first.
 //
-// Coordinators lease windows (spec §7.2 suggests 10k) so the transaction hot
-// path never touches PD at all.
+// This is a server-side allocation primitive. Transaction clients request one
+// timestamp at a time because independently cached ranges are not ordered by
+// use and can put a late commit below another transaction's snapshot.
 func (t *TSO) Lease(n uint32) (uint64, error) { return t.alloc(n) }
 
 func (t *TSO) alloc(n uint32) (uint64, error) {

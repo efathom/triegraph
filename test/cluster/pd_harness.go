@@ -41,7 +41,7 @@ func StartPD(t *testing.T, nodes int) *PDCluster {
 	}
 	t.Cleanup(c.Stop)
 
-	cli, err := pd.NewClient(addrs, pd.ClientOptions{LeaseSize: 64, Timeout: 3 * time.Second})
+	cli, err := pd.NewClient(addrs, pd.ClientOptions{Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
