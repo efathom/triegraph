@@ -40,6 +40,20 @@ type ClientOptions struct {
 	// them, which the range check rejected as retryable — and the retry read
 	// the same stale map and failed the same way.
 	DirectoryTTL time.Duration
+	// DirectoryRetryInterval is how long to wait after a FAILED refresh
+	// before trying the network again. 0 takes one second.
+	//
+	// Without it a degraded PD is catastrophically expensive on the read
+	// path, and the arithmetic is not close. A failed refresh leaves the
+	// cache's timestamp untouched — correctly, because the copy really is
+	// that old — so the next call is due a refresh too, and TxnRouter.RouteKey
+	// calls Directory once PER KEY. One sweep costs Timeout multiplied by the
+	// number of PDs before it gives up and falls back, so a 128-key read at
+	// three PDs and a 3s timeout spends about nineteen minutes inside a
+	// sixty-second budget. Measured as six workers all failing to produce a
+	// balance snapshot at the end of a nemesis run, which aborted the gate
+	// before it checked a single invariant.
+	DirectoryRetryInterval time.Duration
 	// MaxDirectoryAge is how stale a directory may get before the client
 	// refuses to answer from it at all. 0 takes one minute.
 	//
@@ -62,6 +76,9 @@ func (o ClientOptions) withDefaults() ClientOptions {
 	if o.DirectoryTTL == 0 {
 		o.DirectoryTTL = 5 * time.Second
 	}
+	if o.DirectoryRetryInterval == 0 {
+		o.DirectoryRetryInterval = time.Second
+	}
 	if o.MaxDirectoryAge == 0 {
 		o.MaxDirectoryAge = time.Minute
 	}
@@ -80,14 +97,22 @@ type Client struct {
 	// setLeader, so holding mu across the RPC would deadlock, and that is why
 	// the window cannot simply be refilled under mu.
 	refill sync.Mutex
+	// dirRefresh serialises directory RPCs, under the same discipline as
+	// refill. One caller goes to the network; everyone else is served from
+	// the existing copy rather than queueing behind it, which is what the
+	// backoff check before this lock is for.
+	dirRefresh sync.Mutex
 
-	mu       sync.Mutex
-	conns    map[uint64]*grpc.ClientConn
-	leader   uint64
-	next     uint64 // next timestamp in the leased window
-	remain   uint32 // how many are left in it
-	dir      *Directory
-	dirAt    time.Time
+	mu     sync.Mutex
+	conns  map[uint64]*grpc.ClientConn
+	leader uint64
+	next   uint64 // next timestamp in the leased window
+	remain uint32 // how many are left in it
+	dir    *Directory
+	dirAt  time.Time // when the cached copy was successfully fetched
+	// dirTry is when a refresh was last ATTEMPTED, successful or not. It is
+	// what stops a failing PD from being retried on every single call.
+	dirTry   time.Time
 	dirStale bool // an explicit invalidation: refresh on the next read
 	closed   bool
 
@@ -225,22 +250,90 @@ func (c *Client) lease(ctx context.Context) (first uint64, n uint32, servedBy ui
 // is returned instead, because by then the map could have changed in ways
 // this client would present as a complete answer.
 func (c *Client) Directory(ctx context.Context) (*Directory, error) {
-	now := time.Now()
-	c.mu.Lock()
-	dir, at, stale := c.dir, c.dirAt, c.dirStale
-	c.mu.Unlock()
+	if d, ok := c.freshDirectory(); ok {
+		return d, nil
+	}
+	// Past the TTL, but we still hold a copy good enough to answer from.
+	// Refresh in the BACKGROUND and answer from what we have.
+	//
+	// Blocking here instead is what broke a nemesis run's final balance
+	// read. Directory is called once per key by TxnRouter.RouteKey, and a
+	// sweep of an unreachable PD cluster costs Timeout per node before it
+	// gives up — so a 128-key read at three PDs and a 3s timeout could spend
+	// nineteen minutes inside a sixty-second budget. Routing must not pay
+	// for the control plane being slow when it already knows the answer.
+	if d, ok := c.usableDirectory(); ok {
+		c.refreshAsync()
+		return d, nil
+	}
+	// Nothing usable: no copy at all, past MaxDirectoryAge, or explicitly
+	// invalidated because something proved the map wrong. Now it is worth
+	// blocking, because there is no answer to give otherwise.
+	return c.RefreshDirectory(ctx)
+}
 
-	if dir != nil && !stale && now.Sub(at) < c.opts.DirectoryTTL {
-		return dir.Clone(), nil
+// freshDirectory returns the cached copy when it is inside the TTL and has
+// not been explicitly invalidated.
+func (c *Client) freshDirectory() (*Directory, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil || c.dirStale || time.Since(c.dirAt) >= c.opts.DirectoryTTL {
+		return nil, false
 	}
-	fresh, err := c.RefreshDirectory(ctx)
-	if err == nil {
-		return fresh, nil
+	return c.dir.Clone(), true
+}
+
+// usableDirectory returns a copy that is past its TTL but still inside
+// MaxDirectoryAge, and has not been invalidated.
+//
+// An INVALIDATED directory is deliberately not usable. The caller that
+// invalidated it has proof the map is wrong — a write refused for being out
+// of range — so answering from it again would just fail again.
+func (c *Client) usableDirectory() (*Directory, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil || c.dirStale || time.Since(c.dirAt) >= c.opts.MaxDirectoryAge {
+		return nil, false
 	}
-	if dir != nil && now.Sub(at) < c.opts.MaxDirectoryAge {
-		return dir.Clone(), nil
+	return c.dir.Clone(), true
+}
+
+// refreshAsync starts one background refresh, if one is not already running
+// and the last attempt is far enough behind.
+//
+// Errors are dropped: the caller has already been given a usable answer, and
+// the next call past the TTL tries again. The rate limit is what stops an
+// unreachable PD from being swept once per key.
+func (c *Client) refreshAsync() {
+	if !c.dirRefresh.TryLock() {
+		return // one is already in flight
 	}
-	return nil, err
+	c.mu.Lock()
+	skip := c.closed || time.Since(c.dirTry) < c.opts.DirectoryRetryInterval
+	if !skip {
+		c.dirTry = time.Now()
+	}
+	c.mu.Unlock()
+	if skip {
+		c.dirRefresh.Unlock()
+		return
+	}
+	go func() {
+		defer c.dirRefresh.Unlock()
+		// Bounded on its own account: callLeader puts opts.Timeout on each
+		// PD it tries, and this caps the whole sweep.
+		ctx, cancel := context.WithTimeout(context.Background(),
+			c.opts.Timeout*time.Duration(len(c.ids)+1))
+		defer cancel()
+		if _, err := c.RefreshDirectory(ctx); err != nil {
+			// Re-stamp so the retry interval is measured from the END of a
+			// failed sweep, not its start. Otherwise a sweep that takes
+			// longer than the interval is retried the instant it fails.
+			c.mu.Lock()
+			c.dirTry = time.Now()
+			c.mu.Unlock()
+		}
+	}()
 }
 
 // InvalidateDirectory marks the cached directory for refresh on the next
@@ -282,7 +375,11 @@ func (c *Client) RefreshDirectory(ctx context.Context) (*Directory, error) {
 		}
 	}
 	c.mu.Lock()
-	c.dir, c.dirAt, c.dirStale = d, time.Now(), false
+	// dirTry is zeroed, not stamped: it marks an outstanding FAILED attempt,
+	// and a success means there is none. Stamping it here would make every
+	// successful refresh suppress the next legitimate one for a whole retry
+	// interval, which the TTL test catches immediately.
+	c.dir, c.dirAt, c.dirTry, c.dirStale = d, time.Now(), time.Time{}, false
 	c.mu.Unlock()
 	return d.Clone(), nil
 }

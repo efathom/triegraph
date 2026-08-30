@@ -45,6 +45,7 @@ package chaos
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -574,3 +575,75 @@ func (s *Supervisor) Dir(id uint64) string { return s.specs[id].Dir }
 
 // ConfigPath is a node's config file, for a worker that joins as that node.
 func (s *Supervisor) ConfigPath(id uint64) string { return s.configPath(id) }
+
+// faultMarkers are the lines worth pulling out of a 30-minute log.
+//
+// The tail alone is not enough. A node that lost a Raft group at minute
+// three keeps emitting election traffic for the next twenty-seven, so the
+// thing that actually explains the failure is long gone from the end of the
+// file by the time anything reads it.
+var faultMarkers = []string{
+	"worker: snapshot:",              // the final balance read failed, and why
+	"worker: transfer:",              // a transfer failed in a way the worker reported
+	"apply index",                    // raftx stopped a group: a fault, not a verdict
+	"raftx: partition",               // any group-level failure
+	"panic",                          //
+	"PD heartbeat",                   // the store lost its control plane
+	"no PD could serve",              //
+	"is not hosted",                  // a request reached a node that does not hold it
+	"outside this partition's range", // a stale route that never corrected
+}
+
+// DumpLogs prints what each node's log says, and must be called BEFORE the
+// test fails.
+//
+// t.TempDir removes the whole cluster directory during cleanup, so a run
+// that ends with t.Fatalf takes every log with it. That is how a 30-minute
+// nemesis run came back red with no evidence at all: the gate failed at the
+// final balance read, which happens before dumpAccounts is reached, so
+// nothing was printed and nothing survived. A gate that cannot say why it
+// failed costs another 30 minutes per guess.
+//
+// Two passes per node, because the interesting line and the last line are
+// rarely the same one: every match on faultMarkers anywhere in the file,
+// then the last tail lines for context.
+func (s *Supervisor) DumpLogs(t *testing.T, tail int) {
+	t.Helper()
+	for _, id := range s.ids {
+		b, err := os.ReadFile(s.logPath(id))
+		if err != nil {
+			t.Logf("node %d: no log (%v)", id, err)
+			continue
+		}
+		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+
+		var marked []string
+		for i, ln := range lines {
+			for _, m := range faultMarkers {
+				if strings.Contains(ln, m) {
+					marked = append(marked, fmt.Sprintf("    %6d: %s", i+1, ln))
+					break
+				}
+			}
+		}
+		t.Logf("node %d: %d log lines, %d matching a fault marker", id, len(lines), len(marked))
+		const maxMarked = 12
+		for i, ln := range marked {
+			if i >= maxMarked {
+				t.Logf("    ... and %d more", len(marked)-maxMarked)
+				break
+			}
+			t.Log(ln)
+		}
+		if tail > 0 && len(lines) > 0 {
+			from := len(lines) - tail
+			if from < 0 {
+				from = 0
+			}
+			t.Logf("  last %d lines:", len(lines)-from)
+			for _, ln := range lines[from:] {
+				t.Logf("    %s", ln)
+			}
+		}
+	}
+}

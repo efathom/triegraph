@@ -255,3 +255,49 @@ func TestApplySnapshotResetsTheLog(t *testing.T) {
 		t.Errorf("re-applying the same snapshot returned %v, want ErrSnapOutOfDate", err)
 	}
 }
+
+// GATE: an absent snapshot is an ERROR, never an empty snapshot.
+//
+// raft asks for a snapshot when a follower has fallen behind the leader's
+// compacted log, and it panics — "need non-empty snapshot" — if what comes
+// back is empty. Returning ErrSnapshotTemporarilyUnavailable is the
+// documented way to say "not yet"; raft backs off and asks again.
+//
+// This is the regression test for a crash that killed whole nodes under the
+// nemesis and aborted a 30-minute exit-gate run before it checked a single
+// invariant.
+func TestSnapshotIsUnavailableRatherThanEmpty(t *testing.T) {
+	db := openTestDB(t)
+	st, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := st.Snapshot()
+	if !errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable) {
+		t.Fatalf("Snapshot with none stored = (%v, %v), want ErrSnapshotTemporarilyUnavailable",
+			snap, err)
+	}
+	if snap != nil && !raft.IsEmptySnap(snap) {
+		t.Errorf("an error answer also returned a snapshot: %v", snap)
+	}
+
+	// Once one exists it comes back normally.
+	if err := st.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	cs := &raftpb.ConfState{Voters: []uint64{1}}
+	if _, err := st.CreateSnapshot(2, cs, []byte("state")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot after CreateSnapshot: %v", err)
+	}
+	if raft.IsEmptySnap(got) {
+		t.Fatal("a stored snapshot came back empty")
+	}
+	if got.GetMetadata().GetIndex() != 2 {
+		t.Errorf("snapshot index = %d, want 2", got.GetMetadata().GetIndex())
+	}
+}

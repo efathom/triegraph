@@ -305,13 +305,30 @@ func (s *Storage) Entries(lo, hi, maxSize uint64) ([]*raftpb.Entry, error) {
 	return out, nil
 }
 
-// Snapshot returns the most recent snapshot, or an empty one when there is
-// none (raft tests it with IsEmptySnap).
+// Snapshot returns the most recent snapshot.
+//
+// When there is none, the answer is ErrSnapshotTemporarilyUnavailable and NOT
+// an empty snapshot. The distinction crashes the process: raft asks for a
+// snapshot when a follower has fallen behind the leader's compacted log, and
+// it panics outright — "need non-empty snapshot" — if what comes back is
+// empty. The error is the documented way to say "not yet", and raft responds
+// by backing off and asking again once maybeSnapshot has produced one.
+//
+// This returned `&raftpb.Snapshot{}, nil` from M2-1 until 2026-08-29, on the
+// reasoning that raft tests the result with IsEmptySnap. It does, in the
+// paths that RECEIVE a snapshot; the path that SENDS one panics instead.
+// Under the nemesis a follower that was killed or paused long enough
+// routinely falls past the retained window, so the leader asks, gets an empty
+// snapshot, and the whole node dies — taking its partition's quorum with it.
+// That is what aborted a 30-minute exit-gate run at the final balance read:
+// the read barrier on partition 1 could not be established because a voter
+// had panicked, so no worker could write a balance snapshot and neither the
+// bank invariant nor replica divergence was ever checked.
 func (s *Storage) Snapshot() (*raftpb.Snapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.snap == nil {
-		return &raftpb.Snapshot{}, nil
+	if s.snap == nil || raft.IsEmptySnap(s.snap) {
+		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
 	return s.snap, nil
 }
