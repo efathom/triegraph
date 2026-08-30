@@ -2,7 +2,11 @@ package kv
 
 import (
 	"bytes"
+	"errors"
 	"testing"
+	"time"
+
+	badger "github.com/dgraph-io/badger/v4"
 )
 
 // Simulate must produce the effects without committing them: the store is
@@ -137,4 +141,61 @@ func dumpAll(t *testing.T, s *Store) map[string][]byte {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// GATE: a write concurrent with DropPrefix must WAIT, not fail.
+//
+// Badger blocks writes store-wide while DropPrefix runs, and this store holds
+// every partition on a node — so a merge dropping one partition's keyspace
+// makes concurrent applies on unrelated partitions fail with
+// badger.ErrBlockedWrites. It is transient by construction, and treating it
+// as permanent has been expensive twice: first as a silently dropped entry
+// acked to the proposer as a verdict (divergence), then as a Raft group
+// stopped mid-run and never recovered.
+func TestApplyOpsWaitsOutADropPrefix(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	// Enough rows under the dropped prefix that the drop takes real time.
+	var seed []Op
+	for i := 0; i < 20000; i++ {
+		k := append(PartitionTagPrefix(9, TagVertexStub), byte(i>>8), byte(i))
+		seed = append(seed, Op{Key: k, Val: []byte("x")})
+	}
+	if err := s.ApplyOps(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.DropPrefix(PartitionPrefix(9)) }()
+
+	// Writes to an UNRELATED partition, exactly as another partition's apply
+	// loop would issue them while the merge runs.
+	var wrote, blocked int
+	deadline := time.Now().Add(20 * time.Second)
+	for i := 0; i < 200 && time.Now().Before(deadline); i++ {
+		k := append(PartitionTagPrefix(1, TagVertexStub), byte(i>>8), byte(i))
+		err := s.ApplyOps([]Op{{Key: k, Val: []byte("y")}})
+		if errors.Is(err, badger.ErrBlockedWrites) {
+			blocked++
+			continue
+		}
+		if err != nil {
+			t.Fatalf("write %d during DropPrefix: %v", i, err)
+		}
+		wrote++
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("DropPrefix: %v", err)
+	}
+	if blocked != 0 {
+		t.Errorf("%d writes returned ErrBlockedWrites; they must wait instead", blocked)
+	}
+	if wrote == 0 {
+		t.Fatal("no writes completed during the drop")
+	}
+	t.Logf("%d writes completed during DropPrefix, %d blocked", wrote, blocked)
 }
