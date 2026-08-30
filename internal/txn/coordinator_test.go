@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 )
 
@@ -209,5 +210,84 @@ func TestEmptyCommitIsANoop(t *testing.T) {
 	}
 	if r.commitCount() != 0 {
 		t.Errorf("an empty transaction performed %d commits", r.commitCount())
+	}
+}
+
+// THE conservation bug's home ground. commit2PC treats the primary's commit
+// as the point of no return: "once it returns, the transaction is committed
+// no matter what happens next," and the secondaries are rolled forward on
+// the strength of it — deliberately not waited on.
+//
+// Under a nemesis the primary's commit can FAIL after the decision was
+// forced the other way: the coordinator is paused past its TTL, a resolver
+// rolls the primary back, the coordinator wakes, and its commit is refused
+// with ErrAlreadyRolledBack. That is an abort, and Commit must say so.
+//
+// If it instead reports that refusal as a commit — or leaves the
+// secondaries to be rolled forward by a resolver that reads the primary
+// AFTER the refusal — the secondaries land while the primary does not: a
+// torn transfer, and the bank's total changes.
+func TestPrimaryCommitRefusedAfterTtlRollbackIsAnAbort(t *testing.T) {
+	c, r := newCoord(t, twoShards)
+	ctx := context.Background()
+
+	tx, _ := c.Begin(ctx)
+	tx.Set([]byte("alpha"), []byte("1")) // primary (partition 1)
+	tx.Set([]byte("zulu"), []byte("2"))  // secondary (partition 2)
+
+	// Prewrite both, so the locks exist; do NOT commit yet. Drive it by
+	// hand so the resolver can act between prewrite and commit.
+	if err := c.prewriteResolving(ctx, 1, []Mutation{put("alpha", "1")}, []byte("alpha"), tx.StartTS()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.prewriteResolving(ctx, 2, []Mutation{put("zulu", "2")}, []byte("alpha"), tx.StartTS()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The coordinator is now "paused past its TTL". A reader resolves the
+	// in-doubt primary and rolls it back, making the abort final.
+	var primaryLock Lock
+	if err := r.s.ViewAt(0, func(x *kv.Txn) error {
+		var ok bool
+		var err error
+		primaryLock, ok, err = ReadLock(x, 1, []byte("alpha"))
+		if !ok {
+			t.Fatal("no lock on the primary")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	farFuture := (tx.StartTS() >> 18) + 60_000 // well past the 3s TTL
+	if st, err := r.Resolve(ctx, []byte("alpha"), primaryLock, farFuture); err != nil {
+		t.Fatalf("resolver: %v", err)
+	} else if st != StatusRolledBack {
+		t.Fatalf("primary resolved to %v, want rolled back", st)
+	}
+
+	// The coordinator wakes and runs phase 2 against the rolled-back
+	// primary. commit2PC must surface the refusal as an abort, and the
+	// secondary must NOT be rolled forward.
+	_, err := tx.commit2PC(ctx, []uint32{1, 2}, map[uint32][]Mutation{
+		1: {put("alpha", "1")},
+		2: {put("zulu", "2")},
+	})
+
+	if err == nil {
+		t.Error("commit2PC reported success for a primary that was rolled " +
+			"back past its TTL — the transfer is now torn: the coordinator " +
+			"believes it committed, and any resolver reading the primary " +
+			"will roll the secondary forward into a transaction that aborted")
+	}
+
+	// Let the fire-and-forget secondary goroutines settle. commit2PC does
+	// not wait on them, so this is the only way to see what they wrote.
+	r.waitForQuiet(t)
+
+	// Whatever commit2PC returned, the truth is in the store: a committed
+	// secondary beside a rolled-back primary is a torn transaction.
+	rd, _ := c.Begin(ctx)
+	if _, found, gerr := rd.Get(ctx, []byte("zulu")); gerr == nil && found {
+		t.Error("the secondary committed while its primary was rolled back — torn")
 	}
 }

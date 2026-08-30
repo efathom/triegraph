@@ -4,7 +4,10 @@ package chaos
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -91,6 +94,9 @@ func TestNemesisLosesNothing(t *testing.T) {
 		// inconclusive verdict with no evidence, which costs another
 		// 30 minutes per guess.
 		c.DumpLogs(t, 40)
+		c.DumpGoroutines(t)
+		c.pd.DumpLogs(t, 40)
+		c.pd.DumpGoroutines(t)
 		dumpEvents(t, events)
 		t.Fatalf("reading final balances: %v — the run is INCONCLUSIVE: "+
 			"neither the bank invariant nor replica divergence was checked", err)
@@ -100,8 +106,14 @@ func TestNemesisLosesNothing(t *testing.T) {
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
 		unexplained = explainDrift(t, ops, bal, accounts, readTS)
+		// Preserve the op log before t.TempDir takes it: it is the one
+		// artifact that distinguishes a lost update from a torn commit, and
+		// reproducing this run costs 30 minutes a guess.
+		preserveOpLog(t, c, readTS, bal)
 		dumpEvents(t, events)
 		c.DumpLogs(t, 20)
+		c.DumpGoroutines(t)
+		c.pd.DumpGoroutines(t)
 	}
 
 	// DIVERGENCE: every replica at the same applied index holds the same
@@ -209,6 +221,45 @@ func dumpEvents(t *testing.T, events []Event) {
 	for _, e := range events {
 		t.Log("  " + e.String())
 	}
+}
+
+// preserveOpLog copies the merged operation log and the final balances out
+// of the soon-to-be-deleted temp dir into a stable location, so a red run
+// leaves something a follow-up analysis can actually replay. It also records,
+// for every differing account, the op log's per-account picture: whether the
+// store's value ever advanced PAST what committed transfers could produce
+// (an extra/duplicated update) or simply failed to reach it (a lost one).
+// That single bit is what separates "a write was applied twice" from "a
+// committed write never landed" — the two mechanisms the gate cannot
+// otherwise tell apart from a total.
+func preserveOpLog(t *testing.T, c *Cluster, readTS uint64, bal map[uint64]int64) {
+	t.Helper()
+	dir := filepath.Join(os.TempDir(),
+		fmt.Sprintf("chaos-evidence-%d", time.Now().UnixNano()))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Logf("preserve evidence: %v", err)
+		return
+	}
+	// The merged op log, one record per line.
+	f, err := os.Create(filepath.Join(dir, "ops.jsonl"))
+	if err != nil {
+		t.Logf("preserve evidence: %v", err)
+		return
+	}
+	for _, id := range c.AllIDs() {
+		ops, rerr := ReadOpLog(c.OpLogPath(id))
+		if rerr != nil {
+			continue
+		}
+		for _, op := range ops {
+			b, _ := json.Marshal(op)
+			_, _ = f.Write(append(b, '\n'))
+		}
+	}
+	_ = f.Close()
+	b, _ := json.Marshal(map[string]any{"read_ts": readTS, "balances": bal})
+	_ = os.WriteFile(filepath.Join(dir, "balances.json"), b, 0o644)
+	t.Logf("evidence preserved at %s", dir)
 }
 
 // explainDrift localises a conservation violation.

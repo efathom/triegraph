@@ -311,7 +311,17 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	}
 
 	// The primary first. This is THE atomic decision point: once it
-	// returns, the transaction is committed no matter what happens next.
+	// SUCCEEDS, the transaction is committed no matter what happens next.
+	//
+	// Its failure is the other way final. The commit is refused with
+	// ErrAlreadyRolledBack when a resolver has already found this primary's
+	// lock expired and written the rollback record — the transaction is
+	// dead. Reporting that refusal as a commit is the tear: the caller
+	// would believe the transfer landed, and the secondaries would be
+	// rolled forward (here, or by the next resolver) into a transaction
+	// that aborted. The rollback record on the primary is what stops any
+	// later resolver from doing the same; these secondaries stay locked
+	// until one is rolled back from it.
 	if err := t.c.router.Commit(ctx, primaryPID, keysOf(byPID[primaryPID]), t.startTS, commitTS); err != nil {
 		return 0, err
 	}
@@ -319,6 +329,10 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	// The secondaries are roll-forward. A reader that arrives before they
 	// land resolves them from the primary, so a failure here is a delay,
 	// not a loss — which is why they are not waited on.
+	//
+	// They are only safe to send BECAUSE the primary committed above: had
+	// it been refused, these would be the one path that could still write
+	// the secondary ahead of any reader seeing the rollback.
 	for _, pid := range pids[1:] {
 		pid := pid
 		go func() {

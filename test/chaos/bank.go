@@ -85,6 +85,15 @@ func Seed(ctx context.Context, c *txn.Coordinator, accounts int, each int64) err
 // Only errors that prove nothing was committed are aborts. Everything else
 // at commit time is UNKNOWN, which the log already treats as a real answer.
 func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount int64) (string, uint64, error) {
+	return TransferObserved(ctx, c, from, to, amount, nil)
+}
+
+// TransferObserved is Transfer with an optional observer for the balances it
+// read. The chaos worker uses it to log the base values a committed transfer
+// was computed from — the evidence that turns a lost update from a drifted
+// total into a named stale read.
+func TransferObserved(ctx context.Context, c *txn.Coordinator, from, to uint64, amount int64,
+	observe func(fromWas, toWas int64)) (string, uint64, error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
 		// Nothing was staged, so nothing can have committed.
@@ -120,6 +129,11 @@ func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount i
 	commitTS, err := tx.Commit(ctx)
 	if err != nil {
 		return commitStatus(err), 0, err
+	}
+	// Only a COMMITTED transfer's bases are evidence. An aborted one moved
+	// nothing, so what it read is beside the point.
+	if observe != nil {
+		observe(fv, tv)
 	}
 	return StatusCommitted, commitTS, nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"triegraph/internal/kv"
 )
@@ -112,4 +113,24 @@ func (f *fakeRouter) commitCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.commits
+}
+
+// waitForQuiet blocks until the commit count stops moving, so a test can
+// observe the state after the coordinator's fire-and-forget secondary
+// commits have settled. A single idle instant is not enough — a goroutine
+// can be between scheduling and Commit — so it requires two consecutive
+// stable readings a beat apart.
+func (f *fakeRouter) waitForQuiet(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	last := -1
+	for time.Now().Before(deadline) {
+		n := f.commitCount()
+		if n == last && n >= 0 {
+			return
+		}
+		last = n
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("commits never settled; a secondary-commit goroutine is still running")
 }
