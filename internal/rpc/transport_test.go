@@ -40,11 +40,10 @@ func msg(to uint64) *raftpb.Message {
 // The group adapter is what supplies the tag raftx.Transport cannot carry.
 func TestForGroupTagsMessages(t *testing.T) {
 	r := testRegistry(t)
-	tr := NewTransport(r, TransportOptions{QueueDepth: 16, BatchMax: 8})
+	// Parked before the senders start, or this transport's own sender
+	// goroutine drains the queue before the assertion can look at it.
+	tr := newPausedTransport(r, TransportOptions{QueueDepth: 16, BatchMax: 8})
 	defer tr.Close()
-	// Paused, or this transport's own sender goroutine drains the queue
-	// before the assertion can look at it.
-	tr.pauseSenders()
 
 	tr.ForGroup(42).Send([]*raftpb.Message{msg(2)})
 
@@ -65,9 +64,9 @@ func TestForGroupTagsMessages(t *testing.T) {
 // peer stops that partition's elections, writes and applies.
 func TestSendNeverBlocksWhenTheQueueIsFull(t *testing.T) {
 	r := testRegistry(t)
-	tr := NewTransport(r, TransportOptions{QueueDepth: 4, BatchMax: 1})
+	// Nothing drains, so the queue fills and stays full.
+	tr := newPausedTransport(r, TransportOptions{QueueDepth: 4, BatchMax: 1})
 	defer tr.Close()
-	tr.pauseSenders() // nothing drains, so the queue fills and stays full
 
 	done := make(chan struct{})
 	go func() {
