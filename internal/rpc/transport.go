@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"log"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -131,10 +132,10 @@ func (t *Transport) drop(peer uint64) {
 // node with 64 partitions sends one frame per heartbeat interval, not 64.
 func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 	defer t.wg.Done()
-	var stream RaftTransport_StreamClient
+	var stream *peerStream
 	defer func() {
 		if stream != nil {
-			_ = stream.CloseSend()
+			stream.close()
 		}
 	}()
 
@@ -181,11 +182,23 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 			// The stream is gone. Drop this batch and reopen on the next
 			// one: retrying here would block the queue behind a peer that
 			// may be down for minutes, and raft resends regardless.
-			_ = stream.CloseSend()
+			stream.close()
 			stream = nil
 			t.drops.Add(uint64(len(batch.Msgs)))
 		}
 	}
+}
+
+// peerStream is one open stream plus the cancel that ends its ack reader,
+// so a reconnect does not leak the goroutine.
+type peerStream struct {
+	RaftTransport_StreamClient
+	cancel context.CancelFunc
+}
+
+func (s *peerStream) close() {
+	s.cancel()
+	_ = s.CloseSend()
 }
 
 // openStream establishes the peer stream, returning nil when the peer is
@@ -193,20 +206,49 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 // the next queued message retries.
 //
 // The stream is long-lived and exempt from the deadline rule; it is torn down
-// by Close, via the transport-wide context, not by a timer. That context is
-// created ONCE in NewTransport — deriving a fresh cancelled context per open
-// would leak a goroutine on every reconnect, and a peer that flaps
-// reconnects often.
-func (t *Transport) openStream(peer uint64) RaftTransport_StreamClient {
+// by Close, via the transport-wide context, not by a timer. Its own context
+// is derived from the transport's so that tearing the stream down also kills
+// the ack reader — a peer that flaps reconnects often, and an uncancelled
+// reader would leak a goroutine on every reconnect.
+func (t *Transport) openStream(peer uint64) *peerStream {
 	p, err := t.reg.Peer(peer)
 	if err != nil {
 		return nil
 	}
-	s, err := p.Client().Stream(t.ctx)
+	ctx, cancel := context.WithCancel(t.ctx)
+	s, err := p.Client().Stream(ctx)
 	if err != nil {
+		cancel()
 		return nil
 	}
-	return s
+	ps := &peerStream{RaftTransport_StreamClient: s, cancel: cancel}
+	go t.readAcks(peer, ps)
+	return ps
+}
+
+// readAcks drains the server's per-batch acks for the life of the stream.
+//
+// Draining is not optional bookkeeping. The server sends one ack per batch,
+// and an ack nobody reads still occupies the stream's flow-control window:
+// gRPC returns stream-level window updates only as the application reads.
+// Once the window fills, the server's Send blocks, its handler stops
+// reading, and this node goes silently deaf to the peer — no error on
+// either side, the connection still established, both processes healthy.
+// That is how a PD cluster lost its leader for good mid-run: every stream
+// wedged, one unread ack at a time, while the nodes kept campaigning into
+// the void.
+func (t *Transport) readAcks(peer uint64, s *peerStream) {
+	for {
+		ack, err := s.Recv()
+		if err != nil {
+			// The stream is dead; the sender reopens on its next Send
+			// error, and Close's context cancel ends this goroutine.
+			return
+		}
+		if e := ack.GetError(); e != "" {
+			log.Printf("rpc: node %d reports: %s", peer, e)
+		}
+	}
 }
 
 // Close stops every sender. Idempotent.

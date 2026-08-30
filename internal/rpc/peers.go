@@ -44,6 +44,7 @@ func (p *Peer) Expansion() ExpansionClient { return p.expansion }
 type Registry struct {
 	self  uint64
 	addrs map[uint64]string
+	extra []grpc.DialOption
 
 	mu     sync.Mutex
 	peers  map[uint64]*Peer
@@ -52,7 +53,10 @@ type Registry struct {
 
 // NewRegistry builds a registry from a static topology. It does not connect:
 // grpc.NewClient is lazy, so a node starts even when every peer is down.
-func NewRegistry(self uint64, addrs map[uint64]string) (*Registry, error) {
+//
+// extra adds dial options, for a test that needs to see transport behaviour
+// the defaults would take hours to reach (a tiny flow-control window, say).
+func NewRegistry(self uint64, addrs map[uint64]string, extra ...grpc.DialOption) (*Registry, error) {
 	if self == 0 {
 		return nil, errors.New("rpc: node id 0 is not a valid identity")
 	}
@@ -69,7 +73,7 @@ func NewRegistry(self uint64, addrs map[uint64]string) (*Registry, error) {
 		}
 		cp[id] = a
 	}
-	return &Registry{self: self, addrs: cp, peers: map[uint64]*Peer{}}, nil
+	return &Registry{self: self, addrs: cp, peers: map[uint64]*Peer{}, extra: extra}, nil
 }
 
 func (r *Registry) Self() uint64 { return r.self }
@@ -116,6 +120,7 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 		// certificate distribution has an owner.
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	}, DialOptions()...)
+	opts = append(opts, r.extra...)
 
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
