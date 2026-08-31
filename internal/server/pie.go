@@ -66,8 +66,16 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 }
 
 // Inbox returns what has landed for one partition at one superstep.
+//
+// A copy, not the backing slice: this is about to feed straight into
+// IncEval's msgs argument, and a caller that sorts, zeroes, or reuses that
+// slice's backing array would corrupt the server's own state — a later
+// Inbox call for the same key would observe the caller's mutation.
 func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []pie.Msg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.inbox[pid][superstep]
+	src := s.inbox[pid][superstep]
+	out := make([]pie.Msg, len(src))
+	copy(out, src)
+	return out
 }

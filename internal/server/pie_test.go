@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"triegraph/internal/pie"
@@ -47,6 +49,46 @@ func TestPieServerDropsADuplicateBatch(t *testing.T) {
 	}
 	if got := len(s.Inbox(pie.PartitionID(2), 0)); got != 1 {
 		t.Errorf("inbox holds %d messages after a replay, want 1", got)
+	}
+}
+
+// REGRESSION: gRPC handlers for the same server run concurrently, and a
+// retry can race its original — both can be in flight at once, not just one
+// after the other. Only the mutex stops both from reading "not seen yet"
+// before either writes "seen". Fire the same batch from many goroutines and
+// require the dedup guarantee to hold under real concurrency, not just when
+// called sequentially.
+func TestPieServerDeliverIsSafeUnderConcurrentDuplicates(t *testing.T) {
+	s := NewPieServer("run-1")
+	req := &rpc.DeliverRequest{
+		RunId: "run-1", Superstep: 0, SrcPartition: 1,
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Value: 7}},
+	}
+
+	const n = 50
+	var wg sync.WaitGroup
+	var accepted atomic.Int32
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := s.Deliver(context.Background(), req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if resp.GetAccepted() {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := accepted.Load(); got != 1 {
+		t.Errorf("accepted count = %d across %d concurrent deliveries of the same batch, want exactly 1", got, n)
+	}
+	if got := len(s.Inbox(pie.PartitionID(2), 0)); got != 1 {
+		t.Errorf("inbox holds %d messages after %d concurrent deliveries of the same batch, want 1", got, n)
 	}
 }
 
