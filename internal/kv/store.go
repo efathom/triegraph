@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -30,6 +31,32 @@ import (
 type Store struct {
 	db      *badger.DB
 	managed bool
+
+	// dropMu serialises bulk prefix drops against writes.
+	//
+	// Badger's DropPrefix stops the write goroutine BEFORE it takes the read
+	// timestamp it needs (prepareToDrop, then filterPrefixesToDrop -> View ->
+	// readTs). A commit already in flight is then stranded: its callback waits
+	// for the writer that was just stopped to drain its request, so it never
+	// marks the transaction done, so the read timestamp never advances. The
+	// drop waits for that watermark forever, and because readTs gates every
+	// transaction, so does every later read and write on the store.
+	//
+	// Observed as a 10-minute CI hang with the write goroutine absent from the
+	// dump entirely. Holding this for the duration of each write, and
+	// exclusively across the drop, means there is no in-flight commit for the
+	// drop to strand. It costs nothing in stall time: Badger already blocks
+	// writes store-wide for the length of a DropPrefix, which is what
+	// MaxBlockedWriteWait exists to wait out.
+	dropMu sync.RWMutex
+}
+
+// write runs a Badger write under the drop guard. Every path that commits
+// must go through this; see dropMu.
+func (s *Store) write(fn func() error) error {
+	s.dropMu.RLock()
+	defer s.dropMu.RUnlock()
+	return fn()
 }
 
 type Options struct {
@@ -115,7 +142,9 @@ func (s *Store) Update(fn func(*Txn) error) error {
 	if s.managed {
 		return ErrManaged
 	}
-	return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+	return s.write(func() error {
+		return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+	})
 }
 
 // UpdateAt runs fn in a read-write transaction committed at commitTs.
@@ -129,7 +158,7 @@ func (s *Store) UpdateAt(commitTs uint64, fn func(*Txn) error) error {
 	if err := fn(&Txn{t: t}); err != nil {
 		return err
 	}
-	return t.CommitAt(commitTs, nil)
+	return s.write(func() error { return t.CommitAt(commitTs, nil) })
 }
 
 // ViewAt runs fn in a read-only transaction pinned at ts — the

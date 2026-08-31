@@ -131,7 +131,7 @@ func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
 			return err
 		}
 	}
-	return wb.Flush()
+	return s.write(wb.Flush)
 }
 
 // PartitionSize estimates a partition's on-disk bytes.
