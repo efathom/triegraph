@@ -85,14 +85,27 @@ func (s *inprocSide) Send(ctx context.Context, superstep uint64, msgs []Msg) err
 	// ctx is not used since Send never blocks.
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
+
+	// Validate the whole batch — every destination, and the sender itself
+	// — before mutating anything. Checking as-we-go would deliver the
+	// messages before the bad one and then error, leaving received > sent
+	// for this superstep (a batch [{Dst:2},{Dst:3}] with 3 unregistered
+	// would deposit the message to 2 before failing on 3); checking the
+	// sender only after the append loop has the same problem in reverse, an
+	// unregistered sender depositing every message before erroring.
+	// Validating everything up front means an error here is a guarantee
+	// that nothing in the batch was delivered.
+	if _, ok := s.x.sent[s.pid]; !ok {
+		return fmt.Errorf("sender partition %d not registered", s.pid)
+	}
 	for _, m := range msgs {
 		if _, ok := s.x.inbox[m.Dst]; !ok {
 			return fmt.Errorf("destination partition %d not registered", m.Dst)
 		}
-		s.x.inbox[m.Dst][superstep] = append(s.x.inbox[m.Dst][superstep], m)
 	}
-	if _, ok := s.x.sent[s.pid]; !ok {
-		return fmt.Errorf("sender partition %d not registered", s.pid)
+
+	for _, m := range msgs {
+		s.x.inbox[m.Dst][superstep] = append(s.x.inbox[m.Dst][superstep], m)
 	}
 	s.x.sent[s.pid][superstep] += len(msgs)
 	return nil
@@ -106,7 +119,15 @@ func (s *inprocSide) Recv(ctx context.Context, superstep uint64) ([]Msg, error) 
 	}
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
-	return s.x.inbox[s.pid][superstep], nil
+	// A copy, not the backing slice — same hazard PieServer.Inbox's doc
+	// comment spells out (internal/server/pie.go): this feeds straight into
+	// IncEval's msgs argument, and a caller that sorts, zeroes, or reuses
+	// that slice's backing array would corrupt this exchange's own stored
+	// state, corrupting a later Recv for the same key.
+	src := s.x.inbox[s.pid][superstep]
+	out := make([]Msg, len(src))
+	copy(out, src)
+	return out, nil
 }
 
 func (s *inprocSide) Sent(superstep uint64) int {

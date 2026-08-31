@@ -67,13 +67,28 @@ func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Ms
 		// crosses into a real RPC, so this is where the deadline has to be
 		// added -- Runtime cannot know it is about to talk to a network.
 		dctx, cancel := context.WithTimeout(ctx, rpc.MaxDeadline)
-		_, err = cl.Deliver(dctx, &rpc.DeliverRequest{
+		resp, err := cl.Deliver(dctx, &rpc.DeliverRequest{
 			RunId: g.runID, Superstep: superstep,
 			SrcPartition: uint32(g.self), Msgs: batch,
 		})
 		cancel()
 		if err != nil {
 			return err
+		}
+		// Accepted is false exactly when the receiver had already seen
+		// this (run_id, superstep, src_partition) triple and dropped the
+		// batch as a dedup duplicate (see PieServer.Deliver). No retry
+		// policy is configured anywhere -- rpc.DialOptions sets none -- so
+		// nothing in this codebase should ever legitimately re-send a
+		// Deliver call for the same triple; a dropped batch here is
+		// therefore a real anomaly, not routine dedup to shrug off.
+		// Ignoring it would let Send count these messages as sent (below)
+		// while the receiver never counted them received, which surfaces
+		// one barrier later as ErrBarrierInvariant -- the wrong diagnosis,
+		// since the actual fault is a dropped batch, not a broken barrier.
+		if !resp.GetAccepted() {
+			return fmt.Errorf("pie: node %d rejected batch for superstep %d from source partition %d as a duplicate",
+				node, superstep, g.self)
 		}
 	}
 	g.mu.Lock()

@@ -13,12 +13,19 @@ import (
 
 // OpenFragment prepares one partition's storage-backed view for a PIE run.
 //
-// Order is the whole correctness argument, and it is the caller's
-// responsibility, not this function's: tsRead must come from PD BEFORE this
-// call is made. ReadBarrier then blocks until THIS replica has applied
-// everything the group had committed AT THE MOMENT the barrier was issued.
-// Because tsRead predates the barrier, every commit at or below tsRead was
-// made before the barrier was issued, so the barrier's guarantee covers it.
+// tsRead is an ordering token, not a snapshot pin. OpenFragment never opens
+// a ts-pinned view: Vertices and cursorGraph both read through
+// cluster.Node.Read, which is local-latest, the same as any other caller of
+// it. tsRead's entire job is to force the caller to obtain a timestamp from
+// PD BEFORE this call, not to change what gets read once the call is made.
+// That ordering — tsRead first, ReadBarrier second — is the whole
+// correctness argument, and it is the caller's responsibility, not this
+// function's: ReadBarrier blocks until THIS replica has applied everything
+// the group had committed AT THE MOMENT the barrier was issued. Because
+// tsRead predates the barrier, every commit at or below tsRead was made
+// before the barrier was issued, so the barrier's guarantee covers it —
+// reads taken after the barrier are then reads of local state that is at
+// least as fresh as tsRead was, not reads pinned to it.
 //
 // There is no way to compare tsRead (an HLC timestamp) against this
 // replica's applied Raft index directly — they are different domains. This
@@ -28,9 +35,19 @@ import (
 // local applied index (see cluster.Node.ReadBarrier).
 //
 // Get the order backwards — barrier first, ts_read taken after — and a
-// fragment can open against a replica that has not yet applied a commit its
-// snapshot should contain: a silently short answer, the same failure class
-// as a lost update.
+// fragment can open against a replica that has not yet applied a commit
+// tsRead should have covered: a silently short answer, the same failure
+// class as a lost update.
+//
+// Pinning an actual snapshot at tsRead (Store.ViewAt with a non-zero ts)
+// requires a managed store, which this codebase never opens; that is a
+// storage-layer change outside this milestone, not something deferred by
+// oversight. Until it lands, see Vertices below for what "local-latest,
+// not pinned" means for an algorithm running across several supersteps.
+//
+// src is an already-built exec.CursorSource that the caller constructs
+// before this call. OpenFragment has no way to verify it was opened
+// consistently with tsRead; that, too, is on the caller.
 func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 	pid pie.PartitionID, tsRead uint64) (pie.FragmentView, error) {
 
@@ -78,9 +95,16 @@ func (f *storeFragment) Owns(v uint64) bool { return f.rng.Contains(v) }
 // OwnerOf resolves a non-local vertex through the partition directory.
 // Wiring that directory in is a later milestone (the run driver that
 // dispatches boundary messages by owner, not this task), so today every
-// vertex outside this partition's range reports "unknown" — which makes a
-// boundary edge visible to the algorithm rather than silently dropped,
-// which is what a wrong "not owned by anyone" answer would do.
+// vertex outside this partition's range reports (0, false) unconditionally.
+//
+// pie.FragmentView has no third state for "unknown" — (0, false) IS "not
+// owned by anyone I know", and maxid.go's spread does nothing when ok is
+// false: the boundary edge is silently dropped, not surfaced. So a
+// multi-partition run over storeFragments today converges immediately,
+// emits zero boundary messages, and returns a partition-local answer that
+// looks like a clean fixpoint. That is a wrong answer with no error, not a
+// visible failure — do not read this stub as safe until the directory is
+// wired in.
 func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) { return 0, false }
 
 // Vertices enumerates this partition's actual vertices by scanning the
@@ -89,9 +113,13 @@ func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) { return 0, fa
 // COULD live here; a partition's allocated ids are not contiguous from Lo,
 // so only a scan of what actually exists answers "which ones DO".
 //
-// It re-reads the store on every call rather than caching for the same
-// reason Owns is not a cached set: a cached list goes stale the moment a
-// vertex is created.
+// It re-reads the store on every call rather than caching. That is the
+// right call for a live view of local-latest state, but it has a real
+// consequence for a run pinned at ts_read in name only (see OpenFragment's
+// doc comment: there is no actual snapshot pin): two Vertices() calls
+// within the same run can return different vertex sets if a vertex is
+// created in this partition between them. An algorithm driven by this
+// fragment must not assume a constant vertex count across supersteps.
 //
 // The scan runs inside one Node.Read, so a caller that stops early (yield
 // returns false) is cheap: returning kv.ErrStopScan unwinds the underlying

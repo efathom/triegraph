@@ -23,6 +23,14 @@ func (MaxID) PEval(ctx context.Context, frag FragmentView) State {
 func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State, msgs []Msg) (State, bool) {
 	raised := map[uint64]uint64{}
 	for _, m := range msgs {
+		// A correct Placement never routes a message here for a vertex this
+		// fragment doesn't own, but st.Value[m.Vertex] defaults to 0 for an
+		// unknown key, so a misrouted message would otherwise silently
+		// create a Value entry for a foreign vertex that then reaches
+		// Assemble. Guard against that rather than trust routing blindly.
+		if !frag.Owns(m.Vertex) {
+			continue
+		}
 		if m.Value > st.Value[m.Vertex] {
 			st.Value[m.Vertex] = m.Value
 			raised[m.Vertex] = m.Value

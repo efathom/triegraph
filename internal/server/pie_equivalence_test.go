@@ -20,19 +20,31 @@ const bufSize = 1 << 20
 // The same algorithm over the same graph must give identical results whether
 // messages went through channels or gRPC. Without this the two exchanges
 // drift and only one of them is ever really tested.
+//
+// Values alone is not enough: Result.Messages is the milestone's headline
+// measured output, and Supersteps is how many rounds it took to get there.
+// A version of this test that only compared Values would pass unchanged if
+// the gRPC path sent twice as many messages, or took twice as many
+// supersteps, to reach the same answer -- so all three are compared here.
 func TestInProcAndGRPCExchangesAgree(t *testing.T) {
 	graph := func() []pie.FragmentView { return twoPartitionChain() }
 
 	inproc := runInProc(t, graph())
 	overGRPC := runOverGRPC(t, graph())
 
-	if len(inproc) != len(overGRPC) {
-		t.Fatalf("in-process produced %d values, gRPC %d", len(inproc), len(overGRPC))
+	if len(inproc.Values) != len(overGRPC.Values) {
+		t.Fatalf("in-process produced %d values, gRPC %d", len(inproc.Values), len(overGRPC.Values))
 	}
-	for v, want := range inproc {
-		if got := overGRPC[v]; got != want {
+	for v, want := range inproc.Values {
+		if got := overGRPC.Values[v]; got != want {
 			t.Errorf("vertex %d: in-process %d, gRPC %d", v, want, got)
 		}
+	}
+	if inproc.Messages != overGRPC.Messages {
+		t.Errorf("Messages diverged: in-process %d, gRPC %d", inproc.Messages, overGRPC.Messages)
+	}
+	if inproc.Supersteps != overGRPC.Supersteps {
+		t.Errorf("Supersteps diverged: in-process %d, gRPC %d", inproc.Supersteps, overGRPC.Supersteps)
 	}
 }
 
@@ -76,7 +88,7 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 	}
 }
 
-func runInProc(t *testing.T, frags []pie.FragmentView) map[uint64]uint64 {
+func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result {
 	t.Helper()
 	x := pie.NewInProc([]pie.PartitionID{1, 2})
 	res, err := pie.NewRuntime(pie.Options{MaxSupersteps: 50}).
@@ -84,10 +96,10 @@ func runInProc(t *testing.T, frags []pie.FragmentView) map[uint64]uint64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res.Values
+	return res
 }
 
-func runOverGRPC(t *testing.T, frags []pie.FragmentView) map[uint64]uint64 {
+func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result {
 	t.Helper()
 	const runID = "run-grpc-equivalence"
 
@@ -134,7 +146,7 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) map[uint64]uint64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return res.Values
+	return res
 }
 
 // startBufconnPieServer serves srv over an in-memory bufconn listener and

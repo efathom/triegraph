@@ -3,6 +3,14 @@
 //
 // It deliberately imports no transport and no internal/cluster, so the whole
 // BSP loop runs in one process under test. internal/server does the wiring.
+//
+// Nothing outside tests constructs OpenFragment, NewGRPCExchange,
+// NewPieServer, NewInProc, NewRuntime, or StaticPlacement (or calls
+// rpc.RegisterPieServer) today, and that is expected at this milestone: the
+// run driver that wires these into a live cluster -- opening fragments,
+// placing partitions, driving Runtime.Run against real nodes -- is M3-3.
+// This milestone ships the runtime and proves it (against MaxID and the
+// in-process/gRPC equivalence test); it does not ship anything that runs it.
 package pie
 
 import (
@@ -18,6 +26,9 @@ type NodeID uint64
 
 // Msg is one boundary message: a value delivered to a vertex the sender does
 // not own.
+//
+// Value is uint64, narrower than spec §9.1's Assemble(partials []S) any: see
+// State's doc comment for why, and what changes when that narrowing is lifted.
 type Msg struct {
 	Dst    PartitionID
 	Vertex uint64
@@ -39,6 +50,17 @@ type FragmentView interface {
 }
 
 // State is one fragment's partial result plus the messages it wants sent.
+//
+// Value is map[uint64]uint64, narrower than spec §9.1's generic
+// PieAlgorithm[S any] with Assemble(partials []S) any. MaxID (the only
+// algorithm this milestone ships) needs nothing wider: ids and their
+// propagated max are both uint64. M3-3's algorithms will not fit this --
+// PageRank's residues and SSSP's edge weights are floating-point, not
+// uint64 -- so generalising State.Value (and Msg.Value, and the matching
+// PieMsg.value field in proto/pie.proto) to something like a type
+// parameter or a oneof is M3-3's problem to solve, not this milestone's.
+// Narrowing to uint64 here was a deliberate scope cut to ship the runtime
+// and prove it against MaxID's closed-form answer, not an oversight.
 type State struct {
 	Value map[uint64]uint64
 	Out   []Msg

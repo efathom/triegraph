@@ -104,30 +104,38 @@ func TestInProcReleaseIsIdempotent(t *testing.T) {
 	}
 }
 
-// Send must reject messages to unregistered destination partitions.
+// Send must reject a batch containing an unregistered destination, and must
+// not deliver any part of that batch when it does — see inprocSide.Send's
+// comment on why validation happens before mutation.
 func TestInProcSendRejectsUnregisteredDestination(t *testing.T) {
 	x := NewInProc([]PartitionID{1, 2})
 	ctx := context.Background()
 
-	// Try to send to partition 3, which was not registered
-	err := x.For(1).Send(ctx, 0, []Msg{{Dst: 3, Vertex: 1, Value: 1}})
+	// The bad destination (3) sits in the middle of the batch. A
+	// validate-then-mutate Send must reject the whole batch, not just the
+	// offending message, so partition 2 must land NEITHER surrounding
+	// message — an append-then-validate Send would have delivered the
+	// first one before erroring on the second.
+	err := x.For(1).Send(ctx, 0, []Msg{
+		{Dst: 2, Vertex: 1, Value: 1},
+		{Dst: 3, Vertex: 2, Value: 2},
+		{Dst: 2, Vertex: 3, Value: 3},
+	})
 	if err == nil {
-		t.Fatal("Send to unregistered partition 3 should return an error")
+		t.Fatal("Send with an unregistered destination in the batch should return an error")
 	}
 	if err.Error() != "destination partition 3 not registered" {
 		t.Errorf("got error %q, want 'destination partition 3 not registered'", err)
 	}
 
-	// Verify no message was sent (message to 2 should still work)
-	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 1, Value: 1}}); err != nil {
-		t.Fatal(err)
-	}
+	// Verify no message was sent: partition 2's inbox for superstep 0 must
+	// be empty, not just missing the message addressed to partition 3.
 	x.Release(0)
 	got, err := x.For(2).Recv(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 {
-		t.Fatalf("got %d messages, want 1", len(got))
+	if len(got) != 0 {
+		t.Fatalf("got %d messages, want 0 (whole batch should have been rejected): %+v", len(got), got)
 	}
 }

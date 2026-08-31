@@ -9,6 +9,14 @@ import (
 // ErrNoFixpoint means the run hit its superstep cap without converging.
 var ErrNoFixpoint = errors.New("pie: no fixpoint within the superstep cap")
 
+// ErrBarrierInvariant means settled's sent/received comparison disagreed
+// after every Exchange in this run reported delivery complete. Given the
+// synchronous-delivery precondition documented on settled, that should be
+// unreachable; it firing means an Exchange implementation violated that
+// precondition, not that messages are merely still in flight, so it is
+// reported as a hard failure rather than something a caller retries.
+var ErrBarrierInvariant = errors.New("pie: barrier invariant violated: sent/received counts disagree after synchronous delivery")
+
 type Options struct {
 	// MaxSupersteps bounds a run. An algorithm that does not converge must
 	// fail loudly rather than spin: 0 means 100.
@@ -35,6 +43,18 @@ type Result struct {
 
 // Runtime is the coordinator: it owns superstep barriers, convergence, and
 // Assemble. Boundary messages never pass through it.
+//
+// The control plane is in-process only, today. settled and inFlight call
+// ex(pid).Sent/Received directly on Go Exchange values — for GRPCExchange
+// that means reading a counter on the object and a local map on
+// *PieServer, which requires the Runtime to hold live handles into every
+// fragment's exchange, i.e. to be co-located with all of them.
+// proto/pie.proto defines only Deliver; there is no barrier-report or
+// release RPC. So a genuinely multi-node run — one where the coordinator
+// is a process separate from every fragment's node — is not yet possible
+// with what this milestone defines. That is an intentional boundary, not
+// an oversight: the run driver that would distribute this (barrier-report
+// and release RPCs included) is M3-3.
 type Runtime struct{ opts Options }
 
 func NewRuntime(opts Options) *Runtime { return &Runtime{opts: opts.withDefaults()} }
@@ -65,7 +85,7 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 
 	for step := uint64(0); ; step++ {
 		if !r.settled(ex, frags, step) {
-			return Result{}, fmt.Errorf("pie: superstep %d: messages still in flight", step)
+			return Result{}, fmt.Errorf("pie: superstep %d: %w", step, ErrBarrierInvariant)
 		}
 		release(step)
 
@@ -102,7 +122,25 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 
 // settled reports whether every message sent for this superstep has landed.
 // The counts are monotonic within a superstep, so comparing the totals is a
-// complete answer — no vector clocks, no acknowledgement storms.
+// complete answer — no vector clocks, no acknowledgement storms — but only
+// under a precondition this function does not check: both Send
+// implementations in this codebase are synchronous to delivery.
+// inprocSide.Send appends to the destination's inbox under the shared lock
+// before returning; GRPCExchange.Send blocks on every Deliver call — which
+// the receiver has fully applied before responding — before incrementing
+// its own sent counter. So by the time any Send call returns, its messages
+// are already reflected in Received on the far side; sent and received can
+// only ever be observed equal or with received lagging by messages whose
+// Send call has not yet returned, never the other way round, and a single
+// poll after every fragment's superstep work is done is a complete answer.
+//
+// The design's re-collect loop ("if sent > received, wait and re-collect")
+// describes what an asynchronous or streaming Exchange would need instead:
+// one where Send can return before the message is visible to Received. Both
+// exchanges here are synchronous, so that loop would never iterate — it
+// would be dead code kept only to satisfy the document, not the
+// implementation. If a future Exchange relaxes synchronous delivery, this
+// function is exactly where the re-collect loop has to be added back.
 func (r *Runtime) settled(ex func(PartitionID) Exchange, frags []FragmentView, step uint64) bool {
 	var sent, received int
 	for _, f := range frags {
