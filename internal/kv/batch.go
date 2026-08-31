@@ -89,20 +89,22 @@ func (s *Store) ApplyOps(ops []Op) error {
 		return ErrManaged
 	}
 	return retryWhileBlocked(func() error {
-		wb := s.db.NewWriteBatch()
-		defer wb.Cancel()
-		for _, op := range ops {
-			var err error
-			if op.Delete {
-				err = wb.Delete(op.Key)
-			} else {
-				err = wb.Set(op.Key, op.Val)
+		return s.write(func() error {
+			wb := s.db.NewWriteBatch()
+			defer wb.Cancel()
+			for _, op := range ops {
+				var err error
+				if op.Delete {
+					err = wb.Delete(op.Key)
+				} else {
+					err = wb.Set(op.Key, op.Val)
+				}
+				if err != nil {
+					return err
+				}
 			}
-			if err != nil {
-				return err
-			}
-		}
-		return wb.Flush()
+			return wb.Flush()
+		})
 	})
 }
 
@@ -130,7 +132,7 @@ func (s *Store) ApplyOpsAt(commitTs uint64, ops []Op) error {
 				return err
 			}
 		}
-		return t.CommitAt(commitTs, nil)
+		return s.write(func() error { return t.CommitAt(commitTs, nil) })
 	})
 }
 
@@ -144,6 +146,10 @@ func (s *Store) DropPrefix(prefix []byte) error {
 	if s.managed {
 		return ErrManaged
 	}
+	// Exclusive: no commit may be in flight when Badger stops the write
+	// goroutine. See Store.dropMu.
+	s.dropMu.Lock()
+	defer s.dropMu.Unlock()
 	return s.db.DropPrefix(prefix)
 }
 

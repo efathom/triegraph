@@ -188,8 +188,23 @@ func TestApplyOpsWaitsOutADropPrefix(t *testing.T) {
 		}
 		wrote++
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("DropPrefix: %v", err)
+	// Bounded on purpose. A DropPrefix that never returns used to hang here
+	// until the package-wide 10-minute timeout killed every test in kv, with
+	// the real cause buried in a goroutine dump. Badger stops the write
+	// goroutine before DropPrefix takes the read timestamp it needs, so an
+	// in-flight commit that the stopped writer was going to drain deadlocks
+	// the store: the commit waits for a writer that is gone, DropPrefix waits
+	// for that commit's watermark, and every later read and write waits too.
+	// Failing fast here names it instead.
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DropPrefix: %v", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("DropPrefix did not return within 60s — the store is deadlocked: " +
+			"an in-flight commit is waiting for the write goroutine DropPrefix stopped, " +
+			"and DropPrefix is waiting for that commit's read timestamp")
 	}
 	if blocked != 0 {
 		t.Errorf("%d writes returned ErrBlockedWrites; they must wait instead", blocked)
@@ -198,4 +213,58 @@ func TestApplyOpsWaitsOutADropPrefix(t *testing.T) {
 		t.Fatal("no writes completed during the drop")
 	}
 	t.Logf("%d writes completed during DropPrefix, %d blocked", wrote, blocked)
+}
+
+// REGRESSION: DropPrefix must not begin while a write is in flight.
+//
+// Badger's DropPrefix stops the write goroutine before taking the read
+// timestamp it needs. A commit already in flight is then stranded — its
+// callback waits for the writer that was just stopped, so the transaction
+// watermark never advances, so the drop waits forever, and since readTs gates
+// every transaction the whole store hangs behind it. Production reaches this
+// through cluster merge and snapshot install, which drop one partition's
+// prefix while other partitions' apply loops are writing.
+//
+// The guard is what makes that impossible, so this pins the guard rather than
+// the timing race, which is not reproducible on demand.
+func TestDropPrefixWaitsForInFlightWrites(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.ApplyOps([]Op{{Key: append(PartitionTagPrefix(3, TagVertexStub), 1), Val: []byte("v")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stand in for a write that has entered Badger's commit path.
+	s.dropMu.RLock()
+
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- s.DropPrefix(PartitionPrefix(3))
+	}()
+	<-started
+
+	select {
+	case <-done:
+		s.dropMu.RUnlock()
+		t.Fatal("DropPrefix ran while a write was in flight; Badger will strand that " +
+			"commit when it stops the write goroutine and the store will deadlock")
+	case <-time.After(250 * time.Millisecond):
+		// Correct: still waiting.
+	}
+
+	s.dropMu.RUnlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DropPrefix after the write finished: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("DropPrefix never completed after the in-flight write finished")
+	}
 }
