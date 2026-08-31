@@ -87,6 +87,17 @@ type DeliverRequest struct {
 	// retry can duplicate one, and a duplicated batch silently corrupts an
 	// aggregate — a wrong answer with no error — so receivers drop a batch
 	// they have already accepted for this triple.
+	//
+	// This triple has no room for a chunk index. Today Send issues one
+	// Deliver per (node, superstep) with no chunking, against a 32 MiB frame
+	// cap; if a future change splits a large batch across multiple Deliver
+	// calls without adding something to this key, every chunk after the
+	// first becomes indistinguishable from a retry of the first and is
+	// silently dropped by the same dedup this comment describes — the exact
+	// failure the group-by-node design in GRPCExchange.Send exists to
+	// prevent, reintroduced by chunking instead. Whoever adds chunking must
+	// add a chunk index to this key at the same time; do not add one
+	// speculatively now, since an unused field is its own kind of trap.
 	RunId         string    `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	Superstep     uint64    `protobuf:"varint,2,opt,name=superstep,proto3" json:"superstep,omitempty"`
 	SrcPartition  uint32    `protobuf:"varint,3,opt,name=src_partition,json=srcPartition,proto3" json:"src_partition,omitempty"`
