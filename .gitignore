@@ -23,3 +23,6 @@ internal/bolt/testdata/fuzz/
 
 # Local scratch
 /tmp/
+
+# SDD subagent workspace (ledger, briefs, review packages)
+/.superpowers/
