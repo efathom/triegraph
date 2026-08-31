@@ -122,7 +122,14 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
-	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{Interval: cfg.GCInterval, ValueLogGC: true})
+	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{
+		Interval:   cfg.GCInterval,
+		ValueLogGC: true,
+		// Truncation stops at what the DATA store has applied, not at
+		// raftdb's index: the two diverge after a crash, and recovery
+		// replays from the data store's. See GCConfig.AppliedFloor.
+		AppliedFloor: n.appliedFloor,
+	})
 	return n, nil
 }
 

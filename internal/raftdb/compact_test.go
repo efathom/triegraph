@@ -109,3 +109,60 @@ func TestRunGCLeavesUnappliedLogsAlone(t *testing.T) {
 		t.Errorf("FirstIndex = %d, want 1 — nothing is applied, nothing may be discarded", fi)
 	}
 }
+
+// GC truncates to raftdb's applied index, but after a crash that index is an
+// UPPER BOUND rather than what the state machine actually holds. kvdb runs
+// with SyncWrites off — the Raft log is its durability — so a kill can lose
+// data writes whose applied index raftdb has already fsynced.
+// internal/cluster recovers by replaying from the honest index it reads back
+// out of kvdb, so every entry above THAT index has to survive truncation.
+//
+// KeepEntries is the only slack standing between the two. Once the crash gap
+// exceeds it, GC discards entries the node is about to replay and the node can
+// no longer recover from its own log at all: it needs a snapshot, which is
+// exactly what truncation was supposed to have left it able to avoid.
+func TestGCKeepsEntriesARecoveringNodeMustReplay(t *testing.T) {
+	db := openTestDB(t)
+	s, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		lastIndex = 200
+		// What raftdb fsynced before the kill.
+		raftdbApplied = 200
+		// What kvdb honestly holds, and therefore what cluster.Node passes as
+		// GroupConfig.Applied on restart. The gap is the writes the crash took.
+		honestApplied = 100
+		// Far smaller than the gap, which is the whole point.
+		keep = 20
+	)
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= lastIndex; i++ {
+		e = append(e, &raftpb.Entry{
+			Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)},
+		})
+	}
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApplied(raftdbApplied); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.gcOnce(GCConfig{
+		KeepEntries:  keep,
+		AppliedFloor: func(uint64) uint64 { return honestApplied },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The node restarts and raft replays from honestApplied+1.
+	fi, _ := s.FirstIndex()
+	if _, err := s.Entries(honestApplied+1, honestApplied+2, 1<<20); err != nil {
+		t.Fatalf("entry %d was discarded by GC (FirstIndex is now %d): a node "+
+			"recovering from kvdb's honest index %d must replay %d..%d and can "+
+			"no longer do so from its own log: %v",
+			honestApplied+1, fi, honestApplied, honestApplied+1, lastIndex, err)
+	}
+}

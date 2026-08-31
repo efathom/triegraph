@@ -190,6 +190,25 @@ func (n *Node) rejectTxn(pid uint32, index uint64, verdict error) error {
 // From kvdb, deliberately. raftdb runs with SyncWrites on and kvdb does not,
 // so after a crash raftdb's applied index can be ahead of the data. Starting
 // raft from that number would skip entries the state machine never saw.
+// appliedFloor reports the lowest index partition `group` must still be able
+// to replay from, for the log-truncation loop.
+//
+// It answers from kvdb for the same reason startGroup does: raftdb's applied
+// index is an upper bound that a crash can leave above the state machine, and
+// recovery replays from the index kvdb honestly holds. Truncating on raftdb's
+// index alone can therefore discard entries a restarting node still needs.
+//
+// An unreadable index yields zero, which keeps the entire log. Retaining too
+// much costs disk; retaining too little costs a node that cannot recover from
+// its own log at all.
+func (n *Node) appliedFloor(group uint64) uint64 {
+	idx, err := n.readAppliedIndex(uint32(group))
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+
 func (n *Node) readAppliedIndex(pid uint32) (uint64, error) {
 	var idx uint64
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {

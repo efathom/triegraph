@@ -703,8 +703,13 @@ func (x *BootstrapResponse) GetAlready() bool {
 
 type TsoRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// count is how many consecutive timestamps to reserve. 1 is a single
-	// timestamp; coordinators lease larger windows (spec §7.2).
+	// count is how many consecutive timestamps to reserve.
+	//
+	// Transaction clients ask for 1. They deliberately do NOT reserve windows:
+	// leased ranges are unique but not ordered by use, so a client holding an
+	// older range can commit below a snapshot another client has already read,
+	// where prewrite's conflict check cannot see it (spec §7.2). Larger counts
+	// remain available for server-side allocation.
 	Count         uint32 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
