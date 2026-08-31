@@ -77,3 +77,57 @@ func TestInProcCountsSentAndReceived(t *testing.T) {
 		t.Errorf("Received(0) = %d, want 2 — the barrier compares these totals", got)
 	}
 }
+
+// Release must be idempotent: calling it multiple times for the same superstep
+// must not panic (no double-close of the gate channel).
+func TestInProcReleaseIsIdempotent(t *testing.T) {
+	x := NewInProc([]PartitionID{1, 2})
+	ctx := context.Background()
+
+	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 5, Value: 3}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First release
+	x.Release(0)
+
+	// Second release should not panic
+	x.Release(0)
+
+	// Recv should still work after multiple releases
+	got, err := x.For(2).Recv(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Vertex != 5 || got[0].Value != 3 {
+		t.Fatalf("partition 2 received %+v, want one message for vertex 5 value 3", got)
+	}
+}
+
+// Send must reject messages to unregistered destination partitions.
+func TestInProcSendRejectsUnregisteredDestination(t *testing.T) {
+	x := NewInProc([]PartitionID{1, 2})
+	ctx := context.Background()
+
+	// Try to send to partition 3, which was not registered
+	err := x.For(1).Send(ctx, 0, []Msg{{Dst: 3, Vertex: 1, Value: 1}})
+	if err == nil {
+		t.Fatal("Send to unregistered partition 3 should return an error")
+	}
+	if err.Error() != "destination partition 3 not registered" {
+		t.Errorf("got error %q, want 'destination partition 3 not registered'", err)
+	}
+
+	// Verify no message was sent (message to 2 should still work)
+	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 1, Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	x.Release(0)
+	got, err := x.For(2).Recv(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d messages, want 1", len(got))
+	}
+}

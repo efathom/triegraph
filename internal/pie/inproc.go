@@ -2,6 +2,7 @@ package pie
 
 import (
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -23,17 +24,19 @@ type Exchange interface {
 // InProc is the single-process Exchange. It is not a test double: fragments
 // co-located on one node should skip the network.
 type InProc struct {
-	mu       sync.Mutex
-	inbox    map[PartitionID]map[uint64][]Msg
-	sent     map[PartitionID]map[uint64]int
-	released map[uint64]chan struct{}
+	mu            sync.Mutex
+	inbox         map[PartitionID]map[uint64][]Msg
+	sent          map[PartitionID]map[uint64]int
+	released      map[uint64]chan struct{}
+	releasedSteps map[uint64]bool // Track which supersteps have been released; Release is idempotent.
 }
 
 func NewInProc(pids []PartitionID) *InProc {
 	x := &InProc{
-		inbox:    map[PartitionID]map[uint64][]Msg{},
-		sent:     map[PartitionID]map[uint64]int{},
-		released: map[uint64]chan struct{}{},
+		inbox:         map[PartitionID]map[uint64][]Msg{},
+		sent:          map[PartitionID]map[uint64]int{},
+		released:      map[uint64]chan struct{}{},
+		releasedSteps: map[uint64]bool{},
 	}
 	for _, p := range pids {
 		x.inbox[p] = map[uint64][]Msg{}
@@ -46,7 +49,21 @@ func NewInProc(pids []PartitionID) *InProc {
 func (x *InProc) For(pid PartitionID) Exchange { return &inprocSide{x: x, pid: pid} }
 
 // Release marks a superstep's delivery complete, unblocking every Recv.
-func (x *InProc) Release(superstep uint64) { close(x.gate(superstep)) }
+// Release is idempotent; calling it multiple times for the same superstep is safe.
+func (x *InProc) Release(superstep uint64) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.releasedSteps[superstep] {
+		return // Already released, idempotent.
+	}
+	c, ok := x.released[superstep]
+	if !ok {
+		c = make(chan struct{})
+		x.released[superstep] = c
+	}
+	x.releasedSteps[superstep] = true
+	close(c)
+}
 
 func (x *InProc) gate(superstep uint64) chan struct{} {
 	x.mu.Lock()
@@ -65,10 +82,17 @@ type inprocSide struct {
 }
 
 func (s *inprocSide) Send(ctx context.Context, superstep uint64, msgs []Msg) error {
+	// ctx is not used since Send never blocks.
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
 	for _, m := range msgs {
+		if _, ok := s.x.inbox[m.Dst]; !ok {
+			return fmt.Errorf("destination partition %d not registered", m.Dst)
+		}
 		s.x.inbox[m.Dst][superstep] = append(s.x.inbox[m.Dst][superstep], m)
+	}
+	if _, ok := s.x.sent[s.pid]; !ok {
+		return fmt.Errorf("sender partition %d not registered", s.pid)
 	}
 	s.x.sent[s.pid][superstep] += len(msgs)
 	return nil
