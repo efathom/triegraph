@@ -1,0 +1,88 @@
+package pie
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"triegraph/internal/analytics"
+)
+
+// Two partitions joined by one boundary edge: 1 -> 2 -> 3, split 1|{2,3}.
+// Every vertex must end at 3, which requires messages to cross both ways.
+func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
+	frags := []FragmentView{
+		&memFragment{
+			pid:     1,
+			graph:   analytics.MapGraph{1: {2}},
+			owns:    map[uint64]bool{1: true},
+			ownerOf: map[uint64]PartitionID{2: 2, 3: 2},
+		},
+		&memFragment{
+			pid:     2,
+			graph:   analytics.MapGraph{2: {3}, 3: {1}},
+			owns:    map[uint64]bool{2: true, 3: true},
+			ownerOf: map[uint64]PartitionID{1: 1},
+		},
+	}
+	x := NewInProc([]PartitionID{1, 2})
+	r := NewRuntime(Options{MaxSupersteps: 50})
+
+	res, err := r.Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []uint64{1, 2, 3} {
+		if res.Values[v] != 3 {
+			t.Errorf("vertex %d = %d, want 3 (the component maximum)", v, res.Values[v])
+		}
+	}
+	if res.Supersteps == 0 {
+		t.Error("Supersteps = 0; crossing a partition boundary requires at least one")
+	}
+	if res.Messages == 0 {
+		t.Error("Messages = 0; boundary volume is a measured output, not an assumption")
+	}
+}
+
+// A single partition with no boundary converges immediately.
+func TestRunConvergesWithoutMessages(t *testing.T) {
+	frags := []FragmentView{&memFragment{
+		pid:   1,
+		graph: analytics.MapGraph{1: {2}, 2: {3}},
+		owns:  map[uint64]bool{1: true, 2: true, 3: true},
+	}}
+	x := NewInProc([]PartitionID{1})
+	res, err := NewRuntime(Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Messages != 0 {
+		t.Errorf("Messages = %d, want 0: nothing crosses a partition here", res.Messages)
+	}
+}
+
+// A run that will not settle must stop with a clear error, not spin forever.
+func TestRunStopsAtTheSuperstepCap(t *testing.T) {
+	frags := []FragmentView{&memFragment{
+		pid:   1,
+		graph: analytics.MapGraph{1: {1}},
+		owns:  map[uint64]bool{1: true},
+	}}
+	x := NewInProc([]PartitionID{1})
+	_, err := NewRuntime(Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
+	if !errors.Is(err, ErrNoFixpoint) {
+		t.Fatalf("err = %v, want ErrNoFixpoint", err)
+	}
+}
+
+// neverConverges always reports "changed", so only the cap can stop it.
+type neverConverges struct{}
+
+func (neverConverges) PEval(ctx context.Context, frag FragmentView) State {
+	return State{Value: map[uint64]uint64{}}
+}
+func (neverConverges) IncEval(ctx context.Context, frag FragmentView, st State, msgs []Msg) (State, bool) {
+	return st, false
+}
+func (neverConverges) Assemble(partials []State) map[uint64]uint64 { return map[uint64]uint64{} }
