@@ -29,9 +29,9 @@ func TestMaxIDPEvalPropagatesLocally(t *testing.T) {
 // A vertex whose neighbor lives elsewhere must produce a boundary message.
 func TestMaxIDPEvalEmitsBoundaryMessages(t *testing.T) {
 	frag := &memFragment{
-		pid:   1,
-		graph: analytics.MapGraph{1: {9}},
-		owns:  map[uint64]bool{1: true},
+		pid:     1,
+		graph:   analytics.MapGraph{1: {9}},
+		owns:    map[uint64]bool{1: true},
 		ownerOf: map[uint64]PartitionID{9: 2},
 	}
 	st := MaxID{}.PEval(context.Background(), frag)
@@ -42,6 +42,45 @@ func TestMaxIDPEvalEmitsBoundaryMessages(t *testing.T) {
 	if m.Dst != 2 || m.Vertex != 9 || m.Value != 1 {
 		t.Errorf("message = %+v, want dst 2, vertex 9, value 1", m)
 	}
+}
+
+// A boundary vertex raised by multiple local vertices must emit exactly one final
+// message per (destination, vertex) pair, not duplicate messages during convergence.
+func TestMaxIDSpreadEmitsSingleMessagePerBoundaryVertex(t *testing.T) {
+	// Graph: local vertices 5→99, 7→99 where 99 is in partition 2.
+	// Both 5 and 7 will update the local copy of 99 during spread convergence.
+	// Spread must emit exactly one message for vertex 99 with the final max value (7).
+	frag := &memFragment{
+		pid:     1,
+		graph:   analytics.MapGraph{5: {99}, 7: {99}},
+		owns:    map[uint64]bool{5: true, 7: true},
+		ownerOf: map[uint64]PartitionID{99: 2},
+	}
+	st := MaxID{}.PEval(context.Background(), frag)
+
+	// Count messages per (dst, vertex) pair.
+	msgCount := make(map[[2]uint64]int)
+	for _, m := range st.Out {
+		key := [2]uint64{uint64(m.Dst), m.Vertex}
+		msgCount[key]++
+	}
+
+	// Should have exactly one message for vertex 99→partition 2.
+	key := [2]uint64{2, 99}
+	if count, ok := msgCount[key]; !ok || count != 1 {
+		t.Fatalf("messages for (dst=2, vertex=99): got %d, want 1. All messages: %+v", count, st.Out)
+	}
+
+	// Find the message and verify it has the final max value (7, not 5).
+	for _, m := range st.Out {
+		if m.Dst == 2 && m.Vertex == 99 {
+			if m.Value != 7 {
+				t.Errorf("message value = %d, want 7 (the max of 5 and 7)", m.Value)
+			}
+			return
+		}
+	}
+	t.Fatal("message not found")
 }
 
 // memFragment is an in-memory FragmentView for tests.

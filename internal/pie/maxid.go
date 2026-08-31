@@ -50,10 +50,12 @@ func (MaxID) Assemble(partials []State) map[uint64]uint64 {
 // spread pushes each changed vertex's value along its out-edges, keeping
 // local propagation local and emitting a message only when the neighbour
 // belongs to another partition — the boundary-only discipline of spec §8.6.
-// For local vertices, it iterates to convergence; for boundary vertices, it
-// emits messages in every superstep.
+// For local vertices, it iterates to convergence before emitting.
+// For boundary vertices, it accumulates the final converged value and emits
+// exactly one message per (destination, vertex) pair after convergence.
 func spread(frag FragmentView, value, changed map[uint64]uint64) []Msg {
-	var out []Msg
+	// Accumulate final boundary values: key is (dst, vertex), value is the max.
+	boundary := make(map[[2]uint64]uint64)
 	g := frag.Graph()
 
 	// Iterate to convergence for local vertices.
@@ -69,12 +71,22 @@ func spread(frag FragmentView, value, changed map[uint64]uint64) []Msg {
 					return true
 				}
 				if p, ok := frag.OwnerOf(w); ok {
-					out = append(out, Msg{Dst: p, Vertex: w, Value: val})
+					// Accumulate the max value for this boundary vertex.
+					key := [2]uint64{uint64(p), w}
+					if val > boundary[key] {
+						boundary[key] = val
+					}
 				}
 				return true
 			})
 		}
 		changed = next
+	}
+
+	// Emit exactly one message per boundary (destination, vertex) pair.
+	var out []Msg
+	for key, val := range boundary {
+		out = append(out, Msg{Dst: PartitionID(key[0]), Vertex: key[1], Value: val})
 	}
 	return out
 }
