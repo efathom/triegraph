@@ -40,8 +40,13 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 	if res.Supersteps == 0 {
 		t.Error("Supersteps = 0; crossing a partition boundary requires at least one")
 	}
-	if res.Messages == 0 {
-		t.Error("Messages = 0; boundary volume is a measured output, not an assumption")
+	// Exact volume, not just non-zero: partition 1 sends {2,1} once at
+	// superstep 0, partition 2 sends {1,1} once at superstep 0, and vertex 1's
+	// raised value (1 -> 3) crosses once more at superstep 1 to {2,2}. A stale
+	// State.Out surviving a converged IncEval would resend and double-count
+	// one of these — this pins the true boundary volume at 3, not 4.
+	if res.Messages != 3 {
+		t.Errorf("Messages = %d, want 3: two PEval boundary messages plus one raised value crossing at superstep 1", res.Messages)
 	}
 }
 

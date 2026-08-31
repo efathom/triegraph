@@ -49,13 +49,18 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 	states := make([]State, len(frags))
 	res := Result{}
 
-	// Superstep 0: PEval, then ship whatever each fragment produced.
+	// Superstep 0: PEval, then ship whatever each fragment produced. Out
+	// must be cleared once sent: IncEval returns the same State by value
+	// when nothing changed (see MaxID.IncEval), so a stale Out would be
+	// resent — and double-counted in res.Messages — at the next superstep.
 	for i, f := range frags {
-		states[i] = alg.PEval(ctx, f)
-		if err := ex(f.Partition()).Send(ctx, 0, states[i].Out); err != nil {
+		st := alg.PEval(ctx, f)
+		if err := ex(f.Partition()).Send(ctx, 0, st.Out); err != nil {
 			return Result{}, err
 		}
-		res.Messages += len(states[i].Out)
+		res.Messages += len(st.Out)
+		st.Out = nil
+		states[i] = st
 	}
 
 	for step := uint64(0); ; step++ {
@@ -75,7 +80,6 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 				return Result{}, err
 			}
 			st, done := alg.IncEval(ctx, f, states[i], msgs)
-			states[i] = st
 			if !done {
 				converged = false
 			}
@@ -83,7 +87,7 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 				return Result{}, err
 			}
 			res.Messages += len(st.Out)
-			st.Out = nil
+			st.Out = nil // consumed: a stale Out would be resent next superstep
 			states[i] = st
 		}
 
