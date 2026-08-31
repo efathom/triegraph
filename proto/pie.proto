@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package triegraph.pie.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// Pie carries PIE boundary messages between partitions (spec §8.6).
+//
+// Separate from Expansion on purpose. Expansion serves cursors and adjacency
+// for queries — a request/response lifecycle. These messages are
+// superstep-scoped and fan in, and every M3 algorithm depends on them, so
+// overloading one service would make both harder to change.
+service Pie {
+  // Deliver hands one batch of boundary messages to the node owning the
+  // destination partitions.
+  rpc Deliver(DeliverRequest) returns (DeliverResponse);
+}
+
+message PieMsg {
+  uint32 dst_partition = 1;
+  uint64 vertex = 2;
+  uint64 value = 3;
+}
+
+message DeliverRequest {
+  // run_id, superstep and src_partition together identify a batch. A gRPC
+  // retry can duplicate one, and a duplicated batch silently corrupts an
+  // aggregate — a wrong answer with no error — so receivers drop a batch
+  // they have already accepted for this triple.
+  //
+  // This triple has no room for a chunk index. Today Send issues one
+  // Deliver per (node, superstep) with no chunking, against a 32 MiB frame
+  // cap; if a future change splits a large batch across multiple Deliver
+  // calls without adding something to this key, every chunk after the
+  // first becomes indistinguishable from a retry of the first and is
+  // silently dropped by the same dedup this comment describes — the exact
+  // failure the group-by-node design in GRPCExchange.Send exists to
+  // prevent, reintroduced by chunking instead. Whoever adds chunking must
+  // add a chunk index to this key at the same time; do not add one
+  // speculatively now, since an unused field is its own kind of trap.
+  string run_id = 1;
+  uint64 superstep = 2;
+  uint32 src_partition = 3;
+  repeated PieMsg msgs = 4;
+}
+
+message DeliverResponse {
+  // accepted is false when this batch was a duplicate that was dropped.
+  bool accepted = 1;
+}

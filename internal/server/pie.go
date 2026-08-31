@@ -1,0 +1,183 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"triegraph/internal/pie"
+	"triegraph/internal/rpc"
+)
+
+// GRPCExchange sends boundary messages peer-to-peer to the node owning each
+// destination partition, and reads its own from the local PieServer.
+type GRPCExchange struct {
+	runID string
+	self  pie.PartitionID
+	place pie.Placement
+	dial  func(pie.NodeID) (rpc.PieClient, error)
+	local *PieServer
+
+	mu   sync.Mutex
+	sent map[uint64]int
+}
+
+func NewGRPCExchange(runID string, self pie.PartitionID, p pie.Placement,
+	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer) pie.Exchange {
+	return &GRPCExchange{
+		runID: runID, self: self, place: p, dial: dial, local: local,
+		sent: map[uint64]int{},
+	}
+}
+
+// Send groups messages by destination NODE, not destination partition, and
+// issues one Deliver per (node, superstep).
+//
+// PieServer dedups a batch on (run_id, superstep, src_partition). Grouping
+// by partition instead would mean that whenever two destination partitions
+// happen to live on the same node -- the ordinary case, not an exotic one --
+// that node gets two Deliver calls carrying that identical triple with
+// different payloads. Its dedup guard cannot tell the second from a retry of
+// the first, and drops it: real messages lost to correct-looking dedup, with
+// no error anywhere (see TestGRPCExchangeGroupsByNodeNotByPartition, which
+// fails against the per-partition version and passes here). Grouping by node
+// keeps the triple unique per receiver -- PieServer.Deliver already routes
+// each message in a batch to its own destination partition, so a batch
+// spanning several destination partitions on one node needs no server
+// change -- and it costs fewer RPCs besides.
+func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Msg) error {
+	byNode := map[pie.NodeID][]*rpc.PieMsg{}
+	for _, m := range msgs {
+		node, err := g.place.NodeFor(m.Dst)
+		if err != nil {
+			return err
+		}
+		byNode[node] = append(byNode[node], &rpc.PieMsg{
+			DstPartition: uint32(m.Dst), Vertex: m.Vertex, Value: m.Value,
+		})
+	}
+	for node, batch := range byNode {
+		cl, err := g.dial(node)
+		if err != nil {
+			return err
+		}
+		// The server's deadline interceptor (spec §11.4) refuses any RPC
+		// whose context carries none, and Runtime.Run drives this with a
+		// bare context.Background(). This is the one place that context
+		// crosses into a real RPC, so this is where the deadline has to be
+		// added -- Runtime cannot know it is about to talk to a network.
+		dctx, cancel := context.WithTimeout(ctx, rpc.MaxDeadline)
+		resp, err := cl.Deliver(dctx, &rpc.DeliverRequest{
+			RunId: g.runID, Superstep: superstep,
+			SrcPartition: uint32(g.self), Msgs: batch,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		// Accepted is false exactly when the receiver had already seen
+		// this (run_id, superstep, src_partition) triple and dropped the
+		// batch as a dedup duplicate (see PieServer.Deliver). No retry
+		// policy is configured anywhere -- rpc.DialOptions sets none -- so
+		// nothing in this codebase should ever legitimately re-send a
+		// Deliver call for the same triple; a dropped batch here is
+		// therefore a real anomaly, not routine dedup to shrug off.
+		// Ignoring it would let Send count these messages as sent (below)
+		// while the receiver never counted them received, which surfaces
+		// one barrier later as ErrBarrierInvariant -- the wrong diagnosis,
+		// since the actual fault is a dropped batch, not a broken barrier.
+		if !resp.GetAccepted() {
+			return fmt.Errorf("pie: node %d rejected batch for superstep %d from source partition %d as a duplicate",
+				node, superstep, g.self)
+		}
+	}
+	g.mu.Lock()
+	g.sent[superstep] += len(msgs)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *GRPCExchange) Recv(ctx context.Context, superstep uint64) ([]pie.Msg, error) {
+	return g.local.Inbox(g.self, superstep), nil
+}
+
+func (g *GRPCExchange) Sent(superstep uint64) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.sent[superstep]
+}
+
+func (g *GRPCExchange) Received(superstep uint64) int {
+	return len(g.local.Inbox(g.self, superstep))
+}
+
+// PieServer receives boundary messages for one run.
+//
+// Messages travel peer-to-peer, node to owning partition, so this is the data
+// plane; the coordinator only ever sees counts.
+type PieServer struct {
+	rpc.UnimplementedPieServer
+
+	runID string
+
+	mu    sync.Mutex
+	inbox map[pie.PartitionID]map[uint64][]pie.Msg
+	// seen keys a batch by (superstep, src) — with runID fixed per server,
+	// that is the (run_id, superstep, src_partition) triple.
+	seen map[batchKey]bool
+}
+
+type batchKey struct {
+	superstep uint64
+	src       uint32
+}
+
+func NewPieServer(runID string) *PieServer {
+	return &PieServer{
+		runID: runID,
+		inbox: map[pie.PartitionID]map[uint64][]pie.Msg{},
+		seen:  map[batchKey]bool{},
+	}
+}
+
+func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.DeliverResponse, error) {
+	if req.GetRunId() != s.runID {
+		return nil, fmt.Errorf("pie: batch for run %q reached run %q", req.GetRunId(), s.runID)
+	}
+	k := batchKey{superstep: req.GetSuperstep(), src: req.GetSrcPartition()}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[k] {
+		// A retry. Accepting it again would double-count into the aggregate.
+		return &rpc.DeliverResponse{Accepted: false}, nil
+	}
+	s.seen[k] = true
+	for _, m := range req.GetMsgs() {
+		p := pie.PartitionID(m.GetDstPartition())
+		if s.inbox[p] == nil {
+			s.inbox[p] = map[uint64][]pie.Msg{}
+		}
+		s.inbox[p][req.GetSuperstep()] = append(s.inbox[p][req.GetSuperstep()], pie.Msg{
+			Dst:    p,
+			Vertex: m.GetVertex(),
+			Value:  m.GetValue(),
+		})
+	}
+	return &rpc.DeliverResponse{Accepted: true}, nil
+}
+
+// Inbox returns what has landed for one partition at one superstep.
+//
+// A copy, not the backing slice: this is about to feed straight into
+// IncEval's msgs argument, and a caller that sorts, zeroes, or reuses that
+// slice's backing array would corrupt the server's own state — a later
+// Inbox call for the same key would observe the caller's mutation.
+func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []pie.Msg {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.inbox[pid][superstep]
+	out := make([]pie.Msg, len(src))
+	copy(out, src)
+	return out
+}
