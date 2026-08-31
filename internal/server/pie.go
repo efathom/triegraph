@@ -9,6 +9,93 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// GRPCExchange sends boundary messages peer-to-peer to the node owning each
+// destination partition, and reads its own from the local PieServer.
+type GRPCExchange struct {
+	runID string
+	self  pie.PartitionID
+	place pie.Placement
+	dial  func(pie.NodeID) (rpc.PieClient, error)
+	local *PieServer
+
+	mu   sync.Mutex
+	sent map[uint64]int
+}
+
+func NewGRPCExchange(runID string, self pie.PartitionID, p pie.Placement,
+	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer) pie.Exchange {
+	return &GRPCExchange{
+		runID: runID, self: self, place: p, dial: dial, local: local,
+		sent: map[uint64]int{},
+	}
+}
+
+// Send groups messages by destination NODE, not destination partition, and
+// issues one Deliver per (node, superstep).
+//
+// PieServer dedups a batch on (run_id, superstep, src_partition). Grouping
+// by partition instead would mean that whenever two destination partitions
+// happen to live on the same node -- the ordinary case, not an exotic one --
+// that node gets two Deliver calls carrying that identical triple with
+// different payloads. Its dedup guard cannot tell the second from a retry of
+// the first, and drops it: real messages lost to correct-looking dedup, with
+// no error anywhere (see TestGRPCExchangeGroupsByNodeNotByPartition, which
+// fails against the per-partition version and passes here). Grouping by node
+// keeps the triple unique per receiver -- PieServer.Deliver already routes
+// each message in a batch to its own destination partition, so a batch
+// spanning several destination partitions on one node needs no server
+// change -- and it costs fewer RPCs besides.
+func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Msg) error {
+	byNode := map[pie.NodeID][]*rpc.PieMsg{}
+	for _, m := range msgs {
+		node, err := g.place.NodeFor(m.Dst)
+		if err != nil {
+			return err
+		}
+		byNode[node] = append(byNode[node], &rpc.PieMsg{
+			DstPartition: uint32(m.Dst), Vertex: m.Vertex, Value: m.Value,
+		})
+	}
+	for node, batch := range byNode {
+		cl, err := g.dial(node)
+		if err != nil {
+			return err
+		}
+		// The server's deadline interceptor (spec §11.4) refuses any RPC
+		// whose context carries none, and Runtime.Run drives this with a
+		// bare context.Background(). This is the one place that context
+		// crosses into a real RPC, so this is where the deadline has to be
+		// added -- Runtime cannot know it is about to talk to a network.
+		dctx, cancel := context.WithTimeout(ctx, rpc.MaxDeadline)
+		_, err = cl.Deliver(dctx, &rpc.DeliverRequest{
+			RunId: g.runID, Superstep: superstep,
+			SrcPartition: uint32(g.self), Msgs: batch,
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	g.mu.Lock()
+	g.sent[superstep] += len(msgs)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *GRPCExchange) Recv(ctx context.Context, superstep uint64) ([]pie.Msg, error) {
+	return g.local.Inbox(g.self, superstep), nil
+}
+
+func (g *GRPCExchange) Sent(superstep uint64) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.sent[superstep]
+}
+
+func (g *GRPCExchange) Received(superstep uint64) int {
+	return len(g.local.Inbox(g.self, superstep))
+}
+
 // PieServer receives boundary messages for one run.
 //
 // Messages travel peer-to-peer, node to owning partition, so this is the data
