@@ -102,6 +102,12 @@ func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) { return 0, fa
 // ends the enumeration early rather than surfacing anywhere. That mirrors
 // the trade-off cursorGraph makes below for the same reason.
 func (f *storeFragment) Vertices(yield func(v uint64) bool) {
+	// Read's error covers two cases this signature cannot tell apart, so
+	// name the one that's intentional: kv.ErrStopScan is yield saying
+	// "stop", which ScanPrefix returns unwrapped by design (see its doc).
+	// Anything else is a genuine ScanPrefix/Badger failure — that case is
+	// the known gap the doc comment above admits to, not something this
+	// discard is pretending isn't there.
 	_ = f.node.Read(uint32(f.pid), func(x *kv.Txn) error {
 		prefix := kv.PartitionTagPrefix(uint32(f.pid), kv.TagVertexStub)
 		return x.ScanPrefix(prefix, func(k, _ []byte) error {
@@ -130,6 +136,20 @@ type cursorGraph struct{ src exec.CursorSource }
 // Cursor contract in internal/index), so iteration is "read Key, then
 // Next", not "Next, then read Key" — the latter would silently skip the
 // first neighbor.
+//
+// Neither method below calls c.Err(). internal/index/cursor.go is explicit
+// that every consumer MUST: "an exhausted cursor and a failed cursor are
+// indistinguishable from AtEnd alone... otherwise a storage error reads
+// back as 'this vertex has no neighbours'". That is exactly what happens
+// here, and it is not fixable at this layer: analytics.GraphView's
+// OutDegree returns a bare int and OutNeighbors's yield has no error
+// parameter, so there is nowhere to put a failure once one is found — and
+// no logger in this package to at least record it. A storage error on this
+// path is indistinguishable from a real zero-degree vertex, which for a
+// graph algorithm is a silently short (or entirely dropped) result, not a
+// visible failure. This is the same class of gap OpenFragment's ts_read
+// gate exists to prevent one layer down; it resurfaces here because
+// GraphView, unlike the storage layer, was never given an error channel.
 func (g cursorGraph) OutDegree(v uint64) int {
 	c := g.src.Out(v)
 	defer c.Close()
