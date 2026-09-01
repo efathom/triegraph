@@ -12,16 +12,17 @@ import (
 
 func TestPieServerDeliversMessagesToTheirPartition(t *testing.T) {
 	s := NewPieServer("run-1")
+	payload := pie.Uint64Codec{}.Encode(7)
 	_, err := s.Deliver(context.Background(), &rpc.DeliverRequest{
 		RunId: "run-1", Superstep: 0, SrcPartition: 1,
-		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Value: 7}},
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Payload: payload}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := s.Inbox(pie.PartitionID(2), 0)
-	if len(got) != 1 || got[0].Vertex != 9 || got[0].Value != 7 {
-		t.Fatalf("inbox = %+v, want one message for vertex 9 value 7", got)
+	if len(got) != 1 || got[0].Vertex != 9 || string(got[0].Payload) != string(payload) {
+		t.Fatalf("inbox = %+v, want one message for vertex 9 with payload %v", got, payload)
 	}
 }
 
@@ -31,7 +32,7 @@ func TestPieServerDropsADuplicateBatch(t *testing.T) {
 	s := NewPieServer("run-1")
 	req := &rpc.DeliverRequest{
 		RunId: "run-1", Superstep: 0, SrcPartition: 1,
-		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Value: 7}},
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Payload: pie.Uint64Codec{}.Encode(7)}},
 	}
 	first, err := s.Deliver(context.Background(), req)
 	if err != nil {
@@ -62,7 +63,7 @@ func TestPieServerDeliverIsSafeUnderConcurrentDuplicates(t *testing.T) {
 	s := NewPieServer("run-1")
 	req := &rpc.DeliverRequest{
 		RunId: "run-1", Superstep: 0, SrcPartition: 1,
-		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Value: 7}},
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Payload: pie.Uint64Codec{}.Encode(7)}},
 	}
 
 	const n = 50
@@ -97,7 +98,7 @@ func TestPieServerRejectsAForeignRun(t *testing.T) {
 	s := NewPieServer("run-1")
 	if _, err := s.Deliver(context.Background(), &rpc.DeliverRequest{
 		RunId: "run-2", Superstep: 0, SrcPartition: 1,
-		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Value: 7}},
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Payload: pie.Uint64Codec{}.Encode(7)}},
 	}); err == nil {
 		t.Fatal("a batch from run-2 was accepted by run-1's server")
 	}

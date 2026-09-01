@@ -65,9 +65,9 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 	client := startBufconnPieServer(t, node100)
 
 	dial := func(pie.NodeID) (rpc.PieClient, error) { return client, nil }
-	ex := NewGRPCExchange("run-1", 1, place, dial, NewPieServer("run-1"))
+	ex := NewGRPCExchange[uint64]("run-1", 1, place, dial, NewPieServer("run-1"), pie.Uint64Codec{})
 
-	err := ex.Send(context.Background(), 0, []pie.Msg{
+	err := ex.Send(context.Background(), 0, []pie.Msg[uint64]{
 		{Dst: 2, Vertex: 9, Value: 1},
 		{Dst: 3, Vertex: 20, Value: 2},
 	})
@@ -88,10 +88,10 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 	}
 }
 
-func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result {
+func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 	t.Helper()
-	x := pie.NewInProc([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime(pie.Options{MaxSupersteps: 50}).
+	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
+	res, err := pie.NewRuntime[uint64](pie.Options{MaxSupersteps: 50}).
 		Run(context.Background(), pie.MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result {
 	return res
 }
 
-func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result {
+func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 	t.Helper()
 	const runID = "run-grpc-equivalence"
 
@@ -127,9 +127,9 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result {
 	// Exchange instance for a partition, since Sent's count lives on the
 	// GRPCExchange itself. Building both once and switching on pid (rather
 	// than constructing fresh each call) is what makes that hold.
-	ex1 := NewGRPCExchange(runID, 1, place, dial, srv1)
-	ex2 := NewGRPCExchange(runID, 2, place, dial, srv2)
-	ex := func(pid pie.PartitionID) pie.Exchange {
+	ex1 := NewGRPCExchange[uint64](runID, 1, place, dial, srv1, pie.Uint64Codec{})
+	ex2 := NewGRPCExchange[uint64](runID, 2, place, dial, srv2, pie.Uint64Codec{})
+	ex := func(pid pie.PartitionID) pie.Exchange[uint64] {
 		switch pid {
 		case 1:
 			return ex1
@@ -141,7 +141,7 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result {
 		}
 	}
 
-	res, err := pie.NewRuntime(pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64](pie.Options{MaxSupersteps: 50}).
 		Run(context.Background(), pie.MaxID{}, frags, ex, func(uint64) {})
 	if err != nil {
 		t.Fatal(err)
@@ -220,3 +220,9 @@ func (f *memFragment) Vertices(yield func(v uint64) bool) {
 	}
 }
 func (f *memFragment) Graph() analytics.GraphView { return f.graph }
+
+// Err is always nil: this fixture's ownerOf map is complete for
+// twoPartitionChain by construction, so there is never an unresolvable owner
+// to record. See internal/pie/maxid_test.go's memFragment for the version
+// that exercises the failure path.
+func (f *memFragment) Err() error { return nil }

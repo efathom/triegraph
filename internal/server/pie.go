@@ -11,21 +11,26 @@ import (
 
 // GRPCExchange sends boundary messages peer-to-peer to the node owning each
 // destination partition, and reads its own from the local PieServer.
-type GRPCExchange struct {
+//
+// S is the algorithm's value type; GRPCExchange encodes and decodes it with
+// codec at the wire boundary. PieServer, underneath, never sees S at all —
+// see RawMsg below.
+type GRPCExchange[S any] struct {
 	runID string
 	self  pie.PartitionID
 	place pie.Placement
 	dial  func(pie.NodeID) (rpc.PieClient, error)
 	local *PieServer
+	codec pie.Codec[S]
 
 	mu   sync.Mutex
 	sent map[uint64]int
 }
 
-func NewGRPCExchange(runID string, self pie.PartitionID, p pie.Placement,
-	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer) pie.Exchange {
-	return &GRPCExchange{
-		runID: runID, self: self, place: p, dial: dial, local: local,
+func NewGRPCExchange[S any](runID string, self pie.PartitionID, p pie.Placement,
+	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer, codec pie.Codec[S]) pie.Exchange[S] {
+	return &GRPCExchange[S]{
+		runID: runID, self: self, place: p, dial: dial, local: local, codec: codec,
 		sent: map[uint64]int{},
 	}
 }
@@ -45,7 +50,7 @@ func NewGRPCExchange(runID string, self pie.PartitionID, p pie.Placement,
 // each message in a batch to its own destination partition, so a batch
 // spanning several destination partitions on one node needs no server
 // change -- and it costs fewer RPCs besides.
-func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Msg) error {
+func (g *GRPCExchange[S]) Send(ctx context.Context, superstep uint64, msgs []pie.Msg[S]) error {
 	byNode := map[pie.NodeID][]*rpc.PieMsg{}
 	for _, m := range msgs {
 		node, err := g.place.NodeFor(m.Dst)
@@ -53,7 +58,7 @@ func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Ms
 			return err
 		}
 		byNode[node] = append(byNode[node], &rpc.PieMsg{
-			DstPartition: uint32(m.Dst), Vertex: m.Vertex, Value: m.Value,
+			DstPartition: uint32(m.Dst), Vertex: m.Vertex, Payload: g.codec.Encode(m.Value),
 		})
 	}
 	for node, batch := range byNode {
@@ -97,18 +102,42 @@ func (g *GRPCExchange) Send(ctx context.Context, superstep uint64, msgs []pie.Ms
 	return nil
 }
 
-func (g *GRPCExchange) Recv(ctx context.Context, superstep uint64) ([]pie.Msg, error) {
-	return g.local.Inbox(g.self, superstep), nil
+func (g *GRPCExchange[S]) Recv(ctx context.Context, superstep uint64) ([]pie.Msg[S], error) {
+	raw := g.local.Inbox(g.self, superstep)
+	out := make([]pie.Msg[S], 0, len(raw))
+	for _, r := range raw {
+		v, err := g.codec.Decode(r.Payload)
+		if err != nil {
+			// A malformed payload is a real failure, not an empty inbox.
+			// Returning it as a zero value would be indistinguishable from
+			// a legitimate zero and would corrupt the aggregate silently.
+			return nil, fmt.Errorf("pie: partition %d superstep %d: %w", g.self, superstep, err)
+		}
+		out = append(out, pie.Msg[S]{Dst: r.Dst, Vertex: r.Vertex, Value: v})
+	}
+	return out, nil
 }
 
-func (g *GRPCExchange) Sent(superstep uint64) int {
+func (g *GRPCExchange[S]) Sent(superstep uint64) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.sent[superstep]
 }
 
-func (g *GRPCExchange) Received(superstep uint64) int {
+func (g *GRPCExchange[S]) Received(superstep uint64) int {
 	return len(g.local.Inbox(g.self, superstep))
+}
+
+// RawMsg is a delivered message with its value still encoded.
+//
+// PieServer is deliberately not generic: Go forbids generic methods on
+// non-generic types, and one server serves runs of different algorithms, so
+// it cannot be parameterised by any one of them. It therefore stores
+// payloads opaquely and lets the receiving GRPCExchange decode them.
+type RawMsg struct {
+	Dst     pie.PartitionID
+	Vertex  uint64
+	Payload []byte
 }
 
 // PieServer receives boundary messages for one run.
@@ -121,7 +150,7 @@ type PieServer struct {
 	runID string
 
 	mu    sync.Mutex
-	inbox map[pie.PartitionID]map[uint64][]pie.Msg
+	inbox map[pie.PartitionID]map[uint64][]RawMsg
 	// seen keys a batch by (superstep, src) — with runID fixed per server,
 	// that is the (run_id, superstep, src_partition) triple.
 	seen map[batchKey]bool
@@ -135,7 +164,7 @@ type batchKey struct {
 func NewPieServer(runID string) *PieServer {
 	return &PieServer{
 		runID: runID,
-		inbox: map[pie.PartitionID]map[uint64][]pie.Msg{},
+		inbox: map[pie.PartitionID]map[uint64][]RawMsg{},
 		seen:  map[batchKey]bool{},
 	}
 }
@@ -156,12 +185,12 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 	for _, m := range req.GetMsgs() {
 		p := pie.PartitionID(m.GetDstPartition())
 		if s.inbox[p] == nil {
-			s.inbox[p] = map[uint64][]pie.Msg{}
+			s.inbox[p] = map[uint64][]RawMsg{}
 		}
-		s.inbox[p][req.GetSuperstep()] = append(s.inbox[p][req.GetSuperstep()], pie.Msg{
-			Dst:    p,
-			Vertex: m.GetVertex(),
-			Value:  m.GetValue(),
+		s.inbox[p][req.GetSuperstep()] = append(s.inbox[p][req.GetSuperstep()], RawMsg{
+			Dst:     p,
+			Vertex:  m.GetVertex(),
+			Payload: m.GetPayload(),
 		})
 	}
 	return &rpc.DeliverResponse{Accepted: true}, nil
@@ -170,14 +199,15 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 // Inbox returns what has landed for one partition at one superstep.
 //
 // A copy, not the backing slice: this is about to feed straight into
-// IncEval's msgs argument, and a caller that sorts, zeroes, or reuses that
-// slice's backing array would corrupt the server's own state — a later
-// Inbox call for the same key would observe the caller's mutation.
-func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []pie.Msg {
+// GRPCExchange.Recv, which decodes each payload into a fresh pie.Msg — but a
+// caller that sorts, zeroes, or reuses this slice's backing array would
+// corrupt the server's own state — a later Inbox call for the same key would
+// observe the caller's mutation.
+func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []RawMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	src := s.inbox[pid][superstep]
-	out := make([]pie.Msg, len(src))
+	out := make([]RawMsg, len(src))
 	copy(out, src)
 	return out
 }
