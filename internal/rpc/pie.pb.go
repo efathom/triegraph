@@ -22,10 +22,14 @@ const (
 )
 
 type PieMsg struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	DstPartition  uint32                 `protobuf:"varint,1,opt,name=dst_partition,json=dstPartition,proto3" json:"dst_partition,omitempty"`
-	Vertex        uint64                 `protobuf:"varint,2,opt,name=vertex,proto3" json:"vertex,omitempty"`
-	Value         uint64                 `protobuf:"varint,3,opt,name=value,proto3" json:"value,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	DstPartition uint32                 `protobuf:"varint,1,opt,name=dst_partition,json=dstPartition,proto3" json:"dst_partition,omitempty"`
+	Vertex       uint64                 `protobuf:"varint,2,opt,name=vertex,proto3" json:"vertex,omitempty"`
+	// payload is the algorithm's value, encoded by the pie.Codec the sending
+	// GRPCExchange was built with. The wire is deliberately ignorant of S — one
+	// PieServer serves runs of different algorithms, so it stores payloads
+	// opaquely and hands them back untouched.
+	Payload       []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -74,11 +78,11 @@ func (x *PieMsg) GetVertex() uint64 {
 	return 0
 }
 
-func (x *PieMsg) GetValue() uint64 {
+func (x *PieMsg) GetPayload() []byte {
 	if x != nil {
-		return x.Value
+		return x.Payload
 	}
-	return 0
+	return nil
 }
 
 type DeliverRequest struct {
@@ -213,11 +217,11 @@ var File_proto_pie_proto protoreflect.FileDescriptor
 
 const file_proto_pie_proto_rawDesc = "" +
 	"\n" +
-	"\x0fproto/pie.proto\x12\x10triegraph.pie.v1\"[\n" +
+	"\x0fproto/pie.proto\x12\x10triegraph.pie.v1\"e\n" +
 	"\x06PieMsg\x12#\n" +
 	"\rdst_partition\x18\x01 \x01(\rR\fdstPartition\x12\x16\n" +
-	"\x06vertex\x18\x02 \x01(\x04R\x06vertex\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\x04R\x05value\"\x98\x01\n" +
+	"\x06vertex\x18\x02 \x01(\x04R\x06vertex\x12\x18\n" +
+	"\apayload\x18\x04 \x01(\fR\apayloadJ\x04\b\x03\x10\x04\"\x98\x01\n" +
 	"\x0eDeliverRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1c\n" +
 	"\tsuperstep\x18\x02 \x01(\x04R\tsuperstep\x12#\n" +
