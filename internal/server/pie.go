@@ -130,13 +130,25 @@ func (g *GRPCExchange[S]) Received(superstep uint64) int {
 
 // RawMsg is a delivered message with its value still encoded.
 //
-// PieServer is deliberately not generic: Go forbids generic methods on
-// non-generic types, and one server serves runs of different algorithms, so
-// it cannot be parameterised by any one of them. It therefore stores
-// payloads opaquely and lets the receiving GRPCExchange decode them.
+// PieServer is deliberately not generic: it never interprets a payload,
+// only routes it by destination partition and hands it back untouched to
+// whichever GRPCExchange (built with the matching pie.Codec) calls Recv —
+// so it has no need to know the algorithm's value type S either. One
+// PieServer does serve exactly one run (see PieServer's own doc comment and
+// Deliver's runID check below, pinned by TestPieServerRejectsAForeignRun),
+// but that is not why it stores payloads opaquely; it would do so even if
+// it served one algorithm only, because the server side of this boundary
+// never needs to decode.
+//
+// Payload aliases the server's own stored bytes (see PieServer.Inbox): do
+// not retain or mutate it past the call that returned this RawMsg.
 type RawMsg struct {
-	Dst     pie.PartitionID
-	Vertex  uint64
+	Dst    pie.PartitionID
+	Vertex uint64
+	// Payload aliases the server's stored copy of these bytes (see
+	// PieServer.Inbox's doc comment on why Inbox itself copies the header
+	// slice but not each payload's backing array). Decode it, don't retain
+	// or mutate it.
 	Payload []byte
 }
 
@@ -203,6 +215,11 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 // caller that sorts, zeroes, or reuses this slice's backing array would
 // corrupt the server's own state — a later Inbox call for the same key would
 // observe the caller's mutation.
+//
+// The copy is shallow: each RawMsg.Payload still aliases the server's
+// stored bytes (see that field's doc comment). Harmless for the one caller
+// today — Recv only passes it to codec.Decode, which retains nothing — but
+// Inbox is exported, so do not rely on that from outside this package.
 func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []RawMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()

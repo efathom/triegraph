@@ -110,6 +110,12 @@ func TestOpenFragmentBarriersBeforeReading(t *testing.T) {
 		t.Errorf("OwnerOf(%d) = (%d, true); noRouteResolver always fails, want (_, false)",
 			notOwned, owner)
 	}
+	// noRouteResolver's failure must be recorded, not swallowed as a plain
+	// "not owned" — see storeFragment.OwnerOf's doc comment on why a
+	// resolver failure is a sticky error, not a false answer.
+	if frag.Err() == nil {
+		t.Error("Err() = nil after a failed OwnerOf lookup, want the resolver's failure recorded")
+	}
 
 	seen := map[uint64]bool{}
 	frag.Vertices(func(v uint64) bool {
@@ -165,6 +171,20 @@ func TestOpenFragmentRejectsZeroReadTimestamp(t *testing.T) {
 // hops, and its doc comment explains why a SNAPSHOT (not a live client) is
 // the right shape — every lookup in one PIE run must agree on one view of
 // the world, the same way one query's hops must.
+//
+// That precedent is accurate but not the whole story for a production
+// resolver, and this comment is test-only code, not a template to copy
+// verbatim into the next milestone's run driver: a query's hops span
+// milliseconds, but a PIE run spans supersteps over whole partitions, which
+// can run far longer. internal/pd/client.go documents this codebase's own
+// history with exactly this mistake applied to a longer-lived caller — a
+// directory fetched once and cached for the life of the client, so "a split
+// therefore went unnoticed forever". This test's run is short and the
+// directory is internally consistent for its whole duration, so the
+// snapshot is fine here. A production resolver used across a real PIE run
+// needs either a bound on how long the run may take relative to the
+// directory's staleness, or an epoch recheck partway through — not an
+// unconditionally pinned snapshot borrowed from a much shorter-lived caller.
 type pdOwnerResolver struct{ dir *pd.Directory }
 
 func (r pdOwnerResolver) OwnerOf(vid uint64) (pie.PartitionID, error) {

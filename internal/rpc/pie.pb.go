@@ -26,9 +26,11 @@ type PieMsg struct {
 	DstPartition uint32                 `protobuf:"varint,1,opt,name=dst_partition,json=dstPartition,proto3" json:"dst_partition,omitempty"`
 	Vertex       uint64                 `protobuf:"varint,2,opt,name=vertex,proto3" json:"vertex,omitempty"`
 	// payload is the algorithm's value, encoded by the pie.Codec the sending
-	// GRPCExchange was built with. The wire is deliberately ignorant of S — one
-	// PieServer serves runs of different algorithms, so it stores payloads
-	// opaquely and hands them back untouched.
+	// GRPCExchange was built with. The wire is deliberately ignorant of S: the
+	// server that receives this never interprets the value, only routes it to
+	// the destination partition's inbox, so it has no need to know S either —
+	// it stores payloads opaquely and hands them back untouched to whichever
+	// GRPCExchange (built with the matching codec) calls Recv.
 	Payload       []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

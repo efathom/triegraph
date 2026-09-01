@@ -70,6 +70,16 @@ type FragmentView interface {
 
 // Algorithm is the PIE interface (spec §9.1), generic in the value type S as
 // the spec's PieAlgorithm[S any] specifies.
+//
+// Warning for implementers: do not use S's zero value to mean "absent" —
+// for example, treating a missing map[uint64]S entry (which reads back as
+// the zero value) as "no value yet". MaxID does exactly this
+// (map[uint64]uint64, `if val > boundary[key]`) and it is safe there only
+// because 0 is the true floor of a monotone max over unsigned vertex ids: no
+// real value can be mistaken for "absent". An algorithm whose zero value is
+// legitimate data — an SSSP distance of 0 at the source, for instance — would
+// have that value silently dropped by the same pattern. Use an explicit
+// presence check (the map's "ok" form, or a separate seen-set) instead.
 type Algorithm[S any] interface {
 	PEval(ctx context.Context, frag FragmentView) State[S]
 	IncEval(ctx context.Context, frag FragmentView, st State[S], msgs []Msg[S]) (State[S], bool)
