@@ -48,8 +48,12 @@ import (
 // src is an already-built exec.CursorSource that the caller constructs
 // before this call. OpenFragment has no way to verify it was opened
 // consistently with tsRead; that, too, is on the caller.
+//
+// own resolves the owner of a vertex this fragment does not hold, so a
+// multi-partition run can actually emit boundary messages instead of
+// silently dropping them (see storeFragment.OwnerOf).
 func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
-	pid pie.PartitionID, tsRead uint64) (pie.FragmentView, error) {
+	pid pie.PartitionID, tsRead uint64, own OwnerResolver) (pie.FragmentView, error) {
 
 	if tsRead == 0 {
 		return nil, fmt.Errorf("pie: fragment for partition %d opened without a read timestamp", pid)
@@ -66,7 +70,18 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 		node:  n,
 		rng:   rng,
 		graph: cursorGraph{src: src},
+		own:   own,
 	}, nil
+}
+
+// OwnerResolver names the partition holding a vertex this fragment does not
+// own.
+//
+// Backed in production by the PD directory's Route, the same path
+// pdLocator.Locate (distributed.go) already uses — this is existing,
+// exercised routing, not a second implementation of it.
+type OwnerResolver interface {
+	OwnerOf(vid uint64) (pie.PartitionID, error)
 }
 
 var _ pie.FragmentView = (*storeFragment)(nil)
@@ -79,6 +94,12 @@ type storeFragment struct {
 	node  *cluster.Node
 	rng   kv.VIDRange
 	graph cursorGraph
+	own   OwnerResolver
+	// err is sticky: the first resolver failure wins, so the error names
+	// the vertex that actually started the trouble rather than whichever
+	// one happened to fail last. Runtime checks Err() after PEval and each
+	// IncEval and aborts the run when it is non-nil.
+	err error
 }
 
 func (f *storeFragment) Partition() pie.PartitionID { return f.pid }
@@ -92,20 +113,32 @@ func (f *storeFragment) Partition() pie.PartitionID { return f.pid }
 // created after the fragment opens.
 func (f *storeFragment) Owns(v uint64) bool { return f.rng.Contains(v) }
 
-// OwnerOf resolves a non-local vertex through the partition directory.
-// Wiring that directory in is a later milestone (the run driver that
-// dispatches boundary messages by owner, not this task), so today every
-// vertex outside this partition's range reports (0, false) unconditionally.
+// OwnerOf resolves a non-local vertex through the directory (own, wired in
+// by OpenFragment).
 //
-// pie.FragmentView has no third state for "unknown" — (0, false) IS "not
-// owned by anyone I know", and maxid.go's spread does nothing when ok is
-// false: the boundary edge is silently dropped, not surfaced. So a
-// multi-partition run over storeFragments today converges immediately,
-// emits zero boundary messages, and returns a partition-local answer that
-// looks like a clean fixpoint. That is a wrong answer with no error, not a
-// visible failure — do not read this stub as safe until the directory is
-// wired in.
-func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) { return 0, false }
+// A resolver failure is RECORDED rather than reported as "not owned":
+// pie.FragmentView has no third state for "unknown", and maxid.go's spread
+// does nothing when ok is false — the boundary edge would be silently
+// dropped, and a multi-partition run would converge immediately to a
+// partition-local answer that looks like a clean fixpoint. Recording the
+// failure on f.err instead gives Runtime something to check: it calls Err()
+// after PEval and every IncEval and aborts the run when it is non-nil, so
+// the wrong answer above turns into a visible failure instead of a silent
+// one.
+//
+// The first failure wins (f.err set only when still nil) so the recorded
+// error names the vertex that actually started the trouble, not whichever
+// lookup happened to fail last across a superstep that may resolve many.
+func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
+	p, err := f.own.OwnerOf(v)
+	if err != nil {
+		if f.err == nil {
+			f.err = fmt.Errorf("resolve owner of vertex %d: %w", v, err)
+		}
+		return 0, false
+	}
+	return p, true
+}
 
 // Vertices enumerates this partition's actual vertices by scanning the
 // vertex-stub rows (kv.TagVertexStub) — the one row that exists exactly
@@ -153,11 +186,10 @@ func (f *storeFragment) Vertices(yield func(v uint64) bool) {
 
 func (f *storeFragment) Graph() analytics.GraphView { return f.graph }
 
-// Err reports the first failure this fragment recorded. Nothing records one
-// yet — owner resolution, which is what will fail, arrives with the directory
-// wiring — so this is a placeholder that keeps storeFragment satisfying
-// FragmentView until then.
-func (f *storeFragment) Err() error { return nil }
+// Err reports the first failure this fragment recorded — currently only a
+// resolver failure from OwnerOf (see its doc comment for why that must be
+// recorded rather than reported as "not owned").
+func (f *storeFragment) Err() error { return f.err }
 
 var _ analytics.GraphView = cursorGraph{}
 

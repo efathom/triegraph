@@ -2,6 +2,7 @@ package clustertest
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,6 +11,18 @@ import (
 	"triegraph/internal/pie"
 	"triegraph/internal/server"
 )
+
+// noRouteResolver is a minimal server.OwnerResolver stub for these
+// storage-layer tests: they exercise OpenFragment's read-barrier and
+// range-ownership behavior, not owner resolution, so every lookup simply
+// fails as "no route" — the same answer OwnerOf gave before the directory
+// was wired in. The end-to-end test against a real PD directory is a later
+// task, not this one.
+type noRouteResolver struct{}
+
+func (noRouteResolver) OwnerOf(vid uint64) (pie.PartitionID, error) {
+	return 0, errors.New("noRouteResolver: no route configured in this test")
+}
 
 // The barrier must run before the snapshot is read. ts_read comes from PD
 // FIRST, then OpenFragment calls ReadBarrier: because ts_read was taken
@@ -77,7 +90,7 @@ func TestOpenFragmentBarriersBeforeReading(t *testing.T) {
 	src := exec.NewKVCursorSource(leader1.Store(), 0, 1, []uint16{etype})
 	defer src.Close()
 
-	frag, err := server.OpenFragment(ctx, leader1, src, pie.PartitionID(1), ts)
+	frag, err := server.OpenFragment(ctx, leader1, src, pie.PartitionID(1), ts, noRouteResolver{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +106,7 @@ func TestOpenFragmentBarriersBeforeReading(t *testing.T) {
 			notOwned, rng.Lo, rng.Hi)
 	}
 	if owner, known := frag.OwnerOf(notOwned); known {
-		t.Errorf("OwnerOf(%d) = (%d, true); directory wiring is a later milestone, want (_, false)",
+		t.Errorf("OwnerOf(%d) = (%d, true); noRouteResolver always fails, want (_, false)",
 			notOwned, owner)
 	}
 
@@ -137,7 +150,7 @@ func TestOpenFragmentRejectsZeroReadTimestamp(t *testing.T) {
 	src := exec.NewKVCursorSource(leader.Store(), 0, 1, []uint16{7})
 	defer src.Close()
 
-	_, err := server.OpenFragment(ctx, leader, src, pie.PartitionID(1), 0)
+	_, err := server.OpenFragment(ctx, leader, src, pie.PartitionID(1), 0, noRouteResolver{})
 	if err == nil {
 		t.Fatal("OpenFragment(tsRead=0) succeeded, want a rejection")
 	}
