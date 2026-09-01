@@ -7,10 +7,10 @@ import (
 )
 
 func TestInProcDeliversToTheDestinationPartition(t *testing.T) {
-	x := NewInProc([]PartitionID{1, 2})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
 	ctx := context.Background()
 
-	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 9, Value: 7}}); err != nil {
+	if err := x.For(1).Send(ctx, 0, []Msg[uint64]{{Dst: 2, Vertex: 9, Value: 7}}); err != nil {
 		t.Fatal(err)
 	}
 	x.Release(0)
@@ -34,10 +34,10 @@ func TestInProcDeliversToTheDestinationPartition(t *testing.T) {
 // Recv must not return before the runtime releases the superstep, or a
 // fragment could start the next superstep while messages are still landing.
 func TestInProcRecvBlocksUntilReleased(t *testing.T) {
-	x := NewInProc([]PartitionID{1, 2})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
 	ctx := context.Background()
 
-	done := make(chan []Msg, 1)
+	done := make(chan []Msg[uint64], 1)
 	go func() {
 		got, _ := x.For(2).Recv(ctx, 0)
 		done <- got
@@ -49,7 +49,7 @@ func TestInProcRecvBlocksUntilReleased(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 4, Value: 4}}); err != nil {
+	if err := x.For(1).Send(ctx, 0, []Msg[uint64]{{Dst: 2, Vertex: 4, Value: 4}}); err != nil {
 		t.Fatal(err)
 	}
 	x.Release(0)
@@ -65,9 +65,9 @@ func TestInProcRecvBlocksUntilReleased(t *testing.T) {
 }
 
 func TestInProcCountsSentAndReceived(t *testing.T) {
-	x := NewInProc([]PartitionID{1, 2})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
 	ctx := context.Background()
-	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2}, {Dst: 2}}); err != nil {
+	if err := x.For(1).Send(ctx, 0, []Msg[uint64]{{Dst: 2}, {Dst: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := x.For(1).Sent(0); got != 2 {
@@ -81,10 +81,10 @@ func TestInProcCountsSentAndReceived(t *testing.T) {
 // Release must be idempotent: calling it multiple times for the same superstep
 // must not panic (no double-close of the gate channel).
 func TestInProcReleaseIsIdempotent(t *testing.T) {
-	x := NewInProc([]PartitionID{1, 2})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
 	ctx := context.Background()
 
-	if err := x.For(1).Send(ctx, 0, []Msg{{Dst: 2, Vertex: 5, Value: 3}}); err != nil {
+	if err := x.For(1).Send(ctx, 0, []Msg[uint64]{{Dst: 2, Vertex: 5, Value: 3}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -108,7 +108,7 @@ func TestInProcReleaseIsIdempotent(t *testing.T) {
 // not deliver any part of that batch when it does — see inprocSide.Send's
 // comment on why validation happens before mutation.
 func TestInProcSendRejectsUnregisteredDestination(t *testing.T) {
-	x := NewInProc([]PartitionID{1, 2})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
 	ctx := context.Background()
 
 	// The bad destination (3) sits in the middle of the batch. A
@@ -116,7 +116,7 @@ func TestInProcSendRejectsUnregisteredDestination(t *testing.T) {
 	// offending message, so partition 2 must land NEITHER surrounding
 	// message — an append-then-validate Send would have delivered the
 	// first one before erroring on the second.
-	err := x.For(1).Send(ctx, 0, []Msg{
+	err := x.For(1).Send(ctx, 0, []Msg[uint64]{
 		{Dst: 2, Vertex: 1, Value: 1},
 		{Dst: 3, Vertex: 2, Value: 2},
 		{Dst: 2, Vertex: 3, Value: 3},

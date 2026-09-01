@@ -31,8 +31,8 @@ func (o Options) withDefaults() Options {
 }
 
 // Result is one run's answer plus the numbers worth watching.
-type Result struct {
-	Values map[uint64]uint64
+type Result[S any] struct {
+	Values map[uint64]S
 	// Supersteps is how many IncEval rounds ran after PEval.
 	Supersteps uint64
 	// Messages is total boundary volume. PIE's efficiency claim rests on
@@ -55,19 +55,19 @@ type Result struct {
 // with what this milestone defines. That is an intentional boundary, not
 // an oversight: the run driver that would distribute this (barrier-report
 // and release RPCs included) is M3-3.
-type Runtime struct{ opts Options }
+type Runtime[S any] struct{ opts Options }
 
-func NewRuntime(opts Options) *Runtime { return &Runtime{opts: opts.withDefaults()} }
+func NewRuntime[S any](opts Options) *Runtime[S] { return &Runtime[S]{opts: opts.withDefaults()} }
 
 // Run drives PEval, then IncEval to a fixpoint, then Assemble.
 //
 // ex and release are taken as functions rather than a concrete *InProc so
 // this loop depends only on the Exchange interface: a later gRPC exchange
 // plugs in here unchanged, and the two must agree on this same coordinator.
-func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
-	ex func(PartitionID) Exchange, release func(uint64)) (Result, error) {
-	states := make([]State, len(frags))
-	res := Result{}
+func (r *Runtime[S]) Run(ctx context.Context, alg Algorithm[S], frags []FragmentView,
+	ex func(PartitionID) Exchange[S], release func(uint64)) (Result[S], error) {
+	states := make([]State[S], len(frags))
+	res := Result[S]{}
 
 	// Superstep 0: PEval, then ship whatever each fragment produced. Out
 	// must be cleared once sent: IncEval returns the same State by value
@@ -75,8 +75,14 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 	// resent — and double-counted in res.Messages — at the next superstep.
 	for i, f := range frags {
 		st := alg.PEval(ctx, f)
+		// Check before Send: a fragment that failed to resolve an owner
+		// during PEval must never ship the partial message set it produced
+		// anyway — see FragmentView.Err.
+		if err := f.Err(); err != nil {
+			return Result[S]{}, fmt.Errorf("pie: partition %d: %w", f.Partition(), err)
+		}
 		if err := ex(f.Partition()).Send(ctx, 0, st.Out); err != nil {
-			return Result{}, err
+			return Result[S]{}, err
 		}
 		res.Messages += len(st.Out)
 		st.Out = nil
@@ -85,26 +91,32 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 
 	for step := uint64(0); ; step++ {
 		if !r.settled(ex, frags, step) {
-			return Result{}, fmt.Errorf("pie: superstep %d: %w", step, ErrBarrierInvariant)
+			return Result[S]{}, fmt.Errorf("pie: superstep %d: %w", step, ErrBarrierInvariant)
 		}
 		release(step)
 
 		if step >= r.opts.MaxSupersteps {
-			return Result{}, fmt.Errorf("%w after %d supersteps", ErrNoFixpoint, step)
+			return Result[S]{}, fmt.Errorf("%w after %d supersteps", ErrNoFixpoint, step)
 		}
 
 		converged := true
 		for i, f := range frags {
 			msgs, err := ex(f.Partition()).Recv(ctx, step)
 			if err != nil {
-				return Result{}, err
+				return Result[S]{}, err
 			}
 			st, done := alg.IncEval(ctx, f, states[i], msgs)
 			if !done {
 				converged = false
 			}
+			// Check before Send: a fragment that failed to resolve an
+			// owner during IncEval must never ship the partial message set
+			// it produced anyway — see FragmentView.Err.
+			if err := f.Err(); err != nil {
+				return Result[S]{}, fmt.Errorf("pie: partition %d: %w", f.Partition(), err)
+			}
 			if err := ex(f.Partition()).Send(ctx, step+1, st.Out); err != nil {
-				return Result{}, err
+				return Result[S]{}, err
 			}
 			res.Messages += len(st.Out)
 			st.Out = nil // consumed: a stale Out would be resent next superstep
@@ -141,7 +153,7 @@ func (r *Runtime) Run(ctx context.Context, alg Algorithm, frags []FragmentView,
 // would be dead code kept only to satisfy the document, not the
 // implementation. If a future Exchange relaxes synchronous delivery, this
 // function is exactly where the re-collect loop has to be added back.
-func (r *Runtime) settled(ex func(PartitionID) Exchange, frags []FragmentView, step uint64) bool {
+func (r *Runtime[S]) settled(ex func(PartitionID) Exchange[S], frags []FragmentView, step uint64) bool {
 	var sent, received int
 	for _, f := range frags {
 		sent += ex(f.Partition()).Sent(step)
@@ -150,7 +162,7 @@ func (r *Runtime) settled(ex func(PartitionID) Exchange, frags []FragmentView, s
 	return sent == received
 }
 
-func (r *Runtime) inFlight(ex func(PartitionID) Exchange, frags []FragmentView, step uint64) int {
+func (r *Runtime[S]) inFlight(ex func(PartitionID) Exchange[S], frags []FragmentView, step uint64) int {
 	var n int
 	for _, f := range frags {
 		n += ex(f.Partition()).Sent(step)

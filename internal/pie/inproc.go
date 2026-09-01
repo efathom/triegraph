@@ -7,15 +7,15 @@ import (
 )
 
 // Exchange is one fragment's view of the message plane.
-type Exchange interface {
+type Exchange[S any] interface {
 	// Send delivers msgs produced during superstep. Each message carries its
 	// own destination partition.
-	Send(ctx context.Context, superstep uint64, msgs []Msg) error
+	Send(ctx context.Context, superstep uint64, msgs []Msg[S]) error
 	// Recv returns every message addressed to this fragment for superstep,
 	// blocking until the runtime's barrier establishes that delivery is
 	// complete. A fragment cannot know that locally: only the global
 	// sent == received comparison establishes it.
-	Recv(ctx context.Context, superstep uint64) ([]Msg, error)
+	Recv(ctx context.Context, superstep uint64) ([]Msg[S], error)
 	// Sent and Received report this fragment's counts for the barrier.
 	Sent(superstep uint64) int
 	Received(superstep uint64) int
@@ -23,34 +23,34 @@ type Exchange interface {
 
 // InProc is the single-process Exchange. It is not a test double: fragments
 // co-located on one node should skip the network.
-type InProc struct {
+type InProc[S any] struct {
 	mu            sync.Mutex
-	inbox         map[PartitionID]map[uint64][]Msg
+	inbox         map[PartitionID]map[uint64][]Msg[S]
 	sent          map[PartitionID]map[uint64]int
 	released      map[uint64]chan struct{}
 	releasedSteps map[uint64]bool // Track which supersteps have been released; Release is idempotent.
 }
 
-func NewInProc(pids []PartitionID) *InProc {
-	x := &InProc{
-		inbox:         map[PartitionID]map[uint64][]Msg{},
+func NewInProc[S any](pids []PartitionID) *InProc[S] {
+	x := &InProc[S]{
+		inbox:         map[PartitionID]map[uint64][]Msg[S]{},
 		sent:          map[PartitionID]map[uint64]int{},
 		released:      map[uint64]chan struct{}{},
 		releasedSteps: map[uint64]bool{},
 	}
 	for _, p := range pids {
-		x.inbox[p] = map[uint64][]Msg{}
+		x.inbox[p] = map[uint64][]Msg[S]{}
 		x.sent[p] = map[uint64]int{}
 	}
 	return x
 }
 
 // For returns the Exchange bound to one partition.
-func (x *InProc) For(pid PartitionID) Exchange { return &inprocSide{x: x, pid: pid} }
+func (x *InProc[S]) For(pid PartitionID) Exchange[S] { return &inprocSide[S]{x: x, pid: pid} }
 
 // Release marks a superstep's delivery complete, unblocking every Recv.
 // Release is idempotent; calling it multiple times for the same superstep is safe.
-func (x *InProc) Release(superstep uint64) {
+func (x *InProc[S]) Release(superstep uint64) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.releasedSteps[superstep] {
@@ -65,7 +65,7 @@ func (x *InProc) Release(superstep uint64) {
 	close(c)
 }
 
-func (x *InProc) gate(superstep uint64) chan struct{} {
+func (x *InProc[S]) gate(superstep uint64) chan struct{} {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	c, ok := x.released[superstep]
@@ -76,12 +76,12 @@ func (x *InProc) gate(superstep uint64) chan struct{} {
 	return c
 }
 
-type inprocSide struct {
-	x   *InProc
+type inprocSide[S any] struct {
+	x   *InProc[S]
 	pid PartitionID
 }
 
-func (s *inprocSide) Send(ctx context.Context, superstep uint64, msgs []Msg) error {
+func (s *inprocSide[S]) Send(ctx context.Context, superstep uint64, msgs []Msg[S]) error {
 	// ctx is not used since Send never blocks.
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
@@ -111,7 +111,7 @@ func (s *inprocSide) Send(ctx context.Context, superstep uint64, msgs []Msg) err
 	return nil
 }
 
-func (s *inprocSide) Recv(ctx context.Context, superstep uint64) ([]Msg, error) {
+func (s *inprocSide[S]) Recv(ctx context.Context, superstep uint64) ([]Msg[S], error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -125,18 +125,18 @@ func (s *inprocSide) Recv(ctx context.Context, superstep uint64) ([]Msg, error) 
 	// that slice's backing array would corrupt this exchange's own stored
 	// state, corrupting a later Recv for the same key.
 	src := s.x.inbox[s.pid][superstep]
-	out := make([]Msg, len(src))
+	out := make([]Msg[S], len(src))
 	copy(out, src)
 	return out, nil
 }
 
-func (s *inprocSide) Sent(superstep uint64) int {
+func (s *inprocSide[S]) Sent(superstep uint64) int {
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
 	return s.x.sent[s.pid][superstep]
 }
 
-func (s *inprocSide) Received(superstep uint64) int {
+func (s *inprocSide[S]) Received(superstep uint64) int {
 	s.x.mu.Lock()
 	defer s.x.mu.Unlock()
 	return len(s.x.inbox[s.pid][superstep])
