@@ -2,6 +2,7 @@ package pie
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"triegraph/internal/analytics"
@@ -83,18 +84,45 @@ func TestMaxIDSpreadEmitsSingleMessagePerBoundaryVertex(t *testing.T) {
 	t.Fatal("message not found")
 }
 
+// A fragment that cannot resolve an owner records the failure instead of
+// silently reporting "not owned by anyone". Without this the boundary edge is
+// dropped and the run returns a partition-local answer that looks like a clean
+// fixpoint.
+func TestFragmentErrIsSticky(t *testing.T) {
+	f := &memFragment{
+		pid:   1,
+		graph: analytics.MapGraph{1: {9}},
+		owns:  map[uint64]bool{1: true},
+		// 9 is deliberately absent from ownerOf, and failOwner makes that a
+		// recorded error rather than a silent miss.
+		failOwner: true,
+	}
+	if f.Err() != nil {
+		t.Fatal("a fresh fragment must report no error")
+	}
+	MaxID{}.PEval(context.Background(), f)
+	if f.Err() == nil {
+		t.Error("Err() is nil after an unresolvable owner; the failure was swallowed")
+	}
+}
+
 // memFragment is an in-memory FragmentView for tests.
 type memFragment struct {
-	pid     PartitionID
-	graph   analytics.MapGraph
-	owns    map[uint64]bool
-	ownerOf map[uint64]PartitionID
+	pid       PartitionID
+	graph     analytics.MapGraph
+	owns      map[uint64]bool
+	ownerOf   map[uint64]PartitionID
+	failOwner bool
+	err       error
 }
 
 func (f *memFragment) Partition() PartitionID { return f.pid }
 func (f *memFragment) Owns(v uint64) bool     { return f.owns[v] }
 func (f *memFragment) OwnerOf(v uint64) (PartitionID, bool) {
 	p, ok := f.ownerOf[v]
+	if !ok && f.failOwner && f.err == nil {
+		f.err = fmt.Errorf("test: cannot resolve owner of %d", v)
+	}
 	return p, ok
 }
 func (f *memFragment) Vertices(yield func(v uint64) bool) {
@@ -105,3 +133,4 @@ func (f *memFragment) Vertices(yield func(v uint64) bool) {
 	}
 }
 func (f *memFragment) Graph() analytics.GraphView { return f.graph }
+func (f *memFragment) Err() error                 { return f.err }

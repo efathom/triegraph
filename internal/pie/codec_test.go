@@ -44,9 +44,9 @@ func TestCodecsRejectTruncatedPayloads(t *testing.T) {
 		{"uint64", func(b []byte) error { _, err := Uint64Codec{}.Decode(b); return err }},
 		{"float64", func(b []byte) error { _, err := Float64Codec{}.Decode(b); return err }},
 	} {
-		for _, short := range [][]byte{nil, {}, {1}, {1, 2, 3, 4, 5, 6, 7}} {
-			if err := tc.dec(short); err == nil {
-				t.Errorf("%s codec accepted a %d-byte payload; want an error", tc.name, len(short))
+		for _, bad := range [][]byte{nil, {}, {1}, {1, 2, 3, 4, 5, 6, 7}, {1, 2, 3, 4, 5, 6, 7, 8, 9}} {
+			if err := tc.dec(bad); err == nil {
+				t.Errorf("%s codec accepted a %d-byte payload; want an error", tc.name, len(bad))
 			}
 		}
 	}

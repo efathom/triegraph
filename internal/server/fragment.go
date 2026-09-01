@@ -153,6 +153,12 @@ func (f *storeFragment) Vertices(yield func(v uint64) bool) {
 
 func (f *storeFragment) Graph() analytics.GraphView { return f.graph }
 
+// Err reports the first failure this fragment recorded. Nothing records one
+// yet — owner resolution, which is what will fail, arrives with the directory
+// wiring — so this is a placeholder that keeps storeFragment satisfying
+// FragmentView until then.
+func (f *storeFragment) Err() error { return nil }
+
 var _ analytics.GraphView = cursorGraph{}
 
 // cursorGraph adapts exec.CursorSource — the cursor-per-vertex abstraction

@@ -27,52 +27,51 @@ type NodeID uint64
 // Msg is one boundary message: a value delivered to a vertex the sender does
 // not own.
 //
-// Value is uint64, narrower than spec §9.1's Assemble(partials []S) any: see
-// State's doc comment for why, and what changes when that narrowing is lifted.
-type Msg struct {
+// S is the algorithm's value type. M3-1 hard-coded uint64 here, which made
+// PageRank residues and SSSP weights unrepresentable; float64 would have been
+// worse, because WCC and MaxID propagate vertex ids and those exceed 2^53.
+type Msg[S any] struct {
 	Dst    PartitionID
 	Vertex uint64
-	Value  uint64
+	Value  S
 }
 
-// FragmentView is one partition's read-only view for the duration of a run
-// (spec §9.1). Graph() is the local adjacency half, already modelled by
-// analytics.GraphView.
+// State is one fragment's partial result plus the messages it wants sent.
+type State[S any] struct {
+	Value map[uint64]S
+	Out   []Msg[S]
+}
+
+// FragmentView is one partition's read-only view for the duration of a run.
+//
+// Deliberately NOT generic: it supplies graph structure and ownership, never
+// values, so the storage-backed implementation in internal/server is untouched
+// by the value type.
 type FragmentView interface {
 	Partition() PartitionID
 	// Owns reports whether this partition holds v.
 	Owns(v uint64) bool
 	// OwnerOf names the partition holding v when it is not this one.
+	//
+	// It cannot return an error without that error rippling through spread,
+	// Algorithm, and every fixture — none of which have an error path. A
+	// resolver that fails records it on the fragment instead; see Err.
 	OwnerOf(v uint64) (PartitionID, bool)
 	// Vertices calls yield for each vertex this partition owns.
 	Vertices(yield func(v uint64) bool)
 	Graph() analytics.GraphView
+	// Err reports the first failure this fragment recorded, typically an
+	// owner it could not resolve. The Runtime checks it after PEval and after
+	// each IncEval and aborts the run: an unresolvable owner means boundary
+	// edges are being dropped, and a run that drops them returns a
+	// partition-local answer that looks like a clean fixpoint.
+	Err() error
 }
 
-// State is one fragment's partial result plus the messages it wants sent.
-//
-// Value is map[uint64]uint64, narrower than spec §9.1's generic
-// PieAlgorithm[S any] with Assemble(partials []S) any. MaxID (the only
-// algorithm this milestone ships) needs nothing wider: ids and their
-// propagated max are both uint64. M3-3's algorithms will not fit this --
-// PageRank's residues and SSSP's edge weights are floating-point, not
-// uint64 -- so generalising State.Value (and Msg.Value, and the matching
-// PieMsg.value field in proto/pie.proto) to something like a type
-// parameter or a oneof is M3-3's problem to solve, not this milestone's.
-// Narrowing to uint64 here was a deliberate scope cut to ship the runtime
-// and prove it against MaxID's closed-form answer, not an oversight.
-type State struct {
-	Value map[uint64]uint64
-	Out   []Msg
-}
-
-// Algorithm is the PIE interface (spec §9.1).
-//
-// PEval runs once against local data. IncEval runs each superstep against the
-// messages that arrived, and reports whether this fragment has converged.
-// Assemble merges every fragment's final state at the coordinator.
-type Algorithm interface {
-	PEval(ctx context.Context, frag FragmentView) State
-	IncEval(ctx context.Context, frag FragmentView, st State, msgs []Msg) (State, bool)
-	Assemble(partials []State) map[uint64]uint64
+// Algorithm is the PIE interface (spec §9.1), generic in the value type S as
+// the spec's PieAlgorithm[S any] specifies.
+type Algorithm[S any] interface {
+	PEval(ctx context.Context, frag FragmentView) State[S]
+	IncEval(ctx context.Context, frag FragmentView, st State[S], msgs []Msg[S]) (State[S], bool)
+	Assemble(partials []State[S]) map[uint64]S
 }

@@ -8,10 +8,15 @@ import "context"
 // connected component ends holding that component's largest id, which is a
 // closed-form answer a test can assert without reimplementing the algorithm.
 // Real algorithms are M3-3.
+//
+// MaxID is Algorithm[uint64], not generic over S: it propagates vertex ids,
+// and a float64 value type cannot exactly represent an id above 2^53 — ids in
+// this system routinely exceed that. MaxID is precisely the algorithm a
+// float64 value type would have silently corrupted.
 type MaxID struct{}
 
-func (MaxID) PEval(ctx context.Context, frag FragmentView) State {
-	st := State{Value: map[uint64]uint64{}}
+func (MaxID) PEval(ctx context.Context, frag FragmentView) State[uint64] {
+	st := State[uint64]{Value: map[uint64]uint64{}}
 	frag.Vertices(func(v uint64) bool {
 		st.Value[v] = v
 		return true
@@ -20,7 +25,7 @@ func (MaxID) PEval(ctx context.Context, frag FragmentView) State {
 	return st
 }
 
-func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State, msgs []Msg) (State, bool) {
+func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64]) (State[uint64], bool) {
 	raised := map[uint64]uint64{}
 	for _, m := range msgs {
 		// A correct Placement never routes a message here for a vertex this
@@ -43,7 +48,7 @@ func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State, msgs []Ms
 	return st, false
 }
 
-func (MaxID) Assemble(partials []State) map[uint64]uint64 {
+func (MaxID) Assemble(partials []State[uint64]) map[uint64]uint64 {
 	out := map[uint64]uint64{}
 	for _, p := range partials {
 		for v, val := range p.Value {
@@ -61,7 +66,7 @@ func (MaxID) Assemble(partials []State) map[uint64]uint64 {
 // For local vertices, it iterates to convergence before emitting.
 // For boundary vertices, it accumulates the final converged value and emits
 // exactly one message per (destination, vertex) pair after convergence.
-func spread(frag FragmentView, value, changed map[uint64]uint64) []Msg {
+func spread(frag FragmentView, value, changed map[uint64]uint64) []Msg[uint64] {
 	// Accumulate final boundary values: key is (dst, vertex), value is the max.
 	boundary := make(map[[2]uint64]uint64)
 	g := frag.Graph()
@@ -92,9 +97,9 @@ func spread(frag FragmentView, value, changed map[uint64]uint64) []Msg {
 	}
 
 	// Emit exactly one message per boundary (destination, vertex) pair.
-	var out []Msg
+	var out []Msg[uint64]
 	for key, val := range boundary {
-		out = append(out, Msg{Dst: PartitionID(key[0]), Vertex: key[1], Value: val})
+		out = append(out, Msg[uint64]{Dst: PartitionID(key[0]), Vertex: key[1], Value: val})
 	}
 	return out
 }
