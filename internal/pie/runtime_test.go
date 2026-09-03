@@ -14,13 +14,13 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 	frags := []FragmentView{
 		&memFragment{
 			pid:     1,
-			graph:   analytics.MapGraph{1: {2}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{1: {2}}),
 			owns:    map[uint64]bool{1: true},
 			ownerOf: map[uint64]PartitionID{2: 2, 3: 2},
 		},
 		&memFragment{
 			pid:     2,
-			graph:   analytics.MapGraph{2: {3}, 3: {1}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{2: {3}, 3: {1}}),
 			owns:    map[uint64]bool{2: true, 3: true},
 			ownerOf: map[uint64]PartitionID{1: 1},
 		},
@@ -54,7 +54,7 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 func TestRunConvergesWithoutMessages(t *testing.T) {
 	frags := []FragmentView{&memFragment{
 		pid:   1,
-		graph: analytics.MapGraph{1: {2}, 2: {3}},
+		graph: analytics.NewMapGraph(map[uint64][]uint64{1: {2}, 2: {3}}),
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
@@ -71,7 +71,7 @@ func TestRunConvergesWithoutMessages(t *testing.T) {
 func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 	frags := []FragmentView{&memFragment{
 		pid:   1,
-		graph: analytics.MapGraph{1: {1}},
+		graph: analytics.NewMapGraph(map[uint64][]uint64{1: {1}}),
 		owns:  map[uint64]bool{1: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
@@ -107,7 +107,7 @@ func TestRunAbortsWhenAFragmentRecordsAnError(t *testing.T) {
 	// either way.
 	frags := []FragmentView{&memFragment{
 		pid:       1,
-		graph:     analytics.MapGraph{1: {8, 9}},
+		graph:     analytics.NewMapGraph(map[uint64][]uint64{1: {8, 9}}),
 		owns:      map[uint64]bool{1: true},
 		ownerOf:   map[uint64]PartitionID{9: 2},
 		failOwner: true,

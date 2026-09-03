@@ -184,13 +184,13 @@ func twoPartitionChain() []pie.FragmentView {
 	return []pie.FragmentView{
 		&memFragment{
 			pid:     1,
-			graph:   analytics.MapGraph{1: {2}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{1: {2}}),
 			owns:    map[uint64]bool{1: true},
 			ownerOf: map[uint64]pie.PartitionID{2: 2, 3: 2},
 		},
 		&memFragment{
 			pid:     2,
-			graph:   analytics.MapGraph{2: {3}, 3: {1}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{2: {3}, 3: {1}}),
 			owns:    map[uint64]bool{2: true, 3: true},
 			ownerOf: map[uint64]pie.PartitionID{1: 1},
 		},

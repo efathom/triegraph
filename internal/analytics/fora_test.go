@@ -22,9 +22,10 @@ func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float6
 				continue
 			}
 			share := (1 - alpha) * mass / float64(d)
-			for _, w := range g[v] {
+			g.OutNeighbors(v, func(w uint64) bool {
 				next[w] += share
-			}
+				return true
+			})
 		}
 		var delta float64
 		for v, m := range next {
@@ -44,15 +45,15 @@ func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float6
 }
 
 func randomGraph(r *rand.Rand, n uint64, p float64) MapGraph {
-	g := MapGraph{}
+	out := map[uint64][]uint64{}
 	for i := uint64(0); i < n; i++ {
 		for j := uint64(0); j < n; j++ {
 			if i != j && r.Float64() < p {
-				g[i] = append(g[i], j)
+				out[i] = append(out[i], j)
 			}
 		}
 	}
-	return g
+	return NewMapGraph(out)
 }
 
 // FORA's estimate must land within the guaranteed relative-error band for
@@ -92,6 +93,40 @@ func TestFORAVsExact(t *testing.T) {
 	}
 	if math.Abs(sum-1) > 0.25 {
 		t.Fatalf("total mass %f not near 1", sum)
+	}
+}
+
+// InNeighbors is what makes undirected traversal possible. WCC needs it:
+// weakly connected components treats edges as undirected, and with out-edges
+// alone the computation silently becomes forward reachability — a different
+// answer that still looks plausible.
+func TestMapGraphInNeighbors(t *testing.T) {
+	g := NewMapGraph(map[uint64][]uint64{1: {2, 3}, 2: {3}})
+	got := map[uint64][]uint64{}
+	for _, v := range []uint64{1, 2, 3} {
+		g.InNeighbors(v, func(w uint64) bool {
+			got[v] = append(got[v], w)
+			return true
+		})
+	}
+	if len(got[1]) != 0 {
+		t.Errorf("vertex 1 has in-neighbours %v, want none", got[1])
+	}
+	if len(got[2]) != 1 || got[2][0] != 1 {
+		t.Errorf("vertex 2 in-neighbours = %v, want [1]", got[2])
+	}
+	if len(got[3]) != 2 {
+		t.Errorf("vertex 3 in-neighbours = %v, want 1 and 2", got[3])
+	}
+}
+
+// Early stop must be honoured, matching OutNeighbors' contract.
+func TestMapGraphInNeighborsStopsEarly(t *testing.T) {
+	g := NewMapGraph(map[uint64][]uint64{1: {3}, 2: {3}})
+	n := 0
+	g.InNeighbors(3, func(uint64) bool { n++; return false })
+	if n != 1 {
+		t.Errorf("yield called %d times after returning false, want 1", n)
 	}
 }
 

@@ -76,8 +76,9 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 		own:  own,
 	}
 	// cursorGraph gets a back-reference to the fragment so a cursor failure
-	// (see OutDegree/OutNeighbors below) can be recorded on f.err the same
-	// way OwnerOf's resolver failures are, instead of having nowhere to go.
+	// (see OutDegree/OutNeighbors/InNeighbors below) can be recorded on
+	// f.err the same way OwnerOf's resolver failures are, instead of having
+	// nowhere to go.
 	f.graph = cursorGraph{src: src, frag: f}
 	return f, nil
 }
@@ -210,7 +211,7 @@ func (f *storeFragment) Graph() analytics.GraphView { return f.graph }
 
 // Err reports the first failure this fragment recorded: a resolver failure
 // from OwnerOf, a scan failure from Vertices, or a cursor failure from
-// cursorGraph's OutDegree/OutNeighbors (see each's doc comment for why that
+// cursorGraph's OutDegree/OutNeighbors/InNeighbors (see each's doc comment for why that
 // failure must be recorded rather than reported as a false-but-plausible
 // answer — "not owned", "no vertices", or "zero-degree").
 func (f *storeFragment) Err() error { return f.err }
@@ -235,20 +236,23 @@ type cursorGraph struct {
 // Next", not "Next, then read Key" — the latter would silently skip the
 // first neighbor.
 //
-// Both methods below now call c.Err() after the loop and record any
-// failure on frag.err. internal/index/cursor.go is explicit that every
-// consumer MUST do this: "an exhausted cursor and a failed cursor are
-// indistinguishable from AtEnd alone... otherwise a storage error reads
-// back as 'this vertex has no neighbours'" — which is exactly the failure
-// this closes. analytics.GraphView's OutDegree still returns a bare int and
-// OutNeighbors's yield still has no error parameter, so the failure can't
-// be reported through this call's return value; recording it on the
-// fragment is what makes it visible at all, the same one layer down that
-// OpenFragment's ts_read gate protects. Runtime checks FragmentView.Err()
-// after PEval and every IncEval — exactly when this runs — so a cursor
-// failure now aborts the run instead of a boundary vertex silently reading
-// back as zero-degree (see storeFragment.err's field comment for the
-// concurrency caveat, and Vertices above for the same pattern).
+// All three methods below (OutDegree, OutNeighbors, InNeighbors) call
+// c.Err() after the loop and record any failure on frag.err.
+// internal/index/cursor.go is explicit that every consumer MUST do this:
+// "an exhausted cursor and a failed cursor are indistinguishable from AtEnd
+// alone... otherwise a storage error reads back as 'this vertex has no
+// neighbours'" — which is exactly the failure this closes.
+// analytics.GraphView's OutDegree still returns a bare int and
+// OutNeighbors/InNeighbors's yield still has no error parameter, so the
+// failure can't be reported through this call's return value; recording it
+// on the fragment is what makes it visible at all, the same one layer down
+// that OpenFragment's ts_read gate protects. Runtime checks
+// FragmentView.Err() after PEval and every IncEval — exactly when this
+// runs — so a cursor failure now aborts the run instead of a boundary
+// vertex silently reading back as zero-degree, or (for InNeighbors) a
+// component boundary silently reading back as having no in-edge at all
+// (see storeFragment.err's field comment for the concurrency caveat, and
+// Vertices above for the same pattern).
 func (g cursorGraph) OutDegree(v uint64) int {
 	c := g.src.Out(v)
 	defer c.Close()
@@ -262,6 +266,23 @@ func (g cursorGraph) OutDegree(v uint64) int {
 
 func (g cursorGraph) OutNeighbors(v uint64, yield func(w uint64) bool) {
 	c := g.src.Out(v)
+	defer c.Close()
+	for ; !c.AtEnd(); c.Next() {
+		if !yield(c.Key()) {
+			g.recordErr(c.Err())
+			return
+		}
+	}
+	g.recordErr(c.Err())
+}
+
+// InNeighbors mirrors OutNeighbors exactly, over g.src.In instead of
+// g.src.Out: same iteration shape, same recordErr on both the early-stop and
+// completion paths. WCC needs this because it treats edges as undirected —
+// see GraphView.InNeighbors's doc comment (fora.go) for what goes wrong
+// without it.
+func (g cursorGraph) InNeighbors(v uint64, yield func(w uint64) bool) {
+	c := g.src.In(v)
 	defer c.Close()
 	for ; !c.AtEnd(); c.Next() {
 		if !yield(c.Key()) {

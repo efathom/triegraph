@@ -12,7 +12,7 @@ import (
 func TestMaxIDPEvalPropagatesLocally(t *testing.T) {
 	frag := &memFragment{
 		pid:   1,
-		graph: analytics.MapGraph{1: {2}, 2: {3}, 3: {1}},
+		graph: analytics.NewMapGraph(map[uint64][]uint64{1: {2}, 2: {3}, 3: {1}}),
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}
 	a := MaxID{}
@@ -31,7 +31,7 @@ func TestMaxIDPEvalPropagatesLocally(t *testing.T) {
 func TestMaxIDPEvalEmitsBoundaryMessages(t *testing.T) {
 	frag := &memFragment{
 		pid:     1,
-		graph:   analytics.MapGraph{1: {9}},
+		graph:   analytics.NewMapGraph(map[uint64][]uint64{1: {9}}),
 		owns:    map[uint64]bool{1: true},
 		ownerOf: map[uint64]PartitionID{9: 2},
 	}
@@ -53,7 +53,7 @@ func TestMaxIDSpreadEmitsSingleMessagePerBoundaryVertex(t *testing.T) {
 	// Spread must emit exactly one message for vertex 99 with the final max value (7).
 	frag := &memFragment{
 		pid:     1,
-		graph:   analytics.MapGraph{5: {99}, 7: {99}},
+		graph:   analytics.NewMapGraph(map[uint64][]uint64{5: {99}, 7: {99}}),
 		owns:    map[uint64]bool{5: true, 7: true},
 		ownerOf: map[uint64]PartitionID{99: 2},
 	}
@@ -91,7 +91,7 @@ func TestMaxIDSpreadEmitsSingleMessagePerBoundaryVertex(t *testing.T) {
 func TestFragmentErrIsSticky(t *testing.T) {
 	f := &memFragment{
 		pid:   1,
-		graph: analytics.MapGraph{1: {9}},
+		graph: analytics.NewMapGraph(map[uint64][]uint64{1: {9}}),
 		owns:  map[uint64]bool{1: true},
 		// 9 is deliberately absent from ownerOf, and failOwner makes that a
 		// recorded error rather than a silent miss.

@@ -17,14 +17,46 @@ type GraphView interface {
 	// OutNeighbors calls yield for each out-neighbor of v until yield
 	// returns false.
 	OutNeighbors(v uint64, yield func(w uint64) bool)
+	// InNeighbors calls yield for each in-neighbor of v until yield returns
+	// false.
+	//
+	// Undirected traversal needs this. WCC treats edges as undirected, and an
+	// implementation with only out-edges silently computes forward
+	// reachability instead — a different answer that still looks like a
+	// plausible component labelling.
+	InNeighbors(v uint64, yield func(w uint64) bool)
 }
 
-// MapGraph is a test/dev GraphView over an adjacency map.
-type MapGraph map[uint64][]uint64
+// MapGraph is a test/dev GraphView over an adjacency map. It builds a reverse
+// index at construction because InNeighbors would otherwise have to scan every
+// adjacency list on every call, which turns a WCC superstep quadratic.
+type MapGraph struct {
+	out map[uint64][]uint64
+	in  map[uint64][]uint64
+}
 
-func (g MapGraph) OutDegree(v uint64) int { return len(g[v]) }
+func NewMapGraph(out map[uint64][]uint64) MapGraph {
+	in := map[uint64][]uint64{}
+	for v, ws := range out {
+		for _, w := range ws {
+			in[w] = append(in[w], v)
+		}
+	}
+	return MapGraph{out: out, in: in}
+}
+
+func (g MapGraph) OutDegree(v uint64) int { return len(g.out[v]) }
+
 func (g MapGraph) OutNeighbors(v uint64, yield func(w uint64) bool) {
-	for _, w := range g[v] {
+	for _, w := range g.out[v] {
+		if !yield(w) {
+			return
+		}
+	}
+}
+
+func (g MapGraph) InNeighbors(v uint64, yield func(w uint64) bool) {
+	for _, w := range g.in[v] {
 		if !yield(w) {
 			return
 		}
