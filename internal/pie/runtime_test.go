@@ -25,8 +25,8 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 			ownerOf: map[uint64]PartitionID{1: 1},
 		},
 	}
-	x := NewInProc([]PartitionID{1, 2})
-	r := NewRuntime(Options{MaxSupersteps: 50})
+	x := NewInProc[uint64]([]PartitionID{1, 2})
+	r := NewRuntime[uint64](Options{MaxSupersteps: 50})
 
 	res, err := r.Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
@@ -57,8 +57,8 @@ func TestRunConvergesWithoutMessages(t *testing.T) {
 		graph: analytics.MapGraph{1: {2}, 2: {3}},
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}}
-	x := NewInProc([]PartitionID{1})
-	res, err := NewRuntime(Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	x := NewInProc[uint64]([]PartitionID{1})
+	res, err := NewRuntime[uint64](Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,8 +74,8 @@ func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 		graph: analytics.MapGraph{1: {1}},
 		owns:  map[uint64]bool{1: true},
 	}}
-	x := NewInProc([]PartitionID{1})
-	_, err := NewRuntime(Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
+	x := NewInProc[uint64]([]PartitionID{1})
+	_, err := NewRuntime[uint64](Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
 	if !errors.Is(err, ErrNoFixpoint) {
 		t.Fatalf("err = %v, want ErrNoFixpoint", err)
 	}
@@ -84,10 +84,43 @@ func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 // neverConverges always reports "changed", so only the cap can stop it.
 type neverConverges struct{}
 
-func (neverConverges) PEval(ctx context.Context, frag FragmentView) State {
-	return State{Value: map[uint64]uint64{}}
+func (neverConverges) PEval(ctx context.Context, frag FragmentView) State[uint64] {
+	return State[uint64]{Value: map[uint64]uint64{}}
 }
-func (neverConverges) IncEval(ctx context.Context, frag FragmentView, st State, msgs []Msg) (State, bool) {
+func (neverConverges) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64]) (State[uint64], bool) {
 	return st, false
 }
-func (neverConverges) Assemble(partials []State) map[uint64]uint64 { return map[uint64]uint64{} }
+func (neverConverges) Assemble(partials []State[uint64]) map[uint64]uint64 {
+	return map[uint64]uint64{}
+}
+
+// A fragment that records an owner-resolution failure must abort the run. A
+// run that continues past it silently drops boundary edges and returns a
+// partition-local answer that looks like a clean fixpoint.
+func TestRunAbortsWhenAFragmentRecordsAnError(t *testing.T) {
+	// Vertex 1 has two neighbours: 8, whose owner cannot be resolved, and 9,
+	// which resolves cleanly to partition 2. If the Err() check in Runtime.Run
+	// were misplaced to run after Send instead of before it, the message for
+	// the *resolvable* neighbour (9) would still ship to partition 2 even
+	// though the run aborts — a fixture with only the unresolvable neighbour
+	// can't catch that, because there would be nothing in the batch to leak
+	// either way.
+	frags := []FragmentView{&memFragment{
+		pid:       1,
+		graph:     analytics.MapGraph{1: {8, 9}},
+		owns:      map[uint64]bool{1: true},
+		ownerOf:   map[uint64]PartitionID{9: 2},
+		failOwner: true,
+	}}
+	x := NewInProc[uint64]([]PartitionID{1, 2})
+	_, err := NewRuntime[uint64](Options{MaxSupersteps: 5}).
+		Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	if err == nil {
+		t.Fatal("Run succeeded despite a fragment reporting an unresolvable owner")
+	}
+	// The resolvable neighbour's message must not have shipped: the abort
+	// check must run before Send, not after.
+	if got := x.For(2).Received(0); got != 0 {
+		t.Fatalf("partition 2 received %d messages for superstep 0, want 0 — a fragment that records an error must never ship even the messages it did manage to resolve", got)
+	}
+}

@@ -19,7 +19,18 @@ service Pie {
 message PieMsg {
   uint32 dst_partition = 1;
   uint64 vertex = 2;
-  uint64 value = 3;
+  // Field 3 was `uint64 value`, before Msg became generic in the algorithm's
+  // value type. Reserved rather than reused: redefining a field number with an
+  // incompatible type is the failure that bites whoever later decodes an older
+  // message, and reserving costs one line.
+  reserved 3;
+  // payload is the algorithm's value, encoded by the pie.Codec the sending
+  // GRPCExchange was built with. The wire is deliberately ignorant of S: the
+  // server that receives this never interprets the value, only routes it to
+  // the destination partition's inbox, so it has no need to know S either —
+  // it stores payloads opaquely and hands them back untouched to whichever
+  // GRPCExchange (built with the matching codec) calls Recv.
+  bytes payload = 4;
 }
 
 message DeliverRequest {
