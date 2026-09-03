@@ -16,7 +16,7 @@ func TestMaxIDPEvalPropagatesLocally(t *testing.T) {
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}
 	a := MaxID{}
-	st := a.PEval(context.Background(), frag)
+	st, _ := a.PEval(context.Background(), frag)
 	for _, v := range []uint64{1, 2, 3} {
 		if got := st.Value[v]; got != 3 {
 			t.Errorf("vertex %d = %d, want 3", v, got)
@@ -35,7 +35,7 @@ func TestMaxIDPEvalEmitsBoundaryMessages(t *testing.T) {
 		owns:    map[uint64]bool{1: true},
 		ownerOf: map[uint64]PartitionID{9: 2},
 	}
-	st := MaxID{}.PEval(context.Background(), frag)
+	st, _ := MaxID{}.PEval(context.Background(), frag)
 	if len(st.Out) != 1 {
 		t.Fatalf("got %d messages, want 1 for the one boundary edge", len(st.Out))
 	}
@@ -57,7 +57,7 @@ func TestMaxIDSpreadEmitsSingleMessagePerBoundaryVertex(t *testing.T) {
 		owns:    map[uint64]bool{5: true, 7: true},
 		ownerOf: map[uint64]PartitionID{99: 2},
 	}
-	st := MaxID{}.PEval(context.Background(), frag)
+	st, _ := MaxID{}.PEval(context.Background(), frag)
 
 	// Count messages per (dst, vertex) pair.
 	msgCount := make(map[[2]uint64]int)

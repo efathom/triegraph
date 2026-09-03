@@ -26,7 +26,7 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 		},
 	}
 	x := NewInProc[uint64]([]PartitionID{1, 2})
-	r := NewRuntime[uint64](Options{MaxSupersteps: 50})
+	r := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50})
 
 	res, err := r.Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
@@ -58,7 +58,7 @@ func TestRunConvergesWithoutMessages(t *testing.T) {
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
-	res, err := NewRuntime[uint64](Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	res, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 		owns:  map[uint64]bool{1: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
-	_, err := NewRuntime[uint64](Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
+	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
 	if !errors.Is(err, ErrNoFixpoint) {
 		t.Fatalf("err = %v, want ErrNoFixpoint", err)
 	}
@@ -84,12 +84,13 @@ func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 // neverConverges always reports "changed", so only the cap can stop it.
 type neverConverges struct{}
 
-func (neverConverges) PEval(ctx context.Context, frag FragmentView) State[uint64] {
-	return State[uint64]{Value: map[uint64]uint64{}}
+func (neverConverges) PEval(ctx context.Context, frag FragmentView) (State[uint64], struct{}) {
+	return State[uint64]{Value: map[uint64]uint64{}}, struct{}{}
 }
-func (neverConverges) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64]) (State[uint64], bool) {
-	return st, false
+func (neverConverges) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64], global struct{}) (State[uint64], struct{}, bool) {
+	return st, struct{}{}, false
 }
+func (neverConverges) Combine(locals []struct{}) struct{} { return struct{}{} }
 func (neverConverges) Assemble(partials []State[uint64]) map[uint64]uint64 {
 	return map[uint64]uint64{}
 }
@@ -113,7 +114,7 @@ func TestRunAbortsWhenAFragmentRecordsAnError(t *testing.T) {
 		failOwner: true,
 	}}
 	x := NewInProc[uint64]([]PartitionID{1, 2})
-	_, err := NewRuntime[uint64](Options{MaxSupersteps: 5}).
+	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 5}).
 		Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err == nil {
 		t.Fatal("Run succeeded despite a fragment reporting an unresolvable owner")
@@ -123,4 +124,61 @@ func TestRunAbortsWhenAFragmentRecordsAnError(t *testing.T) {
 	if got := x.For(2).Received(0); got != 0 {
 		t.Fatalf("partition 2 received %d messages for superstep 0, want 0 — a fragment that records an error must never ship even the messages it did manage to resolve", got)
 	}
+}
+
+// The runtime folds each fragment's aggregate at the barrier and hands the
+// result to the next superstep. Without it PageRank cannot know the global
+// vertex count, and no fragment can see one.
+func TestRunFoldsAggregatesAcrossFragments(t *testing.T) {
+	frags := []FragmentView{
+		&memFragment{pid: 1, graph: analytics.NewMapGraph(map[uint64][]uint64{1: {2}}),
+			owns: map[uint64]bool{1: true}, ownerOf: map[uint64]PartitionID{2: 2}},
+		&memFragment{pid: 2, graph: analytics.NewMapGraph(map[uint64][]uint64{2: {1}}),
+			owns: map[uint64]bool{2: true}, ownerOf: map[uint64]PartitionID{1: 1}},
+	}
+	x := NewInProc[uint64]([]PartitionID{1, 2})
+	res, err := NewRuntime[uint64, int](Options{MaxSupersteps: 20}).
+		Run(context.Background(), countingAlg{}, frags, x.For, x.Release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each fragment owns one vertex, so the folded count must be 2 — a value
+	// neither fragment could produce alone.
+	if res.Values[0] != 2 {
+		t.Errorf("folded aggregate = %d, want 2", res.Values[0])
+	}
+}
+
+// countingAlg records the global vertex count it was handed, proving the fold
+// reached IncEval rather than staying local.
+type countingAlg struct{}
+
+func (countingAlg) PEval(ctx context.Context, frag FragmentView) (State[uint64], int) {
+	n := 0
+	frag.Vertices(func(uint64) bool { n++; return true })
+	return State[uint64]{Value: map[uint64]uint64{}}, n
+}
+
+func (countingAlg) IncEval(ctx context.Context, frag FragmentView, st State[uint64],
+	msgs []Msg[uint64], global int) (State[uint64], int, bool) {
+	st.Value[0] = uint64(global)
+	return st, global, true
+}
+
+func (countingAlg) Combine(locals []int) int {
+	sum := 0
+	for _, n := range locals {
+		sum += n
+	}
+	return sum
+}
+
+func (countingAlg) Assemble(partials []State[uint64]) map[uint64]uint64 {
+	out := map[uint64]uint64{}
+	for _, p := range partials {
+		for v, val := range p.Value {
+			out[v] = val
+		}
+	}
+	return out
 }

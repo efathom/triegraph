@@ -68,8 +68,15 @@ type FragmentView interface {
 	Err() error
 }
 
-// Algorithm is the PIE interface (spec §9.1), generic in the value type S as
-// the spec's PieAlgorithm[S any] specifies.
+// Algorithm is the PIE interface (spec §9.1), generic in the value type S and
+// in A, the per-superstep global aggregate.
+//
+// A exists because some algorithms need information no single fragment has.
+// PageRank needs the total vertex count for its (1-d)/N base and a global
+// convergence delta; a fragment sees only its own partition. The runtime folds
+// every fragment's local A at the barrier it already has — the point where all
+// fragments have reported — and hands the result to the next superstep's
+// IncEval. Algorithms with no global state use A = struct{}.
 //
 // Warning for implementers: do not use S's zero value to mean "absent" —
 // for example, treating a missing map[uint64]S entry (which reads back as
@@ -80,8 +87,14 @@ type FragmentView interface {
 // legitimate data — an SSSP distance of 0 at the source, for instance — would
 // have that value silently dropped by the same pattern. Use an explicit
 // presence check (the map's "ok" form, or a separate seen-set) instead.
-type Algorithm[S any] interface {
-	PEval(ctx context.Context, frag FragmentView) State[S]
-	IncEval(ctx context.Context, frag FragmentView, st State[S], msgs []Msg[S]) (State[S], bool)
+type Algorithm[S, A any] interface {
+	PEval(ctx context.Context, frag FragmentView) (State[S], A)
+	IncEval(ctx context.Context, frag FragmentView, st State[S], msgs []Msg[S], global A) (State[S], A, bool)
+	// Combine folds per-fragment aggregates into the global value.
+	//
+	// It must be ASSOCIATIVE: the runtime folds in whatever order fragments
+	// appear, so a non-associative Combine gives answers that depend on
+	// partition count and iteration order.
+	Combine(locals []A) A
 	Assemble(partials []State[S]) map[uint64]S
 }
