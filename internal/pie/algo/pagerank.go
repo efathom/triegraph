@@ -14,6 +14,17 @@ import (
 // second cap inside the algorithm would silently return an under-converged
 // vector instead — and Tolerance is an accuracy decision that belongs to the
 // algorithm, while the cap is a safety decision that belongs to the runtime.
+//
+// That runtime cap is not free of Damping, though: residue crossing a
+// partition boundary decays by a factor of d every round trip, so the
+// number of outer supersteps needed to fall below Tolerance scales roughly
+// as log(base/tol)/log(1/d) — it grows with d, not just with the graph.
+// Measured on the five-vertex fixture in pagerank_test.go split across two
+// partitions (a cycle straddling the boundary), at Tolerance 1e-6: d=0.85
+// converges in 54 supersteps, d=0.90 in 78, d=0.95 in 147. So
+// PageRank{Damping: 0.95} run with a zero-valued pie.Options (MaxSupersteps
+// defaults to 100) fails with pie.ErrNoFixpoint on that same graph — the cap
+// has to be raised along with Damping, not left at the default.
 const (
 	defaultDamping   = 0.85
 	defaultTolerance = 1e-6
@@ -226,7 +237,7 @@ func (PageRank) Assemble(partials []pie.State[float64]) map[uint64]float64 {
 // contribution and no message would ever exist to drive a second superstep.
 //
 // Boundary residue is accumulated per (destination, vertex) across every pass
-// and emitted ONCE at the end. Emitting per pass would send ~150 messages for
+// and emitted ONCE at the end. Emitting per pass would send ~51 messages for
 // a single boundary vertex at a 1e-12 tolerance and make Result.Messages
 // depend on map iteration order.
 //
@@ -239,10 +250,13 @@ func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64) 
 	// tol doubles as the cutoff below which residue stops being propagated.
 	// Some cutoff is mandatory, not an optimisation: with the self-loop
 	// convention a dangling vertex pushes to itself forever, and any cycle
-	// recirculates forever, each round only d times smaller. Cutting off at
-	// Tolerance costs at most Tolerance*d/(1-d) of unpropagated mass per
-	// vertex, which is the accuracy the caller asked for by naming that
-	// tolerance.
+	// recirculates forever, each round only d times smaller. Cutting off a
+	// LOCAL residue at Tolerance costs at most Tolerance*d/(1-d) of
+	// unpropagated mass per vertex, which is the accuracy the caller asked
+	// for by naming that tolerance. This bound covers only this local case —
+	// see the boundary cutoff below (where val < tol is checked again) for
+	// the other place residue is discarded, whose worst case is a different
+	// shape entirely.
 	tol := p.tolerance()
 	g := frag.Graph()
 
@@ -309,6 +323,19 @@ func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64) 
 		// only ends a run when no messages are in flight, so shipping
 		// arbitrarily small residue across a cross-partition cycle would keep
 		// producing messages forever and end in pie.ErrNoFixpoint.
+		//
+		// This is the SECOND place residue is discarded, and it is not the
+		// same shape as the local cutoff above. There, a below-tolerance r is
+		// still absorbed into rank[v] and only its onward push (d*r) is lost.
+		// Here, val belongs to a vertex this fragment does not own, so
+		// dropping the message loses val itself, in full — not d*val — since
+		// there is nowhere local to absorb it. This case is undocumented by
+		// the Tolerance*d/(1-d) bound above; empirically it stays small in
+		// practice (the five-vertex fixture in pagerank_test.go loses a total
+		// of ~2.5e-5 of rank mass at the default Tolerance of 1e-6, inside
+		// the N*tol*d/(1-d) bound that bound implies for the whole graph),
+		// but that is an observation about this fixture, not a proven bound
+		// on this cutoff.
 		if val < tol {
 			continue
 		}

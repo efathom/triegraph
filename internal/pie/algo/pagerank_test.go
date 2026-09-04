@@ -126,10 +126,11 @@ func TestPageRankRanksSumToOne(t *testing.T) {
 //
 // Mutation this catches: dropping a dangling vertex's damped mass (the "just
 // don't push anything when outdeg == 0" bug) gives r(2) = 0.13875 and a rank
-// vector summing to 0.21375. Mutation it also catches: redistributing the
-// dangling mass uniformly over all N vertices, which lifts r(1) above 0.075.
-// Both are more than 0.5 away from the expected values, so the 1e-6 band here
-// is nowhere near able to absorb either.
+// vector summing to 0.21375 -- 0.786 away from the expected r(2) = 0.925.
+// Mutation it also catches: redistributing the dangling mass uniformly over
+// all N vertices, which gives r(1) = 0.350877 and r(2) = 0.649123 -- each
+// 0.276 away from its expected value, not the drop mutation's 0.786. Both
+// gaps clear the 1e-6 band by a wide margin.
 func TestPageRankDanglingVertexKeepsItsMass(t *testing.T) {
 	out := map[uint64][]uint64{1: {2}, 2: {}}
 	verts := []uint64{1, 2}
@@ -177,9 +178,9 @@ func TestPageRankConvergesLocalChainInOnePartition(t *testing.T) {
 // the combined residue — not one per local pass.
 //
 // Owned {1,2} form a cycle 1 -> 2 -> 1, so the local fixpoint loop runs many
-// passes (tolerance 1e-12 puts it near 150), and vertex 2 also points at
+// passes (tolerance 1e-12 measures out to 51), and vertex 2 also points at
 // foreign vertex 10, so every one of those passes produces residue destined
-// for 10. An implementation that emitted per pass would return ~150 messages
+// for 10. An implementation that emitted per pass would return ~51 messages
 // here instead of 1, inflating Result.Messages non-deterministically with map
 // iteration order. The value check additionally catches the opposite mutation
 // — emitting only the FIRST pass's share and discarding the rest — because
@@ -211,12 +212,15 @@ func TestPageRankEmitsOneCombinedBoundaryMessagePerVertex(t *testing.T) {
 	// 0.02125; the converged total is 0.0615..., i.e. 2.9x that. The
 	// comparison is made with a 1.5x margin rather than against the constant
 	// itself, because Go folds `0.85 * (0.15 / 3) / 2` at compile time with
-	// exact arithmetic while the implementation evaluates `1 - p.damping()`
-	// at run time: the two differ by three ULPs, and a bare `<=` against the
-	// folded constant lands on the wrong side of that. Checked: this guard
-	// really does fail under the "keep only the first pass's share" mutation
-	// (0.021250000000000005 vs a 0.031875 threshold), whereas the exact
-	// comparison it replaced passed under it.
+	// exact arithmetic (giving 0.02125000000000000153) while the
+	// implementation evaluates `1 - p.damping()` at run time (giving
+	// 0.021250000000000005, one ULP above the folded constant, because
+	// `1 - 0.85` computed at run time is 0.15000000000000002, not the exact
+	// 0.15 the compile-time fold uses) — so a bare `<=` against the folded
+	// constant lands on the wrong side of that single ULP. Checked: this
+	// guard really does fail under the "keep only the first pass's share"
+	// mutation (0.021250000000000005 vs a 0.031875 threshold), whereas the
+	// exact comparison it replaced passed under it.
 	firstPassOnly := 0.85 * (0.15 / 3) / 2
 	if m.Value < 1.5*firstPassOnly {
 		t.Errorf("boundary residue = %.18f, want at least 1.5x the first pass's "+
@@ -230,9 +234,13 @@ func TestPageRankEmitsOneCombinedBoundaryMessagePerVertex(t *testing.T) {
 //
 // Mutation this catches: folding MaxDelta by averaging (a plausible "mean
 // change" reading of the field) instead of by max. On this fixture the left
-// fold gives MaxDelta 0.6 and the right fold 0.5. Mutation it also catches:
-// max over only the first two elements — 0.9 left versus 0.5 right. Both are
-// verified against this exact fixture; see task-5-report.md.
+// fold gives MaxDelta 0.6 and the right fold 0.5.
+//
+// A "max over only the first two elements" mutation is NOT caught here: on
+// this exact fixture both fold orders land on {Vertices: 12, MaxDelta: 0.9},
+// so left == right anyway. That mutation is instead killed by
+// TestPRAggCombineSumsVerticesAndMaxesDelta, which checks Combine's folded
+// value directly rather than comparing two fold orders against each other.
 func TestPRAggCombineIsAssociative(t *testing.T) {
 	a := []PRAgg{{Vertices: 3, MaxDelta: 0.5}, {Vertices: 2, MaxDelta: 0.1}, {Vertices: 7, MaxDelta: 0.9}}
 	left := PageRank{}.Combine([]PRAgg{PageRank{}.Combine(a[:2]), a[2]})
