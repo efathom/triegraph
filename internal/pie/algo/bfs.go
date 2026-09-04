@@ -65,6 +65,10 @@ func (b BFS) IncEval(ctx context.Context, frag pie.FragmentView, st pie.State[ui
 		}
 	}
 	if len(improved) == 0 {
+		// Clear Out: same stale-Out hazard as WCC/MaxID — the returned
+		// State is the same value that entered, so a prior Out would be
+		// resent and double-counted if left in place.
+		st.Out = nil
 		return st, struct{}{}, true
 	}
 	st.Out = relax(frag, st.Value, improved)

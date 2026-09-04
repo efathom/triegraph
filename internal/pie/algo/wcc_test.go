@@ -126,6 +126,24 @@ func TestWCCEmitsBoundaryMessagesInBothEdgeDirections(t *testing.T) {
 	}
 }
 
+// REGRESSION: a converged IncEval must not carry a stale Out (see
+// TestMaxIDConvergedIncEvalClearsStaleOut): the same State value goes in and
+// out, so a prior Out would be resent and double-counted in Result.Messages.
+func TestWCCConvergedIncEvalClearsStaleOut(t *testing.T) {
+	frag := memFragment(1, map[uint64][]uint64{1: {}}, []uint64{1})
+	st := pie.State[uint64]{
+		Value: map[uint64]uint64{1: 1},
+		Out:   []pie.Msg[uint64]{{Dst: 2, Vertex: 9, Value: 1}},
+	}
+	st, _, done := WCC{}.IncEval(context.Background(), frag, st, nil, struct{}{})
+	if !done {
+		t.Fatal("IncEval with nothing to do must report converged")
+	}
+	if len(st.Out) != 0 {
+		t.Fatalf("converged IncEval returned %d stale messages, want 0", len(st.Out))
+	}
+}
+
 // memFragment builds a single-partition pie.FragmentView over
 // analytics.NewMapGraph: vertices lists every vertex this partition owns, and
 // out is the (directed) adjacency map WCC must traverse in both directions.

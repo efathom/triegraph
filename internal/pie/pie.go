@@ -8,7 +8,8 @@
 // NewPieServer, NewInProc, NewRuntime, or StaticPlacement (or calls
 // rpc.RegisterPieServer) today, and that is expected at this milestone: the
 // run driver that wires these into a live cluster -- opening fragments,
-// placing partitions, driving Runtime.Run against real nodes -- is M3-3.
+// placing partitions, driving Runtime.Run against real nodes -- is a later
+// milestone (M3-3 shipped the built-in algorithms, not the driver).
 // This milestone ships the runtime and proves it (against MaxID and the
 // in-process/gRPC equivalence test); it does not ship anything that runs it.
 package pie

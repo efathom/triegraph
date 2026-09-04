@@ -54,7 +54,8 @@ type Result[S any] struct {
 // is a process separate from every fragment's node — is not yet possible
 // with what this milestone defines. That is an intentional boundary, not
 // an oversight: the run driver that would distribute this (barrier-report
-// and release RPCs included) is M3-3.
+// and release RPCs included) is a later milestone — M3-3 shipped the
+// built-in algorithms, not the driver.
 type Runtime[S, A any] struct{ opts Options }
 
 func NewRuntime[S, A any](opts Options) *Runtime[S, A] {

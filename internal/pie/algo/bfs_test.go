@@ -102,6 +102,23 @@ func TestBFSIncEvalAcceptsZeroDistanceMessage(t *testing.T) {
 	}
 }
 
+// REGRESSION: a converged IncEval must not carry a stale Out (see
+// TestMaxIDConvergedIncEvalClearsStaleOut).
+func TestBFSConvergedIncEvalClearsStaleOut(t *testing.T) {
+	frag := memFragment(1, map[uint64][]uint64{1: {}}, []uint64{1})
+	st := pie.State[uint64]{
+		Value: map[uint64]uint64{1: 0},
+		Out:   []pie.Msg[uint64]{{Dst: 2, Vertex: 9, Value: 1}},
+	}
+	st, _, done := BFS{Source: 1}.IncEval(context.Background(), frag, st, nil, struct{}{})
+	if !done {
+		t.Fatal("IncEval with nothing to do must report converged")
+	}
+	if len(st.Out) != 0 {
+		t.Fatalf("converged IncEval returned %d stale messages, want 0", len(st.Out))
+	}
+}
+
 // runToFixpointBFS drives IncEval with the fragment's own Out (its prior
 // superstep's messages) until it reports converged, or fails the test if a
 // 20-superstep cap trips first.

@@ -43,6 +43,12 @@ func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State[uint64], m
 		}
 	}
 	if len(raised) == 0 {
+		// Clear Out: the caller hands back the same State by value, so a
+		// stale Out from an earlier superstep would otherwise be resent and
+		// double-counted in Result.Messages. The runtime clears Out after
+		// sending today, making this nil already, but that is a property of
+		// one caller, not of this return value.
+		st.Out = nil
 		return st, struct{}{}, true // nothing changed: this fragment has converged
 	}
 	st.Out = spread(frag, st.Value, raised)
