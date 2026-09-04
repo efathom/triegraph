@@ -106,6 +106,30 @@ func TestFragmentErrIsSticky(t *testing.T) {
 	}
 }
 
+// REGRESSION: a converged IncEval must not carry a stale Out. IncEval returns
+// the same State by value, so returning st untouched would resend whatever Out
+// an earlier superstep left behind — and double-count it in Result.Messages.
+// The runtime clears Out after sending today, so this is nil already via that
+// path; the return value must be correct on its own.
+func TestMaxIDConvergedIncEvalClearsStaleOut(t *testing.T) {
+	frag := &memFragment{
+		pid:   1,
+		graph: analytics.NewMapGraph(map[uint64][]uint64{1: {}}),
+		owns:  map[uint64]bool{1: true},
+	}
+	st := State[uint64]{
+		Value: map[uint64]uint64{1: 1},
+		Out:   []Msg[uint64]{{Dst: 2, Vertex: 9, Value: 1}},
+	}
+	st, _, done := MaxID{}.IncEval(context.Background(), frag, st, nil, struct{}{})
+	if !done {
+		t.Fatal("IncEval with nothing to do must report converged")
+	}
+	if len(st.Out) != 0 {
+		t.Fatalf("converged IncEval returned %d stale messages, want 0", len(st.Out))
+	}
+}
+
 // memFragment is an in-memory FragmentView for tests.
 type memFragment struct {
 	pid       PartitionID

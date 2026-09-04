@@ -53,6 +53,13 @@ func (WCC) IncEval(ctx context.Context, frag pie.FragmentView, st pie.State[uint
 		}
 	}
 	if len(lowered) == 0 {
+		// Clear Out: IncEval returns the same State by value, so returning
+		// st untouched would carry a stale Out from an earlier superstep
+		// into the runtime's next Send (and its Messages count). The
+		// runtime nils Out after sending today, so this is already nil via
+		// that path — cleared here so the return value is correct on its
+		// own, not only through one caller's discipline.
+		st.Out = nil
 		return st, struct{}{}, true
 	}
 	st.Out = propagate(frag, st.Value, lowered)

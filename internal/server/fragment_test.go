@@ -50,6 +50,40 @@ func TestStoreFragmentRecordsAResolverFailure(t *testing.T) {
 	}
 }
 
+// REGRESSION: the fragment's error is sticky first-error-wins. The second
+// failure must not overwrite the first: the recorded error must name the
+// vertex that actually started the trouble, not whichever lookup happened
+// to fail last in a superstep that resolves many owners.
+func TestStoreFragmentKeepsFirstError(t *testing.T) {
+	first := errors.New("directory unavailable (first)")
+	second := errors.New("directory unavailable (second)")
+	calls := 0
+	r := stubResolverFunc(func(vid uint64) (pie.PartitionID, error) {
+		calls++
+		if calls == 1 {
+			return 0, first
+		}
+		return 0, second
+	})
+	f := &storeFragment{pid: 1, own: r}
+	if _, ok := f.OwnerOf(9); ok {
+		t.Fatal("OwnerOf reported an owner despite the resolver failing")
+	}
+	if _, ok := f.OwnerOf(10); ok {
+		t.Fatal("OwnerOf reported an owner despite the resolver failing")
+	}
+	if err := f.Err(); !errors.Is(err, first) {
+		t.Fatalf("Err() = %v, want it to wrap the FIRST failure %v", err, first)
+	}
+	if errors.Is(f.Err(), second) && !errors.Is(first, second) {
+		t.Fatalf("Err() = %v, second failure overwrote the first", f.Err())
+	}
+}
+
+type stubResolverFunc func(vid uint64) (pie.PartitionID, error)
+
+func (f stubResolverFunc) OwnerOf(vid uint64) (pie.PartitionID, error) { return f(vid) }
+
 // fakeCursorSource is a minimal exec.CursorSource for exercising cursorGraph
 // directly, without a live cluster.Node behind it. Out is unused by these
 // tests (cursorGraph.InNeighbors must go through In, not Out) so it always

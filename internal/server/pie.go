@@ -140,15 +140,14 @@ func (g *GRPCExchange[S]) Received(superstep uint64) int {
 // it served one algorithm only, because the server side of this boundary
 // never needs to decode.
 //
-// Payload aliases the server's own stored bytes (see PieServer.Inbox): do
-// not retain or mutate it past the call that returned this RawMsg.
+// Payload is a private copy owned by whoever holds this RawMsg: Deliver
+// clones it off the wire, and Inbox clones it out of the server, so neither
+// retaining nor mutating it can affect server state.
 type RawMsg struct {
 	Dst    pie.PartitionID
 	Vertex uint64
-	// Payload aliases the server's stored copy of these bytes (see
-	// PieServer.Inbox's doc comment on why Inbox itself copies the header
-	// slice but not each payload's backing array). Decode it, don't retain
-	// or mutate it.
+	// Payload is a private copy. Decode it, retain it, mutate it — it aliases
+	// nothing the server still holds (see PieServer.Inbox).
 	Payload []byte
 }
 
@@ -199,10 +198,17 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 		if s.inbox[p] == nil {
 			s.inbox[p] = map[uint64][]RawMsg{}
 		}
+		// Clone the payload: req's bytes are owned by the gRPC decode for
+		// this call, so storing the slice header alone would alias memory
+		// the caller may reuse after Deliver returns.
+		var payload []byte
+		if p := m.GetPayload(); p != nil {
+			payload = append([]byte(nil), p...)
+		}
 		s.inbox[p][req.GetSuperstep()] = append(s.inbox[p][req.GetSuperstep()], RawMsg{
 			Dst:     p,
 			Vertex:  m.GetVertex(),
-			Payload: m.GetPayload(),
+			Payload: payload,
 		})
 	}
 	return &rpc.DeliverResponse{Accepted: true}, nil
@@ -210,21 +216,22 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 
 // Inbox returns what has landed for one partition at one superstep.
 //
-// A copy, not the backing slice: this is about to feed straight into
-// GRPCExchange.Recv, which decodes each payload into a fresh pie.Msg — but a
-// caller that sorts, zeroes, or reuses this slice's backing array would
-// corrupt the server's own state — a later Inbox call for the same key would
-// observe the caller's mutation.
-//
-// The copy is shallow: each RawMsg.Payload still aliases the server's
-// stored bytes (see that field's doc comment). Harmless for the one caller
-// today — Recv only passes it to codec.Decode, which retains nothing — but
-// Inbox is exported, so do not rely on that from outside this package.
+// A deep copy, not the backing slice and not the stored payloads: the
+// returned slice has its own backing array AND each RawMsg.Payload has its
+// own backing array, so a caller that sorts, zeroes, retains, or mutates
+// what it got back cannot corrupt the server's own state — a later Inbox
+// call for the same key would otherwise observe the caller's mutation, and
+// a retained payload would alias server memory indefinitely.
 func (s *PieServer) Inbox(pid pie.PartitionID, superstep uint64) []RawMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	src := s.inbox[pid][superstep]
 	out := make([]RawMsg, len(src))
-	copy(out, src)
+	for i, r := range src {
+		out[i] = RawMsg{Dst: r.Dst, Vertex: r.Vertex}
+		if r.Payload != nil {
+			out[i].Payload = append([]byte(nil), r.Payload...)
+		}
+	}
 	return out
 }

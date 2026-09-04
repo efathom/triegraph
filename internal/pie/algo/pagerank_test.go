@@ -11,14 +11,13 @@ import (
 // powerIteration is the REFERENCE: a dense, deliberately slow power iteration
 // written straight from the PageRank definition
 //
-//	r(v) = (1-d)/N + d * sum over u -> v of r(u)/outdeg(u)
+//	r(v) = (1-d)/N + d * (sum over u -> v of r(u)/outdeg(u) + D/N)
 //
-// under the same self-loop treatment of dangling nodes the implementation uses
-// (internal/analytics/fora.go: "deg := max(deg,1), a dangling walk stays in
-// place"). It is written independently of pagerank.go — different data
-// structures, different iteration scheme (synchronous Jacobi over a dense
-// vertex list, not accumulative residue push) — so the two can only agree by
-// both being right.
+// where D is the total mass on dangling vertices, redistributed uniformly
+// (Graphalytics convention). It is written independently of pagerank.go —
+// different data structures, different iteration scheme (synchronous Jacobi
+// over a dense vertex list, not accumulative residue push) — so the two can
+// only agree by both being right.
 //
 // It is intentionally not clever: no convergence test, no sparsity, no
 // early exit. Errors shrink by a factor of d each iteration, so `iters` in the
@@ -32,17 +31,23 @@ func powerIteration(out map[uint64][]uint64, verts []uint64, d float64, iters in
 		rank[v] = 1 / n // any distribution summing to 1 converges to the same fixpoint
 	}
 	for i := 0; i < iters; i++ {
+		// Uniform dangling redistribution: the mass on vertices with no
+		// out-edges is dealt over all N vertices (Graphalytics). This is
+		// the convention pagerank.go's aggregate channel exists to serve.
+		var dangling float64
+		for _, v := range verts {
+			if len(out[v]) == 0 {
+				dangling += rank[v]
+			}
+		}
+		leak := d * dangling / n
 		next := make(map[uint64]float64, len(verts))
 		for _, v := range verts {
-			next[v] = (1 - d) / n
+			next[v] = (1-d)/n + leak
 		}
 		for _, v := range verts {
 			deg := len(out[v])
 			if deg == 0 {
-				// Self-loop convention: a dangling vertex's damped mass stays
-				// with it. Redistributing it uniformly, or dropping it, are
-				// the two other conventions and both give different answers.
-				next[v] += d * rank[v]
 				continue
 			}
 			share := d * rank[v] / float64(deg)
@@ -59,10 +64,12 @@ func powerIteration(out map[uint64][]uint64, verts []uint64, d float64, iters in
 // one source with no in-edges (4), and one isolated dangling vertex (5).
 //
 // Vertex 5 is the load-bearing part. It has no in-edges and no out-edges, so
-// under the self-loop convention r(5) = (1-d)/N + d*r(5), i.e. exactly 1/N =
-// 0.2 — versus (1-d)/N = 0.03 if its mass were simply dropped. That is a 6.6x
-// gap, not a rounding difference, so every comparison against the reference
-// also pins the dangling convention.
+// under uniform redistribution it settles at the same value as vertex 4
+// (base plus the global dangling share, ~0.036 at d=0.85, N=5) — versus
+// exactly 1/N = 0.2 under the self-loop convention, a 5.5x gap, and versus
+// (1-d)/N = 0.03 if its mass were simply dropped. Those gaps dwarf the 1e-6
+// comparison band, so every comparison against the reference also pins the
+// dangling convention.
 var (
 	prGraph = map[uint64][]uint64{1: {2, 3}, 2: {3}, 3: {1}, 4: {1}, 5: {}}
 	prVerts = []uint64{1, 2, 3, 4, 5}
@@ -103,8 +110,9 @@ func TestPageRankUsesTheGlobalVertexCountAcrossPartitions(t *testing.T) {
 	}
 }
 
-// Ranks must sum to 1. The self-loop convention for dangling nodes is what
-// preserves this without a per-superstep global mass redistribution.
+// Ranks must sum to 1. Uniform redistribution of dangling mass through the
+// aggregate is what preserves this: every unit of damped mass a dangling
+// vertex produces is dealt back over all N vertices, so nothing leaks.
 func TestPageRankRanksSumToOne(t *testing.T) {
 	pr := PageRank{Damping: 0.85, Tolerance: 1e-10}
 	frag := memFragment(1, prGraph, prVerts)
@@ -120,25 +128,116 @@ func TestPageRankRanksSumToOne(t *testing.T) {
 	}
 }
 
+// The sum-to-1 invariant must ALSO hold across partitions. The single-partition
+// test above cannot see the two places a split run can leak mass: boundary
+// messages dropped by the tol cutoff, and dangling mass folded or dealt
+// wrongly. Graphalytics validates multi-million-vertex partitioned runs, so a
+// convention that only sums to 1 on one partition is a gate failure.
+func TestPageRankRanksSumToOneAcrossPartitions(t *testing.T) {
+	pr := PageRank{Damping: 0.85, Tolerance: 1e-10}
+	frags := []pie.FragmentView{
+		crossPartitionFragment(1, prGraph, []uint64{1, 2}, 2, []uint64{3, 4, 5}),
+		crossPartitionFragment(2, prGraph, []uint64{3, 4, 5}, 1, []uint64{1, 2}),
+	}
+	res := runPageRank(t, pr, frags, []pie.PartitionID{1, 2})
+
+	var sum float64
+	for _, r := range res.Values {
+		sum += r
+	}
+	if math.Abs(sum-1) > 1e-6 {
+		t.Fatalf("split ranks sum to %.12f, want 1: mass is leaking across the "+
+			"partition boundary (dropped boundary residue or mishandled dangling share)", sum)
+	}
+}
+
+// EXIT GATE: Graphalytics validates PageRank by epsilon-match — |s-r| <= 1e-4
+// |r| per vertex — at production settings, on partitioned graphs. This test
+// is that validation in miniature: the shared fixture split 2|3, run at the
+// DEFAULT tolerance (1e-6, not the 1e-10 the pinpoint tests use), compared
+// against the independent reference under Graphalytics' own epsilon. It
+// passes only if the dangling convention, the folded N, the boundary
+// exchange, and the tolerance-scale mass loss are jointly inside the gate's
+// margin — the tight-tolerance tests above isolate bugs, this one proves the
+// gate.
+func TestPageRankMatchesGraphalyticsEpsilonAtDefaultTolerance(t *testing.T) {
+	pr := PageRank{} // defaults: d=0.85, tol=1e-6 — the production setting
+	frags := []pie.FragmentView{
+		crossPartitionFragment(1, prGraph, []uint64{1, 2}, 2, []uint64{3, 4, 5}),
+		crossPartitionFragment(2, prGraph, []uint64{3, 4, 5}, 1, []uint64{1, 2}),
+	}
+	x := pie.NewInProc[float64]([]pie.PartitionID{1, 2})
+	res, err := pie.NewRuntime[float64, PRAgg](pie.Options{MaxSupersteps: 1000}).Run(
+		context.Background(), pr, frags, x.For, x.Release)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const epsilon = 1e-4 // Graphalytics epsilon-match: |s-r| <= eps*|r|
+	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	if len(res.Values) != len(want) {
+		t.Fatalf("got %d ranks, want %d", len(res.Values), len(want))
+	}
+	for v, w := range want {
+		g, ok := res.Values[v]
+		if !ok {
+			t.Errorf("vertex %d is absent from the result", v)
+			continue
+		}
+		if diff := math.Abs(g - w); diff > epsilon*math.Abs(w) {
+			t.Errorf("rank(%d) = %.9f, reference %.9f (rel err %.3g > %.3g)",
+				v, g, w, diff/math.Abs(w), epsilon)
+		}
+	}
+}
+
+// REGRESSION: IncEval must deal the folded dangling share to every owned
+// vertex. A fragment that ignored global.Dangling would converge to the
+// drop-mass fixpoint instead — silently, since its own ranks still settle.
+func TestPageRankIncEvalDealsTheDanglingShare(t *testing.T) {
+	// Two isolated dangling vertices, both owned here. Nothing has out-edges,
+	// so every unit of mass in this run travels through the aggregate.
+	frag := memFragment(1, map[uint64][]uint64{1: {}, 2: {}}, []uint64{1, 2})
+	pr := PageRank{Damping: 0.85, Tolerance: 1e-12}
+	st, _ := pr.PEval(context.Background(), frag)
+	st, _, _ = pr.IncEval(context.Background(), frag, st, nil, PRAgg{Vertices: 2})
+
+	before := map[uint64]float64{1: st.Value[1], 2: st.Value[2]}
+	// Hand in a full unit of dangling mass for N=2: each vertex must gain
+	// exactly 0.5 of fresh residue (absorbed into its rank, and re-pushed
+	// into the next aggregate since both vertices dangle).
+	st, agg, _ := pr.IncEval(context.Background(), frag, st, nil,
+		PRAgg{Vertices: 2, Dangling: 1})
+	for _, v := range []uint64{1, 2} {
+		if got, want := st.Value[v]-before[v], 0.5; math.Abs(got-want) > 1e-12 {
+			t.Errorf("vertex %d gained %.12f from a D=1 share over N=2, want 0.5", v, got)
+		}
+	}
+	if agg.Dangling <= 0 {
+		t.Errorf("agg.Dangling = %v after absorbing a 0.5 share on two dangling "+
+			"vertices, want > 0: the share must be re-pushed, or mass drains", agg.Dangling)
+	}
+}
+
 // REGRESSION: the dangling-node convention, isolated to its smallest possible
-// fixture. Graph 1 -> 2 with 2 dangling, N=2, d=0.85: the exact answer is
-// r(1) = 0.075, r(2) = 0.925.
+// fixture. Graph 1 -> 2 with 2 dangling, N=2, d=0.85: the exact answer under
+// uniform redistribution (Graphalytics) is r(1) = 20/57 ≈ 0.350877,
+// r(2) = 37/57 ≈ 0.649123.
 //
-// Mutation this catches: dropping a dangling vertex's damped mass (the "just
-// don't push anything when outdeg == 0" bug) gives r(2) = 0.13875 and a rank
-// vector summing to 0.21375 -- 0.786 away from the expected r(2) = 0.925.
-// Mutation it also catches: redistributing the dangling mass uniformly over
-// all N vertices, which gives r(1) = 0.350877 and r(2) = 0.649123 -- each
-// 0.276 away from its expected value, not the drop mutation's 0.786. Both
-// gaps clear the 1e-6 band by a wide margin.
-func TestPageRankDanglingVertexKeepsItsMass(t *testing.T) {
+// Mutation this catches: the self-loop convention (a dangling vertex keeps
+// its own damped mass) gives r(1) = 0.075 and r(2) = 0.925 — each 0.276 away
+// from its expected value. Mutation it also catches: dropping a dangling
+// vertex's damped mass (the "just don't push anything when outdeg == 0" bug),
+// which gives r(2) = 0.13875 and a rank vector summing to 0.21375. All gaps
+// clear the 1e-6 band by a wide margin.
+func TestPageRankDanglingMassIsRedistributedUniformly(t *testing.T) {
 	out := map[uint64][]uint64{1: {2}, 2: {}}
 	verts := []uint64{1, 2}
 	pr := PageRank{Damping: 0.85, Tolerance: 1e-12}
 	res := runPageRank(t, pr, []pie.FragmentView{memFragment(1, out, verts)},
 		[]pie.PartitionID{1})
 
-	for v, want := range map[uint64]float64{1: 0.075, 2: 0.925} {
+	for v, want := range map[uint64]float64{1: 20.0 / 57, 2: 37.0 / 57} {
 		got, ok := res.Values[v]
 		if !ok {
 			t.Fatalf("vertex %d is absent from the result", v)
@@ -153,15 +252,22 @@ func TestPageRankDanglingVertexKeepsItsMass(t *testing.T) {
 // converged, not one push pass per superstep. This is the defect that was
 // written twice already on this project (MaxID.spread, wcc.propagate).
 //
-// The chain 1 -> 2 -> 3 -> 4 -> 5 lives entirely inside one partition, so no
-// boundary message ever exists to drive a further superstep, and residue
-// cannot be carried across supersteps either (State[float64] has exactly one
-// map, and it holds ranks). A single-pass implementation therefore loses every
-// residue after the first hop: r(5) would come out at its base 0.03 instead of
-// the true 0.74172625, and r(4) at 0.0555 instead of 0.09559875.
+// The fixture is deliberately free of dangling vertices AND lives entirely
+// inside one partition, so no dangling share and no boundary message ever
+// exists to drive a further superstep — and residue cannot be carried across
+// supersteps either (State[float64] has exactly one map, and it holds ranks).
+// A single-pass implementation therefore destroys every residue after one
+// hop: its second IncEval finds nothing to do and reports "converged" with
+// the cycle vertices far short of their true ranks. (A chain ending in a
+// dangling vertex would NOT pin this: the dangling round trip through the
+// aggregate supplies fresh residue every superstep, which can limp a
+// single-pass implementation most of the way to the right answer.)
+//
+// Vertex 1 has no in-edges, so its rank is exactly the base (1-d)/N = 0.0375
+// — a closed form no reference implementation is needed to justify.
 func TestPageRankConvergesLocalChainInOnePartition(t *testing.T) {
-	out := map[uint64][]uint64{1: {2}, 2: {3}, 3: {4}, 4: {5}, 5: {}}
-	verts := []uint64{1, 2, 3, 4, 5}
+	out := map[uint64][]uint64{1: {2}, 2: {3}, 3: {4}, 4: {2}}
+	verts := []uint64{1, 2, 3, 4}
 	pr := PageRank{Damping: 0.85, Tolerance: 1e-12}
 	res := runPageRank(t, pr, []pie.FragmentView{memFragment(1, out, verts)},
 		[]pie.PartitionID{1})
@@ -169,8 +275,15 @@ func TestPageRankConvergesLocalChainInOnePartition(t *testing.T) {
 	want := powerIteration(out, verts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-6)
 	// Spelled out so the failure message names the actual gap, not just "close".
-	if got := res.Values[5]; math.Abs(got-0.74172625) > 1e-6 {
-		t.Errorf("rank(5) = %.9f, want ~0.74172625; 0.03 means only one push pass ran", got)
+	// (Compared with a 1e-12 band, not ==: the base is computed at run time
+	// as (1-0.85)/4 = 0.037500000000000006, one ULP above the literal 0.0375,
+	// because 1-0.85 is 0.15000000000000002 — the same ULP lesson the
+	// boundary-message guard below documents.)
+	if got := res.Values[1]; math.Abs(got-0.0375) > 1e-12 {
+		t.Errorf("rank(1) = %.18f, want ~0.0375 ((1-d)/N: nothing points at vertex 1)", got)
+	}
+	if got := res.Values[2]; math.Abs(got-0.33260447) > 1e-6 {
+		t.Errorf("rank(2) = %.9f, want ~0.33260447; a single push pass cannot carry vertex 1's mass around the cycle", got)
 	}
 }
 
@@ -242,7 +355,14 @@ func TestPageRankEmitsOneCombinedBoundaryMessagePerVertex(t *testing.T) {
 // TestPRAggCombineSumsVerticesAndMaxesDelta, which checks Combine's folded
 // value directly rather than comparing two fold orders against each other.
 func TestPRAggCombineIsAssociative(t *testing.T) {
-	a := []PRAgg{{Vertices: 3, MaxDelta: 0.5}, {Vertices: 2, MaxDelta: 0.1}, {Vertices: 7, MaxDelta: 0.9}}
+	// Dangling values are powers of two so the sums are exact in float64:
+	// float addition is not strictly associative, and this test must fail
+	// only under a genuinely non-associative fold, never on a rounding ULP.
+	a := []PRAgg{
+		{Vertices: 3, MaxDelta: 0.5, Dangling: 0.5},
+		{Vertices: 2, MaxDelta: 0.1, Dangling: 0.25},
+		{Vertices: 7, MaxDelta: 0.9, Dangling: 0.75},
+	}
 	left := PageRank{}.Combine([]PRAgg{PageRank{}.Combine(a[:2]), a[2]})
 	right := PageRank{}.Combine([]PRAgg{a[0], PageRank{}.Combine(a[1:])})
 	if left != right {
@@ -252,12 +372,16 @@ func TestPRAggCombineIsAssociative(t *testing.T) {
 
 // Pins Combine's semantics, which associativity alone does not: "Vertices =
 // max" and "MaxDelta = first" are both perfectly associative and both wrong.
-// Vertices must SUM (3+2+7 = 12) and MaxDelta must MAX (0.9).
+// Vertices must SUM (3+2+7 = 12), MaxDelta must MAX (0.9), and Dangling must
+// SUM (0.5+0.25+0.75 = 1.5) — a max-folded Dangling would starve every vertex
+// of most of the redistributed mass.
 func TestPRAggCombineSumsVerticesAndMaxesDelta(t *testing.T) {
 	got := PageRank{}.Combine([]PRAgg{
-		{Vertices: 3, MaxDelta: 0.5}, {Vertices: 2, MaxDelta: 0.1}, {Vertices: 7, MaxDelta: 0.9},
+		{Vertices: 3, MaxDelta: 0.5, Dangling: 0.5},
+		{Vertices: 2, MaxDelta: 0.1, Dangling: 0.25},
+		{Vertices: 7, MaxDelta: 0.9, Dangling: 0.75},
 	})
-	if want := (PRAgg{Vertices: 12, MaxDelta: 0.9}); got != want {
+	if want := (PRAgg{Vertices: 12, MaxDelta: 0.9, Dangling: 1.5}); got != want {
 		t.Errorf("Combine = %+v, want %+v", got, want)
 	}
 	// The empty fold is the identity, which the runtime relies on when a run
@@ -283,6 +407,9 @@ func TestPageRankPEvalOnlyCountsVertices(t *testing.T) {
 	}
 	if agg.MaxDelta != 0 {
 		t.Errorf("MaxDelta = %v, want 0: PEval changes no ranks", agg.MaxDelta)
+	}
+	if agg.Dangling != 0 {
+		t.Errorf("Dangling = %v, want 0: PEval pushes no mass", agg.Dangling)
 	}
 	if st.Value != nil {
 		t.Errorf("PEval produced ranks %v; it cannot, (1-d)/N is unknown to it, and a "+
@@ -366,13 +493,12 @@ func TestPageRankDefaultsMatchTheDocumentedKnobs(t *testing.T) {
 	// so compare against the reference at that scale rather than at 1e-6.
 	want := powerIteration(prGraph, prVerts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-4)
-	// rank(1) is the damping-sensitive coordinate on this fixture: it is
-	// 0.309553 at d=0.85 and 0.276923 at d=0.5 (both checked against the
-	// reference), a gap of 0.033 that this 1e-3 band cannot absorb. rank(5)
-	// would NOT do — it is 1/N = 0.2 for every value of d, so a wrong default
-	// damping is invisible there.
-	if got := res.Values[1]; math.Abs(got-0.309553) > 1e-3 {
-		t.Errorf("rank(1) = %.9f under PageRank{}, want ~0.309553 (d=0.85)", got)
+	// rank(1) is a damping-sensitive coordinate on this fixture: it is
+	// 0.372956 at d=0.85 and 0.307692 at d=0.5 (both checked against the
+	// reference), a gap of 0.065 that this 1e-3 band cannot absorb — so a
+	// wrong default damping is visible here.
+	if got := res.Values[1]; math.Abs(got-0.372956) > 1e-3 {
+		t.Errorf("rank(1) = %.9f under PageRank{}, want ~0.372956 (d=0.85)", got)
 	}
 }
 
