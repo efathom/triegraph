@@ -91,7 +91,7 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 	t.Helper()
 	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[uint64](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
 		Run(context.Background(), pie.MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 		}
 	}
 
-	res, err := pie.NewRuntime[uint64](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
 		Run(context.Background(), pie.MaxID{}, frags, ex, func(uint64) {})
 	if err != nil {
 		t.Fatal(err)
@@ -184,13 +184,13 @@ func twoPartitionChain() []pie.FragmentView {
 	return []pie.FragmentView{
 		&memFragment{
 			pid:     1,
-			graph:   analytics.MapGraph{1: {2}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{1: {2}}),
 			owns:    map[uint64]bool{1: true},
 			ownerOf: map[uint64]pie.PartitionID{2: 2, 3: 2},
 		},
 		&memFragment{
 			pid:     2,
-			graph:   analytics.MapGraph{2: {3}, 3: {1}},
+			graph:   analytics.NewMapGraph(map[uint64][]uint64{2: {3}, 3: {1}}),
 			owns:    map[uint64]bool{2: true, 3: true},
 			ownerOf: map[uint64]pie.PartitionID{1: 1},
 		},

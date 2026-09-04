@@ -9,23 +9,24 @@ import "context"
 // closed-form answer a test can assert without reimplementing the algorithm.
 // Real algorithms are M3-3.
 //
-// MaxID is Algorithm[uint64], not generic over S: it propagates vertex ids,
-// and a float64 value type cannot exactly represent an id above 2^53 — ids in
-// this system routinely exceed that. MaxID is precisely the algorithm a
-// float64 value type would have silently corrupted.
+// MaxID is Algorithm[uint64, struct{}], not generic over S: it propagates
+// vertex ids, and a float64 value type cannot exactly represent an id above
+// 2^53 — ids in this system routinely exceed that. MaxID is precisely the
+// algorithm a float64 value type would have silently corrupted. Its aggregate
+// is struct{}: it has no global state, so Combine is a no-op.
 type MaxID struct{}
 
-func (MaxID) PEval(ctx context.Context, frag FragmentView) State[uint64] {
+func (MaxID) PEval(ctx context.Context, frag FragmentView) (State[uint64], struct{}) {
 	st := State[uint64]{Value: map[uint64]uint64{}}
 	frag.Vertices(func(v uint64) bool {
 		st.Value[v] = v
 		return true
 	})
 	st.Out = spread(frag, st.Value, st.Value)
-	return st
+	return st, struct{}{}
 }
 
-func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64]) (State[uint64], bool) {
+func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State[uint64], msgs []Msg[uint64], global struct{}) (State[uint64], struct{}, bool) {
 	raised := map[uint64]uint64{}
 	for _, m := range msgs {
 		// A correct Placement never routes a message here for a vertex this
@@ -42,11 +43,15 @@ func (MaxID) IncEval(ctx context.Context, frag FragmentView, st State[uint64], m
 		}
 	}
 	if len(raised) == 0 {
-		return st, true // nothing changed: this fragment has converged
+		return st, struct{}{}, true // nothing changed: this fragment has converged
 	}
 	st.Out = spread(frag, st.Value, raised)
-	return st, false
+	return st, struct{}{}, false
 }
+
+// Combine returns struct{}{}: MaxID has no global state, only the per-vertex
+// propagation IncEval already handles.
+func (MaxID) Combine(locals []struct{}) struct{} { return struct{}{} }
 
 func (MaxID) Assemble(partials []State[uint64]) map[uint64]uint64 {
 	out := map[uint64]uint64{}
