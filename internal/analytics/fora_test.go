@@ -7,7 +7,8 @@ import (
 )
 
 // exactPPR computes single-source PPR by power iteration under the same
-// self-loop convention FORA uses (dangling nodes keep their (1-alpha) mass).
+// teleport-to-source convention FORA uses: dangling rows of P are replaced
+// by e_s, so a dangling vertex keeps none of its own mass.
 func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float64 {
 	pi := map[uint64]float64{src: 1}
 	for iter := 0; iter < 200; iter++ {
@@ -18,7 +19,7 @@ func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float6
 			}
 			d := g.OutDegree(v)
 			if d == 0 {
-				next[v] += (1 - alpha) * mass // self-loop
+				next[src] += (1 - alpha) * mass // teleport to source
 				continue
 			}
 			share := (1 - alpha) * mass / float64(d)
@@ -176,5 +177,50 @@ func TestFORAIsDeterministicAcrossRuns(t *testing.T) {
 				t.Fatalf("trial %d: vertex %d = %v, want exactly %v", trial, v, got[v], want)
 			}
 		}
+	}
+}
+
+// Under teleport-to-source, a dangling vertex keeps no mass of its own: the
+// surfer that reaches it restarts at s. Under the old self-loop convention
+// the walk stayed put and terminated there, inflating the sink's score.
+//
+// Graph: 0 -> 1, 1 is dangling. With alpha, pi(0,0) = alpha + (1-alpha)*
+// [mass that returns to 0]. The sharp, convention-distinguishing check is
+// that vertex 1's score must equal the exact value, and that the estimate
+// matches exact PPR computed under the SAME convention.
+func TestFORATeleportsDanglingMassToSource(t *testing.T) {
+	g := NewMapGraph(map[uint64][]uint64{0: {1}}) // 1 has no out-edges
+	const n = uint64(2)
+	const alpha = 0.2
+	cfg := SSPPRConfig{Alpha: alpha, Epsilon: 0.3, Delta: 0.01, Pf: 0.05}
+
+	exact := exactPPR(g, 0, n, alpha)
+	est := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(21, 22)))
+
+	// Mass is conserved: nothing is lost at the sink.
+	var total float64
+	for _, s := range est {
+		total += s
+	}
+	if math.Abs(total-1) > 0.02 {
+		t.Fatalf("total mass %g, want ~1", total)
+	}
+	for v, want := range exact {
+		if want < cfg.Delta {
+			continue
+		}
+		if got := est[v]; math.Abs(got-want) > cfg.Epsilon*want {
+			t.Fatalf("vertex %d: est %g, exact %g, outside the %g relative band",
+				v, got, want, cfg.Epsilon)
+		}
+	}
+
+	// Under self-loop, the sink absorbs and pi(0,1) is markedly larger than
+	// under teleport. Pin the teleport value so a silent revert is caught.
+	// teleport: pi(0,1) = (1-alpha)*pi(0,0), pi(0,0) = alpha/(1-(1-alpha)^2)
+	wantSrc := alpha / (1 - (1-alpha)*(1-alpha))
+	if got := exact[0]; math.Abs(got-wantSrc) > 1e-9 {
+		t.Fatalf("exactPPR still uses the self-loop convention: pi(0,0) = %g, want %g",
+			got, wantSrc)
 	}
 }

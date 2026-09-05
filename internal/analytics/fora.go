@@ -115,10 +115,12 @@ type Score struct {
 //
 //	|est(s,t) - pi(s,t)| <= Epsilon * pi(s,t)   for every t with pi(s,t) >= Delta.
 //
-// Dangling nodes use the self-loop convention (deg := max(deg,1), a dangling
-// walk stays in place) in both phases, keeping total mass conserved without a
-// global dangling-mass term. Production note (M3): validate against the
-// uniform-jump convention if Graphalytics parity requires it.
+// Dangling vertices teleport to the source in both phases: their (1-alpha)
+// mass returns to s, and a walk reaching one restarts at s. This is the
+// textbook personalized-PageRank convention (dangling rows of P replaced by
+// e_s). Global PageRank in internal/pie/algo uses uniform redistribution
+// instead; that divergence is intended, because Graphalytics fixes the
+// convention there and "personalized" fixes it here.
 func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[uint64]float64 {
 	cfg.defaults(n)
 
@@ -135,7 +137,7 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 		if d := g.OutDegree(v); d > 0 {
 			return d
 		}
-		return 1 // self-loop convention
+		return 1 // dangling: one edge, to s
 	}
 
 	h := &residueHeap{}
@@ -161,9 +163,17 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 		residue[it.v] = 0
 		d0 := g.OutDegree(it.v)
 		if d0 == 0 {
-			// Self-loop: the (1-alpha) mass stays at v.
-			residue[it.v] += mass
-			pushIfActive(it.v) // settles: prio now <= rmax path is filtered
+			// Teleport to source (spec Decision 1): a dangling vertex's
+			// damped mass returns to s, matching the textbook personalized
+			// PageRank surfer whose transition matrix has dangling rows
+			// replaced by e_s. The self-loop convention this replaces left
+			// the mass at v, inflating every sink's score -- the same
+			// reason M3-3's PageRank abandoned it for Graphalytics parity.
+			//
+			// Termination is not at risk: mass returning to s is already
+			// damped by (1-alpha) and decays geometrically.
+			residue[src] += mass
+			pushIfActive(src)
 			continue
 		}
 		g.OutNeighbors(it.v, func(w uint64) bool {
@@ -212,7 +222,8 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 			for rng.Float64() >= cfg.Alpha {
 				d := g.OutDegree(cur)
 				if d == 0 {
-					continue // self-loop convention: stay
+					cur = src // dangling: teleport to source
+					continue
 				}
 				// Uniform out-neighbor, kth pick. Production path draws via
 				// AdjRun.DrawUniform / AliasTable in O(1) (spec §10.2).
