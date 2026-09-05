@@ -56,7 +56,10 @@ VETSTRICT   := ./internal/analytics/ ./internal/arena/ ./internal/bolt/ \
 	./internal/catalog/ ./internal/exec/ ./internal/hdrf/ ./internal/hlc/ \
 	./internal/index/ ./internal/kv/ ./internal/obs/ ./internal/pattern/ \
 	./internal/pd/ ./internal/pie/... ./internal/raftdb/ ./internal/raftx/ \
-	./internal/rpc/ ./internal/txn/ ./internal_docs/analyze-evidence/
+	./internal/rpc/ ./internal/txn/
+# NOTE: internal_docs/analyze-evidence is deliberately NOT listed: internal_docs/
+# is gitignored local tooling, so the directory does not exist on CI runners
+# and `go vet` fails stat-ing it (CI broke on exactly this).
 VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
 	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./cmd/... \
 	./test/cluster/ ./test/acceptance/

@@ -85,10 +85,6 @@ func (s *TieredCursorSource) cursor(vid uint64, out bool, etypes []uint16) index
 	return index.MergeN(cs)
 }
 
-func (s *TieredCursorSource) fallbackCursor(vid uint64, out bool) index.Cursor {
-	return s.fallbackCursorTyped(vid, out, s.etypes)
-}
-
 func (s *TieredCursorSource) fallbackCursorTyped(vid uint64, out bool, etypes []uint16) index.Cursor {
 	if s.fallback == nil {
 		return index.NewSliceCursor(nil)
