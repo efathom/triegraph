@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"math/rand/v2"
+	"sort"
 	"testing"
 
 	"triegraph/internal/exec"
@@ -19,7 +20,16 @@ func (m mapSource) Out(vid uint64) index.Cursor {
 	if m.err != nil {
 		return index.NewErrCursor(m.err)
 	}
-	return index.NewSliceCursor(m.out[vid])
+	// index.Cursor's contract mandates strictly increasing keys, and
+	// NewSliceCursor wraps an already-sorted slice without sorting it
+	// itself, so this fixture must sort before handing keys over. Sort a
+	// copy: m.out[vid] is shared fixture data another test may reuse and
+	// must see unmutated.
+	keys := m.out[vid]
+	sorted := make([]uint64, len(keys))
+	copy(sorted, keys)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	return index.NewSliceCursor(sorted)
 }
 func (m mapSource) In(uint64) index.Cursor { return index.NewSliceCursor(nil) }
 
@@ -174,6 +184,18 @@ func TestRingSamplerCloseReleasesPins(t *testing.T) {
 	ring.Close() // owner reference gone; the sampler's pin still holds the arena alive
 	if _, ok := ring.OutRun(1, 7); ok {
 		t.Fatal("OutRun succeeded after Ring.Close; Arena.Pin should refuse every new pin post-close")
+	}
+
+	// Prove the pin actually kept the mapping alive, not just that
+	// PinnedRuns' bookkeeping says 1: PinnedRuns is cleared on Close
+	// regardless of whether the underlying view.Release() call happened,
+	// so it cannot by itself catch an under-release (a leaked pin). This
+	// read dereferences the memoized RunView's keys, which alias the live
+	// mmap; if the sampler's pin had not held the mapping, this would read
+	// against unmapped memory instead of returning 2.
+	r := rand.New(rand.NewPCG(5, 5))
+	if w, ok := s.SampleOut(1, r); !ok || w != 2 {
+		t.Fatalf("SampleOut(1) after Ring.Close = %d, %v, want 2, true", w, ok)
 	}
 
 	s.Close() // must not panic: releases exactly the one pin it took

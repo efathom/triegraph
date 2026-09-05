@@ -3,7 +3,6 @@ package server
 import (
 	"fmt"
 	"math/rand/v2"
-	"sort"
 	"sync"
 
 	"triegraph/internal/analytics"
@@ -226,12 +225,6 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	if len(tmp) == 0 {
 		return nil, nil
 	}
-	// The Cursor contract promises sorted keys, but this defensively sorts
-	// rather than trusting it: OutNeighbors must yield ASCENDING order per
-	// the NeighborSampler contract (internal/analytics/sampler.go), and a
-	// CursorSource that violates the sortedness contract must not silently
-	// break that guarantee on the materialization path.
-	sort.Slice(tmp, func(i, j int) bool { return tmp[i] < tmp[j] })
 	if s.pool == nil {
 		s.pool = arena.NewPool("fora-sampler", materializeSegment)
 	}
