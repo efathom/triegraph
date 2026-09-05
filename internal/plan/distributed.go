@@ -25,15 +25,19 @@ func compileExpand(t *ExpandOp, in exec.Operator, env Env) exec.Operator {
 			return exec.NewExpandRemote(in, env.Remote, t.From, t.To)
 		}
 	}
+	// The leg's type restriction travels with the operator: the cursor
+	// source underneath carries the plan-wide union, so opening an untyped
+	// cursor here scans every type the plan touches, not just this leg's.
+	types := append([]uint16(nil), t.Types...)
 	switch t.Dir {
 	case cypher.DirIn:
-		return exec.NewExpandIn(in, env.Cursors, t.From, t.To)
+		return exec.NewExpandInTyped(in, env.Cursors, t.From, t.To, types)
 	case cypher.DirBoth:
 		// An undirected relationship is the union of both adjacencies.
 		// Treating it as an out-edge silently drops half the matches.
-		return exec.NewExpandBoth(in, env.Cursors, t.From, t.To)
+		return exec.NewExpandBothTyped(in, env.Cursors, t.From, t.To, types)
 	default:
-		return exec.NewExpand(in, env.Cursors, t.From, t.To)
+		return exec.NewExpandTyped(in, env.Cursors, t.From, t.To, types)
 	}
 }
 

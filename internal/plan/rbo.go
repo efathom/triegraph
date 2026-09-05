@@ -21,6 +21,13 @@ import (
 //     two or more bound neighbours becomes an Intersect over all of them,
 //     not an Expand along one.
 func (b *builder) planMatch(in Node, m *cypher.Match) (Node, error) {
+	// OPTIONAL MATCH lowers to the same inner-join shape as MATCH below,
+	// which would silently drop every left row with no match. The Optional
+	// operator exists, but driving it needs a correlated subplan per left
+	// row — not a small wiring — so refuse loudly instead.
+	if m.Optional {
+		return nil, fmt.Errorf("plan: OPTIONAL MATCH is not supported yet")
+	}
 	p, err := PatternGraph(m, b.cat)
 	if err != nil {
 		return nil, err

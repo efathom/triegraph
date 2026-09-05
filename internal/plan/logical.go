@@ -367,7 +367,16 @@ func sortedKeys(m map[string]cypher.Expr) []string {
 // the same plan every time.
 func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 	if len(st.Unions) > 0 {
-		return nil, fmt.Errorf("plan: UNION is not supported yet")
+		// The visitor parses UNION branches; the planner has no operator
+		// for them. Name the construct so the error is actionable.
+		kind := "UNION"
+		for _, u := range st.Unions {
+			if u.All {
+				kind = "UNION ALL"
+				break
+			}
+		}
+		return nil, fmt.Errorf("plan: %s is not supported yet", kind)
 	}
 	b := &builder{cat: cat, stats: s, bound: map[string]bool{}}
 	n, err := b.clauses(st.Clauses)
@@ -411,7 +420,10 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		case *cypher.With:
 			cur, err = b.projection(cur, t.Items, t.Distinct, t.OrderBy, t.Skip, t.Lim, t.Where)
 		default:
-			err = fmt.Errorf("plan: clause %T is not supported yet", c)
+			// The visitor parses the full write surface; the planner only
+			// lowers a subset. Name the Cypher construct, not the Go type,
+			// so the error tells the user what to rewrite.
+			err = fmt.Errorf("plan: %s is not supported yet", clauseName(c))
 		}
 		if err != nil {
 			return nil, err
@@ -437,6 +449,15 @@ func (b *builder) merge(in Node, m *cypher.Merge) (Node, error) {
 	if len(m.Part.Nodes) != 1 || len(m.Part.Rels) != 0 {
 		return nil, fmt.Errorf("plan: MERGE supports a single node pattern in M1")
 	}
+	// The SET that a MERGE action carries is parsed and then silently
+	// dropped by the executor — a write the user asked for would never
+	// happen. Refuse it loudly instead; full MERGE-SET is out of scope.
+	if len(m.OnMatch) > 0 {
+		return nil, fmt.Errorf("plan: MERGE ... ON MATCH SET is not supported yet")
+	}
+	if len(m.OnCreate) > 0 {
+		return nil, fmt.Errorf("plan: MERGE ... ON CREATE SET is not supported yet")
+	}
 	n := m.Part.Nodes[0]
 	labels := make([]uint16, 0, len(n.Labels))
 	for _, ln := range n.Labels {
@@ -448,6 +469,33 @@ func (b *builder) merge(in Node, m *cypher.Merge) (Node, error) {
 	}
 	b.bound[n.Variable] = true
 	return &MergeOp{Input: in, Var: n.Variable, Labels: labels}, nil
+}
+
+// clauseName renders a clause as the Cypher keyword the user wrote, for
+// unsupported-construct errors.
+func clauseName(c cypher.Clause) string {
+	switch c.(type) {
+	case *cypher.Match:
+		return "MATCH"
+	case *cypher.Unwind:
+		return "UNWIND"
+	case *cypher.Create:
+		return "CREATE"
+	case *cypher.Merge:
+		return "MERGE"
+	case *cypher.Delete:
+		return "DELETE"
+	case *cypher.Set:
+		return "SET"
+	case *cypher.Remove:
+		return "REMOVE"
+	case *cypher.Return:
+		return "RETURN"
+	case *cypher.With:
+		return "WITH"
+	default:
+		return fmt.Sprintf("clause %T", c)
+	}
 }
 
 // Children returns a node's child nodes (exported for the server layer).

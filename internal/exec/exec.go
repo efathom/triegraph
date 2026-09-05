@@ -82,11 +82,16 @@ func (s *VertexScan) Close()     {}
 
 // Expand binds `dst` to the out-neighbors of the row's `src` binding
 // (spec §8.5 Expand). One child row fans out to many output rows.
+//
+// types restricts the expansion to those edge types (empty = any type the
+// source carries). It is set by the typed constructors; the untyped ones
+// leave it empty and preserve the old union-of-the-source behaviour.
 type Expand struct {
 	child Operator
 	src   CursorSource
 	varS  string
 	varD  string
+	types []uint16
 
 	cur     index.Cursor
 	curRow  Row
@@ -100,9 +105,19 @@ func NewExpand(child Operator, src CursorSource, varS, varD string) *Expand {
 	return &Expand{child: child, src: src, varS: varS, varD: varD}
 }
 
+// NewExpandTyped is NewExpand restricted to the given edge types.
+func NewExpandTyped(child Operator, src CursorSource, varS, varD string, types []uint16) *Expand {
+	return &Expand{child: child, src: src, varS: varS, varD: varD, types: types}
+}
+
 // NewExpandIn binds dst from the IN-adjacency of the row's src binding.
 func NewExpandIn(child Operator, src CursorSource, varS, varD string) *Expand {
 	return &Expand{child: child, src: src, varS: varS, varD: varD, reverse: true}
+}
+
+// NewExpandInTyped is NewExpandIn restricted to the given edge types.
+func NewExpandInTyped(child Operator, src CursorSource, varS, varD string, types []uint16) *Expand {
+	return &Expand{child: child, src: src, varS: varS, varD: varD, reverse: true, types: types}
 }
 
 // NewExpandBoth binds dst from the union of the OUT- and IN-adjacency of
@@ -110,6 +125,11 @@ func NewExpandIn(child Operator, src CursorSource, varS, varD string) *Expand {
 // Merge2 dedupes, so a vertex reachable both ways is bound once.
 func NewExpandBoth(child Operator, src CursorSource, varS, varD string) *Expand {
 	return &Expand{child: child, src: src, varS: varS, varD: varD, both: true}
+}
+
+// NewExpandBothTyped is NewExpandBoth restricted to the given edge types.
+func NewExpandBothTyped(child Operator, src CursorSource, varS, varD string, types []uint16) *Expand {
+	return &Expand{child: child, src: src, varS: varS, varD: varD, both: true, types: types}
 }
 
 func (e *Expand) Next() bool {
@@ -136,13 +156,18 @@ func (e *Expand) Next() bool {
 			e.err = fmt.Errorf("exec: Expand: %q is not a vertex binding (%v)", e.varS, e.curRow[e.varS])
 			return false
 		}
+		var err error
 		switch {
 		case e.both:
-			e.cur = index.NewMerge2(e.src.Out(src), e.src.In(src))
+			e.cur, err = openBoth(e.src, src, e.types)
 		case e.reverse:
-			e.cur = e.src.In(src)
+			e.cur, err = openIn(e.src, src, e.types)
 		default:
-			e.cur = e.src.Out(src)
+			e.cur, err = openOut(e.src, src, e.types)
+		}
+		if err != nil {
+			e.err = err
+			return false
 		}
 	}
 }
@@ -481,9 +506,13 @@ const (
 )
 
 // LTJLeg is one already-bound variable participating in an intersection.
+// Types restricts that leg to those edge types (empty = any type the
+// source carries); a leg that names [:A] must not see [:B] neighbours even
+// when the same plan touches both.
 type LTJLeg struct {
-	Var string
-	Dir LTJDir
+	Var   string
+	Dir   LTJDir
+	Types []uint16
 }
 
 // LTJBindN is the general leapfrog intersection: bind `bind` to the
@@ -535,14 +564,24 @@ func (l *LTJBindN) Next() bool {
 					leg.Var, l.curRow[leg.Var])
 				return false
 			}
+			var (
+				c   index.Cursor
+				err error
+			)
 			switch leg.Dir {
 			case LTJIn:
-				cs = append(cs, l.src.In(vid))
+				c, err = openIn(l.src, vid, leg.Types)
 			case LTJBoth:
-				cs = append(cs, index.NewMerge2(l.src.Out(vid), l.src.In(vid)))
+				c, err = openBoth(l.src, vid, leg.Types)
 			default:
-				cs = append(cs, l.src.Out(vid))
+				c, err = openOut(l.src, vid, leg.Types)
 			}
+			if err != nil {
+				index.CloseAll(cs)
+				l.err = err
+				return false
+			}
+			cs = append(cs, c)
 		}
 		l.pending = index.Collect(cs)
 		err := index.FirstErr(cs)

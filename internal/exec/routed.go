@@ -160,6 +160,7 @@ type RoutedCursorSource struct {
 }
 
 var _ CursorSource = (*RoutedCursorSource)(nil)
+var _ TypedCursorSource = (*RoutedCursorSource)(nil)
 
 func NewRoutedCursorSource(ctx context.Context, loc Locator, dial Dialer,
 	local LocalSources, etypes []uint16) *RoutedCursorSource {
@@ -167,10 +168,28 @@ func NewRoutedCursorSource(ctx context.Context, loc Locator, dial Dialer,
 		etypes: etypes, open: map[uint64]index.Cursor{}}
 }
 
-func (s *RoutedCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true) }
-func (s *RoutedCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false) }
+func (s *RoutedCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true, s.etypes) }
+func (s *RoutedCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false, s.etypes) }
 
-func (s *RoutedCursorSource) cursor(vid uint64, out bool) index.Cursor {
+// OutTyped restricts the out-adjacency to types. Empty types means every
+// type the source carries — the same cursor Out returns.
+func (s *RoutedCursorSource) OutTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
+	}
+	return s.cursor(vid, true, types)
+}
+
+// InTyped restricts the in-adjacency to types. Empty types means every
+// type the source carries — the same cursor In returns.
+func (s *RoutedCursorSource) InTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
+	}
+	return s.cursor(vid, false, types)
+}
+
+func (s *RoutedCursorSource) cursor(vid uint64, out bool, etypes []uint16) index.Cursor {
 	l, err := s.loc.Locate(vid)
 	if err != nil {
 		// NOT an empty cursor. A vertex nothing owns means the directory
@@ -184,6 +203,16 @@ func (s *RoutedCursorSource) cursor(vid uint64, out bool) index.Cursor {
 			return index.NewErrCursor(fmt.Errorf(
 				"exec: vertex %d routes to partition %d, which this node does not serve", vid, l.PID))
 		}
+		// The local source carries the plan-wide union; restrict it to the
+		// leg's types so a [:A] leg does not scan [:B] on this partition.
+		if len(etypes) > 0 {
+			if ts, ok := src.(TypedCursorSource); ok {
+				if out {
+					return ts.OutTyped(vid, etypes)
+				}
+				return ts.InTyped(vid, etypes)
+			}
+		}
 		if out {
 			return src.Out(vid)
 		}
@@ -193,7 +222,7 @@ func (s *RoutedCursorSource) cursor(vid uint64, out bool) index.Cursor {
 	if err != nil {
 		return index.NewErrCursor(fmt.Errorf("exec: reach node %d: %w", l.Node, err))
 	}
-	return s.track(OpenRemoteCursor(s.ctx, cl, l.PID, vid, out, s.etypes))
+	return s.track(OpenRemoteCursor(s.ctx, cl, l.PID, vid, out, etypes))
 }
 
 // track registers a remote cursor so Close can release one the caller

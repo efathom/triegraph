@@ -23,9 +23,16 @@ import (
 // the cache key without also lifting it out of the plan is what makes a
 // plan cache return the wrong rows.
 //
-// The stamping is deterministic — the walk order fixes the names — so
-// normalizing the same statement twice produces the same key, the same
-// parameters and the same stamps.
+// The stamping mutates the statement's literals, but reusing a statement is
+// safe: the walk order is fixed, so normalizing the same statement again
+// assigns exactly the same names (idempotent — see TestNormalizeRestampIsStable).
+// What Normalize never does is clone: the caller keeps ownership and must
+// not share the statement across goroutines while normalizing.
+//
+// Unknown node types are a programmer error, not a query error: the parser
+// only produces known nodes. The Err variants below report them as errors;
+// Normalize/NormalizeCanonical preserve the historical panic for
+// signature compatibility.
 func Normalize(s *Statement) (key uint64, params map[string]any) {
 	key, _, params = NormalizeCanonical(s)
 	return key, params
@@ -36,6 +43,30 @@ func Normalize(s *Statement) (key uint64, params map[string]any) {
 // hash is unkeyed FNV-1a, so a collision is constructible by anyone who can
 // submit a query, and a collision means running someone else's plan.
 func NormalizeCanonical(s *Statement) (key uint64, canon string, params map[string]any) {
+	key, canon, params, err := NormalizeCanonicalErr(s)
+	if err != nil {
+		panic(err)
+	}
+	return key, canon, params
+}
+
+// NormalizeCanonicalErr is NormalizeCanonical with unknown node types
+// reported as an error instead of a panic. Prefer it wherever an error can
+// be returned; the non-Err forms panic only for signature compatibility.
+func NormalizeCanonicalErr(s *Statement) (key uint64, canon string, params map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(error); ok {
+				err = e
+			} else {
+				err = fmt.Errorf("cypher: Normalize: %v", r)
+			}
+			key, canon, params = 0, "", nil
+		}
+	}()
+	if err := checkNormalizable(s); err != nil {
+		return 0, "", nil, err
+	}
 	params = map[string]any{}
 	var b strings.Builder
 	b.WriteString("T1|")
@@ -43,7 +74,231 @@ func NormalizeCanonical(s *Statement) (key uint64, canon string, params map[stri
 	canon = b.String()
 	h := fnv.New64a()
 	h.Write([]byte(canon))
-	return h.Sum64(), canon, params
+	return h.Sum64(), canon, params, nil
+}
+
+// NormalizeErr is Normalize with unknown node types reported as an error
+// instead of a panic.
+func NormalizeErr(s *Statement) (uint64, map[string]any, error) {
+	key, _, params, err := NormalizeCanonicalErr(s)
+	return key, params, err
+}
+
+// checkNormalizable walks the statement and rejects node types the
+// canonical encoder does not know. Without this, such a node panics deep in
+// the encoder (canonClause/canonExpr default branches) — or worse, a future
+// encoder change could silently emit zero bytes for it and collapse two
+// different queries onto one plan-cache entry.
+func checkNormalizable(s *Statement) error {
+	if s == nil {
+		return fmt.Errorf("cypher: Normalize: nil statement")
+	}
+	for _, c := range s.Clauses {
+		if err := checkClause(c); err != nil {
+			return err
+		}
+	}
+	for i := range s.Unions {
+		for _, c := range s.Unions[i].Clauses {
+			if err := checkClause(c); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkClause(c Clause) error {
+	switch t := c.(type) {
+	case *Match:
+		for _, p := range t.Patterns {
+			if err := checkPattern(&p); err != nil {
+				return err
+			}
+		}
+		return checkExprOK(t.Where)
+	case *Unwind:
+		return checkExprOK(t.Expr)
+	case *Create:
+		for _, p := range t.Patterns {
+			if err := checkPattern(&p); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *Merge:
+		if err := checkPatternPart(&t.Part); err != nil {
+			return err
+		}
+		for _, it := range append(append([]SetItem(nil), t.OnMatch...), t.OnCreate...) {
+			if err := checkSetItem(it); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *Delete:
+		for _, e := range t.Exprs {
+			if err := checkExprOK(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *Set:
+		for _, it := range t.Items {
+			if err := checkSetItem(it); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *Remove:
+		for _, it := range t.Items {
+			if it.Kind == RemoveProp && it.Prop == nil {
+				return fmt.Errorf("cypher: Normalize: REMOVE property item with nil property")
+			}
+		}
+		return nil
+	case *Return:
+		return checkProjection(t.Items, t.OrderBy, t.Skip, t.Lim)
+	case *With:
+		if err := checkProjection(t.Items, t.OrderBy, t.Skip, t.Lim); err != nil {
+			return err
+		}
+		return checkExprOK(t.Where)
+	default:
+		return fmt.Errorf("cypher: Normalize: unhandled Clause %T", c)
+	}
+}
+
+func checkProjection(items []ReturnItem, order []SortItem, skip, lim *int64) error {
+	for _, it := range items {
+		if err := checkExprOK(it.Expr); err != nil {
+			return err
+		}
+	}
+	for _, o := range order {
+		if err := checkExprOK(o.Expr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkSetItem(it SetItem) error {
+	switch it.Kind {
+	case SetProp:
+		if it.Prop == nil {
+			return fmt.Errorf("cypher: Normalize: SET property item with nil property")
+		}
+		if err := checkExprOK(it.Prop.Base); err != nil {
+			return err
+		}
+		return checkExprOK(it.Value)
+	case SetVar:
+		return checkExprOK(it.Value)
+	default:
+		return nil
+	}
+}
+
+func checkPattern(p *Pattern) error {
+	for i := range p.Parts {
+		if err := checkPatternPart(&p.Parts[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkPatternPart(pp *PatternPart) error {
+	for _, m := range pp.Nodes {
+		for _, e := range m.Props {
+			if err := checkExprOK(e); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range pp.Rels {
+		for _, e := range r.Props {
+			if err := checkExprOK(e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkExprOK(e Expr) error {
+	if e == nil {
+		return nil
+	}
+	switch t := e.(type) {
+	case *Literal, *Parameter, *Variable, *CountAll, *Star:
+		return nil
+	case *Property:
+		return checkExprOK(t.Base)
+	case *Unary:
+		return checkExprOK(t.X)
+	case *Binary:
+		if err := checkExprOK(t.L); err != nil {
+			return err
+		}
+		return checkExprOK(t.R)
+	case *Comparison:
+		if err := checkExprOK(t.L); err != nil {
+			return err
+		}
+		return checkExprOK(t.R)
+	case *StringExpr:
+		if err := checkExprOK(t.L); err != nil {
+			return err
+		}
+		return checkExprOK(t.R)
+	case *In:
+		if err := checkExprOK(t.X); err != nil {
+			return err
+		}
+		return checkExprOK(t.List)
+	case *IsNull:
+		return checkExprOK(t.X)
+	case *LabelCheck:
+		return checkExprOK(t.Base)
+	case *ListLit:
+		for _, it := range t.Items {
+			if err := checkExprOK(it); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *MapLit:
+		for _, p := range t.Pairs {
+			if err := checkExprOK(p.Val); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *Index:
+		if err := checkExprOK(t.Base); err != nil {
+			return err
+		}
+		return checkExprOK(t.I)
+	case *Slice:
+		if err := checkExprOK(t.Base); err != nil {
+			return err
+		}
+		if err := checkExprOK(t.From); err != nil {
+			return err
+		}
+		return checkExprOK(t.To)
+	case *FuncCall:
+		for _, a := range t.Args {
+			if err := checkExprOK(a); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("cypher: Normalize: unhandled Expr %T", e)
+	}
 }
 
 // tok writes a variable-length token with a recoverable boundary. The
