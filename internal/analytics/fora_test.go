@@ -67,7 +67,7 @@ func TestFORAVsExact(t *testing.T) {
 	const alpha = 0.2
 	exact := exactPPR(g, 7, n, alpha)
 
-	est := FORA(g, 7, n, g.Edges(), SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
+	est, _ := FORA(NewGraphSampler(g), 7, n, g.Edges(), SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
 
 	// Source always holds at least alpha mass (walk stops immediately w.p. alpha).
 	if est[7] < alpha {
@@ -145,7 +145,7 @@ func TestFORAScaleSmoke(t *testing.T) {
 	const n = uint64(2_000)
 	g := randomGraph(r, n, 0.002)
 	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 5.0 / float64(n), Pf: 0.1}
-	est := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(2, 2)))
+	est, _ := FORA(NewGraphSampler(g), 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(2, 2)))
 	top := TopScores(est, 10)
 	if len(top) == 0 || top[0].PPR <= 0 {
 		t.Fatalf("empty top-k: %+v", top)
@@ -166,9 +166,9 @@ func TestFORAIsDeterministicAcrossRuns(t *testing.T) {
 	const n = uint64(200)
 	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1.0 / 200, Pf: 0.1}
 
-	first := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
+	first, _ := FORA(NewGraphSampler(g), 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
 	for trial := 0; trial < 8; trial++ {
-		got := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
+		got, _ := FORA(NewGraphSampler(g), 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
 		if len(got) != len(first) {
 			t.Fatalf("trial %d: %d scores, want %d", trial, len(got), len(first))
 		}
@@ -195,7 +195,7 @@ func TestFORATeleportsDanglingMassToSource(t *testing.T) {
 	cfg := SSPPRConfig{Alpha: alpha, Epsilon: 0.3, Delta: 0.01, Pf: 0.05}
 
 	exact := exactPPR(g, 0, n, alpha)
-	est := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(21, 22)))
+	est, _ := FORA(NewGraphSampler(g), 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(21, 22)))
 
 	// Mass is conserved: nothing is lost at the sink.
 	var total float64

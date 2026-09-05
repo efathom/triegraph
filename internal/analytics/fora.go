@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"sort"
+	"time"
 )
 
 // GraphView is the read-only graph access required by analytics
@@ -103,6 +104,22 @@ type Score struct {
 	PPR float64
 }
 
+// Result is one FORA run's cost, reported alongside the estimate. These are
+// not diagnostics: Tuner.Observe learns the push/walk cost ratio from them,
+// and internal/obs needs them for NFR-6 to be measurable at all.
+type Result struct {
+	PushEdges uint64 // out-edges traversed by the push phase
+	WalkSteps uint64 // random-walk hops taken
+	Walks     uint64 // walks started
+	RMax      float64
+	// RMaxSource names where RMax came from: "config", "closed" (Eq. 10 on
+	// a known m), or a Tuner source (Task 8). A run whose threshold came
+	// from a guess must say so.
+	RMaxSource   string
+	PushDuration time.Duration
+	WalkDuration time.Duration
+}
+
 // FORA computes approximate single-source personalized PageRank
 // (Wang et al., arXiv:1908.10583).
 //
@@ -121,20 +138,28 @@ type Score struct {
 // e_s). Global PageRank in internal/pie/algo uses uniform redistribution
 // instead; that divergence is intended, because Graphalytics fixes the
 // convention there and "personalized" fixes it here.
-func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[uint64]float64 {
+func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) (map[uint64]float64, Result) {
 	cfg.defaults(n)
 
+	var res Result
+
 	// ---------- Phase 1: forward push ----------
+	pushStart := time.Now()
+
 	reserve := make(map[uint64]float64)
 	residue := map[uint64]float64{src: 1}
 
 	rmax := cfg.RMax
 	if rmax == 0 {
 		rmax = RMaxClosed(m, cfg)
+		res.RMaxSource = "closed"
+	} else {
+		res.RMaxSource = "config"
 	}
+	res.RMax = rmax
 
 	deg := func(v uint64) int {
-		if d := g.OutDegree(v); d > 0 {
+		if d := smp.OutDegree(v); d > 0 {
 			return d
 		}
 		return 1 // dangling: one edge, to s
@@ -161,7 +186,7 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 		reserve[it.v] += cfg.Alpha * r
 		mass := (1 - cfg.Alpha) * r / float64(d)
 		residue[it.v] = 0
-		d0 := g.OutDegree(it.v)
+		d0 := smp.OutDegree(it.v)
 		if d0 == 0 {
 			// Teleport to source (spec Decision 1): a dangling vertex's
 			// damped mass returns to s, matching the textbook personalized
@@ -176,14 +201,18 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 			pushIfActive(src)
 			continue
 		}
-		g.OutNeighbors(it.v, func(w uint64) bool {
+		smp.OutNeighbors(it.v, func(w uint64) bool {
 			residue[w] += mass
 			pushIfActive(w)
+			res.PushEdges++
 			return true
 		})
 	}
 
+	res.PushDuration = time.Since(pushStart)
+
 	// ---------- Phase 2: Monte Carlo random walks ----------
+	walkStart := time.Now()
 	walksPerUnit := WalkBudget(cfg)
 
 	est := make(map[uint64]float64, len(reserve)+len(residue))
@@ -218,25 +247,26 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 		}
 		counts := make(map[uint64]uint64, 64)
 		for i := uint64(0); i < omega; i++ {
+			res.Walks++
 			cur := v
-			for rng.Float64() >= cfg.Alpha {
-				d := g.OutDegree(cur)
-				if d == 0 {
+			for {
+				if rng.Float64() < cfg.Alpha {
+					break
+				}
+				res.WalkSteps++
+				w, ok := smp.SampleOut(cur, rng)
+				if !ok {
+					// Either genuinely dangling, or the sampler failed. Err
+					// distinguishes them, and it must be checked HERE: a
+					// storage failure that fell through to the teleport would
+					// land as extra mass at s and look like a clean answer.
+					if smp.Err() != nil {
+						return nil, res
+					}
 					cur = src // dangling: teleport to source
 					continue
 				}
-				// Uniform out-neighbor, kth pick. Production path draws via
-				// AdjRun.DrawUniform / AliasTable in O(1) (spec §10.2).
-				k := rng.IntN(d)
-				j := 0
-				g.OutNeighbors(cur, func(w uint64) bool {
-					if j == k {
-						cur = w
-						return false
-					}
-					j++
-					return true
-				})
+				cur = w
 			}
 			counts[cur]++
 		}
@@ -244,7 +274,15 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 			est[t] += r * float64(c) / float64(omega)
 		}
 	}
-	return est
+
+	res.WalkDuration = time.Since(walkStart)
+
+	// A failure recorded mid-phase is sticky, so check once more even if
+	// every draw returned ok.
+	if smp.Err() != nil {
+		return nil, res
+	}
+	return est, res
 }
 
 // TopScores returns the k highest-PPR vertices, ties broken by VID.
