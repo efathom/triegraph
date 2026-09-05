@@ -196,14 +196,30 @@ type Txn struct {
 
 // Touched reports the vertices whose adjacency this transaction wrote, in
 // write order and possibly with repeats. Valid until Discard.
-func (x *Txn) Touched() []uint64 { return x.touched }
+//
+// The copy is required: the caller (Tier-1 invalidation) retains the slice
+// past commit, and the next write on a reused Txn would otherwise rewrite
+// the vertices it thought were settled.
+func (x *Txn) Touched() []uint64 { return append([]uint64(nil), x.touched...) }
 
 // Record turns on effect recording. Reads still go through the underlying
 // transaction, so a closure can read what it has written.
 func (x *Txn) Record() { x.recording = true }
 
-// Ops returns the recorded effects in the order they were applied.
-func (x *Txn) Ops() []Op { return x.ops }
+// Ops returns the recorded effects in the order they were applied. Each Op
+// is a fresh slice: the caller (replication) holds the batch past commit,
+// and aliasing x.ops would let a later recorded write rewrite history.
+func (x *Txn) Ops() []Op {
+	out := make([]Op, len(x.ops))
+	for i, o := range x.ops {
+		out[i] = Op{
+			Key:    append([]byte(nil), o.Key...),
+			Val:    append([]byte(nil), o.Val...),
+			Delete: o.Delete,
+		}
+	}
+	return out
+}
 
 // Discard aborts the transaction, releasing its resources. Idempotent.
 func (x *Txn) Discard() { x.t.Discard() }

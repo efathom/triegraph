@@ -210,6 +210,25 @@ func TestPartitionSizeGrowsOnceFlushed(t *testing.T) {
 	}
 }
 
+// PartitionSize cannot fail: EstimateSize sums table metadata and returns
+// (onDisk, uncompressed), not (size, error). An empty or unflushed
+// partition reports zero with a nil error — zero is a valid answer there,
+// not a swallowed failure.
+func TestPartitionSizeEmptyIsZeroWithoutError(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir(), MemTableSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	size, err := s.PartitionSize(1)
+	if err != nil {
+		t.Fatalf("PartitionSize on an empty store = %v, want nil", err)
+	}
+	if size != 0 {
+		t.Errorf("PartitionSize on an empty store = %d, want 0", size)
+	}
+}
+
 func TestVIDRange(t *testing.T) {
 	r := VIDRange{Lo: 10, Hi: 20}
 	if !r.Contains(10) || r.Contains(20) || r.Contains(9) {

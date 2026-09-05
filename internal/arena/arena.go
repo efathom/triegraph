@@ -146,12 +146,30 @@ func (a *Arena) inBounds(off uint32, n, width int) bool {
 	return lo <= len(a.buf) && n <= (len(a.buf)-lo)/width
 }
 
-func (a *Arena) Uint64At(off uint32) uint64 { return binary.LittleEndian.Uint64(a.buf[off:]) }
+func (a *Arena) checkBound(off uint32, width int) {
+	if int(off) > len(a.buf) || width > len(a.buf)-int(off) {
+		panic(fmt.Sprintf("arena %q: offset %d (width %d) out of bounds (cap %d)",
+			a.name, off, width, len(a.buf)))
+	}
+}
+
+// Uint64At reads one word at off, panicking on OOB rather than slicing past
+// the mapping: a.buf[off:] on a short tail panics with a bare slice message
+// that hides which arena and offset were at fault.
+func (a *Arena) Uint64At(off uint32) uint64 {
+	a.checkBound(off, 8)
+	return binary.LittleEndian.Uint64(a.buf[off:])
+}
 func (a *Arena) PutUint64(off uint32, v uint64) {
+	a.checkBound(off, 8)
 	binary.LittleEndian.PutUint64(a.buf[off:], v)
 }
-func (a *Arena) Uint32At(off uint32) uint32 { return binary.LittleEndian.Uint32(a.buf[off:]) }
+func (a *Arena) Uint32At(off uint32) uint32 {
+	a.checkBound(off, 4)
+	return binary.LittleEndian.Uint32(a.buf[off:])
+}
 func (a *Arena) PutUint32(off uint32, v uint32) {
+	a.checkBound(off, 4)
 	binary.LittleEndian.PutUint32(a.buf[off:], v)
 }
 func (a *Arena) Float32At(off uint32) float32 {

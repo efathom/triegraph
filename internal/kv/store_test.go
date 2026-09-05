@@ -1,6 +1,9 @@
 package kv
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 // A retried batch must leave the store byte-identical, statistics included.
 //
@@ -119,5 +122,37 @@ func TestSetEdgeOutUpdatesPropertiesWithoutRecounting(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("edge-type counter = %d after a property update, want 1", n)
+	}
+}
+
+// Touched and Ops must hand out copies: callers retain them past commit,
+// and aliasing the Txn's slices would let a later write rewrite what the
+// caller thought was settled (stale Tier-1 invalidation, corrupt Raft
+// batches).
+func TestTouchedAndOpsReturnCopies(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.Update(func(x *Txn) error {
+		x.Record()
+		if err := x.SetEdgeLocal(1, 10, 7, 20, 0, []byte("v")); err != nil {
+			return err
+		}
+		first := x.Touched()
+		first[0] = 999
+		if got := x.Touched(); len(got) != 2 || got[0] != 10 || got[1] != 20 {
+			t.Errorf("Touched after mutating the snapshot = %v, want [10 20] — the caller aliases Txn memory", got)
+		}
+		ops := x.Ops()
+		ops[0].Key[0] ^= 0xFF
+		ops[0].Val[0] ^= 0xFF
+		again := x.Ops()
+		if !bytes.Equal(again[0].Key, AdjOutKey(1, 10, 7, 20, 0)) {
+			t.Errorf("Ops key changed after mutating the snapshot — the caller aliases Txn memory")
+		}
+		if string(again[0].Val) != "v" {
+			t.Errorf("Ops val = %q after mutating the snapshot, want %q", again[0].Val, "v")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

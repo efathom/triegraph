@@ -23,6 +23,11 @@ type conn struct {
 	failed bool   // in FAILURE state: everything but RESET is IGNORED
 	inTx   bool   // between BEGIN and COMMIT/ROLLBACK
 	hello  bool   // HELLO has been accepted
+
+	// pending is the one-row lookahead buffered by the previous PULL (see
+	// pull): the peek that proved has_more without consuming the row.
+	pending     []any
+	havePending bool
 }
 
 func (c *conn) serve() error {
@@ -185,12 +190,27 @@ func (c *conn) pull(fields []any, emit bool) error {
 		}
 	}
 	sent := int64(0)
-	for (n < 0 || sent < n) && c.res.Next() {
+	// nextRow yields the next unconsumed row, replaying the lookahead
+	// buffered by the previous PULL first.
+	nextRow := func() ([]any, bool) {
+		if c.havePending {
+			c.havePending = false
+			return c.pending, true
+		}
+		if !c.res.Next() {
+			return nil, false
+		}
+		return c.res.Row(), true
+	}
+	for n < 0 || sent < n {
+		row, ok := nextRow()
+		if !ok {
+			break
+		}
 		sent++
 		if !emit {
 			continue
 		}
-		row := c.res.Row()
 		vals := make([]any, len(row))
 		copy(vals, row)
 		if err := c.send(sigRECORD, vals); err != nil {
@@ -201,7 +221,22 @@ func (c *conn) pull(fields []any, emit bool) error {
 		// A mid-stream failure must not look like a clean end of results.
 		return c.fail("Neo.DatabaseError.Statement.ExecutionFailed", err.Error())
 	}
-	hasMore := n >= 0 && sent == n
+	// A PULL(n) that fills its quota cannot tell "exactly n rows" from "n
+	// of many" without looking one row further — and reporting has_more on
+	// an exhausted result costs the client a wasted round-trip for an empty
+	// SUCCESS. Peek that row and buffer it: the next PULL replays it first
+	// (counted against its own n), so the peek consumes nothing.
+	hasMore := false
+	if n >= 0 && sent == n {
+		if row, ok := nextRow(); ok {
+			c.pending = append([]any(nil), row...)
+			c.havePending = true
+			hasMore = true
+		}
+		if err := c.res.Err(); err != nil {
+			return c.fail("Neo.DatabaseError.Statement.ExecutionFailed", err.Error())
+		}
+	}
 	if !hasMore {
 		c.closeResult()
 	}
@@ -246,4 +281,8 @@ func (c *conn) closeResult() {
 		c.res.Close()
 		c.res = nil
 	}
+	// A buffered lookahead belongs to the closed result; replaying it under
+	// the next RUN would duplicate a row from a previous query.
+	c.pending = nil
+	c.havePending = false
 }

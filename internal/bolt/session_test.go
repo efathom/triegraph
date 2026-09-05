@@ -250,6 +250,61 @@ func TestExplicitTransactionRunPullCommit(t *testing.T) {
 	expectSig(t, c, 0x70)
 }
 
+// A PULL(n) ending exactly at the last row must report has_more=false: the
+// old quota check (sent == n) said true and cost the client a wasted
+// round-trip for an empty SUCCESS.
+func TestPullEndingExactlyAtNReportsNoMore(t *testing.T) {
+	c, done := dial(t, fakeExec{})
+	defer done()
+	handshake(t, c)
+	writeMsg(t, c, 0x01, map[string]any{})
+	expectSig(t, c, 0x70)
+	writeMsg(t, c, 0x10, "RETURN 1", map[string]any{}, map[string]any{})
+	expectSig(t, c, 0x70)
+	writeMsg(t, c, 0x3F, map[string]any{"n": int64(2)}) // PULL exactly 2 of 2
+	expectSig(t, c, 0x71)
+	expectSig(t, c, 0x71)
+	sig, fields := readMsgStruct(t, c)
+	if sig != 0x70 {
+		t.Fatalf("PULL -> %#x, want SUCCESS", sig)
+	}
+	if meta := fields[0].(map[string]any); meta["has_more"] != false {
+		t.Errorf("has_more = %v after the exact last row, want false", meta["has_more"])
+	}
+}
+
+// Paging through one row at a time must yield every row exactly once: the
+// lookahead that proves has_more buffers the peeked row for the next PULL,
+// and dropping it would skip a row while replaying it twice would duplicate.
+func TestPullPagesWithoutLossOrDuplication(t *testing.T) {
+	c, done := dial(t, fakeExec{})
+	defer done()
+	handshake(t, c)
+	writeMsg(t, c, 0x01, map[string]any{})
+	expectSig(t, c, 0x70)
+	writeMsg(t, c, 0x10, "RETURN 1", map[string]any{}, map[string]any{})
+	expectSig(t, c, 0x70)
+
+	var got []int64
+	for {
+		writeMsg(t, c, 0x3F, map[string]any{"n": int64(1)})
+		sig, fields := readMsgStruct(t, c)
+		if sig == 0x71 { // RECORD
+			got = append(got, fields[0].([]any)[0].(int64))
+			sig, fields = readMsgStruct(t, c)
+		}
+		if sig != 0x70 {
+			t.Fatalf("expected SUCCESS, got %#x", sig)
+		}
+		if more := fields[0].(map[string]any)["has_more"]; more == false {
+			break
+		}
+	}
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("paged rows = %v, want [1 2] — the lookahead lost or duplicated a row", got)
+	}
+}
+
 // DISCARD consumes the rows without emitting them, then reports success.
 func TestDiscardConsumesWithoutRecords(t *testing.T) {
 	c, done := dial(t, fakeExec{})

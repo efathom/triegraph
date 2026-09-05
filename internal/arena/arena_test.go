@@ -105,3 +105,37 @@ func TestPoolRollover(t *testing.T) {
 		}
 	}
 }
+
+// The scalar accessors must fail loudly on OOB rather than slicing past the
+// mapping: without the check a short tail panics deep in encoding/binary
+// with no arena name or offset, and a Put past the end silently corrupts the
+// neighbour's bytes when the slice happens to be long enough.
+func TestScalarAccessorsPanicOutOfBounds(t *testing.T) {
+	a, _ := New("t", 64)
+	defer func() { _ = a.Close() }()
+	cap := uint32(a.Cap())
+	cases := map[string]func(){
+		"Uint64At":   func() { _ = a.Uint64At(cap) },
+		"PutUint64":  func() { a.PutUint64(cap, 1) },
+		"Uint32At":   func() { _ = a.Uint32At(cap) },
+		"PutUint32":  func() { a.PutUint32(cap, 1) },
+		"Float32At":  func() { _ = a.Float32At(cap) },
+		"PutFloat32": func() { a.PutFloat32(cap, 1) },
+		"Uint64Tail": func() { _ = a.Uint64At(cap - 4) },
+	}
+	for name, fn := range cases {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s past the end did not panic", name)
+				}
+			}()
+			fn()
+		}()
+	}
+	// The last in-bounds word still works after the panics above.
+	a.PutUint64(cap-8, 7)
+	if got := a.Uint64At(cap - 8); got != 7 {
+		t.Fatalf("Uint64At(cap-8) = %d, want 7", got)
+	}
+}

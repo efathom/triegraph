@@ -110,6 +110,48 @@ func TestRunGCLeavesUnappliedLogsAlone(t *testing.T) {
 	}
 }
 
+// One group's Compact failure must not pin every other group's log: gcOnce
+// keeps going past the failure (returning the first error) so a single
+// persistently failing group cannot grow every log on the node unboundedly.
+func TestGCOneGroupFailureDoesNotStopTheOthers(t *testing.T) {
+	db := openTestDB(t)
+	healthy, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= 200; i++ {
+		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)}})
+	}
+	if err := healthy.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := healthy.SetApplied(150); err != nil {
+		t.Fatal(err)
+	}
+	// The failing group reports applied far past its log: its Compact target
+	// lands beyond LastIndex and fails, while the healthy group's target is
+	// compactable.
+	broken, err := db.Storage(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broken.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := broken.SetApplied(150); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.gcOnce(GCConfig{KeepEntries: 20}); err == nil {
+		t.Fatal("gcOnce over a group compacting past LastIndex returned nil, want an error")
+	}
+	// The healthy group still had its pass despite the failure.
+	if fi, _ := healthy.FirstIndex(); fi != 131 {
+		t.Errorf("FirstIndex of the healthy group = %d, want 131 — the failing group stopped the pass", fi)
+	}
+}
+
 // GC truncates to raftdb's applied index, but after a crash that index is an
 // UPPER BOUND rather than what the state machine actually holds. kvdb runs
 // with SyncWrites off — the Raft log is its durability — so a kill can lose

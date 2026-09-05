@@ -148,6 +148,12 @@ func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
 //     tracks the data closely — but a graph loaded with large blobs would
 //     read as smaller than it is.
 func (s *Store) PartitionSize(pid uint32) (uint64, error) {
+	// EstimateSize sums table metadata and cannot fail — it returns
+	// (onDisk, uncompressed), not (size, error) — so there is no error to
+	// discard here. The blank keeps the uncompressed figure: the split
+	// threshold tracks bytes on disk, and mixing the two would move the
+	// threshold without saying so. The error return stays for the caller's
+	// sake (a future estimator can fail) and is always nil today.
 	onDisk, _ := s.db.EstimateSize(PartitionPrefix(pid))
 	return onDisk, nil
 }
