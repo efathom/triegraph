@@ -155,6 +155,12 @@ func (w *writer) writeVertices(ctx context.Context, src Source) error {
 		for start := 0; start < len(rows); start += w.opts.BatchSize {
 			end := min(start+w.opts.BatchSize, len(rows))
 			batch := rows[start:end]
+			// Staged, not published: the vid mapping is only valid once
+			// the batch has replicated. Writing into w.vid inside the
+			// closure persists phantom ids when the propose fails —
+			// the next pass then builds edges against vertices that
+			// were never stored.
+			staged := make(map[ExtID]uint64, len(batch))
 			err := w.dst.Write(ctx, pid, func(x *kv.Txn) error {
 				for _, v := range batch {
 					vid, err := x.NextVertexIDIn(pid, r)
@@ -173,12 +179,15 @@ func (w *writer) writeVertices(ctx context.Context, src Source) error {
 							return err
 						}
 					}
-					w.vid[v.Key] = vid
+					staged[v.Key] = vid
 				}
 				return nil
 			})
 			if err != nil {
 				return fmt.Errorf("ingest: writing vertices to partition %d: %w", pid, err)
+			}
+			for k, vid := range staged {
+				w.vid[k] = vid
 			}
 			w.rep.Vertices += int64(len(batch))
 			w.rep.Placement[pid] += int64(len(batch))

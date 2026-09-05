@@ -45,7 +45,13 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 		}
 	}
 	if index == 0 {
-		return 0, nil, fmt.Errorf("cluster: partition %d has applied nothing to snapshot", pid)
+		// No-snapshot-needed, NOT an error. A healthy partition that has
+		// applied nothing data-bearing (empty, or only raft-internal
+		// entries) has no state to dump; reporting this as an error wedges
+		// its group, because raftx treats a SnapshotFunc error as fatal
+		// and stops the Ready pump. The caller (maybeSnapshot) treats a
+		// zero index with no payload as "nothing to do".
+		return 0, nil, nil
 	}
 	data, err := encodeSnapshotBatch(pid, ops)
 	if err != nil {

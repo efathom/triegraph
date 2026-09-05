@@ -25,6 +25,23 @@ func dumpPartition(t *testing.T, n *Node, pid uint32) map[string][]byte {
 	return out
 }
 
+// An empty partition has nothing to snapshot. That must be "nothing to
+// do", not an error: the error path stops the partition's group, wedging a
+// healthy empty partition forever.
+func TestGenerateSnapshotOfEmptyPartitionNeedsNothing(t *testing.T) {
+	n := singleNode(t)
+	idx, data, err := n.GenerateSnapshot(1)
+	if err != nil {
+		t.Fatalf("GenerateSnapshot of an empty partition = %v, want no error", err)
+	}
+	if idx != 0 {
+		t.Errorf("GenerateSnapshot index = %d, want 0 for nothing applied", idx)
+	}
+	if len(data) != 0 {
+		t.Errorf("GenerateSnapshot returned %d bytes, want none", len(data))
+	}
+}
+
 // A snapshot must round-trip: what it captures is what a fresh store holds
 // after installing it, byte for byte.
 func TestSnapshotRoundTripsThePartition(t *testing.T) {

@@ -99,6 +99,28 @@ func TestSendToUnknownPeerIsDroppedNotFatal(t *testing.T) {
 	}
 }
 
+// etcd raft never emits self-directed messages in Ready.Messages — self
+// traffic is applied in-process via stepsOnAdvance, and raft.send panics on
+// a self-addressed message rather than queueing one. (Routing one back
+// through Step here would also deadlock: send runs on the group's loop
+// goroutine, which Step waits on.) So a message addressed to this node has
+// no queue — Registry.IDs excludes self, so no sender exists for it — and
+// is dropped and counted like any other undeliverable message.
+func TestSendToSelfIsDroppedNotRouted(t *testing.T) {
+	r := testRegistry(t) // self is 1
+	tr := newPausedTransport(r, TransportOptions{QueueDepth: 16, BatchMax: 8})
+	defer tr.Close()
+
+	if q := tr.queueFor(1); q != nil {
+		t.Fatal("there is a send queue for self; Registry.IDs must exclude it")
+	}
+	before := tr.dropped()
+	tr.ForGroup(1).Send([]*raftpb.Message{msg(1)})
+	if tr.dropped() == before {
+		t.Error("a self-directed message was not counted as dropped")
+	}
+}
+
 // The server half must demultiplex a batch back to the right groups.
 func TestServerDemultiplexesABatch(t *testing.T) {
 	router := &recordingRouter{}
@@ -147,6 +169,50 @@ func TestServerRejectsAnUndecodableMessage(t *testing.T) {
 	if router.count() != 0 {
 		t.Error("a corrupt message reached the router")
 	}
+}
+
+// The ack must name the failure counts, not just the first error: a
+// firstErr-only ack lets a batch that is half garbage look like a batch
+// with one bad frame.
+func TestServerAckNamesFailureCounts(t *testing.T) {
+	router := &recordingRouter{}
+	srv := NewServer(router)
+	ack, err := srv.deliverBatch(&RaftBatch{From: 2, Msgs: []*GroupMessage{
+		{Group: 7, Msg: mustMarshal(t, msg(1))},
+		{Group: 7, Msg: []byte("not a protobuf message at all")},
+		{Group: 9, Msg: mustMarshal(t, msg(1))},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.GetAccepted() != 2 {
+		t.Errorf("accepted = %d, want 2", ack.GetAccepted())
+	}
+	if got := ack.GetError(); got == "" {
+		t.Error("a batch with a corrupt frame reported no error")
+	} else if !containsCount(got) {
+		t.Errorf("ack error %q names no failure counts", got)
+	}
+
+	// A clean batch reports no error at all.
+	clean, err := srv.deliverBatch(&RaftBatch{From: 2, Msgs: []*GroupMessage{
+		{Group: 7, Msg: mustMarshal(t, msg(1))},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clean.GetError() != "" {
+		t.Errorf("clean batch ack carries an error: %q", clean.GetError())
+	}
+}
+
+func containsCount(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func mustMarshal(t *testing.T, m *raftpb.Message) []byte {

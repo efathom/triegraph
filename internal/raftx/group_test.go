@@ -1,7 +1,9 @@
 package raftx
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,6 +280,48 @@ func TestProposeAfterStopReturnsErrStopped(t *testing.T) {
 	}
 	if err := g.Campaign(); err != ErrStopped {
 		t.Errorf("Campaign after Stop = %v, want ErrStopped", err)
+	}
+}
+
+// An empty partition has nothing to snapshot (index 0, no payload). That
+// is "nothing to do", not a failure: the old code returned the state
+// machine's error from maybeSnapshot, and drainReady treats any error as
+// fatal — so a healthy empty partition wedged its own group permanently.
+func TestEmptySnapshotDoesNotStopTheGroup(t *testing.T) {
+	var calls atomic.Int64
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1,
+		Peers:     []raft.Peer{{ID: 1}},
+		Apply:     func(uint64, []byte) error { return nil },
+		Transport: &recordingTransport{},
+		TickMS:    1,
+		Snapshot: func() (uint64, []byte, error) {
+			calls.Add(1)
+			return 0, nil, nil
+		},
+		SnapshotEntries: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Stop()
+	waitFor(t, "leader elected", func() bool { return g.LeaderID() == 1 })
+
+	for i := 0; i < 10; i++ {
+		if err := g.Propose([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "snapshot attempted", func() bool { return calls.Load() > 0 })
+	// Let any fatal drainReady error land.
+	time.Sleep(20 * time.Millisecond)
+	if err := g.Err(); err != nil {
+		t.Fatalf("group stopped after an empty snapshot: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := g.ProposeWait(ctx, []byte("still-alive")); err != nil {
+		t.Fatalf("group wedged after an empty snapshot: %v", err)
 	}
 }
 

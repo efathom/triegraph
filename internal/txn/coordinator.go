@@ -358,9 +358,15 @@ func (t *Txn) Rollback(ctx context.Context) error {
 	t.mu.Unlock()
 
 	byPID := map[uint32][][]byte{}
+	var routeErrs []error
 	for _, m := range muts {
 		pid, err := t.c.router.RouteKey(ctx, m.Key)
 		if err != nil {
+			// Collected, not skipped: silently dropping a partition
+			// reports success while its locks are still held, and the
+			// next reader must then resolve what this call claimed to
+			// clean up.
+			routeErrs = append(routeErrs, fmt.Errorf("txn: rollback route key %x: %w", m.Key, err))
 			continue
 		}
 		byPID[pid] = append(byPID[pid], m.Key)
@@ -371,7 +377,7 @@ func (t *Txn) Rollback(ctx context.Context) error {
 			first = err
 		}
 	}
-	return first
+	return errors.Join(append(routeErrs, first)...)
 }
 
 func keysOf(muts []Mutation) [][]byte {

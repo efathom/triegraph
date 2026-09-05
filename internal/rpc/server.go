@@ -54,9 +54,11 @@ func (s *Server) Stream(stream RaftTransport_StreamServer) error {
 func (s *Server) deliverBatch(batch *RaftBatch) (*RaftAck, error) {
 	ack := &RaftAck{}
 	var firstErr string
+	failed := 0
 	for _, gm := range batch.GetMsgs() {
 		var m raftpb.Message
 		if err := proto.Unmarshal(gm.GetMsg(), &m); err != nil {
+			failed++
 			if firstErr == "" {
 				firstErr = fmt.Sprintf("group %d: undecodable message from node %d: %v",
 					gm.GetGroup(), batch.GetFrom(), err)
@@ -64,6 +66,7 @@ func (s *Server) deliverBatch(batch *RaftBatch) (*RaftAck, error) {
 			continue
 		}
 		if err := s.router.Deliver(gm.GetGroup(), &m); err != nil {
+			failed++
 			if firstErr == "" {
 				firstErr = fmt.Sprintf("group %d: %v", gm.GetGroup(), err)
 			}
@@ -71,6 +74,14 @@ func (s *Server) deliverBatch(batch *RaftBatch) (*RaftAck, error) {
 		}
 		ack.Accepted++
 	}
-	ack.Error = firstErr
+	if failed > 0 {
+		// Name the counts, not just the first failure: a firstErr-only
+		// ack lets a batch that is half garbage look like a batch with
+		// one bad frame, and the sender's readAcks path only logs the
+		// string. The totals are what distinguish "one corrupt frame"
+		// from "this peer is wedged".
+		ack.Error = fmt.Sprintf("%s (%d of %d messages failed)",
+			firstErr, failed, len(batch.GetMsgs()))
+	}
 	return ack, nil
 }
