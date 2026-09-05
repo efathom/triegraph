@@ -66,23 +66,28 @@ func TestFORAVsExact(t *testing.T) {
 	const alpha = 0.2
 	exact := exactPPR(g, 7, n, alpha)
 
-	est := FORA(g, 7, n, SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
+	est := FORA(g, 7, n, g.Edges(), SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
 
 	// Source always holds at least alpha mass (walk stops immediately w.p. alpha).
 	if est[7] < alpha {
 		t.Fatalf("est[src] = %f < alpha", est[7])
 	}
 
-	// Relative-error band for significant vertices (loosened from eps=0.5 to
-	// 0.75 to keep the deterministic seed comfortably inside the Chernoff tail).
+	// Relative-error band for significant vertices, at the paper's own
+	// guarantee: |est-exact| <= eps*exact for targets with pi >= delta, w.p.
+	// >= 1-pf (eps = cfg.Epsilon = 0.5, the SSPPRConfig default). Previously
+	// loosened to 0.75 to paper over the vertex-count factor that inflated
+	// every run's walk budget by n; with that factor gone the corrected
+	// walk count already lands inside the paper's own band on this seed.
+	const eps = 0.5
 	delta := 1.5 / float64(n)
 	for v, exactV := range exact {
 		if exactV < delta {
 			continue
 		}
 		got := est[v]
-		if got < exactV*(1-0.75) || got > exactV*(1+0.75) {
-			t.Fatalf("vid %d: est %f outside [0.25,1.75]*exact %f", v, got, exactV)
+		if got < exactV*(1-eps) || got > exactV*(1+eps) {
+			t.Fatalf("vid %d: est %f outside [%g,%g]*exact %f", v, got, 1-eps, 1+eps, exactV)
 		}
 	}
 
@@ -139,7 +144,7 @@ func TestFORAScaleSmoke(t *testing.T) {
 	const n = uint64(2_000)
 	g := randomGraph(r, n, 0.002)
 	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 5.0 / float64(n), Pf: 0.1}
-	est := FORA(g, 0, n, cfg, rand.New(rand.NewPCG(2, 2)))
+	est := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(2, 2)))
 	top := TopScores(est, 10)
 	if len(top) == 0 || top[0].PPR <= 0 {
 		t.Fatalf("empty top-k: %+v", top)

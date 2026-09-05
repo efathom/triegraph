@@ -63,6 +63,16 @@ func (g MapGraph) InNeighbors(v uint64, yield func(w uint64) bool) {
 	}
 }
 
+// Edges reports the out-edge count, which is what Equation 10's r_max
+// needs. It counts every adjacency entry, including parallel edges.
+func (g MapGraph) Edges() uint64 {
+	var n uint64
+	for _, ws := range g.out {
+		n += uint64(len(ws))
+	}
+	return n
+}
+
 // SSPPRConfig carries the FORA accuracy knobs (spec §9.3).
 type SSPPRConfig struct {
 	Alpha   float64 // teleport/stop probability (default 0.2)
@@ -94,8 +104,12 @@ type Score struct {
 }
 
 // FORA computes approximate single-source personalized PageRank
-// (Wang et al., "FORA: Simple and Effective Approximate Single-Source
-// Personalized PageRank", TKDE 2017 / TODS 2019).
+// (Wang et al., arXiv:1908.10583).
+//
+// n is the vertex count (it sets the default Delta and Pf); m is the EDGE
+// count, which Equation 10's r_max needs. They are separate parameters
+// because they are separate graph properties -- an earlier version used n
+// for both and was wrong by sqrt(alpha*m/n).
 //
 // Guarantee: with probability >= 1-Pf,
 //
@@ -105,7 +119,7 @@ type Score struct {
 // walk stays in place) in both phases, keeping total mass conserved without a
 // global dangling-mass term. Production note (M3): validate against the
 // uniform-jump convention if Graphalytics parity requires it.
-func FORA(g GraphView, src uint64, n uint64, cfg SSPPRConfig, rng *rand.Rand) map[uint64]float64 {
+func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[uint64]float64 {
 	cfg.defaults(n)
 
 	// ---------- Phase 1: forward push ----------
@@ -114,13 +128,7 @@ func FORA(g GraphView, src uint64, n uint64, cfg SSPPRConfig, rng *rand.Rand) ma
 
 	rmax := cfg.RMax
 	if rmax == 0 {
-		// Balances forward-push cost O(1/rmax) against walk cost
-		// O(rmax * n * (2eps/3+2) ln(2/pf) / (eps^2 * delta)).
-		// Constants per Wang et al.; the auto policy is tuned per query
-		// class during M3 (spec §9.3, open question (a)).
-		rmax = cfg.Epsilon * math.Sqrt(
-			cfg.Alpha*cfg.Delta/
-				(float64(n)*(2*cfg.Epsilon/3+2)*math.Log(2/cfg.Pf)))
+		rmax = RMaxClosed(m, cfg)
 	}
 
 	deg := func(v uint64) int {
@@ -166,9 +174,7 @@ func FORA(g GraphView, src uint64, n uint64, cfg SSPPRConfig, rng *rand.Rand) ma
 	}
 
 	// ---------- Phase 2: Monte Carlo random walks ----------
-	// omega(v) = ceil( r(s,v) * n * (2eps/3 + 2) ln(2/pf) / (eps^2 * delta) )
-	walksPerUnit := float64(n) * (2*cfg.Epsilon/3 + 2) * math.Log(2/cfg.Pf) /
-		(cfg.Epsilon * cfg.Epsilon * cfg.Delta)
+	walksPerUnit := WalkBudget(cfg)
 
 	est := make(map[uint64]float64, len(reserve)+len(residue))
 	for t, rv := range reserve {
