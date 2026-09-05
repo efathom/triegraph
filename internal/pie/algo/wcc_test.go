@@ -2,6 +2,7 @@ package algo
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"triegraph/internal/analytics"
@@ -164,18 +165,29 @@ type testFragment struct {
 	graph   analytics.MapGraph
 	owns    map[uint64]bool
 	ownerOf map[uint64]pie.PartitionID // populated only by crossPartitionFragment
+	// err is sticky first-error-wins, mirroring prod storeFragment: an
+	// OwnerOf miss is a dropped boundary edge that would otherwise converge
+	// to a partition-local answer looking like a clean fixpoint, so it is
+	// recorded here and surfaced through Err() instead of swallowed.
+	err error
 }
 
 func (f *testFragment) Partition() pie.PartitionID { return f.pid }
 func (f *testFragment) Owns(v uint64) bool         { return f.owns[v] }
 
 // OwnerOf resolves only vertices crossPartitionFragment registered as
-// belonging to another partition; memFragment's plain single-partition
-// fixtures leave ownerOf nil, so every lookup misses (0, false) there — every
-// vertex a single-partition test graph mentions is owned locally, and OwnerOf
-// is never actually consulted by a correct implementation in that case.
+// belonging to another partition. Any other miss is RECORDED as a sticky
+// error (mirroring storeFragment first-error-wins) rather than returned as a
+// silent (0, false): memFragment single-partition fixtures never miss under
+// a correct implementation, so Err stays nil there.
 func (f *testFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
 	p, ok := f.ownerOf[v]
+	if !ok {
+		if f.err == nil {
+			f.err = fmt.Errorf("test: cannot resolve owner of %d", v)
+		}
+		return 0, false
+	}
 	return p, ok
 }
 
@@ -188,7 +200,11 @@ func (f *testFragment) Vertices(yield func(v uint64) bool) {
 }
 
 func (f *testFragment) Graph() analytics.GraphView { return f.graph }
-func (f *testFragment) Err() error                 { return nil }
+
+// Err returns the sticky OwnerOf miss, mirroring storeFragment.Err: the
+// runToFixpoint helpers below fail on it so a dropped boundary never passes
+// as converged.
+func (f *testFragment) Err() error { return f.err }
 
 // crossPartitionFragment builds a two-partition pie.FragmentView: vertices
 // lists what this fragment owns, out is the full adjacency map (edges may
@@ -222,9 +238,17 @@ func runToFixpoint(t *testing.T, frag pie.FragmentView, st pie.State[uint64]) pi
 	t.Helper()
 	var global struct{}
 	msgs := st.Out
+	// A recorded OwnerOf miss aborts the helper: without this a dropped
+	// boundary edge converges to a partition-local answer that looks clean.
+	if err := frag.Err(); err != nil {
+		t.Fatalf("fragment recorded an error before IncEval: %v", err)
+	}
 	for i := 0; i < 20; i++ {
 		var done bool
 		st, global, done = WCC{}.IncEval(context.Background(), frag, st, msgs, global)
+		if err := frag.Err(); err != nil {
+			t.Fatalf("fragment recorded an error during IncEval: %v", err)
+		}
 		if done {
 			return st
 		}
@@ -232,4 +256,18 @@ func runToFixpoint(t *testing.T, frag pie.FragmentView, st pie.State[uint64]) pi
 	}
 	t.Fatalf("WCC did not converge within 20 supersteps")
 	return st
+}
+
+// REGRESSION: an unresolvable boundary owner must be RECORDED on the
+// fragment, not swallowed as (0, false) with Err() == nil. A silent miss
+// drops the boundary edge and the run converges to a partition-local answer
+// that looks like a clean fixpoint — the exact bug prod storeFragment's
+// sticky err exists to remove.
+func TestWCCUnresolvableBoundaryIsRecorded(t *testing.T) {
+	frag := memFragment(1, map[uint64][]uint64{1: {99}}, []uint64{1})
+	st, _ := WCC{}.PEval(context.Background(), frag)
+	if frag.Err() == nil {
+		t.Fatal("PEval over a foreign neighbour with no owner recorded no error; the miss was swallowed")
+	}
+	_ = st
 }

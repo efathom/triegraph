@@ -144,8 +144,17 @@ func (f *memFragment) Partition() PartitionID { return f.pid }
 func (f *memFragment) Owns(v uint64) bool     { return f.owns[v] }
 func (f *memFragment) OwnerOf(v uint64) (PartitionID, bool) {
 	p, ok := f.ownerOf[v]
-	if !ok && f.failOwner && f.err == nil {
-		f.err = fmt.Errorf("test: cannot resolve owner of %d", v)
+	if !ok {
+		// Any miss is RECORDED sticky first-error-wins, mirroring prod
+		// storeFragment: a silent (0, false) drops the boundary edge and
+		// the run converges to a partition-local answer looking like a
+		// clean fixpoint. Fixtures that never miss keep Err nil.
+		// (failOwner is kept for the explicit failure-path test below;
+		// the guard no longer depends on it.)
+		if f.err == nil {
+			f.err = fmt.Errorf("test: cannot resolve owner of %d", v)
+		}
+		return 0, false
 	}
 	return p, ok
 }

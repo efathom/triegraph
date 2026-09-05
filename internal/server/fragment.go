@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"triegraph/internal/analytics"
 	"triegraph/internal/cluster"
@@ -109,15 +110,13 @@ type storeFragment struct {
 	// rather than whichever one happened to fail last. Runtime checks Err()
 	// after PEval and each IncEval and aborts the run when it is non-nil.
 	//
-	// Not concurrency-safe: it is read and written with no lock. Safe today
-	// only because Runtime.Run iterates fragments sequentially, one at a
-	// time, within a superstep. InProc and PieServer are both mutex-protected
-	// specifically so fragments CAN run in parallel, and parallelising the
-	// superstep loop is the obvious next optimisation — at which point
-	// concurrent writes to this field are a data race, and nothing in the
-	// current -race coverage exercises fragments running concurrently to
-	// catch it. Whoever parallelises the loop must give this field a lock
-	// (or make it atomic) at the same time.
+	// Guarded by mu: OwnerOf, Vertices, recordErr, and Err all take it.
+	// Runtime.Run iterates fragments sequentially today, but InProc and
+	// PieServer are already mutex-protected so fragments CAN run in
+	// parallel, and parallelising the superstep loop would otherwise race
+	// concurrent writes to this field with nothing in -race coverage to
+	// catch it.
+	mu  sync.Mutex
 	err error
 }
 
@@ -151,9 +150,11 @@ func (f *storeFragment) Owns(v uint64) bool { return f.rng.Contains(v) }
 func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
 	p, err := f.own.OwnerOf(v)
 	if err != nil {
+		f.mu.Lock()
 		if f.err == nil {
 			f.err = fmt.Errorf("resolve owner of vertex %d: %w", v, err)
 		}
+		f.mu.Unlock()
 		return 0, false
 	}
 	return p, true
@@ -202,8 +203,12 @@ func (f *storeFragment) Vertices(yield func(v uint64) bool) {
 			return nil
 		})
 	})
-	if err != nil && !errors.Is(err, kv.ErrStopScan) && f.err == nil {
-		f.err = fmt.Errorf("pie: partition %d: scan vertices: %w", f.pid, err)
+	if err != nil && !errors.Is(err, kv.ErrStopScan) {
+		f.mu.Lock()
+		if f.err == nil {
+			f.err = fmt.Errorf("pie: partition %d: scan vertices: %w", f.pid, err)
+		}
+		f.mu.Unlock()
 	}
 }
 
@@ -214,7 +219,11 @@ func (f *storeFragment) Graph() analytics.GraphView { return f.graph }
 // cursorGraph's OutDegree/OutNeighbors/InNeighbors (see each's doc comment for why that
 // failure must be recorded rather than reported as a false-but-plausible
 // answer — "not owned", "no vertices", or "zero-degree").
-func (f *storeFragment) Err() error { return f.err }
+func (f *storeFragment) Err() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
 
 var _ analytics.GraphView = cursorGraph{}
 
@@ -296,7 +305,12 @@ func (g cursorGraph) InNeighbors(v uint64, yield func(w uint64) bool) {
 // recordErr sets frag.err to err's first non-nil occurrence, matching
 // OwnerOf's and Vertices's first-error-wins guard.
 func (g cursorGraph) recordErr(err error) {
-	if err != nil && g.frag.err == nil {
+	if err == nil {
+		return
+	}
+	g.frag.mu.Lock()
+	defer g.frag.mu.Unlock()
+	if g.frag.err == nil {
 		g.frag.err = fmt.Errorf("pie: partition %d: cursor: %w", g.frag.pid, err)
 	}
 }

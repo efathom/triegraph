@@ -2,6 +2,7 @@ package algo
 
 import (
 	"context"
+	"math"
 
 	"triegraph/internal/pie"
 )
@@ -115,14 +116,23 @@ type PageRank struct {
 }
 
 func (p PageRank) damping() float64 {
-	if p.Damping <= 0 || p.Damping >= 1 {
+	// NaN must read as unset: every comparison against NaN is false, so
+	// without this a NaN damping slips both clamps, makes base (1-d)/N NaN,
+	// and every rank NaN — which then reports "converged" because NaN < tol
+	// is false... actually maxDelta becomes NaN and NaN < tol is false, but
+	// a NaN residue (r < tol false) propagates forever or settles wrongly.
+	// Falling back to the default keeps the run on the reference fixpoint.
+	if math.IsNaN(p.Damping) || p.Damping <= 0 || p.Damping >= 1 {
 		return defaultDamping
 	}
 	return p.Damping
 }
 
 func (p PageRank) tolerance() float64 {
-	if p.Tolerance <= 0 {
+	// NaN must read as unset for the same reason: NaN slips the <= 0 clamp,
+	// then `maxDelta < NaN` is always false (run never converges, ends in
+	// ErrNoFixpoint) or residue cutoffs misbehave. Default keeps it sane.
+	if math.IsNaN(p.Tolerance) || p.Tolerance <= 0 {
 		return defaultTolerance
 	}
 	return p.Tolerance

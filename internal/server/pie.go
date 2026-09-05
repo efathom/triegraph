@@ -192,6 +192,13 @@ func (s *PieServer) Deliver(ctx context.Context, req *rpc.DeliverRequest) (*rpc.
 		// A retry. Accepting it again would double-count into the aggregate.
 		return &rpc.DeliverResponse{Accepted: false}, nil
 	}
+	// An empty batch changes no state, so it must not consume the triple:
+	// marking it seen would make a later NON-empty batch for the same
+	// (superstep, src) look like a retry and drop real messages with
+	// Accepted=false. Empty batches stay idempotent and unmarked.
+	if len(req.GetMsgs()) == 0 {
+		return &rpc.DeliverResponse{Accepted: true}, nil
+	}
 	s.seen[k] = true
 	for _, m := range req.GetMsgs() {
 		p := pie.PartitionID(m.GetDstPartition())
