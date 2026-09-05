@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -35,7 +36,7 @@ type TxnRouter struct {
 	// timestamp is still complete. A different transaction has a different
 	// timestamp and establishes its own.
 	barrierMu sync.Mutex
-	barriers  map[barrierKey]struct{}
+	barriers  map[barrierKey]barrierVal
 }
 
 var _ txn.Router = (*TxnRouter)(nil)
@@ -44,6 +45,19 @@ var _ txn.Router = (*TxnRouter)(nil)
 type barrierKey struct {
 	readTS uint64
 	pid    uint32
+}
+
+// barrierVal records the topology a cached barrier was established under.
+// A barrier proves the local replica had applied everything committed when
+// it was issued — but only for the partition as it then was. A split
+// narrows the range (rows move to a new partition with no barrier), and a
+// move/conf-change replaces the membership the barrier spoke to. Either
+// makes a cached entry a silent short read, so a hit revalidates both and
+// re-establishes on any doubt (fail-closed: an extra round trip, never a
+// wrong answer).
+type barrierVal struct {
+	rng     kv.VIDRange
+	confVer uint64
 }
 
 // maxBarrierEntries bounds the cache.
@@ -55,13 +69,13 @@ type barrierKey struct {
 const maxBarrierEntries = 4096
 
 // barrier establishes a read barrier for a transaction on a partition, at
-// most once per (readTS, pid).
+// most once per (readTS, pid) while the topology is unchanged.
 func (r *TxnRouter) barrier(ctx context.Context, pid uint32, readTS uint64) error {
 	k := barrierKey{readTS: readTS, pid: pid}
 	r.barrierMu.Lock()
-	_, done := r.barriers[k]
+	v, done := r.barriers[k]
 	r.barrierMu.Unlock()
-	if done {
+	if done && r.barrierValid(pid, v) {
 		return nil
 	}
 	if err := r.Node.ReadBarrier(ctx, pid); err != nil {
@@ -70,14 +84,76 @@ func (r *TxnRouter) barrier(ctx context.Context, pid uint32, readTS uint64) erro
 	r.barrierMu.Lock()
 	defer r.barrierMu.Unlock()
 	if r.barriers == nil {
-		r.barriers = map[barrierKey]struct{}{}
+		r.barriers = map[barrierKey]barrierVal{}
 	}
 	if len(r.barriers) >= maxBarrierEntries {
-		r.barriers = map[barrierKey]struct{}{}
+		r.barriers = map[barrierKey]barrierVal{}
 	}
-	r.barriers[k] = struct{}{}
+	r.barriers[k] = r.barrierStamp(pid)
 	return nil
 }
+
+// barrierValid reports whether a cached barrier still describes this node's
+// partition. Anything it cannot prove — unhosted, unreadable range,
+// changed range or membership — is invalid, so the caller re-establishes.
+func (r *TxnRouter) barrierValid(pid uint32, v barrierVal) bool {
+	rng, err := r.Node.Range(pid)
+	if err != nil || rng != v.rng {
+		return false
+	}
+	g, err := r.Node.group(pid)
+	if err != nil {
+		return false
+	}
+	return g.ConfVer() == v.confVer
+}
+
+// barrierStamp captures the current topology for a freshly established
+// barrier. On any failure it returns the zero value, which the next lookup
+// treats as invalid — fail-closed towards one extra barrier round trip.
+func (r *TxnRouter) barrierStamp(pid uint32) barrierVal {
+	var v barrierVal
+	rng, err := r.Node.Range(pid)
+	if err != nil {
+		return v
+	}
+	g, err := r.Node.group(pid)
+	if err != nil {
+		return v
+	}
+	v.rng = rng
+	v.confVer = g.ConfVer()
+	// A zero stamp is indistinguishable from "unknown": mark it valid by
+	// construction — the range of a real partition is never the zero
+	// range with confVer 0 unless nothing was captured, in which case the
+	// next barrierValid re-checks against live state and re-establishes.
+	return v
+}
+
+// Invalidate drops any cached barriers for one partition. Call it after a
+// split, merge, move or conf-change affecting pid: the next read then pays
+// one barrier round trip rather than trusting a barrier established under
+// the old topology.
+func (r *TxnRouter) Invalidate(pid uint32) {
+	r.barrierMu.Lock()
+	defer r.barrierMu.Unlock()
+	for k := range r.barriers {
+		if k.pid == pid {
+			delete(r.barriers, k)
+		}
+	}
+}
+
+// InvalidateAll drops every cached barrier. Call it when the topology may
+// have changed in ways this router did not observe.
+func (r *TxnRouter) InvalidateAll() {
+	r.barrierMu.Lock()
+	defer r.barrierMu.Unlock()
+	r.barriers = map[barrierKey]barrierVal{}
+}
+
+// invalidate is the internal alias used on the write path.
+func (r *TxnRouter) invalidate(pid uint32) { r.Invalidate(pid) }
 
 // RouteKey asks PD which partition holds a key.
 //
@@ -118,8 +194,45 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 	err := r.Node.WriteTxn(ctx, pid, c)
 	if err != nil && pd.IsStaleRoute(err) {
 		r.PD.InvalidateDirectory()
+		// A stale route proves the topology moved under this router, so
+		// any barrier cached for this partition was established under
+		// the old range. Drop it: the retry re-establishes.
+		r.invalidate(pid)
+	}
+	if errors.Is(err, ErrNotHosted) {
+		// Not a stale route but a wrong node: this router sent a step
+		// for a partition hosted elsewhere. There is no forwarding
+		// path (txn steps replicate only on a hosting node's group),
+		// so say exactly that — partition, this node, and holder.
+		return r.notHostedError(ctx, pid)
 	}
 	return err
+}
+
+// notHostedError names the partition, this node, and — when the directory
+// is available — the partition's current holders, so an operator sees a
+// routing decision to fix rather than a bare "not hosted".
+func (r *TxnRouter) notHostedError(ctx context.Context, pid uint32) error {
+	var self uint64
+	if r.Node != nil {
+		self = r.Node.cfg.NodeID
+	}
+	if r.PD != nil {
+		if d, derr := r.PD.Directory(ctx); derr == nil {
+			if p, ok := d.Partitions[pid]; ok {
+				return fmt.Errorf(
+					"txn: partition %d is not hosted on this node (node %d); "+
+						"directory shows voters %v leader %d — route the step to a holder: %w",
+					pid, self, p.Voters, p.Leader, ErrNotHosted)
+			}
+			return fmt.Errorf(
+				"txn: partition %d is not hosted on this node (node %d) "+
+					"and the directory holds no such partition: %w",
+				pid, self, ErrNotHosted)
+		}
+	}
+	return fmt.Errorf("txn: partition %d is not hosted on this node (node %d): %w",
+		pid, self, ErrNotHosted)
 }
 
 func (r *TxnRouter) Prewrite(ctx context.Context, pid uint32, muts []txn.Mutation,

@@ -567,6 +567,27 @@ func TestPageRankHandlesAnEmptyGraph(t *testing.T) {
 	}
 }
 
+// REGRESSION: NaN is not "outside (0,1)" to a bare <=0||>=1 clamp — every
+// comparison against NaN is false — so without an IsNaN guard a NaN damping
+// slips through, makes the (1-d)/N base NaN, and poisons every rank into NaN
+// reported as converged. NaN must read as unset and fall back to defaults.
+func TestPageRankNaNDampingAndToleranceFallBackToDefaults(t *testing.T) {
+	if got := (PageRank{Damping: math.NaN()}).damping(); got != 0.85 {
+		t.Fatalf("NaN damping = %v, want default 0.85", got)
+	}
+	if got := (PageRank{Tolerance: math.NaN()}).tolerance(); got != 1e-6 {
+		t.Fatalf("NaN tolerance = %v, want default 1e-6", got)
+	}
+	// End to end: a NaN-damped run must match the reference at d=0.85, and
+	// no rank may be NaN. NaN tolerance falls back to the 1e-6 default, so
+	// compare at the 1e-4 scale the defaults test uses, not at 1e-6.
+	pr := PageRank{Damping: math.NaN(), Tolerance: math.NaN()}
+	frag := memFragment(1, prGraph, prVerts)
+	res := runPageRank(t, pr, []pie.FragmentView{frag}, []pie.PartitionID{1})
+	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	assertRanksClose(t, res.Values, want, 1e-4)
+}
+
 // runPageRank drives the real pie.Runtime, so the aggregate really is folded
 // through Combine at every barrier — the thing under test — rather than being
 // hand-fed by the harness.

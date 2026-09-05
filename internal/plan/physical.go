@@ -80,7 +80,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		}
 		legs := make([]exec.LTJLeg, len(t.Via))
 		for i, v := range t.Via {
-			legs[i] = exec.LTJLeg{Var: v.Var, Dir: ltjDir(v.Dir)}
+			legs[i] = exec.LTJLeg{Var: v.Var, Dir: ltjDir(v.Dir), Types: append([]uint16(nil), v.Types...)}
 		}
 		return exec.NewLTJBindN(in, env.Cursors, legs, t.Bind), nil
 
@@ -218,6 +218,16 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Only list literals and parameters have a list shape the compiler
+		// can see. Anything else (a variable, a function call, ...) failed
+		// at run time on the first row, after the query had already
+		// "succeeded" — reject it here instead.
+		switch t.Expr.(type) {
+		case *cypher.ListLit, *cypher.Parameter:
+		default:
+			return nil, fmt.Errorf(
+				"plan: UNWIND over %T is not supported yet; use a list literal or a list parameter", t.Expr)
+		}
 		return exec.NewUnwind(in, t.As, func(r exec.Row) ([]exec.Value, error) {
 			return listValues(t.Expr, r, env)
 		}), nil
@@ -322,7 +332,20 @@ func compileRelUnique(in exec.Operator, t *RelUnique) (exec.Operator, error) {
 		for _, c := range checks {
 			af, at, aok := ends(r, c.a, c.unordered)
 			bf, bt, bok := ends(r, c.b, c.unordered)
-			if aok && bok && af == bf && at == bt {
+			// A non-vertex endpoint is a planner bug, not a row to keep: the
+			// uniqueness check cannot compare it, and passing the row through
+			// would let two pattern relationships share one edge silently.
+			if !aok {
+				return false, fmt.Errorf(
+					"plan: RelationshipUniqueness: endpoints %q,%q are not vertex bindings (%v, %v)",
+					c.a.From, c.a.To, r[c.a.From], r[c.a.To])
+			}
+			if !bok {
+				return false, fmt.Errorf(
+					"plan: RelationshipUniqueness: endpoints %q,%q are not vertex bindings (%v, %v)",
+					c.b.From, c.b.To, r[c.b.From], r[c.b.To])
+			}
+			if af == bf && at == bt {
 				return false, nil // both pattern relationships are one edge
 			}
 		}

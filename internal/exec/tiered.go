@@ -42,15 +42,35 @@ func NewTieredCursorSource(snapshot, delta *index.Ring, fallback CursorSource,
 	}
 }
 
-func (s *TieredCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true) }
-func (s *TieredCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false) }
+var _ TypedCursorSource = (*TieredCursorSource)(nil)
 
-func (s *TieredCursorSource) cursor(vid uint64, out bool) index.Cursor {
-	if s.snapshot == nil || s.dirty == nil || s.dirty(vid) {
-		return s.fallbackCursor(vid, out)
+func (s *TieredCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true, s.etypes) }
+func (s *TieredCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false, s.etypes) }
+
+// OutTyped restricts the out-adjacency to types. Empty types means every
+// type the source carries — the same cursor Out returns.
+func (s *TieredCursorSource) OutTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
 	}
-	cs := make([]index.Cursor, 0, 2*len(s.etypes))
-	for _, et := range s.etypes {
+	return s.cursor(vid, true, types)
+}
+
+// InTyped restricts the in-adjacency to types. Empty types means every
+// type the source carries — the same cursor In returns.
+func (s *TieredCursorSource) InTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
+	}
+	return s.cursor(vid, false, types)
+}
+
+func (s *TieredCursorSource) cursor(vid uint64, out bool, etypes []uint16) index.Cursor {
+	if s.snapshot == nil || s.dirty == nil || s.dirty(vid) {
+		return s.fallbackCursorTyped(vid, out, etypes)
+	}
+	cs := make([]index.Cursor, 0, 2*len(etypes))
+	for _, et := range etypes {
 		cs = appendTier(cs, s.snapshot, vid, et, out)
 		cs = appendTier(cs, s.delta, vid, et, out)
 	}
@@ -60,14 +80,25 @@ func (s *TieredCursorSource) cursor(vid uint64, out bool) index.Cursor {
 	// against a snapshot built from a partial scan.
 	if allEmpty(cs) {
 		index.CloseAll(cs)
-		return s.fallbackCursor(vid, out)
+		return s.fallbackCursorTyped(vid, out, etypes)
 	}
 	return index.MergeN(cs)
 }
 
-func (s *TieredCursorSource) fallbackCursor(vid uint64, out bool) index.Cursor {
+func (s *TieredCursorSource) fallbackCursorTyped(vid uint64, out bool, etypes []uint16) index.Cursor {
 	if s.fallback == nil {
 		return index.NewSliceCursor(nil)
+	}
+	// The fallback may itself be type-aware (a KVCursorSource built over the
+	// same union): prefer a restricted cursor so a typed leg does not widen
+	// back to the union on the tier that missed.
+	if len(etypes) > 0 {
+		if ts, ok := s.fallback.(TypedCursorSource); ok {
+			if out {
+				return ts.OutTyped(vid, etypes)
+			}
+			return ts.InTyped(vid, etypes)
+		}
 	}
 	if out {
 		return s.fallback.Out(vid)

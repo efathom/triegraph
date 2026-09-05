@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"triegraph/internal/ldbc"
+	"triegraph/internal/obs"
 	"triegraph/internal/server"
 )
 
@@ -176,11 +177,15 @@ func query(args []string) int {
 		for i := 0; i < *repeat; i++ {
 			start := time.Now()
 			got, err := runOnce(n, q)
+			elapsed := time.Since(start)
+			// Emission call site for obs.QueryDuration (op per query
+			// shape; only ~7 shapes exist, so cardinality is bounded).
+			obs.ObserveQuery(q.Name, "bench", elapsed.Seconds())
 			if err != nil {
 				qerr = err
 				break
 			}
-			times = append(times, time.Since(start))
+			times = append(times, elapsed)
 			rows = got
 		}
 		if qerr != nil {

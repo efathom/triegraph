@@ -2,6 +2,7 @@ package algo
 
 import (
 	"context"
+	"math"
 
 	"triegraph/internal/pie"
 )
@@ -24,6 +25,14 @@ import (
 // the source is legitimate data, not "absent" — see the ok-form comments on
 // every comparison below. Unreachable vertices are simply absent from Value;
 // there is no sentinel distance for "no path".
+//
+// Unknown-source semantic (pinned, not an error): the Algorithm interface
+// has no error channel, so when no fragment owns Source there is nothing to
+// seed and nowhere to report it. PEval seeds nothing, no boundary message
+// ever fires, and the run converges immediately to an EMPTY Values map.
+// Callers must read empty Values as "source not held by any fragment in the
+// run", not as "source isolated": an isolated-but-owned source still yields
+// a one-entry map {source: 0}.
 type BFS struct {
 	Source uint64
 }
@@ -121,7 +130,15 @@ func relax(frag pie.FragmentView, dist, changed map[uint64]uint64) []pie.Msg[uin
 	for len(changed) > 0 {
 		next := map[uint64]uint64{}
 		for v, d := range changed {
+			// Saturate instead of wrapping: d+1 on math.MaxUint64 wraps
+			// to 0, which reads as "this vertex IS the source" and then
+			// propagates outward as a bogus second wave. Capping keeps
+			// far vertices at MaxUint64, which compares as largest and
+			// never improves anything it should not.
 			nd := d + 1
+			if nd < d || d == math.MaxUint64 {
+				nd = math.MaxUint64
+			}
 			g.OutNeighbors(v, func(w uint64) bool {
 				if frag.Owns(w) {
 					// Presence check, not a zero-value read: an unvisited

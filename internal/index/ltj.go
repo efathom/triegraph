@@ -11,6 +11,12 @@ import "sort"
 // log factor: O(N_min * log(N_max / N_min)) index operations.
 // Intersect does not modify cs: it works on its own ordering of the cursors,
 // so a caller may keep the slice to Close them afterwards.
+//
+// A failed cursor stops the intersection without yielding further: AtEnd
+// alone cannot tell exhaustion from failure (see the Cursor contract), so
+// every cursor is Err-checked up front and the moved cursor after each
+// advance — otherwise a storage error reads back as "no common neighbours"
+// and the query returns a short result that looks successful.
 func Intersect(cs []Cursor, yield func(k uint64) bool) {
 	k := len(cs)
 	if k == 0 {
@@ -20,6 +26,9 @@ func Intersect(cs []Cursor, yield func(k uint64) bool) {
 		if c == nil || c.AtEnd() {
 			return
 		}
+	}
+	if FirstErr(cs) != nil {
+		return
 	}
 	work := make([]Cursor, k)
 	copy(work, cs)
@@ -35,6 +44,9 @@ func Intersect(cs []Cursor, yield func(k uint64) bool) {
 		} else {
 			// leap: position the laggard at the largest key in play
 			lo.Seek(hi.Key())
+		}
+		if lo.Err() != nil {
+			return
 		}
 		if lo.AtEnd() {
 			return

@@ -2,6 +2,7 @@ package index
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 
 	"triegraph/internal/arena"
@@ -20,12 +21,22 @@ type AdjRun struct {
 	n   int
 }
 
+// maxAdjRunEdges caps one run's edges: n*16 bytes must fit the arena's
+// uint32 offsets, and n*8 (one column's bytes) must fit a uint32. Past
+// ~256M edges the n*16 multiplication overflows an int on 32-bit builds and
+// past 2^29 edges uint32(n*8) wraps, aliasing the seqs column onto dsts.
+const maxAdjRunEdges = 1 << 28
+
 // BuildAdjRun sorts (dsts, seqs) by (dst, seq) and writes the run into a.
 func BuildAdjRun(a *arena.Arena, dsts, seqs []uint64) (AdjRun, error) {
 	if len(dsts) != len(seqs) {
 		return AdjRun{}, errMismatch
 	}
 	n := len(dsts)
+	size, err := adjRunAllocSize(n)
+	if err != nil {
+		return AdjRun{}, err
+	}
 	idx := make([]int, n)
 	for i := range idx {
 		idx[i] = i
@@ -36,7 +47,7 @@ func BuildAdjRun(a *arena.Arena, dsts, seqs []uint64) (AdjRun, error) {
 		}
 		return seqs[idx[i]] < seqs[idx[j]]
 	})
-	off, err := a.Alloc(8 + n*16)
+	off, err := a.Alloc(size)
 	if err != nil {
 		return AdjRun{}, err
 	}
@@ -52,6 +63,18 @@ func BuildAdjRun(a *arena.Arena, dsts, seqs []uint64) (AdjRun, error) {
 }
 
 var errMismatch = errors.New("index: dsts/seqs length mismatch")
+
+// adjRunAllocSize validates n before the 8+n*16 multiplication: past
+// maxAdjRunEdges the product overflows on 32-bit builds and uint32(n*8)
+// wraps the seqs column onto dsts, so the run is rejected with an error
+// rather than built corrupt.
+func adjRunAllocSize(n int) (int, error) {
+	if n < 0 || n > maxAdjRunEdges {
+		return 0, fmt.Errorf("index: adj run of %d edges exceeds the %d-edge limit",
+			n, maxAdjRunEdges)
+	}
+	return 8 + n*16, nil
+}
 
 // Cursor returns an LTJ cursor over the run's DISTINCT dst values. A run
 // holds one entry per edge, so parallel edges repeat a dst; SliceCursor

@@ -11,16 +11,24 @@ import (
 )
 
 var (
+	// QueryDuration is emitted per executed query via ObserveQuery. The
+	// "space" label is the graph space (spec §13.1); cmd/bench reports
+	// space="bench".
 	QueryDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "triegraph", Name: "query_duration_seconds",
 		Buckets: prometheus.ExponentialBuckets(0.0001, 4, 12),
 	}, []string{"op", "space"})
 
+	// FragmentFanout is NOT EMITTED YET — no call site exists. It is
+	// declared so the spec §13.1 surface stays visible, but no dashboard
+	// should treat it as live data until internal/pie observes it.
 	FragmentFanout = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "triegraph", Name: "fragment_fanout",
 		Buckets: prometheus.ExponentialBuckets(1, 2, 16),
 	}, []string{"space"})
 
+	// ArenaBytes is NOT EMITTED YET — no call site exists. Owner-to-be:
+	// internal/arena reporting its tier residency.
 	ArenaBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "triegraph", Name: "arena_bytes",
 	}, []string{"tier"})
@@ -28,6 +36,9 @@ var (
 	// Partition-labeled vecs (spec §13.1): cardinality is bounded by the
 	// number of partitions a single node hosts, which is small relative to
 	// cluster-wide partition counts — safe to export per-node as-is.
+	// RaftApplyDuration and LearnerLagTS are NOT EMITTED YET — no call
+	// sites exist. Owner-to-be: internal/raftx observing apply latency and
+	// learner lag per partition at apply time.
 	RaftApplyDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "triegraph", Name: "raft_apply_duration_seconds",
 		Buckets: prometheus.ExponentialBuckets(0.0001, 2, 16),
@@ -75,4 +86,12 @@ func MustRegister() {
 			RaftApplyDuration, LearnerLagTS, GCPauseSeconds,
 			RPCDuration, RPCInFlight, RPCDropped)
 	})
+}
+
+// ObserveQuery records one executed query's latency. It is the emission
+// call site for QueryDuration: cmd/bench calls it per measured iteration,
+// and any future query server should call it per statement rather than
+// touching the vec directly, so label discipline stays in one place.
+func ObserveQuery(op, space string, d float64) {
+	QueryDuration.WithLabelValues(op, space).Observe(d)
 }

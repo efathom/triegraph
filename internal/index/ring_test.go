@@ -40,6 +40,31 @@ func TestRingServesBothOrderings(t *testing.T) {
 	}
 }
 
+// Building with zero edges must not mmap the 64 MiB default arena: an
+// empty snapshot is routine (a fresh partition), and a mapping per empty
+// rebuild leaks address space until the Ring is closed.
+func TestEmptyRingBuildsWithoutAnArena(t *testing.T) {
+	var b RingBuilder
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.a != nil {
+		t.Errorf("empty Build mapped a %d-byte arena for zero runs", r.a.Cap())
+	}
+	if r.Edges() != 0 {
+		t.Errorf("Edges = %d, want 0", r.Edges())
+	}
+	if got := drainCursor(r.Out(1, 7)); len(got) != 0 {
+		t.Errorf("Out on an empty ring = %v, want empty", got)
+	}
+	if got := drainCursor(r.In(1, 7)); len(got) != 0 {
+		t.Errorf("In on an empty ring = %v, want empty", got)
+	}
+	r.Close() // idempotent, and a no-op without an arena
+}
+
 func TestRingSeparatesEdgeTypes(t *testing.T) {
 	r := buildRing(t, [][3]uint64{{1, 5, 7}, {1, 9, 8}})
 	if got := drainCursor(r.Out(1, 7)); len(got) != 1 || got[0] != 5 {

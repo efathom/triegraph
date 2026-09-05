@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"math/rand"
 	"sort"
 	"testing"
@@ -79,6 +80,29 @@ func TestIntersectEdgeCases(t *testing.T) {
 	// zero cursors
 	if got := Collect(nil); got != nil {
 		t.Fatalf("nil: got %v", got)
+	}
+}
+
+// Triangle query (a)-[]->(b)-[]->(c)-[]->(a) via LTJ vs brute force.
+// A failing cursor must stop the intersection, not read as "no match": the
+// yield must never run, so a storage error cannot come back as a short
+// result set that looks successful.
+func TestIntersectAbortsOnCursorError(t *testing.T) {
+	fail := errors.New("storage is gone")
+	cs := []Cursor{
+		NewSliceCursor([]uint64{1, 2, 3}),
+		NewErrCursor(fail),
+	}
+	var yielded []uint64
+	Intersect(cs, func(k uint64) bool {
+		yielded = append(yielded, k)
+		return true
+	})
+	if len(yielded) != 0 {
+		t.Fatalf("Intersect over a failing cursor yielded %v, want nothing", yielded)
+	}
+	if err := FirstErr(cs); !errors.Is(err, fail) {
+		t.Fatalf("FirstErr = %v, want the cursor's error", err)
 	}
 }
 

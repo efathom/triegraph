@@ -184,6 +184,11 @@ func beUint64(b []byte) uint64 {
 
 // InitialState returns the persisted HardState and ConfState. A nil HardState
 // means none was ever written, which raft reads as "empty".
+//
+// Both come back as deep copies: raft keeps the ConfState it is handed and
+// mutates it as membership changes, so sharing the pointer would let raft
+// rewrite this store's cached state without a persist — and a restart would
+// then re-derive membership from bytes that no longer match what raft ran.
 func (s *Storage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -193,7 +198,13 @@ func (s *Storage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error) {
 		// persisted; returning nil panics inside raft's bootstrap.
 		cs = &raftpb.ConfState{}
 	}
-	return s.hs, cs, nil
+	// proto.Clone on a nil message does not round-trip to nil through the
+	// type assertion, so the absent-HardState case keeps its explicit nil.
+	var hs *raftpb.HardState
+	if s.hs != nil {
+		hs = proto.Clone(s.hs).(*raftpb.HardState)
+	}
+	return hs, proto.Clone(cs).(*raftpb.ConfState), nil
 }
 
 func (s *Storage) FirstIndex() (uint64, error) {
@@ -330,5 +341,8 @@ func (s *Storage) Snapshot() (*raftpb.Snapshot, error) {
 	if s.snap == nil || raft.IsEmptySnap(s.snap) {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
-	return s.snap, nil
+	// A copy: the caller (raft's snapshot sender) retains the snapshot past
+	// the call, and mutating the shared one would corrupt the next send —
+	// or a concurrent restore — with bytes that were never persisted.
+	return proto.Clone(s.snap).(*raftpb.Snapshot), nil
 }

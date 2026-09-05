@@ -35,12 +35,32 @@ func NewKVCursorSource(s *kv.Store, ts uint64, pid uint32, etypes []uint16) *KVC
 		open: map[uint64]index.Cursor{}}
 }
 
-func (s *KVCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true) }
-func (s *KVCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false) }
+var _ TypedCursorSource = (*KVCursorSource)(nil)
 
-func (s *KVCursorSource) cursor(vid uint64, out bool) index.Cursor {
-	cs := make([]index.Cursor, 0, len(s.etypes))
-	for _, et := range s.etypes {
+func (s *KVCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true, s.etypes) }
+func (s *KVCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false, s.etypes) }
+
+// OutTyped restricts the out-adjacency to types. Empty types means every
+// type the source carries — the same cursor Out returns.
+func (s *KVCursorSource) OutTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
+	}
+	return s.cursor(vid, true, types)
+}
+
+// InTyped restricts the in-adjacency to types. Empty types means every
+// type the source carries — the same cursor In returns.
+func (s *KVCursorSource) InTyped(vid uint64, types []uint16) index.Cursor {
+	if len(types) == 0 {
+		types = s.etypes
+	}
+	return s.cursor(vid, false, types)
+}
+
+func (s *KVCursorSource) cursor(vid uint64, out bool, etypes []uint16) index.Cursor {
+	cs := make([]index.Cursor, 0, len(etypes))
+	for _, et := range etypes {
 		var (
 			c   index.Cursor
 			err error

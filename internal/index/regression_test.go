@@ -168,3 +168,24 @@ func TestDrawUniformOnEmptyRun(t *testing.T) {
 type fixedRNG struct{}
 
 func (fixedRNG) Intn(n int) int { return 0 }
+
+// A run past maxAdjRunEdges would overflow the 8+n*16 alloc size and wrap
+// the uint32(n*8) seqs offset, aliasing the two columns. The guard is tested
+// through the size helper: building a real 4 GiB run in a test is out of
+// the question, and the helper is the exact check BuildAdjRun runs first.
+func TestBuildAdjRunRejectsOversizeRun(t *testing.T) {
+	if _, err := adjRunAllocSize(maxAdjRunEdges + 1); err == nil {
+		t.Fatalf("size for %d edges returned nil, want an overflow error", maxAdjRunEdges+1)
+	}
+	if size, err := adjRunAllocSize(3); err != nil || size != 8+3*16 {
+		t.Fatalf("size for 3 edges = %d, %v; want 56, nil", size, err)
+	}
+	a, err := arena.New("t", 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	if _, err := BuildAdjRun(a, []uint64{1}, nil); err == nil {
+		t.Fatal("BuildAdjRun with mismatched lengths returned nil, want an error")
+	}
+}

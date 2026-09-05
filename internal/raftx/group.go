@@ -628,6 +628,13 @@ func (g *Group) maybeSnapshot() error {
 	if err != nil {
 		return fmt.Errorf("raftx: partition %d: generate snapshot: %w", g.cfg.PartitionID, err)
 	}
+	// A zero index with no payload means "nothing to snapshot" (e.g. an
+	// empty partition whose applied entries are all raft-internal). That is
+	// a no-op, not a failure: returning an error here stops the group and
+	// wedges a healthy empty partition forever.
+	if index == 0 || len(data) == 0 {
+		return nil
+	}
 	// The state machine may be behind what raft has applied; snapshotting
 	// past what it actually holds would claim durability it does not have.
 	if index < first {

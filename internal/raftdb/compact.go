@@ -132,6 +132,7 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 	}
 	d.mu.Unlock()
 
+	var firstErr error
 	for _, s := range groups {
 		applied := s.Applied()
 		if applied <= cfg.KeepEntries {
@@ -148,11 +149,17 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 		if target < first {
 			continue
 		}
+		// One group's failure must not pin every other group's log: a
+		// persistently failing group would otherwise grow every log on the
+		// node unboundedly. The first error is kept and returned after the
+		// remaining groups have had their pass.
 		if err := s.Compact(target); err != nil && !errors.Is(err, raft.ErrCompacted) {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // compile-time guard: Badger's write batch is what deleteEntries uses, and a

@@ -2,11 +2,23 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 )
+
+var errIngestBoom = errors.New("ingest: deliberate test failure")
+
+// failTarget fails every write, so a test can see what a failed propose
+// leaves behind.
+type failTarget struct {
+	Target
+	err error
+}
+
+func (f *failTarget) Write(context.Context, uint32, func(*kv.Txn) error) error { return f.err }
 
 // memTarget is a cluster of in-memory partitions, so the ingester is
 // testable without Raft. Each partition is its own keyspace and its own
@@ -236,6 +248,34 @@ func TestIngestWritesProperties(t *testing.T) {
 	}
 	if found != len(src.verts) {
 		t.Errorf("found %d property rows for %d vertices", found, len(src.verts))
+	}
+}
+
+// A vertex batch whose write fails must leave no vid mappings behind.
+// The old code published each vid into w.vid inside the write closure, so
+// a failed propose left phantom ids that the edge pass then built rows
+// against — edges pointing at vertices that were never stored.
+func TestFailedVertexBatchLeavesNoVids(t *testing.T) {
+	dst := newMemTarget(t, 1)
+	failing := &failTarget{Target: dst, err: errIngestBoom}
+	w := &writer{dst: failing, opts: Options{BatchSize: 100}, pids: []uint32{1},
+		vid: map[ExtID]uint64{}, pid: map[ExtID]uint32{},
+		rep: Report{Placement: map[uint32]int64{}}}
+	src := &memSource{verts: []Vertex{
+		{Key: ExtID{Label: 1, ID: 1}, Labels: []uint16{1}},
+		{Key: ExtID{Label: 1, ID: 2}, Labels: []uint16{1}},
+	}}
+	for _, v := range src.verts {
+		w.pid[v.Key] = 1
+	}
+	if err := w.writeVertices(context.Background(), src); err == nil {
+		t.Fatal("writeVertices returned nil for a failing target")
+	}
+	if len(w.vid) != 0 {
+		t.Errorf("a failed batch published %d phantom vid mappings: %v", len(w.vid), w.vid)
+	}
+	if w.rep.Vertices != 0 {
+		t.Errorf("a failed batch reported %d vertices loaded", w.rep.Vertices)
 	}
 }
 

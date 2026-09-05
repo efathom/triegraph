@@ -41,16 +41,31 @@ PROTOC_URL ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(P
 # `make ci` on every run. GENDIRS is the single source of truth for what
 # codegen owns; drift-check uses the same list.
 # Directories owned by codegen. `go vet` analyses dependencies as well as the
-# named packages, so these cannot be excluded by package selection — the ANTLR
-# output trips `unreachable` ~95 times and fails vet no matter which packages
-# are listed. The module therefore drops that one analyser; golangci-lint still
-# reports unreachable code in hand-written files, because it skips files
-# carrying the "Code generated ... DO NOT EDIT." header.
+# named packages, so the ANTLR output trips `unreachable` ~95 times no matter
+# which packages are listed — any vetted package that transitively imports
+# internal/cypher/parser is affected. Those packages are vetted with that one
+# analyser off (VETLAX); everything outside the parser's import closure keeps
+# it (VETSTRICT). golangci-lint's govet is the backstop for hand-written files
+# in VETLAX packages: it skips files carrying the "Code generated ...
+# DO NOT EDIT." header.
 GENDIRS     := internal/rpc internal/cypher/parser
-VETFLAGS    ?= -unreachable=false
+# Packages that transitively import the generated parser (regenerate with:
+# go list -f '{{.ImportPath}} {{.Deps}}' ./... | grep cypher/parser | cut -d' ' -f1).
+# A package newly importing the parser fails the strict pass — move it here.
+VETSTRICT   := ./internal/analytics/ ./internal/arena/ ./internal/bolt/ \
+	./internal/catalog/ ./internal/exec/ ./internal/hdrf/ ./internal/hlc/ \
+	./internal/index/ ./internal/kv/ ./internal/obs/ ./internal/pattern/ \
+	./internal/pd/ ./internal/pie/... ./internal/raftdb/ ./internal/raftx/ \
+	./internal/rpc/ ./internal/txn/
+# NOTE: internal_docs/analyze-evidence is deliberately NOT listed: internal_docs/
+# is gitignored local tooling, so the directory does not exist on CI runners
+# and `go vet` fails stat-ing it (CI broke on exactly this).
+VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
+	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./cmd/... \
+	./test/cluster/ ./test/acceptance/
 
 .PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci chaos \
-	bench bench-gc fuzz-parser clean
+	bench-all bench-gc fuzz-parser clean
 
 all: build
 
@@ -66,9 +81,15 @@ race:
 # Two passes, because a build tag hides files from the toolchain entirely.
 # The second covers test/chaos, which is tagged `chaos` and was therefore
 # invisible to vet and to the linter alike.
+#
+# The parser closure (VETLAX) keeps -unreachable=false only because `go vet`
+# analyses dependencies too: the generated ANTLR parser trips that analyser
+# ~95 times and fails vet for every importer. VETSTRICT keeps the full
+# analyser set.
 vet:
-	$(GO) vet $(VETFLAGS) ./...
-	$(GO) vet $(VETFLAGS) -tags chaos ./test/chaos/...
+	$(GO) vet $(VETSTRICT)
+	$(GO) vet -unreachable=false $(VETLAX)
+	$(GO) vet -tags chaos ./test/chaos/...
 
 # Generated code is excluded; everything hand-written must be gofmt-clean.
 # `gofmt -l` prints offending files and exits 0, so the exit status has to
@@ -155,9 +176,9 @@ grammar:
 # it spawns six daemons and takes ~2 minutes, or 30 with CHAOS_MINUTES=30,
 # which is the M2 exit criterion.
 #
-# It is expected to FAIL its bank-invariant assertion today — the harness
-# found a real defect in internal/txn's 2PC path (see test/chaos's package
-# doc). The divergence assertion passes.
+# Gate status: the 30-minute exit run PASSED 4/4 on 2026-08-30 (see
+# internal_docs/IMPLEMENTATION-STATUS.md §4, M2-8). A red run today is a live
+# defect or a harness regression, not background noise — investigate it.
 .PHONY: chaos
 chaos:
 	$(GO) test -tags chaos ./test/chaos/ -v -timeout 45m
@@ -167,6 +188,14 @@ drift-check: proto
 	  git diff --exit-code -- $(GENDIRS) || { \
 	    echo "generated code drift — run 'make proto grammar' and commit"; exit 1; }; \
 	fi
+# Grammar gap, documented rather than wired: drift-check regenerates proto
+# but NOT the ANTLR parser — `make grammar` downloads two .g4 files from a
+# third-party mirror, so regenerating here would make every CI run depend on
+# someone else's uptime. Consequence: parser drift (a regenerated parser that
+# differs from the committed one) is NOT caught by CI; `make grammar` +
+# `git diff --exit-code -- internal/cypher/parser` is the manual equivalent.
+# Wiring the .g4 fetch into drift-check is a ~5-line change gated on vendoring
+# the grammars instead of curling them per run.
 
 # --- verification --------------------------------------------------------
 
@@ -191,7 +220,12 @@ fuzz-parser:
 bench-gc:
 	$(GO) test -run '^$$' -bench GCPause -benchtime=100x -benchmem ./internal/arena/
 
-bench:
+# bench-all runs every benchmark in the tree for ad-hoc profiling. It is
+# NOT an NFR gate: no threshold is asserted and shared-hardware numbers prove
+# nothing about NFR-1/4/8 (see IMPLEMENTATION-STATUS.md §4, M2-8). Named
+# bench-all rather than bench so no target claims an NFR measurement it does
+# not do.
+bench-all:
 	$(GO) test -bench=. -benchmem ./...
 
 clean:

@@ -119,8 +119,16 @@ func (t *Transport) send(group uint64, msgs []*raftpb.Message) {
 		to := m.GetTo()
 		q, ok := t.queues[to]
 		if !ok {
-			// Not in the topology, or addressed to this node. Either way
-			// there is nowhere to put it.
+			// Either an unknown peer, or addressed to this node. The
+			// latter cannot happen: etcd raft never emits self-directed
+			// messages in Ready.Messages — self traffic is applied
+			// in-process via stepsOnAdvance on Advance, and raft.send
+			// panics on a self-addressed message rather than queueing
+			// one. (Routing one back through Step here would also
+			// deadlock: send runs on the group's loop goroutine, and
+			// Step blocks waiting for that same goroutine.) So a
+			// missing queue means "not in the topology", and the
+			// message is dropped and counted for raft to retransmit.
 			t.drop(to)
 			continue
 		}
@@ -140,8 +148,21 @@ func (t *Transport) send(group uint64, msgs []*raftpb.Message) {
 }
 
 func (t *Transport) drop(peer uint64) {
-	t.drops.Add(1)
-	obs.RPCDropped.WithLabelValues(strconv.FormatUint(peer, 10)).Inc()
+	t.dropN(peer, 1)
+}
+
+// dropN records n discarded messages for a peer in both the local counter
+// and the exported metric. Every discard path must go through here: a drop
+// counted locally but invisible in the metric is how a degraded cluster
+// looks identical to a healthy one.
+func (t *Transport) dropN(peer uint64, n uint64) {
+	if n == 0 {
+		return
+	}
+	t.drops.Add(n)
+	for i := uint64(0); i < n; i++ {
+		obs.RPCDropped.WithLabelValues(strconv.FormatUint(peer, 10)).Inc()
+	}
 }
 
 // sendLoop owns one peer's stream. It coalesces everything queued into one
@@ -191,7 +212,7 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 		if stream == nil {
 			stream = t.openStream(peer)
 			if stream == nil {
-				t.drops.Add(uint64(len(batch.Msgs)))
+				t.dropN(peer, uint64(len(batch.Msgs)))
 				continue
 			}
 		}
@@ -201,7 +222,7 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 			// may be down for minutes, and raft resends regardless.
 			stream.close()
 			stream = nil
-			t.drops.Add(uint64(len(batch.Msgs)))
+			t.dropN(peer, uint64(len(batch.Msgs)))
 		}
 	}
 }

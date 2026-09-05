@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -204,12 +206,22 @@ type memFragment struct {
 	graph   analytics.MapGraph
 	owns    map[uint64]bool
 	ownerOf map[uint64]pie.PartitionID
+	// err is sticky first-error-wins, mirroring prod storeFragment: an
+	// OwnerOf miss is a dropped boundary edge that would otherwise converge
+	// to a partition-local answer looking like a clean fixpoint.
+	err error
 }
 
 func (f *memFragment) Partition() pie.PartitionID { return f.pid }
 func (f *memFragment) Owns(v uint64) bool         { return f.owns[v] }
 func (f *memFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
 	p, ok := f.ownerOf[v]
+	if !ok {
+		if f.err == nil {
+			f.err = fmt.Errorf("test: cannot resolve owner of %d", v)
+		}
+		return 0, false
+	}
 	return p, ok
 }
 func (f *memFragment) Vertices(yield func(v uint64) bool) {
@@ -221,8 +233,60 @@ func (f *memFragment) Vertices(yield func(v uint64) bool) {
 }
 func (f *memFragment) Graph() analytics.GraphView { return f.graph }
 
-// Err is always nil: this fixture's ownerOf map is complete for
-// twoPartitionChain by construction, so there is never an unresolvable owner
-// to record. See internal/pie/maxid_test.go's memFragment for the version
-// that exercises the failure path.
-func (f *memFragment) Err() error { return nil }
+// Err returns the sticky OwnerOf miss, mirroring storeFragment.Err. The
+// twoPartitionChain fixture is complete by construction, so this stays nil
+// there; a miss would mean a dropped boundary edge.
+func (f *memFragment) Err() error { return f.err }
+
+// REGRESSION: storeFragment.err must be race-safe. Parallel OwnerOf failures
+// plus concurrent Err reads used to race (no lock); run with -race to pin
+// the mutex. First-error-wins must still hold: Err wraps the first vertex.
+func TestStoreFragmentErrIsSafeUnderConcurrentOwnerOfFailures(t *testing.T) {
+	f := &storeFragment{pid: 1, own: stubResolver{err: errors.New("directory unavailable")}}
+	const n = 50
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(v uint64) {
+			defer wg.Done()
+			if _, ok := f.OwnerOf(v); ok {
+				t.Error("OwnerOf reported an owner despite the resolver failing")
+			}
+			_ = f.Err()
+		}(uint64(i))
+	}
+	wg.Wait()
+	if f.Err() == nil {
+		t.Fatal("concurrent resolver failures were swallowed; Err() is nil")
+	}
+}
+
+// REGRESSION: a 0-message Deliver must not consume the (superstep, src)
+// triple. Marking it seen makes a later NON-empty batch for the same triple
+// read as a retry (Accepted=false) and drops real messages with no error.
+// Empty batches change no state, so they stay idempotent and unmarked.
+func TestPieServerEmptyBatchDoesNotPoisonDedup(t *testing.T) {
+	s := NewPieServer("run-1")
+	empty := &rpc.DeliverRequest{RunId: "run-1", Superstep: 0, SrcPartition: 1}
+	resp, err := s.Deliver(context.Background(), empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.GetAccepted() {
+		t.Fatal("empty batch was rejected; empty batches are idempotent no-ops")
+	}
+	payload := pie.Uint64Codec{}.Encode(7)
+	real, err := s.Deliver(context.Background(), &rpc.DeliverRequest{
+		RunId: "run-1", Superstep: 0, SrcPartition: 1,
+		Msgs: []*rpc.PieMsg{{DstPartition: 2, Vertex: 9, Payload: payload}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !real.GetAccepted() {
+		t.Fatal("non-empty batch after an empty batch for the same triple was rejected as a duplicate; the empty batch poisoned dedup")
+	}
+	if got := len(s.Inbox(pie.PartitionID(2), 0)); got != 1 {
+		t.Fatalf("inbox holds %d messages, want 1", got)
+	}
+}

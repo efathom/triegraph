@@ -141,7 +141,16 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 		}
 
 		res.Supersteps = step + 1
-		if converged && r.inFlight(ex, frags, step+1) == 0 {
+		// Terminate only on converged AND no messages sent for step+1 AND
+		// the step+1 barrier settled (sent == received). inFlight == 0
+		// alone trusts the senders' counters: under an async Exchange a
+		// sent batch may not yet be visible to Received, so assembling on
+		// inFlight alone can return while a delivery is still outstanding
+		// and drop its vertices' final updates. Requiring settled() closes
+		// that window; with today's synchronous exchanges settled is
+		// already true whenever inFlight is 0, so this changes nothing
+		// observable there (Messages == 3 still holds).
+		if converged && r.inFlight(ex, frags, step+1) == 0 && r.settled(ex, frags, step+1) {
 			release(step + 1)
 			res.Values = alg.Assemble(states)
 			return res, nil

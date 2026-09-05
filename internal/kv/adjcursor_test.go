@@ -61,6 +61,38 @@ func TestAdjCursorEndToEnd(t *testing.T) {
 	}
 }
 
+// Err starts nil on a healthy scan and sticks once the scan fails: reading
+// past the end records the failure instead of panicking inside Badger, so an
+// operator checking Err can tell "no more neighbours" from "scan broke".
+func TestAdjCursorErrIsSticky(t *testing.T) {
+	s, _ := Open(Options{InMemory: true})
+	defer func() { _ = s.Close() }()
+
+	c, err := s.NewAdjCursor(0, 1, 99, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.AtEnd() {
+		t.Fatal("cursor over an empty adjacency is not AtEnd")
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("fresh cursor Err = %v, want nil", err)
+	}
+	// Reading past the end is what used to panic on a nil Badger item.
+	if got := c.Key(); got != 0 {
+		t.Fatalf("Key past the end = %d, want 0", got)
+	}
+	if err := c.Err(); err == nil {
+		t.Fatal("Key past the end left Err nil, want the sticky failure")
+	}
+	first := c.Err()
+	c.Seek(5) // no-ops once failed; the original error is what matters
+	if c.Err() != first {
+		t.Fatal("Seek after failure replaced the sticky error")
+	}
+}
+
 // LTJ intersection across two Badger-backed adjacency cursors (Tier-2 path).
 func TestAdjCursorLTJIntersect(t *testing.T) {
 	s, _ := Open(Options{InMemory: true})

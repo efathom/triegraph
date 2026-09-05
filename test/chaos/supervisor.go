@@ -14,16 +14,15 @@
 //
 // # What this harness found
 //
-// TestNemesisLosesNothing FAILS its bank-invariant assertion, roughly one
-// run in three. That is the harness working, not the harness being broken.
-//
-//	BANK INVARIANT VIOLATED: total is 127981, want 128000 (drift -19)
-//	node 1..6: applied 3821, 4657 rows, e4b49604d849   [all six identical]
-//
-// Every replica agreed byte-for-byte at the same applied index, so Raft
-// replicated faithfully and the committed state itself is wrong: value was
-// destroyed above the replication layer, in internal/txn's 2PC. Drift has
-// been seen in both directions (-43, -19, +14 across runs).
+// TestNemesisLosesNothing used to FAIL its bank-invariant assertion roughly
+// one run in three, with all six replicas converged and byte-identical —
+// value destroyed above the replication layer, in internal/txn's 2PC. That
+// defect was root-caused and fixed (replicated commands, not effects; see
+// IMPLEMENTATION-STATUS.md §4, M2-8), and the 30-minute exit run PASSED 4/4
+// on 2026-08-30. A red bank invariant today is a live defect, not the old
+// background rate — investigate it; see the status file's M2-8 open-issues
+// register for what is still outstanding (liveness, split/move under load,
+// NFR-2/3/8 on real hardware, clock skew, snapshot retry).
 //
 // Two harness confounds were ruled out first, each by fixing it and
 // re-running:

@@ -202,6 +202,35 @@ func TestCrashAfterPrimaryCommitStillCommits(t *testing.T) {
 	}
 }
 
+// A rollback that cannot route a key must report the failure, not skip
+// the partition and return success: skipping leaves the locks held while
+// claiming they were cleaned up.
+func TestRollbackSurfacesRouteErrors(t *testing.T) {
+	fr := newFakeRouter(t, oneShard)
+	r := &routeFailRouter{fakeRouter: fr, err: errors.New("txn: no route for key")}
+	c := NewCoordinator(newFakeTSO(), r, 3000)
+	ctx := context.Background()
+
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Set([]byte("a"), []byte("1"))
+	if err := tx.Rollback(ctx); err == nil {
+		t.Fatal("Rollback returned nil while routing every key failed — " +
+			"the locks are still held and nobody was told")
+	}
+}
+
+type routeFailRouter struct {
+	*fakeRouter
+	err error
+}
+
+func (r *routeFailRouter) RouteKey(context.Context, []byte) (uint32, error) {
+	return 0, r.err
+}
+
 func TestEmptyCommitIsANoop(t *testing.T) {
 	c, r := newCoord(t, oneShard)
 	tx, _ := c.Begin(context.Background())

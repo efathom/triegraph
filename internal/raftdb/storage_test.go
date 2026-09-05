@@ -189,6 +189,61 @@ func TestStateSurvivesReopen(t *testing.T) {
 	}
 }
 
+// InitialState and Snapshot must hand out copies: raft retains and mutates
+// what it is handed, and writing through the shared pointer would rewrite
+// the store's cached state without a persist.
+func TestInitialStateAndSnapshotReturnCopies(t *testing.T) {
+	s, err := openTestDB(t).Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetHardState(&raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(9), Commit: proto.Uint64(2)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
+		t.Fatal(err)
+	}
+	cs := &raftpb.ConfState{Voters: []uint64{1}}
+	if _, err := s.CreateSnapshot(2, cs, []byte("state")); err != nil {
+		t.Fatal(err)
+	}
+
+	hs, conf, err := s.InitialState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.Term, hs.Vote, hs.Commit = proto.Uint64(99), proto.Uint64(99), proto.Uint64(99)
+	conf.Voters[0] = 99
+	hs2, conf2, err := s.InitialState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs2.GetTerm() != 2 || hs2.GetVote() != 9 || hs2.GetCommit() != 2 {
+		t.Errorf("HardState after mutating the return = %+v, want term 2 vote 9 commit 2", hs2)
+	}
+	if len(conf2.GetVoters()) != 3 || conf2.GetVoters()[0] != 1 {
+		t.Errorf("ConfState after mutating the return = %v, want [1 2 3]", conf2.GetVoters())
+	}
+
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Data[0] = 'X'
+	snap.Metadata.Index = proto.Uint64(99)
+	snap2, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(snap2.Data) != "state" || snap2.GetMetadata().GetIndex() != 2 {
+		t.Errorf("Snapshot after mutating the return = %q/%d, want state/2",
+			snap2.Data, snap2.GetMetadata().GetIndex())
+	}
+}
+
 // A new leader overwrites a follower's tail. If Append only writes over the
 // overlap, a shorter new log leaves the old tail behind and LastIndex keeps
 // reporting entries from a term that lost.

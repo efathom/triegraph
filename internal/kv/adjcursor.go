@@ -1,6 +1,9 @@
 package kv
 
 import (
+	"errors"
+	"fmt"
+
 	badger "github.com/dgraph-io/badger/v4"
 
 	"triegraph/internal/index"
@@ -26,6 +29,13 @@ type AdjCursor struct {
 	etype   uint16
 	reverse bool
 	closed  bool
+	// err is the sticky scan failure reported by Err. Badger reports read
+	// errors at iterator creation (which newAdjCursor already returns), so
+	// what remains observable mid-scan is misuse the contract forbids —
+	// reading past the end or from a corrupt key — and that must surface
+	// through Err rather than panic inside Badger or ParseAdjKey, or the
+	// LTJ layer reads it as "no neighbours".
+	err error
 }
 
 // NewAdjCursor opens a cursor over out-adjacency at snapshot ts (0 =
@@ -76,16 +86,42 @@ func (s *Store) newAdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, re
 	return c, nil
 }
 
-func (c *AdjCursor) AtEnd() bool { return !c.it.ValidForPrefix(c.prefix) }
+func (c *AdjCursor) AtEnd() bool {
+	if c.closed {
+		return true
+	}
+	return !c.it.ValidForPrefix(c.prefix)
+}
 
-// Err reports the failure that stopped this cursor. Badger surfaces read
-// errors when the iterator is created rather than during iteration, so an
-// AdjCursor that exists has already succeeded; the method is part of the
-// index.Cursor contract so a merged stack can report a failing tier.
-func (c *AdjCursor) Err() error { return nil }
+// Err reports the failure that stopped this cursor. The first failure
+// sticks: later Next/Seek calls are no-ops once the scan has failed, so the
+// error the operator sees is the one that stopped the scan, not whatever a
+// retry happened to hit.
+func (c *AdjCursor) Err() error { return c.err }
+
+// fail records the scan's first failure. Later failures are dropped — the
+// cursor is already stopped, and the original error is the actionable one.
+func (c *AdjCursor) fail(err error) {
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+var errCursorExhausted = errors.New("kv: adjacency cursor read past the end")
 
 func (c *AdjCursor) Key() uint64 {
-	_, _, src, _, dst, _ := ParseAdjKey(c.it.Item().Key())
+	if c.AtEnd() {
+		c.fail(errCursorExhausted)
+		return 0
+	}
+	kb := c.it.Item().Key()
+	if len(kb) < AdjKeyLen {
+		// A short key under an adjacency prefix is corruption, not a short
+		// row: ParseAdjKey would slice past it and panic with no key bytes.
+		c.fail(fmt.Errorf("kv: adjacency key is %d bytes, want %d", len(kb), AdjKeyLen))
+		return 0
+	}
+	_, _, src, _, dst, _ := ParseAdjKey(kb)
 	if c.reverse {
 		return src
 	}
@@ -93,8 +129,12 @@ func (c *AdjCursor) Key() uint64 {
 }
 
 // Next advances past every remaining edge to the current dst, so the cursor
-// yields each neighbour exactly once.
+// yields each neighbour exactly once. Once failed the cursor stays stopped:
+// advancing past corruption would yield keys the scan never validated.
 func (c *AdjCursor) Next() bool {
+	if c.err != nil {
+		return false
+	}
 	if c.AtEnd() {
 		return false
 	}
@@ -109,8 +149,12 @@ func (c *AdjCursor) Next() bool {
 
 // Seek positions at the first edge whose neighbour is >= target. seq=0 is
 // the lowest key in a neighbour's run, so the landing point is that run's
-// first edge.
+// first edge. Seeking a failed or closed cursor is a no-op: the sticky error
+// already says why the scan stopped.
 func (c *AdjCursor) Seek(target uint64) {
+	if c.closed || c.err != nil {
+		return
+	}
 	if c.reverse {
 		c.it.Seek(AdjInKey(c.pid, c.src, c.etype, target, 0))
 		return

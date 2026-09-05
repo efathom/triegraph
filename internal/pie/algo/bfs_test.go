@@ -2,6 +2,7 @@ package algo
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"triegraph/internal/pie"
@@ -126,9 +127,17 @@ func runToFixpointBFS(t *testing.T, frag pie.FragmentView, st pie.State[uint64])
 	t.Helper()
 	var global struct{}
 	msgs := st.Out
+	// A recorded OwnerOf miss aborts the helper: without this a dropped
+	// boundary edge converges to a partition-local answer that looks clean.
+	if err := frag.Err(); err != nil {
+		t.Fatalf("fragment recorded an error before IncEval: %v", err)
+	}
 	for i := 0; i < 20; i++ {
 		var done bool
 		st, global, done = BFS{Source: 1}.IncEval(context.Background(), frag, st, msgs, global)
+		if err := frag.Err(); err != nil {
+			t.Fatalf("fragment recorded an error during IncEval: %v", err)
+		}
 		if done {
 			return st
 		}
@@ -136,4 +145,39 @@ func runToFixpointBFS(t *testing.T, frag pie.FragmentView, st pie.State[uint64])
 	}
 	t.Fatalf("BFS did not converge within 20 supersteps")
 	return st
+}
+
+// REGRESSION (unknown source): when no fragment owns Source there is nothing
+// to seed and the Algorithm interface has no error channel, so the run must
+// converge immediately to EMPTY Values — pinned here so a later "fix" does
+// not fabricate a distance-0 entry on a partition that does not hold it.
+func TestBFSUnknownSourceYieldsEmptyValues(t *testing.T) {
+	frag := memFragment(1, map[uint64][]uint64{1: {2}, 2: {}}, []uint64{1, 2})
+	st, _ := BFS{Source: 999}.PEval(context.Background(), frag)
+	if len(st.Value) != 0 {
+		t.Fatalf("PEval seeded %v for a source this fragment does not own, want empty", st.Value)
+	}
+	if len(st.Out) != 0 {
+		t.Fatalf("PEval emitted %d messages for an unowned source, want 0", len(st.Out))
+	}
+	st, _, done := BFS{Source: 999}.IncEval(context.Background(), frag, st, nil, struct{}{})
+	if !done {
+		t.Fatal("IncEval with no seed and no messages must report converged")
+	}
+	if len(st.Value) != 0 {
+		t.Fatalf("Values = %v, want empty: source 999 is held by no fragment", st.Value)
+	}
+}
+
+// REGRESSION (distance overflow): d+1 on math.MaxUint64 wraps to 0, which
+// reads as "this vertex IS the source" and spawns a bogus second wave.
+// Relax must saturate at MaxUint64 instead.
+func TestBFSDistanceSaturatesAtMaxUint64(t *testing.T) {
+	frag := memFragment(1, map[uint64][]uint64{1: {2}, 2: {}}, []uint64{1, 2})
+	dist := map[uint64]uint64{1: math.MaxUint64}
+	out := relax(frag, dist, map[uint64]uint64{1: math.MaxUint64})
+	if got, ok := dist[2]; !ok || got != math.MaxUint64 {
+		t.Fatalf("distance to 2 = %d (present %v), want MaxUint64 saturated, not wrapped 0", got, ok)
+	}
+	_ = out
 }

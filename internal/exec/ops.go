@@ -65,6 +65,7 @@ type Aggregate struct {
 	out    []Row
 	pos    int
 	row    Row
+	err    error // child failure observed while draining
 }
 
 func NewAggregate(child Operator, groupBy []string, aggs []Agg) *Aggregate {
@@ -85,6 +86,9 @@ func groupKeyRow(r Row, keys []string) string {
 }
 
 func (a *Aggregate) Next() bool {
+	if a.err != nil {
+		return false
+	}
 	if a.byKey == nil {
 		a.byKey = map[string]*aggState{}
 		a.vals = map[string]Row{}
@@ -137,6 +141,13 @@ func (a *Aggregate) Next() bool {
 					}
 				}
 			}
+		}
+		// A child that fails mid-stream is not an empty suffix: emitting the
+		// groups gathered so far would return a partial answer that looks
+		// complete. Stop and surface the failure through Err instead.
+		if err := a.child.Err(); err != nil {
+			a.err = err
+			return false
 		}
 		// Global aggregation (no group-by) over empty input still emits one
 		// row with aggregate defaults (count(*)=0, ...), per Cypher semantics.
@@ -243,9 +254,14 @@ func toFloat(v Value) (float64, bool) {
 	return 0, false
 }
 
-func (a *Aggregate) Row() Row   { return a.row }
-func (a *Aggregate) Err() error { return a.child.Err() }
-func (a *Aggregate) Close()     { a.child.Close() }
+func (a *Aggregate) Row() Row { return a.row }
+func (a *Aggregate) Err() error {
+	if a.err != nil {
+		return a.err
+	}
+	return a.child.Err()
+}
+func (a *Aggregate) Close() { a.child.Close() }
 
 // ---------------------------------------------------------------------------
 // HashJoin
@@ -331,6 +347,7 @@ type Sort struct {
 	loaded bool
 	pos    int
 	row    Row
+	err    error // child failure observed while draining
 }
 
 // NewSort normalizes desc to one entry per key: a missing entry means
@@ -366,7 +383,17 @@ func (s *Sort) Next() bool {
 		for s.child.Next() {
 			s.rows = append(s.rows, s.child.Row().clone())
 		}
+		// A child that fails mid-stream is not an empty suffix: sorting and
+		// emitting the rows gathered so far would return a partial answer
+		// that looks complete. Stop and surface the failure instead.
+		if err := s.child.Err(); err != nil {
+			s.err = err
+			return false
+		}
 		sort.SliceStable(s.rows, func(i, j int) bool { return s.less(s.rows[i], s.rows[j]) })
+	}
+	if s.err != nil {
+		return false
 	}
 	if s.pos >= len(s.rows) {
 		return false
@@ -376,9 +403,14 @@ func (s *Sort) Next() bool {
 	return true
 }
 
-func (s *Sort) Row() Row   { return s.row }
-func (s *Sort) Err() error { return s.child.Err() }
-func (s *Sort) Close()     { s.child.Close() }
+func (s *Sort) Row() Row { return s.row }
+func (s *Sort) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.child.Err()
+}
+func (s *Sort) Close() { s.child.Close() }
 
 // ---------------------------------------------------------------------------
 // Limit
@@ -392,6 +424,13 @@ type Limit struct {
 	seen    uint64
 	emitted uint64
 	row     Row
+	// stopped records that the take is exhausted and the child has been
+	// closed. Closing on exhaustion (rather than waiting for the consumer's
+	// Close) releases the in-flight cursor as soon as LIMIT stops asking —
+	// a consumer that got its rows and never calls Close must not pin a
+	// read transaction. Close is idempotent on every operator, so closing
+	// here and again in Close is safe.
+	stopped bool
 }
 
 func NewLimit(child Operator, skip, take uint64) *Limit {
@@ -401,6 +440,10 @@ func NewLimit(child Operator, skip, take uint64) *Limit {
 func (l *Limit) Next() bool {
 	for {
 		if l.emitted >= l.take {
+			if !l.stopped {
+				l.stopped = true
+				l.child.Close()
+			}
 			return false
 		}
 		if !l.child.Next() {

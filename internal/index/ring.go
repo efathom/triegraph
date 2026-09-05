@@ -71,8 +71,10 @@ func (b *RingBuilder) Add(src uint64, etype uint16, dst uint64) {
 	if dst > b.max {
 		b.max = dst
 	}
-	b.out[runKey(true, etype, src)] = append(b.out[runKey(true, etype, src)], dst)
-	b.in[runKey(false, etype, dst)] = append(b.in[runKey(false, etype, dst)], src)
+	outKey := runKey(true, etype, src)
+	inKey := runKey(false, etype, dst)
+	b.out[outKey] = append(b.out[outKey], dst)
+	b.in[inKey] = append(b.in[inKey], src)
 	b.n++
 }
 
@@ -116,6 +118,13 @@ func (b *RingBuilder) Build() (*Ring, error) {
 		total += len(v)
 	}
 
+	// An empty builder seals nothing: arena.New substitutes a 64 MiB default
+	// for a zero size, so without this early return every empty snapshot
+	// would hold a 64 MiB mapping behind zero runs.
+	if total == 0 {
+		return &Ring{runs: runs, edges: b.n}, nil
+	}
+
 	a, err := arena.New("ring", total*8)
 	if err != nil {
 		return nil, err
@@ -156,7 +165,13 @@ func (r *Ring) Edges() int { return r.edges }
 // until every cursor still holding a pin has closed, so it is safe to close
 // a snapshot that a running query is reading. Idempotent and safe to call
 // from any goroutine.
+//
+// An empty Ring holds no arena (Build skips the mapping when there is
+// nothing to store), so Close is a no-op there rather than a nil dereference.
 func (r *Ring) Close() {
+	if r.a == nil {
+		return
+	}
 	if r.closed.CompareAndSwap(false, true) {
 		_ = r.a.Close()
 	}
