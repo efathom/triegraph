@@ -180,7 +180,25 @@ func FORA(g GraphView, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) map[ui
 	for t, rv := range reserve {
 		est[t] = rv
 	}
-	for v, r := range residue {
+
+	// Phase 2 must visit residues in a fixed order. Go randomizes map
+	// iteration, and this loop draws from rng, so ranging the map directly
+	// makes the same seed produce different walks on every run. Sorting by
+	// vertex id costs one O(|R| log |R|) sort and buys reproducibility,
+	// which every equivalence and recall test in M3-4 depends on.
+	//
+	// Sorting the OUTER loop is sufficient. The inner `range counts` visits
+	// distinct target ids, so each est[t] receives exactly one term per
+	// outer iteration and its float accumulation order is fixed by this
+	// order alone.
+	order := make([]uint64, 0, len(residue))
+	for v := range residue {
+		order = append(order, v)
+	}
+	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
+
+	for _, v := range order {
+		r := residue[v]
 		if r <= 0 {
 			continue
 		}

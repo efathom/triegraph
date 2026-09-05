@@ -155,3 +155,26 @@ func TestFORAScaleSmoke(t *testing.T) {
 		}
 	}
 }
+
+// Two runs at the same seed must agree bit for bit. They did not: phase 2
+// ranged over the residue map while drawing from rng, and Go randomizes map
+// iteration order, so the same seed produced different walks. Every
+// equivalence and recall test in M3-4 rests on this holding.
+func TestFORAIsDeterministicAcrossRuns(t *testing.T) {
+	g := randomGraph(rand.New(rand.NewPCG(11, 12)), 200, 0.05)
+	const n = uint64(200)
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1.0 / 200, Pf: 0.1}
+
+	first := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
+	for trial := 0; trial < 8; trial++ {
+		got := FORA(g, 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(5, 6)))
+		if len(got) != len(first) {
+			t.Fatalf("trial %d: %d scores, want %d", trial, len(got), len(first))
+		}
+		for v, want := range first {
+			if got[v] != want {
+				t.Fatalf("trial %d: vertex %d = %v, want exactly %v", trial, v, got[v], want)
+			}
+		}
+	}
+}
