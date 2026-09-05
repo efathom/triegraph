@@ -123,6 +123,10 @@ func run() int {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	// Single-node mode returns through run(), not serveUntilSignal, so it
+	// starts its own GC poller (cluster/PD modes get theirs there).
+	stopGC := obs.StartGCPoller(5 * time.Second)
+	defer stopGC()
 
 	srv := &http.Server{
 		Addr:    *httpAddr,
@@ -370,6 +374,11 @@ func runPD(cfgPath, httpAddr string, pprof bool) int {
 // blocks until SIGTERM. Shared by both cluster roles, which differ only in
 // what they started before calling it; PD passes a nil bsrv.
 func serveUntilSignal(httpAddr string, pprof bool, bsrv *bolt.Server) int {
+	// The GC poller lives here rather than in run(): every daemon mode
+	// (single-node, cluster member, PD) funnels through this function, so
+	// every mode emits GCPauseSeconds with no per-mode wiring.
+	stopGC := obs.StartGCPoller(5 * time.Second)
+	defer stopGC()
 	mux := obs.MetricsMux(obs.MuxOptions{Pprof: pprof})
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
