@@ -154,3 +154,117 @@ func equal(a, b []uint64) bool {
 	}
 	return true
 }
+
+// OutRun must return exactly what the cursor yields, in the same order.
+func TestRingOutRunMatchesCursor(t *testing.T) {
+	var b RingBuilder
+	b.Add(1, 7, 40)
+	b.Add(1, 7, 20)
+	b.Add(1, 7, 30)
+	b.Add(1, 7, 20) // parallel edge: the Ring dedupes
+	b.Add(2, 7, 99)
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var want []uint64
+	c := r.Out(1, 7)
+	for ; !c.AtEnd(); c.Next() {
+		want = append(want, c.Key())
+	}
+	if err := c.Err(); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	v, ok := r.OutRun(1, 7)
+	if !ok {
+		t.Fatal("OutRun(1,7) not ok")
+	}
+	defer v.Release()
+	if v.Len() != len(want) {
+		t.Fatalf("Len = %d, want %d", v.Len(), len(want))
+	}
+	for i, w := range want {
+		if got := v.At(i); got != w {
+			t.Fatalf("At(%d) = %d, want %d", i, got, w)
+		}
+	}
+	if n := r.OutRunLen(1, 7); n != len(want) {
+		t.Fatalf("OutRunLen = %d, want %d", n, len(want))
+	}
+}
+
+func TestRingOutRunAbsent(t *testing.T) {
+	var b RingBuilder
+	b.Add(1, 7, 2)
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	if _, ok := r.OutRun(1, 9); ok {
+		t.Fatal("OutRun for an absent etype reported ok")
+	}
+	if _, ok := r.OutRun(5, 7); ok {
+		t.Fatal("OutRun for an absent vertex reported ok")
+	}
+	if n := r.OutRunLen(5, 7); n != 0 {
+		t.Fatalf("OutRunLen for an absent vertex = %d, want 0", n)
+	}
+}
+
+// OutEdges counts deduplicated OUT runs only. Build emits a run for every
+// key in both the out and the in map, so summing every run would give
+// exactly twice this number -- and tau* scales as 1/sqrt(m), so a 2x error
+// here is a sqrt(2) error in the push threshold.
+func TestRingOutEdgesCountsOutRunsOnly(t *testing.T) {
+	var b RingBuilder
+	b.Add(1, 7, 2)
+	b.Add(1, 7, 3)
+	b.Add(1, 7, 3) // duplicate: deduped away
+	b.Add(2, 7, 3)
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Distinct out-edges: 1->2, 1->3, 2->3 = 3.
+	if got := r.OutEdges(); got != 3 {
+		t.Fatalf("OutEdges = %d, want 3", got)
+	}
+	// Edges() answers "how many Adds", including the duplicate.
+	if got := r.Edges(); got != 4 {
+		t.Fatalf("Edges = %d, want 4 (raw Add count)", got)
+	}
+}
+
+// A view holds the mapping alive past Ring.Close, and releasing it is what
+// finally tears the mapping down.
+func TestRingOutRunPinOutlivesClose(t *testing.T) {
+	var b RingBuilder
+	b.Add(1, 7, 2)
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, ok := r.OutRun(1, 7)
+	if !ok {
+		t.Fatal("OutRun not ok")
+	}
+
+	r.Close() // the view's pin must keep the mapping alive
+	if got := v.At(0); got != 2 {
+		t.Fatalf("read through a pinned view after Close: %d, want 2", got)
+	}
+
+	v.Release()
+	if _, ok := r.OutRun(1, 7); ok {
+		t.Fatal("OutRun succeeded after the last pin was released")
+	}
+	v.Release() // idempotent: must not panic with "unbalanced Unpin"
+}
