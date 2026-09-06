@@ -42,7 +42,16 @@ func ringFromGraph(t *testing.T, g analytics.MapGraph, n uint64) *index.Ring {
 // index names the same vertex), deterministic residue iteration (so the
 // same seed draws the same walks), and matching out-degrees.
 func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
-	const n = uint64(3000)
+	// n = 20000 matches the recall gate (TestFORARecallAtTwentyMeetsTheExitGate
+	// in internal/analytics/recall_test.go). It is not a stylistic choice: at
+	// n=3000, Delta = Pf = 1/n made r_max large enough (~2.14e-5) that the
+	// push phase touched only ~18 of 3000 vertices, so a subtly wrong
+	// enumeration order or an off-by-one draw index that only bites at a
+	// boundary (a last index, a particular degree, an evicted-and-reopened
+	// run) would have a real chance of never being exercised. At n=20000,
+	// r_max is ~2.9e-6 and the comparison surface is hundreds of vertices
+	// wide -- measured below via FastPathHits.
+	const n = uint64(20000)
 	g := analytics.PowerLawGraph(rand.New(rand.NewPCG(17, 19)), int(n), 3)
 
 	ring := ringFromGraph(t, g, n)
@@ -91,17 +100,27 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 	}
 	// FORA's own estimate map is inherently sparse -- forward push plus
 	// Monte Carlo only ever touch a local neighbourhood, by design -- so
-	// this fixture (n=3000, edgesPerVertex=3, this seed/config) measures
-	// 19 entries, not the "50-ish" a bigger, denser fixture might reach.
-	// The threshold below is deliberately far below that measured value
-	// but a full order of magnitude above the single-entry map a dangling
-	// source degenerates to (Correction 1): it is a real regression alarm
-	// for "the fixture went dangling again", not a number chosen to just
-	// barely pass today's measurement.
-	const minEntries = 12
+	// this fixture (n=20000, edgesPerVertex=3, this seed/config) measures
+	// 30 entries, not a large fraction of n. The threshold below is set
+	// with headroom below that measured value but a full order of
+	// magnitude above the single-entry map a dangling source degenerates
+	// to (Correction 1): it is a real regression alarm for "the fixture
+	// went dangling again", not a number chosen to just barely pass
+	// today's measurement.
+	const minEntries = 20
 	if len(memEst) < minEntries {
 		t.Fatalf("in-memory estimate has only %d entries, want at least %d: "+
 			"the equivalence check would be near-vacuous", len(memEst), minEntries)
+	}
+	// Breadth, not just size: FastPathHits counts distinct vertices whose
+	// adjacency was actually compared between the two samplers. Measured
+	// 29 at this n/seed/config; the floor below has headroom but still
+	// requires the comparison to have covered a real number of vertices,
+	// not the ~18 the n=3000 fixture exercised before this fix.
+	const minFastPathHits = 20
+	if got := sto.FastPathHits(); got < minFastPathHits {
+		t.Fatalf("FastPathHits = %d, want >= %d: the sampler code path was not "+
+			"stressed broadly enough for this comparison to be meaningful", got, minFastPathHits)
 	}
 
 	if memRes.RMax != stoRes.RMax {
@@ -128,11 +147,25 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 // materialization path, because that is the path a multi-edge-type
 // whole-graph PPR actually takes.
 func TestSamplerEquivalenceForcedOntoMaterialization(t *testing.T) {
-	const n = uint64(1500)
+	// n = 20000, same rationale as the fast-path test above: a small n
+	// makes r_max large and the comparison surface too narrow (a few dozen
+	// vertices) for a subtly wrong enumeration order or an off-by-one draw
+	// index to have a real chance of being exercised. Measured 49 entries
+	// / 48 materialized runs at this n, taking ~22ms -- well under budget.
+	const n = uint64(20000)
 	g := analytics.PowerLawGraph(rand.New(rand.NewPCG(41, 43)), int(n), 3)
 
 	ring := ringFromGraph(t, g, n)
 	defer ring.Close()
+
+	// The fixture's preconditions, asserted rather than assumed, same as
+	// the fast-path test: if these counts differ, the graph has parallel
+	// edges and equivalence is not expected to hold. The Ring deduplicates
+	// dsts while MapGraph counts every adjacency entry.
+	if got, want := uint64(ring.OutEdges()), g.Edges(); got != want {
+		t.Fatalf("ring has %d out-edges, MapGraph has %d: the fixture has parallel edges",
+			got, want)
+	}
 
 	// The fallback must actually know the graph: marking every vertex
 	// dirty routes every Out() call to fallbackCursorTyped, i.e. to this
@@ -169,13 +202,12 @@ func TestSamplerEquivalenceForcedOntoMaterialization(t *testing.T) {
 	if mem.OutDegree(src) == 0 {
 		t.Fatalf("src %d is dangling: the equivalence check would be vacuous", src)
 	}
-	// Smaller fixture (n=1500) than the fast-path test above, so its FORA
-	// estimate is smaller too (measured: 9 entries). See the fast-path
-	// test's comment for why the bar is set well below the measured value
-	// rather than at a fixed "meaningful" number: the point is to catch a
-	// return to the single-entry dangling-source degeneracy, not to
-	// encode today's exact count.
-	const minEntries = 5
+	// See the fast-path test's comment for why the bar is set with headroom
+	// below the measured value (49 entries here) rather than at a fixed
+	// "meaningful" number: the point is to catch a return to the
+	// single-entry dangling-source degeneracy, not to encode today's exact
+	// count.
+	const minEntries = 30
 	if len(memEst) < minEntries {
 		t.Fatalf("in-memory estimate has only %d entries, want at least %d: "+
 			"the equivalence check would be near-vacuous", len(memEst), minEntries)
@@ -183,6 +215,17 @@ func TestSamplerEquivalenceForcedOntoMaterialization(t *testing.T) {
 
 	if got := sto.FastPathHits(); got != 0 {
 		t.Fatalf("FastPathHits = %d, want 0: the test did not exercise materialization", got)
+	}
+	// FastPathHits is 0 here by design (every vertex is marked dirty), so
+	// materialization needs its own breadth measure: MaterializedRuns
+	// counts successful path-2 allocations. Measured 48 at this n/seed;
+	// the floor below has headroom but still requires the materialization
+	// path to have actually been stressed across a real number of
+	// vertices, not just touched once or twice.
+	const minMaterializedRuns = 30
+	if got := sto.MaterializedRuns(); got < minMaterializedRuns {
+		t.Fatalf("MaterializedRuns = %d, want >= %d: the materialization path was not "+
+			"stressed broadly enough for this comparison to be meaningful", got, minMaterializedRuns)
 	}
 	if len(memEst) != len(stoEst) {
 		t.Fatalf("%d scores in memory, %d over storage", len(memEst), len(stoEst))
@@ -192,6 +235,6 @@ func TestSamplerEquivalenceForcedOntoMaterialization(t *testing.T) {
 			t.Fatalf("vertex %d: storage %v, memory %v", v, got, want)
 		}
 	}
-	t.Logf("equivalent over %d vertices; storage fast-path hits = %d",
-		len(memEst), sto.FastPathHits())
+	t.Logf("equivalent over %d vertices; materialized runs = %d",
+		len(memEst), sto.MaterializedRuns())
 }

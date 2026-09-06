@@ -53,6 +53,7 @@ type RingSampler struct {
 	pool     *arena.Pool
 	pinnedAr map[*arena.Arena]bool // materialization segments we hold pins on
 	fastHits uint64
+	matRuns  uint64
 	err      error
 	closed   bool
 }
@@ -146,6 +147,17 @@ func (s *RingSampler) PinnedRuns() int {
 	return len(s.lru)
 }
 
+// MaterializedRuns counts successful path-2 allocations: vertices drained
+// through the cursor and copied into the pool because no zero-copy snapshot
+// view was available. It is the materialization path's analogue of
+// FastPathHits, needed anywhere a test or metric must show that path was
+// actually exercised rather than merely available.
+func (s *RingSampler) MaterializedRuns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int(s.matRuns)
+}
+
 // Close releases every pin and the pool. Idempotent.
 func (s *RingSampler) Close() {
 	s.mu.Lock()
@@ -232,6 +244,7 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.matRuns++
 	if !s.pinnedAr[a] {
 		if !a.Pin() {
 			return nil, fmt.Errorf("analytics: sampler: cannot pin materialization segment")
