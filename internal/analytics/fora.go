@@ -317,10 +317,11 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 		for i := uint64(0); i < omega; i++ {
 			res.Walks++
 			cur := v
-			for {
-				if rng.Float64() < cfg.Alpha {
-					break
-				}
+			// The alpha-termination test lives in the loop condition. A
+			// `continue` below re-evaluates it, exactly as breaking out of a
+			// leading `if` did, so the RNG consumption sequence is unchanged
+			// -- which the bit-identical equivalence tests depend on.
+			for rng.Float64() >= cfg.Alpha {
 				res.WalkSteps++
 				w, ok := smp.SampleOut(cur, rng)
 				if !ok {
