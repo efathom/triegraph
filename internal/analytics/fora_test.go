@@ -102,6 +102,52 @@ func TestFORAVsExact(t *testing.T) {
 	}
 }
 
+// The online guard (Task 8) must actually be reachable through FORA, not
+// just unit-tested against Tuner in isolation, and stopping the push early
+// must trade cost and never correctness -- the epsilon/p_f guarantee holds
+// for whatever residue is left when the push stops, by construction. A
+// pathologically small cost ratio (a walk step costing far less than a
+// push edge) makes the guard's projected walk budget tiny, so it should
+// cut the push far short of the c=1 run on the same graph and seed, while
+// the estimate stays inside the accuracy band.
+func TestTunerGuardStopsPushEarlyWithoutBreakingAccuracy(t *testing.T) {
+	const n = uint64(150)
+	g := randomGraph(rand.New(rand.NewPCG(31, 32)), n, 0.06)
+	const alpha = 0.2
+	base := SSPPRConfig{Alpha: alpha, Epsilon: 0.5, Delta: 1.0 / float64(n), Pf: 0.1}
+	exact := exactPPR(g, 0, n, alpha)
+
+	untripped := base
+	untripped.Tuner = NewTuner(1.0) // c=1: Equation 10's own assumption; the guard should not cut this short.
+	_, resUntripped := FORA(NewGraphSampler(g), 0, n, g.Edges(), untripped, rand.New(rand.NewPCG(41, 42)))
+
+	tripped := base
+	tripped.Tuner = NewTuner(1e-6) // pathologically cheap walk step relative to a push edge.
+	estTripped, resTripped := FORA(NewGraphSampler(g), 0, n, g.Edges(), tripped, rand.New(rand.NewPCG(41, 42)))
+
+	t.Logf("PushEdges: tripped=%d untripped=%d", resTripped.PushEdges, resUntripped.PushEdges)
+	if resUntripped.PushEdges == 0 {
+		t.Fatal("untripped PushEdges = 0: the control run did no push work")
+	}
+	if resTripped.PushEdges >= resUntripped.PushEdges/2 {
+		t.Fatalf("guard did not cut the push materially short: tripped PushEdges=%d, untripped PushEdges=%d",
+			resTripped.PushEdges, resUntripped.PushEdges)
+	}
+
+	// Stopping early is safe: the estimate from the tripped run must still
+	// land in the guarantee's relative-error band against exact PPR.
+	for v, exactV := range exact {
+		if exactV < base.Delta {
+			continue
+		}
+		got := estTripped[v]
+		if got < exactV*(1-base.Epsilon) || got > exactV*(1+base.Epsilon) {
+			t.Fatalf("vid %d: tripped-guard est %f outside [%g,%g]*exact %f",
+				v, got, 1-base.Epsilon, 1+base.Epsilon, exactV)
+		}
+	}
+}
+
 // InNeighbors is what makes undirected traversal possible. WCC needs it:
 // weakly connected components treats edges as undirected, and with out-edges
 // alone the computation silently becomes forward reachability — a different

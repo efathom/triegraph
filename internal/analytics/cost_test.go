@@ -117,6 +117,25 @@ func TestTunerClampsBelowOneOverSourceDegree(t *testing.T) {
 	}
 }
 
+// A dangling source (out-degree 0) must still get the per-source ceiling.
+// RMax's srcDegree>0 guard used to skip the ceiling entirely for it, while
+// the push loop's own deg() treats a dangling vertex as degree 1 -- the two
+// disagreed, and the ceiling silently stopped protecting exactly the
+// vertex it exists to protect. c = 0.01 with delta = pf = 1 pushes tau*
+// well past 1 (a walk step costing far less than a push edge is plausible:
+// a push edge is a map update, a walk step is an array index), so this
+// reaches the gap.
+func TestTunerCeilingAppliesToDanglingSource(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.9, Delta: 1, Pf: 1}
+	got, source := NewTuner(0.01).RMax(1, 0, cfg)
+	if got >= 1.0 {
+		t.Fatalf("RMax = %g, want strictly below 1/deg(s) = 1 for a dangling source", got)
+	}
+	if source != "tuned:ceiling" {
+		t.Fatalf("source = %q, want tuned:ceiling", source)
+	}
+}
+
 // A pathological measured c must not drive the push into scanning the whole
 // graph. The floor caps total push work at pushBudgetFactor*m edges.
 func TestTunerClampsAtTheFloor(t *testing.T) {

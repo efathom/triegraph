@@ -47,7 +47,11 @@ func RMaxClosed(m uint64, cfg SSPPRConfig) float64 {
 // traversals, via the r_max floor 1/(pushBudgetFactor*m). Push cost is
 // O(1/r_max), so the floor is what stops a pathological measured cost ratio
 // -- a run whose walk phase happened to fault in cold pages, say -- from
-// turning the push into a whole-graph scan.
+// turning the push into a whole-graph scan. 8 is defensible because it caps
+// the push at a small constant number of full-graph edge passes -- the same
+// order of cost as a handful of BFS sweeps, not a runaway multiple of it --
+// while still leaving room for the several push passes a well-tuned c
+// legitimately needs on a skewed residue distribution.
 const pushBudgetFactor = 8.0
 
 // ewmaWeight is the weight of the newest observation in the cost-ratio
@@ -56,7 +60,11 @@ const ewmaWeight = 0.1
 
 // guardInterval is how many pops pass between online budget checks. Large
 // enough that the projection is not recomputed per pop, small enough that
-// the push can still stop early.
+// the push can still stop early. 64 is defensible because it is a handful
+// of heap operations -- cheap relative to a check that walks two float
+// multiplies -- while still keeping the worst-case overrun (pops done
+// between one check and the next) far below the pushBudgetFactor*m ceiling
+// on any graph the push phase is meant to run against.
 const guardInterval = 64
 
 // Tuner turns the paper's Equation 10 into a policy, by supplying the one
@@ -107,17 +115,26 @@ func (t *Tuner) RMax(m uint64, srcDegree int, cfg SSPPRConfig) (float64, string)
 	if m == 0 {
 		m = 1
 	}
+	// srcDegree below 1 (a dangling source reported as out-degree 0) is
+	// clamped to 1, matching the push loop's own deg() convention in
+	// fora.go, which treats a dangling vertex as one edge (to the source)
+	// rather than zero. Without this clamp, a dangling source's ceiling of
+	// 1/0 would need a separate guard, and getting that guard wrong -- as a
+	// prior version of this function did, skipping the ceiling entirely
+	// below srcDegree > 0 -- silently stops protecting exactly the vertex
+	// the ceiling exists to protect.
+	if srcDegree < 1 {
+		srcDegree = 1
+	}
 	tau := 1 / math.Sqrt(t.CostRatio()*float64(m)*WalkBudget(cfg))
 
 	if floor := 1 / (pushBudgetFactor * float64(m)); tau < floor {
 		return floor, "tuned:floor"
 	}
-	if srcDegree > 0 {
-		// Strictly below 1/deg(s): at exactly 1/deg(s) the source's initial
-		// residue of 1 gives priority 1/deg(s), which is not > tau.
-		if ceiling := (1 / float64(srcDegree)) * (1 - 1e-9); tau > ceiling {
-			return ceiling, "tuned:ceiling"
-		}
+	// Strictly below 1/deg(s): at exactly 1/deg(s) the source's initial
+	// residue of 1 gives priority 1/deg(s), which is not > tau.
+	if ceiling := (1 / float64(srcDegree)) * (1 - 1e-9); tau > ceiling {
+		return ceiling, "tuned:ceiling"
 	}
 	return tau, "tuned"
 }

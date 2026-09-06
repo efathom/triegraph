@@ -207,6 +207,24 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 		// from whatever residue actually remains, so this trades cost and
 		// nothing else. This is what adapts to THIS source's
 		// neighbourhood, which neither n nor m knows anything about.
+		//
+		// The /cfg.Alpha converts walk COUNT to walk STEPS, and that
+		// conversion is why it belongs here (this is not double-counting
+		// alpha against WalkBudget, which already has none in it):
+		//
+		//	residueMass * walkBudget  =  Omega, the walks still to run
+		//	                             (sum of ceil(r_i * W) over the
+		//	                             remaining residue)
+		//	each walk runs 1/alpha steps in expectation (geometric, stop
+		//	probability alpha), so
+		//	remaining walk STEPS  =  Omega / alpha
+		//	                      =  residueMass * walkBudget / alpha
+		//	c = cost(walk step) / cost(push edge), so
+		//	remaining walk work in push-edge units
+		//	                      =  c * residueMass * walkBudget / alpha
+		//
+		// res.PushEdges also counts edges, so both sides of the comparison
+		// below are in push-edge units.
 		pops++
 		if cfg.Tuner != nil && pops%guardInterval == 0 {
 			projected := costRatio * residueMass * walkBudget / cfg.Alpha
