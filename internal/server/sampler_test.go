@@ -198,9 +198,29 @@ func TestRingSamplerCloseReleasesPins(t *testing.T) {
 		t.Fatalf("SampleOut(1) after Ring.Close = %d, %v, want 2, true", w, ok)
 	}
 
+	// The read-through above cannot see an under-release: at this point
+	// refs are legitimately 2 (Ring's own reference dropped by
+	// ring.Close(), the sampler's pin still held), so the mapping is
+	// genuinely alive regardless of whether s.Close() will later call
+	// Release(). A leaked pin leaves the mapping pinned forever, which
+	// reads back identically to a correctly-held-then-released pin from
+	// outside -- no read-based assertion can distinguish them. Reach into
+	// the sampler's own memo (this test is in package server) and observe
+	// the release flag directly instead.
+	memoView := s.runs[1].view
+	if memoView == nil {
+		t.Fatal("sampler has no memoized view for vertex 1")
+	}
+	if memoView.Released() {
+		t.Fatal("memoized view already released before s.Close()")
+	}
+
 	s.Close() // must not panic: releases exactly the one pin it took
 	if got := s.PinnedRuns(); got != 0 {
 		t.Fatalf("PinnedRuns after Close = %d, want 0", got)
+	}
+	if !memoView.Released() {
+		t.Fatal("Close() did not release the memoized view's pin (leaked)")
 	}
 	s.Close() // idempotent
 }

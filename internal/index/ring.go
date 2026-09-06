@@ -211,6 +211,12 @@ func (v *RunView) Release() {
 	}
 }
 
+// Released reports whether this view has dropped its pin. It exists so a
+// consumer that memoizes views can assert its own release discipline: an
+// under-release is invisible from the outside, because the mapping simply
+// stays alive, so a leaked pin cannot be detected by reading through it.
+func (v *RunView) Released() bool { return v.released }
+
 // OutRun returns a random-access view of vid's out-adjacency for one edge
 // type, for O(1) uniform sampling (spec §10.2).
 //
