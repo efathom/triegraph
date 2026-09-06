@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"triegraph/internal/analytics"
@@ -22,6 +23,7 @@ import (
 // violations.
 type viewTracker struct {
 	inner exec.SamplingCursorSource
+	mu    sync.Mutex
 	views map[uint64]*index.RunView
 }
 
@@ -35,7 +37,7 @@ func (t *viewTracker) In(vid uint64) index.Cursor  { return t.inner.In(vid) }
 func (t *viewTracker) OutRun(vid uint64) (*index.RunView, bool) {
 	v, ok := t.inner.OutRun(vid)
 	if ok {
-		t.views[vid] = v
+		t.record(vid, v)
 	}
 	return v, ok
 }
@@ -43,9 +45,24 @@ func (t *viewTracker) OutRun(vid uint64) (*index.RunView, bool) {
 func (t *viewTracker) OutRunTyped(vid uint64, types []uint16) (*index.RunView, bool) {
 	v, ok := t.inner.OutRunTyped(vid, types)
 	if ok {
-		t.views[vid] = v
+		t.record(vid, v)
 	}
 	return v, ok
+}
+
+func (t *viewTracker) record(vid uint64, v *index.RunView) {
+	t.mu.Lock()
+	t.views[vid] = v
+	t.mu.Unlock()
+}
+
+// view is the latest view handed out for vid, or nil. The mutex is what
+// lets the concurrent test below read the table from several goroutines
+// while the sampler is opening runs on others.
+func (t *viewTracker) view(vid uint64) *index.RunView {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.views[vid]
 }
 
 // releaseCheckSampler asserts index.RunView's stated contract ("a view must
@@ -68,7 +85,7 @@ type releaseCheckSampler struct {
 func (s *releaseCheckSampler) OutNeighbors(v uint64, yield func(w uint64) bool) {
 	s.RingSampler.OutNeighbors(v, func(w uint64) bool {
 		s.reads++
-		if view, ok := s.tr.views[v]; ok && view.Released() {
+		if view := s.tr.view(v); view != nil && view.Released() {
 			s.violations++
 		}
 		return yield(w)
@@ -207,4 +224,93 @@ func TestRingSamplerIsSafeForConcurrentReaders(t *testing.T) {
 	if err := s.Err(); err != nil {
 		t.Fatalf("sampler recorded: %v", err)
 	}
+}
+
+// A run that getLocked has just opened must not be evicted by the very call
+// that opened it.
+//
+// This is the hole the in-use mark alone left. getLocked appends the fresh
+// path-1 run to s.pinned and calls evictLocked BEFORE acquire marks it in
+// use, so when every OTHER pinned run is in use the fresh run is the only
+// eviction candidate and evicts ITSELF: view.Release() runs, the map entry
+// is deleted, and getLocked hands back a run whose pin is already gone.
+// OutDegree and SampleOut have the same shape -- they read r.len()/r.at()
+// on a run getLocked may have just released -- so the exclusion in
+// evictLocked, not a second in-use claim, is what closes all three.
+//
+// Eight goroutines at maxPins=4 is exactly the configuration of
+// TestRingSamplerIsSafeForConcurrentReaders, which is the point: that test
+// asserts the type doc's goroutine-safety claim and passes anyway, because
+// a released view still reads valid memory for as long as the Ring's own
+// reference keeps the arena mapped. Only RunView.Released() sees the
+// violation, which is what this test reads.
+//
+// Under-count, never false alarm: the tracker holds the LATEST view per
+// vertex, so if another goroutine re-opens v mid-enumeration the entry is
+// replaced by a fresh unreleased view and a real violation goes unseen. A
+// non-zero count is therefore a floor on the true number.
+func TestRingSamplerDoesNotSelfEvictAFreshlyOpenedRun(t *testing.T) {
+	const n = uint64(2000)
+	g := analytics.PowerLawGraph(rand.New(rand.NewPCG(5, 7)), int(n), 3)
+	ring := ringFromGraph(t, g, n)
+	defer ring.Close()
+
+	tiered := exec.NewTieredCursorSource(ring, nil, mapSource{}, []uint16{7},
+		func(uint64) bool { return false })
+	tr := newViewTracker(tiered)
+
+	const maxPins = 4
+	s := NewRingSampler(tr, maxPins)
+	defer s.Close()
+
+	const goroutines = 8
+	var reads, violations atomic.Int64
+	var wg sync.WaitGroup
+	for gi := 0; gi < goroutines; gi++ {
+		wg.Add(1)
+		go func(seed uint64) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(seed, 11))
+			var localReads, localViolations int64
+			for i := 0; i < 400; i++ {
+				v := uint64(rng.IntN(int(n)))
+				s.OutNeighbors(v, func(w uint64) bool {
+					// The check sits at the TOP of yield, before the
+					// re-entrant call: OutNeighbors evaluates r.at(i) and
+					// only then calls yield, so a view released on entry
+					// here is one the value just handed over was read
+					// through.
+					localReads++
+					if view := tr.view(v); view != nil && view.Released() {
+						localViolations++
+					}
+					// Re-enter the sampler exactly as FORA's push callback
+					// does: this is what opens a fresh run and trips
+					// eviction while v's own run is still being read.
+					s.OutDegree(w)
+					return true
+				})
+			}
+			reads.Add(localReads)
+			violations.Add(localViolations)
+		}(uint64(gi))
+	}
+	wg.Wait()
+
+	if got := reads.Load(); got < 1000 {
+		t.Fatalf("only %d neighbours enumerated: the fixture stopped exercising enumeration", got)
+	}
+	if got := s.FastPathHits(); got <= maxPins {
+		t.Fatalf("FastPathHits = %d, maxPins = %d: eviction never ran, so this test proves nothing",
+			got, maxPins)
+	}
+	if err := s.Err(); err != nil {
+		t.Fatalf("sampler recorded: %v", err)
+	}
+	if v := violations.Load(); v != 0 {
+		t.Fatalf("%d of %d enumerated neighbours were read through an already-released RunView "+
+			"(%d goroutines, maxPins=%d)", v, reads.Load(), goroutines, maxPins)
+	}
+	t.Logf("%d neighbours enumerated across %d goroutines, 0 read through a released view "+
+		"(fast-path opens = %d, cap = %d)", reads.Load(), goroutines, s.FastPathHits(), maxPins)
 }

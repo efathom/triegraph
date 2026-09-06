@@ -51,7 +51,10 @@ var _ analytics.NeighborSampler = (*RingSampler)(nil)
 // goroutines. OutDegree and SampleOut read the run under s.mu; OutNeighbors
 // cannot (its yield callback re-enters the sampler, so holding the lock
 // across it would deadlock) and instead marks the run in use for the
-// duration of the enumeration, which makes eviction skip it. Close is the
+// duration of the enumeration, which makes eviction skip it. Those two
+// mechanisms cover a run already handed to a caller; a run getLocked has
+// just opened is covered by the third, evictExcluding, because it is
+// pinned and in the map before anyone can have marked it. Close is the
 // exception -- it releases every pin unconditionally -- so it must not run
 // concurrently with any other call. FORA drives one sampler from one
 // goroutine, which satisfies that trivially.
@@ -252,9 +255,13 @@ func (s *RingSampler) setEdgeCountSource(src string) {
 }
 
 // EdgeCountSource reports where the edge count passed to FORA as m came
-// from -- "snapshot (deduplicated)" or "raw per-type counters (not
-// deduplicated)" for a sampler built by OpenSampler, or "" for a sampler
-// built directly via NewRingSampler.
+// from. For a sampler built by OpenSampler that is one of "snapshot
+// (deduplicated)" (a whole-graph run with a snapshot loaded), "raw
+// per-type counters (not deduplicated)" (a whole-graph run without one) or
+// "raw per-type counters for the requested types (not deduplicated)" (an
+// explicit edge-type subset, which the snapshot's whole-graph OutEdges
+// cannot answer). It is "" for a sampler built directly via
+// NewRingSampler.
 func (s *RingSampler) EdgeCountSource() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -309,7 +316,12 @@ func (s *RingSampler) getLocked(v uint64) *sampleRun {
 			s.runs[v] = r
 			s.pinned = append(s.pinned, v)
 			s.fastHits++
-			s.evictLocked()
+			// Excluded from its own eviction: the run is pinned and in the
+			// map but not yet in use, so at a small cap with every other
+			// pinned run in use it would be the only candidate and would
+			// release the view this call is about to return. See
+			// evictExcluding.
+			s.evictExcluding(v)
 			return r
 		}
 	}
@@ -392,20 +404,49 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	return view, nil
 }
 
-// evictLocked drops least-recently-used pinned views back to the cap. Only
-// path-1 runs are evicted; materialized runs live in the pool until Close,
-// where they cost memory but hold no snapshot pin.
+// evictLocked drops least-recently-used pinned views back to the cap, with
+// every pinned run a candidate. s.mu must be held.
+func (s *RingSampler) evictLocked() { s.evict(0, false) }
+
+// evictExcluding is evictLocked with one vertex held out of the candidate
+// set: the run getLocked has just opened and has not yet handed back to
+// its caller. s.mu must be held.
+//
+// That run needs holding out because it is not protected by anything else.
+// It is already in s.runs and s.pinned, so it is a normal LRU candidate,
+// but inUse is still 0 -- acquire only marks it AFTER getLocked returns,
+// and OutDegree/SampleOut never mark it at all. So at a cap where every
+// other pinned run is in use it is the ONLY candidate, and eviction
+// Release()s its view and deletes its map entry before the caller has read
+// a single key from it. OutNeighbors then iterates, and OutDegree and
+// SampleOut read r.len()/r.at(), through a view whose pin is gone -- which
+// index.RunView explicitly forbids.
+//
+// The exclusion composes with the in-use skip rather than replacing it:
+// in-use covers a run already handed out, this covers the one still in
+// flight.
+func (s *RingSampler) evictExcluding(v uint64) { s.evict(v, true) }
+
+// evict drops least-recently-used pinned views back to the cap, skipping
+// the excluded vid when hasExclude. Only path-1 runs are evicted;
+// materialized runs live in the pool until Close, where they cost memory
+// but hold no snapshot pin. s.mu must be held; call it through evictLocked
+// or evictExcluding rather than directly.
 //
 // A run that some enumeration is currently reading (inUse > 0) is skipped,
 // never released -- that is the whole guard against OutNeighbors reading
-// through a torn-down view. When every pinned run is in use the loop evicts
-// NOTHING and returns: exceeding the cap by the handful of runs a call
-// stack can hold at once is a bounded memory overshoot, whereas spinning or
-// blocking here would hang the push phase that is holding them.
-func (s *RingSampler) evictLocked() {
+// through a torn-down view -- and so is the excluded vid, if any. When
+// every pinned run is in use or excluded the loop evicts NOTHING and
+// returns: exceeding the cap by the handful of runs a call stack can hold
+// at once is a bounded memory overshoot, whereas spinning or blocking here
+// would hang the push phase that is holding them.
+func (s *RingSampler) evict(exclude uint64, hasExclude bool) {
 	for len(s.pinned) > s.maxPins {
 		oldest := -1
 		for i, v := range s.pinned {
+			if hasExclude && v == exclude {
+				continue
+			}
 			r, ok := s.runs[v]
 			if !ok {
 				oldest = i // stale bookkeeping: drop the entry
@@ -419,7 +460,11 @@ func (s *RingSampler) evictLocked() {
 			}
 		}
 		if oldest < 0 {
-			return // every pinned run is being read; evict nothing
+			// Every pinned run is being read or is the one just opened;
+			// evict nothing. This is also what makes the loop terminate:
+			// each iteration either removes an entry from s.pinned or
+			// returns here.
+			return
 		}
 		v := s.pinned[oldest]
 		s.pinned = append(s.pinned[:oldest], s.pinned[oldest+1:]...)
