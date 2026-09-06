@@ -70,7 +70,18 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 
 	mem := analytics.NewGraphSampler(g)
 	defer mem.Close()
-	sto := NewRingSampler(tiered, 4096)
+	// maxPins is deliberately small, not the production-scale default.
+	// Distinct opens (measured: 29) comfortably exceed it, which forces
+	// evictLocked to actually run: the least-recently-opened pinned view
+	// is released and, if touched again, re-opened from scratch. That
+	// evict-and-reopen boundary is one of the four failure modes this
+	// test exists to catch (see the package doc above evictLocked in
+	// sampler.go) and is unreachable at a large cap no matter how much n
+	// is raised, because distinct opens saturate around the graph's hub
+	// set (push depth grows logarithmically in r_max, not proportionally
+	// to n -- see the n=20000 comment above).
+	const maxPins = 8
+	sto := NewRingSampler(tiered, maxPins)
 	defer sto.Close()
 
 	cfg := analytics.SSPPRConfig{
@@ -112,15 +123,38 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 		t.Fatalf("in-memory estimate has only %d entries, want at least %d: "+
 			"the equivalence check would be near-vacuous", len(memEst), minEntries)
 	}
-	// Breadth, not just size: FastPathHits counts distinct vertices whose
-	// adjacency was actually compared between the two samplers. Measured
-	// 29 at this n/seed/config; the floor below has headroom but still
-	// requires the comparison to have covered a real number of vertices,
-	// not the ~18 the n=3000 fixture exercised before this fix.
+	// Breadth, not just size: FastPathHits counts every open of a
+	// zero-copy view, including a re-open after eviction, so at the small
+	// maxPins below it runs far higher than the ~29 distinct vertices
+	// touched -- measured 1175, since the walk phase keeps revisiting the
+	// same hub set and each revisit past the cap is a fresh open. The
+	// floor is still meaningful: it requires real, repeated pressure on
+	// the sampler, not the ~18 opens the original n=3000 fixture gave
+	// before this fix (with no eviction at all, since maxPins was 4096
+	// there).
 	const minFastPathHits = 20
-	if got := sto.FastPathHits(); got < minFastPathHits {
+	fastHits := sto.FastPathHits()
+	if fastHits < minFastPathHits {
 		t.Fatalf("FastPathHits = %d, want >= %d: the sampler code path was not "+
-			"stressed broadly enough for this comparison to be meaningful", got, minFastPathHits)
+			"stressed broadly enough for this comparison to be meaningful", fastHits, minFastPathHits)
+	}
+	// Eviction must actually have fired, not merely been possible.
+	// evictLocked runs only when len(lru) > maxPins, so more distinct
+	// opens than the cap forces at least one release-and-later-reopen --
+	// the boundary where a memoized view is torn down and, if the vertex
+	// is touched again, rebuilt from scratch. FastPathHits exceeding
+	// maxPins is sufficient to prove this happened: it counts opens, and
+	// at most maxPins runs can be pinned at once, so more opens than that
+	// are only possible if some were released and reopened.
+	if fastHits <= maxPins {
+		t.Fatalf("FastPathHits = %d, maxPins = %d: eviction was expected to occur "+
+			"(more opens than the pin cap allows) and did not -- the evict-and-reopen "+
+			"path went unexercised", fastHits, maxPins)
+	}
+	// PinnedRuns must never exceed the cap; evictLocked's invariant.
+	if got := sto.PinnedRuns(); got > maxPins {
+		t.Fatalf("PinnedRuns = %d, want <= maxPins = %d: eviction failed to keep the "+
+			"pinned set bounded", got, maxPins)
 	}
 
 	if memRes.RMax != stoRes.RMax {
@@ -139,8 +173,8 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 			t.Fatalf("vertex %d: storage %v, memory %v (must be identical)", v, got, want)
 		}
 	}
-	t.Logf("equivalent over %d vertices; storage fast-path hits = %d",
-		len(memEst), sto.FastPathHits())
+	t.Logf("equivalent over %d vertices; fast-path hits = %d, pinned runs = %d (cap %d)",
+		len(memEst), sto.FastPathHits(), sto.PinnedRuns(), maxPins)
 }
 
 // The same equivalence must hold when the storage side is forced onto the

@@ -244,7 +244,6 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.matRuns++
 	if !s.pinnedAr[a] {
 		if !a.Pin() {
 			return nil, fmt.Errorf("analytics: sampler: cannot pin materialization segment")
@@ -253,6 +252,10 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	}
 	view := a.Uint64s(off, len(tmp))
 	copy(view, tmp)
+	// Only now has the run actually been materialized: allocated, pinned,
+	// and copied. Counting earlier (e.g. right after Alloc) would count a
+	// run whose Pin() then failed, even though no data was ever copied.
+	s.matRuns++
 	return view, nil
 }
 
