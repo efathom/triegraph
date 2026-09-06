@@ -3,6 +3,7 @@ package analytics
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 // The walk budget is Algorithm 2 lines 4+7 of arXiv:1908.10583 with r_sum
@@ -59,5 +60,115 @@ func TestRMaxRejectsZeroEdges(t *testing.T) {
 	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
 	if got := RMaxClosed(0, cfg); got <= 0 || math.IsInf(got, 0) || math.IsNaN(got) {
 		t.Fatalf("RMaxClosed(0) = %g, want a finite positive fallback", got)
+	}
+}
+
+// At c = 1 and no clamp, the tuner must reproduce Equation 10 exactly. The
+// autotune's whole novel content is c; everything else is the paper.
+func TestTunerAtUnitCostRatioIsEquation10(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
+	const m = uint64(1e7)
+	got, src := NewTuner(1.0).RMax(m, 1000, cfg)
+	want := RMaxClosed(m, cfg)
+	if math.Abs(got-want)/want > 1e-12 {
+		t.Fatalf("RMax = %g, want Eq.10 = %g (source %q)", got, want, src)
+	}
+}
+
+// tau* scales as 1/sqrt(c*m*W): monotone decreasing in each.
+func TestTunerRMaxIsMonotone(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
+	lo, _ := NewTuner(1.0).RMax(1e6, 1_000_000, cfg)
+	hi, _ := NewTuner(1.0).RMax(1e8, 1_000_000, cfg)
+	if !(hi < lo) {
+		t.Fatalf("RMax did not decrease with m: %g -> %g", lo, hi)
+	}
+	cheap, _ := NewTuner(1.0).RMax(1e7, 1_000_000, cfg)
+	dear, _ := NewTuner(100.0).RMax(1e7, 1_000_000, cfg)
+	if !(dear < cheap) {
+		t.Fatalf("RMax did not decrease with c: %g -> %g", cheap, dear)
+	}
+	loose := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-3, Pf: 1e-6} // small W
+	big, _ := NewTuner(1.0).RMax(1e7, 1_000_000, loose)
+	if !(big > cheap) {
+		t.Fatalf("RMax did not increase as W fell: %g vs %g", big, cheap)
+	}
+}
+
+// A tau above 1/deg(s) leaves the source itself inactive, so the push phase
+// never runs and FORA degrades to plain Monte Carlo. The ceiling is
+// per-source because deg(s) varies per query.
+func TestTunerClampsBelowOneOverSourceDegree(t *testing.T) {
+	// Tiny W and tiny m push tau* very high.
+	//
+	// DEVIATION from the task-8 brief: the brief's literal Delta/Pf of 0.5
+	// give W ~= 8.90, tau* ~= 0.237, which never crosses the 1/deg(s) = 0.25
+	// ceiling (source comes back "tuned", not "tuned:ceiling"). Delta/Pf of
+	// 0.9 -- larger, so W is smaller, matching the "tiny W" comment's intent
+	// -- give W ~= 2.85, tau* ~= 0.419, which does cross it. See
+	// task-8-report.md for the verified numbers.
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.9, Delta: 0.9, Pf: 0.9}
+	got, source := NewTuner(1.0).RMax(2, 4, cfg)
+	if got >= 1.0/4 {
+		t.Fatalf("RMax = %g, want strictly below 1/deg(s) = %g", got, 0.25)
+	}
+	if source != "tuned:ceiling" {
+		t.Fatalf("source = %q, want tuned:ceiling", source)
+	}
+}
+
+// A pathological measured c must not drive the push into scanning the whole
+// graph. The floor caps total push work at pushBudgetFactor*m edges.
+func TestTunerClampsAtTheFloor(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
+	got, source := NewTuner(1e12).RMax(1e6, 10, cfg)
+	if want := 1 / (pushBudgetFactor * 1e6); math.Abs(got-want)/want > 1e-9 {
+		t.Fatalf("RMax = %g, want the floor %g", got, want)
+	}
+	if source != "tuned:floor" {
+		t.Fatalf("source = %q, want tuned:floor", source)
+	}
+}
+
+// A pinned tuner must not drift: reproducibility is why tests and the bench
+// pin c at all.
+func TestPinnedTunerIgnoresObservations(t *testing.T) {
+	tn := NewTuner(3.0)
+	tn.Observe(Result{
+		PushEdges: 1000, WalkSteps: 1000,
+		PushDuration: time.Second, WalkDuration: 100 * time.Second,
+	})
+	if got := tn.CostRatio(); got != 3.0 {
+		t.Fatalf("pinned CostRatio drifted to %g", got)
+	}
+}
+
+// A learning tuner moves toward the observed ratio.
+func TestLearningTunerFollowsObservations(t *testing.T) {
+	tn := NewLearningTuner()
+	start := tn.CostRatio()
+	for i := 0; i < 40; i++ {
+		tn.Observe(Result{
+			PushEdges: 1000, WalkSteps: 1000,
+			PushDuration: time.Second, WalkDuration: 10 * time.Second,
+		})
+	}
+	got := tn.CostRatio()
+	if !(got > start) {
+		t.Fatalf("CostRatio did not rise toward 10: %g -> %g", start, got)
+	}
+	if got > 10.5 {
+		t.Fatalf("CostRatio overshot: %g", got)
+	}
+}
+
+// Degenerate observations must not poison the EWMA with Inf or NaN.
+func TestLearningTunerIgnoresDegenerateObservations(t *testing.T) {
+	tn := NewLearningTuner()
+	before := tn.CostRatio()
+	tn.Observe(Result{})                                          // all zero
+	tn.Observe(Result{PushEdges: 10, PushDuration: time.Second}) // no walks
+	if got := tn.CostRatio(); got != before || math.IsNaN(got) || math.IsInf(got, 0) {
+		t.Fatalf("CostRatio = %g after degenerate observations, want %g", got, before)
 	}
 }

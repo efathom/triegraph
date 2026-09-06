@@ -81,6 +81,10 @@ type SSPPRConfig struct {
 	Delta   float64 // significance threshold (default 1/n)
 	Pf      float64 // failure probability (default 1/n)
 	RMax    float64 // forward-push threshold override; 0 = auto
+
+	// Tuner supplies r_max from the measured cost ratio. Nil means use
+	// RMaxClosed (Equation 10 at c = 1). RMax overrides both.
+	Tuner *Tuner
 }
 
 func (c *SSPPRConfig) defaults(n uint64) {
@@ -149,14 +153,15 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 	reserve := make(map[uint64]float64)
 	residue := map[uint64]float64{src: 1}
 
-	rmax := cfg.RMax
+	rmax, rmaxSource := cfg.RMax, "config"
 	if rmax == 0 {
-		rmax = RMaxClosed(m, cfg)
-		res.RMaxSource = "closed"
-	} else {
-		res.RMaxSource = "config"
+		if cfg.Tuner != nil {
+			rmax, rmaxSource = cfg.Tuner.RMax(m, smp.OutDegree(src), cfg)
+		} else {
+			rmax, rmaxSource = RMaxClosed(m, cfg), "closed"
+		}
 	}
-	res.RMax = rmax
+	res.RMax, res.RMaxSource = rmax, rmaxSource
 
 	deg := func(v uint64) int {
 		if d := smp.OutDegree(v); d > 0 {
@@ -174,6 +179,17 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 	}
 	pushIfActive(src)
 
+	// residueMass is the total undistributed residue. Pushing v moves
+	// alpha*r of it into the reserve and redistributes the rest, so the
+	// total falls by exactly alpha*r.
+	residueMass := 1.0
+	pops := uint64(0)
+	walkBudget := WalkBudget(cfg)
+	costRatio := 1.0
+	if cfg.Tuner != nil {
+		costRatio = cfg.Tuner.CostRatio()
+	}
+
 	for h.Len() > 0 {
 		it := heap.Pop(h).(pushItem)
 		r := residue[it.v]
@@ -183,6 +199,23 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 		if r <= 0 || r/float64(d) <= rmax {
 			continue
 		}
+
+		// Online cost guard. Every guardInterval pops, compare the push
+		// work already done against the walk work still projected. Once
+		// pushing has stopped paying, stop -- the epsilon/p_f guarantee is
+		// independent of where the push stops, because omega_i is computed
+		// from whatever residue actually remains, so this trades cost and
+		// nothing else. This is what adapts to THIS source's
+		// neighbourhood, which neither n nor m knows anything about.
+		pops++
+		if cfg.Tuner != nil && pops%guardInterval == 0 {
+			projected := costRatio * residueMass * walkBudget / cfg.Alpha
+			if float64(res.PushEdges) > projected {
+				break
+			}
+		}
+
+		residueMass -= cfg.Alpha * r
 		reserve[it.v] += cfg.Alpha * r
 		mass := (1 - cfg.Alpha) * r / float64(d)
 		residue[it.v] = 0
