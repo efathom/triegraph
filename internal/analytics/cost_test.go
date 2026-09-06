@@ -136,16 +136,77 @@ func TestTunerCeilingAppliesToDanglingSource(t *testing.T) {
 	}
 }
 
-// A pathological measured c must not drive the push into scanning the whole
-// graph. The floor caps total push work at pushBudgetFactor*m edges.
-func TestTunerClampsAtTheFloor(t *testing.T) {
+// A pathological MEASURED cost ratio is clamped at the input, at both ends,
+// and the clamp is named in the source so an operator can see the
+// measurement was not trusted. This replaces the old r_max floor of
+// 1/(8m): that floor bound on ordinary graphs at ordinary c (it binds when
+// 8 < sqrt(c*W/m), which on a 20000-vertex power-law fixture is c >= 2)
+// and its binding threshold scales as 1/sqrt(avg_degree), so no fixed
+// constant could be right across graphs.
+func TestTunerClampsThePathologicalCostRatioAtBothEnds(t *testing.T) {
 	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
-	got, source := NewTuner(1e12).RMax(1e6, 10, cfg)
-	if want := 1 / (pushBudgetFactor * 1e6); math.Abs(got-want)/want > 1e-9 {
-		t.Fatalf("RMax = %g, want the floor %g", got, want)
+	const m = uint64(1e6)
+	// srcDegree 1 puts the per-source ceiling at ~1, far above every tau
+	// below, so these assertions are about the cost-ratio clamp alone.
+	const deg = 1
+
+	hi, hiSrc := NewTuner(1e12).RMax(m, deg, cfg)
+	if want := 1 / math.Sqrt(maxCostRatio*float64(m)*WalkBudget(cfg)); math.Abs(hi-want)/want > 1e-12 {
+		t.Fatalf("RMax = %g, want tau* at the clamped c = %g", hi, want)
 	}
-	if source != "tuned:floor" {
-		t.Fatalf("source = %q, want tuned:floor", source)
+	if hiSrc != "tuned:c-clamped-high" {
+		t.Fatalf("source = %q, want tuned:c-clamped-high", hiSrc)
+	}
+
+	lo, loSrc := NewTuner(1e-12).RMax(m, deg, cfg)
+	if want := 1 / math.Sqrt(minCostRatio*float64(m)*WalkBudget(cfg)); math.Abs(lo-want)/want > 1e-12 {
+		t.Fatalf("RMax = %g, want tau* at the clamped c = %g", lo, want)
+	}
+	if loSrc != "tuned:c-clamped-low" {
+		t.Fatalf("source = %q, want tuned:c-clamped-low", loSrc)
+	}
+
+	// The clamp is on the ratio itself, so it also bounds the online push
+	// guard's projection, not just the threshold.
+	if got := NewTuner(1e12).CostRatio(); got != maxCostRatio {
+		t.Fatalf("CostRatio = %g, want the clamped %g", got, maxCostRatio)
+	}
+	if got := NewTuner(1e-12).CostRatio(); got != minCostRatio {
+		t.Fatalf("CostRatio = %g, want the clamped %g", got, minCostRatio)
+	}
+}
+
+// There is no floor on tau itself any more: an in-range c is passed through
+// to Equation 10 untouched even when it lands far below the 1/(8m) the old
+// floor would have imposed. This is the assertion that would fail if the
+// floor were ever reintroduced.
+func TestTunerHasNoRMaxFloor(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.5, Delta: 1e-6, Pf: 1e-6}
+	const m = uint64(1e6)
+	got, source := NewTuner(maxCostRatio).RMax(m, 1, cfg)
+	if want := 1 / math.Sqrt(maxCostRatio*float64(m)*WalkBudget(cfg)); math.Abs(got-want)/want > 1e-12 {
+		t.Fatalf("RMax = %g, want the unclamped Eq.10 value %g", got, want)
+	}
+	if oldFloor := 1 / (8.0 * float64(m)); !(got < oldFloor) {
+		t.Fatalf("RMax = %g is not below the old 1/(8m) floor %g: the fixture no longer "+
+			"reaches the region the floor used to distort", got, oldFloor)
+	}
+	if source != "tuned" {
+		t.Fatalf("source = %q, want tuned: an in-range c is not a clamp", source)
+	}
+}
+
+// A clamped cost ratio and the per-source ceiling are independent facts, so
+// a run that hits both must report both. An operator reading only
+// "tuned:ceiling" would not know the measurement was thrown away.
+func TestTunerReportsAClampedCostRatioAlongsideTheCeiling(t *testing.T) {
+	cfg := SSPPRConfig{Alpha: 0.2, Epsilon: 0.9, Delta: 1, Pf: 1}
+	got, source := NewTuner(1e-12).RMax(1, 4, cfg)
+	if got >= 1.0/4 {
+		t.Fatalf("RMax = %g, want strictly below 1/deg(s) = 0.25", got)
+	}
+	if source != "tuned:c-clamped-low:ceiling" {
+		t.Fatalf("source = %q, want tuned:c-clamped-low:ceiling", source)
 	}
 }
 

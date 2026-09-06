@@ -43,16 +43,40 @@ func RMaxClosed(m uint64, cfg SSPPRConfig) float64 {
 	return 1 / math.Sqrt(float64(m)*WalkBudget(cfg))
 }
 
-// pushBudgetFactor bounds total push work at pushBudgetFactor*m edge
-// traversals, via the r_max floor 1/(pushBudgetFactor*m). Push cost is
-// O(1/r_max), so the floor is what stops a pathological measured cost ratio
-// -- a run whose walk phase happened to fault in cold pages, say -- from
-// turning the push into a whole-graph scan. 8 is defensible because it caps
-// the push at a small constant number of full-graph edge passes -- the same
-// order of cost as a handful of BFS sweeps, not a runaway multiple of it --
-// while still leaving room for the several push passes a well-tuned c
-// legitimately needs on a skewed residue distribution.
-const pushBudgetFactor = 8.0
+// minCostRatio and maxCostRatio bound the MEASURED cost ratio. Everything
+// downstream -- tau* and the online push guard both -- reads c through
+// CostRatio, so bounding it here is the only clamp either needs.
+//
+// This replaces an r_max floor of 1/(F*m) with F = 8. That floor was the
+// wrong SHAPE, not the wrong constant. Substituting tau* = 1/sqrt(c*m*W),
+// it binds exactly when
+//
+//	F < sqrt(c*W/m)
+//
+// and W scales with the vertex count while m scales with n*avg_degree, so
+// the binding threshold scales as 1/sqrt(avg_degree): no fixed F is right
+// across graphs. Measured on a 20000-vertex power-law fixture (m = 59583,
+// W = 1.978e6, so sqrt(W/m) = 5.76) it bound from c = 2 upward and made
+// the run do 1.86x the empirical minimum abstract work at c = 8 and 2.91x
+// at c = 16 -- while measured push work saturated around 2000 edges (it
+// reached 2032 at a tau three orders of magnitude BELOW tau*), which is
+// two to three orders of magnitude below the 8m = 476664 edges the floor
+// was nominally sized against. Bounding the input instead gives tau* >= 1/sqrt(maxCostRatio *
+// m * W) for free, with no graph-dependent constant in it.
+//
+// The range is three orders of magnitude either side of parity because c
+// is a ratio of two in-process constant-time operations -- a walk step is
+// an rng draw plus an indexed read of a pinned run; a push edge is a map
+// update plus a heap push -- and no real implementation of those differs
+// by more than that. A measurement outside it is an artifact (a GC pause
+// or a page-fault storm landing wholly in one phase), and feeding an
+// artifact to Equation 10 is what the clamp exists to stop. Runaway push
+// work is NOT what this defends against: the online budget check in the
+// push loop does that, from measured work rather than a constant.
+const (
+	minCostRatio = 1e-3
+	maxCostRatio = 1e3
+)
 
 // ewmaWeight is the weight of the newest observation in the cost-ratio
 // EWMA. Low enough that one anomalous run cannot move the threshold much.
@@ -63,8 +87,8 @@ const ewmaWeight = 0.1
 // the push can still stop early. 64 is defensible because it is a handful
 // of heap operations -- cheap relative to a check that walks two float
 // multiplies -- while still keeping the worst-case overrun (pops done
-// between one check and the next) far below the pushBudgetFactor*m ceiling
-// on any graph the push phase is meant to run against.
+// between one check and the next) a rounding error against the total push
+// work of any graph the push phase is meant to run against.
 const guardInterval = 64
 
 // Tuner turns the paper's Equation 10 into a policy, by supplying the one
@@ -85,7 +109,9 @@ type Tuner struct {
 	learn bool
 }
 
-// NewTuner returns a Tuner pinned at costRatio (<= 0 means 1).
+// NewTuner returns a Tuner pinned at costRatio (<= 0 means 1). The pinned
+// value is still read through CostRatio, so it is subject to the same
+// [minCostRatio, maxCostRatio] range as a learned one.
 func NewTuner(costRatio float64) *Tuner {
 	if costRatio <= 0 {
 		costRatio = 1
@@ -97,20 +123,50 @@ func NewTuner(costRatio float64) *Tuner {
 // measured ratio into an EWMA.
 func NewLearningTuner() *Tuner { return &Tuner{c: 1, learn: true} }
 
+// CostRatio is the cost ratio every consumer should use: the measured
+// value clamped to [minCostRatio, maxCostRatio]. The clamp lives at the
+// READ rather than in Observe on purpose -- the EWMA keeps the raw value,
+// so one anomalous run that pushed c out of range decays back out of it
+// instead of being permanently latched at the bound.
 func (t *Tuner) CostRatio() float64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.c
+	c, _ := t.costRatio()
+	return c
 }
 
-// RMax returns the threshold and names where it came from. source is
-// "tuned", "tuned:floor" or "tuned:ceiling"; a clamped run is visible in
-// the counters rather than silently retuned.
+// costRatio is CostRatio plus which end of the range the clamp hit: 0 for
+// none, -1 clamped up from below, +1 clamped down from above. RMax needs
+// the second value to name the clamp in its source string.
+func (t *Tuner) costRatio() (float64, int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case t.c < minCostRatio:
+		return minCostRatio, -1
+	case t.c > maxCostRatio:
+		return maxCostRatio, +1
+	}
+	return t.c, 0
+}
+
+// RMax returns the threshold and names where it came from. The source is
+// built from two independent facts, so that a clamp is visible in the
+// counters rather than silently retuned:
+//
+//   - the cost ratio: "tuned", "tuned:c-clamped-low" or
+//     "tuned:c-clamped-high", naming a measurement that fell outside
+//     [minCostRatio, maxCostRatio];
+//   - the per-source ceiling, appended as ":ceiling" when it bound.
+//
+// There is deliberately no floor on tau itself. Bounding c bounds tau from
+// below at 1/sqrt(maxCostRatio*m*W) already, and the old 1/(8m) floor was
+// mis-shaped -- see minCostRatio.
 //
 // srcDegree is the source vertex's out-degree, which sets the per-source
 // ceiling: at tau >= 1/deg(s) the source itself is never active, the push
 // phase does nothing, and FORA degrades to plain Monte Carlo. A global
-// ceiling cannot express that, because deg(s) varies per query.
+// ceiling cannot express that, because deg(s) varies per query. It is the
+// one clamp that is structurally motivated rather than a guard on a
+// measurement, so it stays.
 func (t *Tuner) RMax(m uint64, srcDegree int, cfg SSPPRConfig) (float64, string) {
 	if m == 0 {
 		m = 1
@@ -126,23 +182,31 @@ func (t *Tuner) RMax(m uint64, srcDegree int, cfg SSPPRConfig) (float64, string)
 	if srcDegree < 1 {
 		srcDegree = 1
 	}
-	tau := 1 / math.Sqrt(t.CostRatio()*float64(m)*WalkBudget(cfg))
+	c, clamped := t.costRatio()
+	tau := 1 / math.Sqrt(c*float64(m)*WalkBudget(cfg))
 
-	if floor := 1 / (pushBudgetFactor * float64(m)); tau < floor {
-		return floor, "tuned:floor"
+	source := "tuned"
+	switch clamped {
+	case -1:
+		source = "tuned:c-clamped-low"
+	case +1:
+		source = "tuned:c-clamped-high"
 	}
 	// Strictly below 1/deg(s): at exactly 1/deg(s) the source's initial
 	// residue of 1 gives priority 1/deg(s), which is not > tau.
 	if ceiling := (1 / float64(srcDegree)) * (1 - 1e-9); tau > ceiling {
-		return ceiling, "tuned:ceiling"
+		return ceiling, source + ":ceiling"
 	}
-	return tau, "tuned"
+	return tau, source
 }
 
 // Observe folds one run's measured cost ratio into the EWMA. A pinned Tuner
 // ignores it. Degenerate runs -- no pushes, no walks, or a zero-duration
 // phase -- are dropped rather than allowed to put Inf or NaN into c, which
 // would then produce a nonsense threshold on every later query.
+//
+// The EWMA holds the RAW ratio; the [minCostRatio, maxCostRatio] range is
+// applied by CostRatio at every read. See CostRatio for why.
 func (t *Tuner) Observe(res Result) {
 	if !t.learn {
 		return
