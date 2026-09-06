@@ -279,10 +279,7 @@ func ssppr(args []string) int {
 		return 1
 	}
 	defer smp.Close()
-	mSource := "raw per-type counters (not deduplicated)"
-	if n.HasSnapshot() {
-		mSource = "snapshot (deduplicated)"
-	}
+	mSource := smp.EdgeCountSource()
 
 	vcount, err := n.VertexCount()
 	if err != nil {

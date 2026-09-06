@@ -56,6 +56,7 @@ type RingSampler struct {
 	matRuns  uint64
 	matBytes int
 	closers  []func()
+	edgeSrc  string
 	err      error
 	closed   bool
 }
@@ -178,6 +179,28 @@ func (s *RingSampler) AddCloser(f func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closers = append(s.closers, f)
+}
+
+// setEdgeCountSource records where OpenSampler's m came from, at the same
+// moment OpenSampler decided it under one snapMu read. Stashing it here
+// instead of leaving the caller to re-derive it (e.g. by re-checking
+// whether a snapshot is loaded) closes the window where a RebuildSnapshot
+// could swap in a snapshot between OpenSampler returning and the caller
+// checking, which would report the fallback raw count as deduplicated.
+func (s *RingSampler) setEdgeCountSource(src string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.edgeSrc = src
+}
+
+// EdgeCountSource reports where the edge count passed to FORA as m came
+// from -- "snapshot (deduplicated)" or "raw per-type counters (not
+// deduplicated)" for a sampler built by OpenSampler, or "" for a sampler
+// built directly via NewRingSampler.
+func (s *RingSampler) EdgeCountSource() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.edgeSrc
 }
 
 // Close releases every pin and the pool. Idempotent.

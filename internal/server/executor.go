@@ -117,16 +117,6 @@ func (n *Node) Catalog() *catalog.KV { return n.cat }
 // PID reports the partition this node serves.
 func (n *Node) PID() uint32 { return n.pid }
 
-// HasSnapshot reports whether this node currently has a loaded Tier-1
-// snapshot. OpenSampler's edge count is the deduplicated OutEdges figure
-// only when this is true; a caller reporting m's provenance checks it
-// after OpenSampler returns.
-func (n *Node) HasSnapshot() bool {
-	n.snapMu.RLock()
-	defer n.snapMu.RUnlock()
-	return n.snapshot != nil
-}
-
 // VertexCount scans the vertex-stub tag and counts entries -- the same
 // scan storeFragment.Vertices uses to enumerate a partition's vertices
 // (see fragment.go).
@@ -160,9 +150,10 @@ func (n *Node) VertexCount() (uint64, error) {
 // the raw per-type counters: a RAW count, since the counter is bumped
 // once per new (src, etype, dst, seq) adjacency row -- parallel edges
 // count separately, and it has no decrement path. That is acceptable
-// because m feeds a cost knob, not the epsilon/p_f guarantee. A caller
-// that needs to report which source was used can check HasSnapshot after
-// this call returns.
+// because m feeds a cost knob, not the epsilon/p_f guarantee. Which
+// source was used is stashed on the returned sampler at the same moment
+// it is decided (see RingSampler.EdgeCountSource) rather than left for a
+// caller to re-derive against a snapshot pointer that may have moved on.
 func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, uint64, error) {
 	n.snapMu.RLock()
 	snap, delta := n.snapshot, n.delta
@@ -197,14 +188,17 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
 	var src exec.CursorSource = kvSrc
 	m := rawTotal
+	mSource := "raw per-type counters (not deduplicated)"
 	if snap != nil {
 		src = exec.NewTieredCursorSource(snap, delta, kvSrc, etypes,
 			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
 		m = uint64(snap.OutEdges())
+		mSource = "snapshot (deduplicated)"
 	}
 
 	s := NewRingSampler(src, maxPinnedRuns)
 	s.AddCloser(kvSrc.Close)
+	s.setEdgeCountSource(mSource)
 	return s, m, nil
 }
 
