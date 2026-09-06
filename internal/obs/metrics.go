@@ -74,6 +74,30 @@ var (
 		Namespace: "triegraph", Name: "gc_pause_seconds",
 		Buckets: prometheus.ExponentialBuckets(0.00001, 4, 12),
 	})
+
+	// SSPPR metrics. NFR-6 states a p99 for personalized PageRank, and the
+	// push/walk split is what makes a miss diagnosable: the two phases have
+	// different fixes, and r_max is the knob that trades between them.
+	SSPPRDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "triegraph_ssppr_duration_seconds",
+		Help:    "SSPPR phase duration.",
+		Buckets: prometheus.ExponentialBuckets(0.0001, 4, 12),
+	}, []string{"phase"})
+
+	SSPPRPushEdges = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "triegraph_ssppr_push_edges_total",
+		Help: "Out-edges traversed by the SSPPR forward-push phase.",
+	})
+
+	SSPPRWalkSteps = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "triegraph_ssppr_walk_steps_total",
+		Help: "Random-walk hops taken by the SSPPR Monte Carlo phase.",
+	})
+
+	SSPPRRMax = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "triegraph_ssppr_rmax",
+		Help: "The r_max threshold chosen by the most recent SSPPR run.",
+	})
 )
 
 var registerOnce sync.Once
@@ -84,7 +108,8 @@ func MustRegister() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(QueryDuration, FragmentFanout, ArenaBytes,
 			RaftApplyDuration, LearnerLagTS, GCPauseSeconds,
-			RPCDuration, RPCInFlight, RPCDropped)
+			RPCDuration, RPCInFlight, RPCDropped,
+			SSPPRDuration, SSPPRPushEdges, SSPPRWalkSteps, SSPPRRMax)
 	})
 }
 
@@ -94,4 +119,20 @@ func MustRegister() {
 // touching the vec directly, so label discipline stays in one place.
 func ObserveQuery(op, space string, d float64) {
 	QueryDuration.WithLabelValues(op, space).Observe(d)
+}
+
+// ObserveSSPPR records one FORA run's cost. It takes primitives rather than
+// an analytics.Result so this package keeps no dependency on an algorithm
+// package; the call site does the unpacking.
+//
+// r_max is a gauge, so it reflects the most recent run only. That is the
+// right shape for a threshold whose whole job is to be re-chosen per query,
+// but it means a dashboard reading it should pair it with the counters
+// rather than treat it as a fleet-wide setting.
+func ObserveSSPPR(pushEdges, walkSteps uint64, rmax, pushSeconds, walkSeconds float64) {
+	SSPPRPushEdges.Add(float64(pushEdges))
+	SSPPRWalkSteps.Add(float64(walkSteps))
+	SSPPRRMax.Set(rmax)
+	SSPPRDuration.WithLabelValues("push").Observe(pushSeconds)
+	SSPPRDuration.WithLabelValues("walk").Observe(walkSeconds)
 }

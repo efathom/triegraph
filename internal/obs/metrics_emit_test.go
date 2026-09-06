@@ -51,3 +51,21 @@ func gcSamples(t *testing.T) uint64 {
 	}
 	return m.GetHistogram().GetSampleCount()
 }
+
+func TestObserveSSPPREmits(t *testing.T) {
+	MustRegister()
+	ObserveSSPPR(1234, 5678, 2.5e-8, 0.010, 0.040)
+
+	if got := testutil.ToFloat64(SSPPRPushEdges); got < 1234 {
+		t.Fatalf("push edges counter = %v, want at least 1234", got)
+	}
+	if got := testutil.ToFloat64(SSPPRWalkSteps); got < 5678 {
+		t.Fatalf("walk steps counter = %v, want at least 5678", got)
+	}
+	if got := testutil.ToFloat64(SSPPRRMax); got != 2.5e-8 {
+		t.Fatalf("r_max gauge = %v, want 2.5e-08", got)
+	}
+	if got := testutil.CollectAndCount(SSPPRDuration); got != 2 {
+		t.Fatalf("duration histogram has %d series, want 2 (push and walk)", got)
+	}
+}
