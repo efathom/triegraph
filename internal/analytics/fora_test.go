@@ -6,45 +6,6 @@ import (
 	"testing"
 )
 
-// exactPPR computes single-source PPR by power iteration under the same
-// teleport-to-source convention FORA uses: dangling rows of P are replaced
-// by e_s, so a dangling vertex keeps none of its own mass.
-func exactPPR(g MapGraph, src uint64, n uint64, alpha float64) map[uint64]float64 {
-	pi := map[uint64]float64{src: 1}
-	for iter := 0; iter < 200; iter++ {
-		next := map[uint64]float64{src: alpha}
-		for v, mass := range pi {
-			if mass == 0 {
-				continue
-			}
-			d := g.OutDegree(v)
-			if d == 0 {
-				next[src] += (1 - alpha) * mass // teleport to source
-				continue
-			}
-			share := (1 - alpha) * mass / float64(d)
-			g.OutNeighbors(v, func(w uint64) bool {
-				next[w] += share
-				return true
-			})
-		}
-		var delta float64
-		for v, m := range next {
-			delta += math.Abs(m - pi[v])
-		}
-		for v, m := range pi {
-			if _, ok := next[v]; !ok {
-				delta += m
-			}
-		}
-		pi = next
-		if delta < 1e-12 {
-			break
-		}
-	}
-	return pi
-}
-
 func randomGraph(r *rand.Rand, n uint64, p float64) MapGraph {
 	out := map[uint64][]uint64{}
 	for i := uint64(0); i < n; i++ {
@@ -65,7 +26,7 @@ func TestFORAVsExact(t *testing.T) {
 	g := randomGraph(r, n, 0.08)
 
 	const alpha = 0.2
-	exact := exactPPR(g, 7, n, alpha)
+	exact := ExactPPR(NewGraphSampler(g), 7, alpha)
 
 	est, _ := FORA(NewGraphSampler(g), 7, n, g.Edges(), SSPPRConfig{Alpha: alpha}, rand.New(rand.NewPCG(7, 7)))
 
@@ -115,7 +76,7 @@ func TestTunerGuardStopsPushEarlyWithoutBreakingAccuracy(t *testing.T) {
 	g := randomGraph(rand.New(rand.NewPCG(31, 32)), n, 0.06)
 	const alpha = 0.2
 	base := SSPPRConfig{Alpha: alpha, Epsilon: 0.5, Delta: 1.0 / float64(n), Pf: 0.1}
-	exact := exactPPR(g, 0, n, alpha)
+	exact := ExactPPR(NewGraphSampler(g), 0, alpha)
 
 	untripped := base
 	untripped.Tuner = NewTuner(1.0) // c=1: Equation 10's own assumption; the guard should not cut this short.
@@ -240,7 +201,7 @@ func TestFORATeleportsDanglingMassToSource(t *testing.T) {
 	const alpha = 0.2
 	cfg := SSPPRConfig{Alpha: alpha, Epsilon: 0.3, Delta: 0.01, Pf: 0.05}
 
-	exact := exactPPR(g, 0, n, alpha)
+	exact := ExactPPR(NewGraphSampler(g), 0, alpha)
 	est, _ := FORA(NewGraphSampler(g), 0, n, g.Edges(), cfg, rand.New(rand.NewPCG(21, 22)))
 
 	// Mass is conserved: nothing is lost at the sink.
