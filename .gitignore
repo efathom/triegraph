@@ -26,3 +26,6 @@ internal/bolt/testdata/fuzz/
 
 # SDD subagent workspace (ledger, briefs, review packages)
 /.superpowers/
+
+# Harness-created git worktrees and local agent state
+/.claude/
