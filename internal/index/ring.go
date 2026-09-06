@@ -283,6 +283,9 @@ func (r *Ring) cursor(key uint64) Cursor {
 		return NewSliceCursor(nil)
 	}
 	if !r.a.Pin() {
+		// The arena is gone: the caller kept the Ring past its last
+		// reference. Report it rather than handing back a view into
+		// unmapped memory.
 		return NewErrCursor(fmt.Errorf("index: ring: snapshot has been released"))
 	}
 	return &ringCursor{

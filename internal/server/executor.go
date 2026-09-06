@@ -144,32 +144,48 @@ func (n *Node) VertexCount() (uint64, error) {
 // with the sampler's pins, so a caller has one thing to defer rather than
 // two.
 //
-// The edge count comes from the snapshot's OutEdges when a snapshot is
-// loaded -- the deduplicated count Equation 10 wants. With no snapshot
-// there is no deduplicated count available at all, so it falls back to
-// the raw per-type counters: a RAW count, since the counter is bumped
-// once per new (src, etype, dst, seq) adjacency row -- parallel edges
-// count separately, and it has no decrement path. That is acceptable
-// because m feeds a cost knob, not the epsilon/p_f guarantee. Which
-// source was used is stashed on the returned sampler at the same moment
-// it is decided (see RingSampler.EdgeCountSource) rather than left for a
-// caller to re-derive against a snapshot pointer that may have moved on.
+// The edge count is the snapshot's OutEdges only for a WHOLE-GRAPH run --
+// the deduplicated count Equation 10 wants. Every other case reads the
+// per-type counters instead:
+//
+//   - No snapshot: there is no deduplicated count available at all.
+//   - A non-empty etypes: OutEdges counts EVERY edge type in the snapshot,
+//     not the requested subset, so using it on a typed run hands FORA an m
+//     larger than the graph the sampler will actually walk. r_max comes out
+//     too small and the push over-runs, on exactly the typed path Decision 2
+//     exists to make cheap. Restricting the per-type counters to the
+//     requested types keeps m and the sampler's view of the graph talking
+//     about the same edges.
+//
+// A per-type count is RAW: the counter is bumped once per new (src, etype,
+// dst, seq) adjacency row -- parallel edges count separately, and it has no
+// decrement path. That is acceptable because m feeds a cost knob, not the
+// epsilon/p_f guarantee, but it must not be reported as deduplicated, so
+// the two raw cases carry their own labels. Which source was used is
+// stashed on the returned sampler at the same moment it is decided (see
+// RingSampler.EdgeCountSource) rather than left for a caller to re-derive
+// against a snapshot pointer that may have moved on.
 func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, uint64, error) {
 	n.snapMu.RLock()
 	snap, delta := n.snapshot, n.delta
 	dirty := n.dirtySnapshot()
 	n.snapMu.RUnlock()
 
-	// When etypes is empty, ForEachEdgeTypeCount gives both the type list
-	// the cursor source needs AND the raw edge total the no-snapshot
-	// fallback needs, in one pass -- no separate enumeration call needed.
-	var rawTotal uint64
+	var m uint64
+	var mSource string
 	if len(etypes) == 0 {
+		// ForEachEdgeTypeCount gives both the type list the cursor source
+		// needs AND the raw edge total, in one pass -- no separate
+		// enumeration call needed. The total is summed only when it will be
+		// used: with a snapshot loaded, m comes from OutEdges and the sum
+		// would be built and thrown away.
 		var all []uint16
 		err := n.store.ViewAt(0, func(x *kv.Txn) error {
 			return x.ForEachEdgeTypeCount(n.pid, func(etype uint16, cnt uint64) error {
 				all = append(all, etype)
-				rawTotal += cnt
+				if snap == nil {
+					m += cnt
+				}
 				return nil
 			})
 		})
@@ -177,23 +193,25 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 			return nil, 0, err
 		}
 		etypes = all
-	} else if snap == nil {
+		mSource = "raw per-type counters (not deduplicated)"
+		if snap != nil {
+			m = uint64(snap.OutEdges())
+			mSource = "snapshot (deduplicated)"
+		}
+	} else {
 		total, err := n.rawEdgeCount(etypes)
 		if err != nil {
 			return nil, 0, err
 		}
-		rawTotal = total
+		m = total
+		mSource = "raw per-type counters for the requested types (not deduplicated)"
 	}
 
 	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
 	var src exec.CursorSource = kvSrc
-	m := rawTotal
-	mSource := "raw per-type counters (not deduplicated)"
 	if snap != nil {
 		src = exec.NewTieredCursorSource(snap, delta, kvSrc, etypes,
 			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
-		m = uint64(snap.OutEdges())
-		mSource = "snapshot (deduplicated)"
 	}
 
 	s := NewRingSampler(src, maxPinnedRuns)
@@ -203,9 +221,9 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 }
 
 // rawEdgeCount sums the per-type EdgeTypeCount counters for the given
-// types. Only used when the caller supplies an explicit non-empty etypes
-// and no snapshot is loaded -- the empty-etypes path above gets both the
-// type list and this sum from one ForEachEdgeTypeCount pass.
+// types. Used whenever the caller supplies an explicit non-empty etypes,
+// snapshot or not -- the empty-etypes path above gets both the type list
+// and its own sum from one ForEachEdgeTypeCount pass.
 func (n *Node) rawEdgeCount(etypes []uint16) (uint64, error) {
 	var total uint64
 	err := n.store.ViewAt(0, func(x *kv.Txn) error {

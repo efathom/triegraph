@@ -136,3 +136,87 @@ func TestOpenSamplerOverASnapshotUsesDeduplicatedOutEdges(t *testing.T) {
 		t.Errorf("EdgeCountSource = %q, want the snapshot label", got)
 	}
 }
+
+// A typed run must be sized by the types it will actually walk.
+//
+// snap.OutEdges() is a WHOLE-GRAPH count: it sums every OUT run in the
+// Ring, across every edge type the snapshot carries. Handing that to FORA
+// for a run restricted to one edge type makes m too large, so r_max =
+// 1/sqrt(c*m*W) comes out too small and the push over-runs -- on exactly
+// the typed fast path Decision 2 exists to make cheap. The per-type
+// counters restricted to the requested types are the count that matches
+// the sampler's own view of the graph.
+//
+// The fixture makes the two counts differ by a factor of 4, so an
+// implementation that reached for OutEdges again fails on the number and
+// not merely on the label.
+func TestOpenSamplerOverASnapshotSizesATypedSubsetFromPerTypeCounters(t *testing.T) {
+	n, err := Open(Options{PID: 1, InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+
+	if err := n.Seed(func(w Writer) error {
+		var vs []uint64
+		for i := 1; i <= 4; i++ {
+			v, err := w.Vertex("P", map[string]any{"id": i})
+			if err != nil {
+				return err
+			}
+			vs = append(vs, v)
+		}
+		// One K edge, three L edges.
+		if err := w.Edge(vs[0], "K", vs[1]); err != nil {
+			return err
+		}
+		if err := w.Edge(vs[0], "L", vs[2]); err != nil {
+			return err
+		}
+		if err := w.Edge(vs[0], "L", vs[3]); err != nil {
+			return err
+		}
+		return w.Edge(vs[1], "L", vs[2])
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		t.Fatalf("rebuild snapshot: %v", err)
+	}
+
+	kid, err := n.cat.EnsureEdgeType("K")
+	if err != nil {
+		t.Fatalf("edge type: %v", err)
+	}
+
+	n.snapMu.RLock()
+	whole := uint64(n.snapshot.OutEdges())
+	n.snapMu.RUnlock()
+	if whole != 4 {
+		t.Fatalf("fixture: snapshot OutEdges = %d, want 4", whole)
+	}
+
+	smp, m, err := n.OpenSampler([]uint16{kid}, 0)
+	if err != nil {
+		t.Fatalf("OpenSampler: %v", err)
+	}
+	defer smp.Close()
+	if err := smp.Err(); err != nil {
+		t.Fatalf("sampler recorded: %v", err)
+	}
+
+	if m == whole {
+		t.Errorf("m = %d is the whole-graph OutEdges: the typed subset was sized "+
+			"against every edge type, not the one requested", m)
+	}
+	if m != 1 {
+		t.Errorf("m = %d, want the 1 edge of type K", m)
+	}
+	// The per-type counters are RAW -- one bump per (src, etype, dst, seq)
+	// adjacency row, no decrement path -- so the label must not claim the
+	// deduplication OutEdges would have given.
+	const want = "raw per-type counters for the requested types (not deduplicated)"
+	if got := smp.EdgeCountSource(); got != want {
+		t.Errorf("EdgeCountSource = %q, want %q", got, want)
+	}
+}
