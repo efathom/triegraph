@@ -39,17 +39,43 @@ var _ analytics.NeighborSampler = (*RingSampler)(nil)
 // memoized, so a run pins the snapshot arena for its whole walk phase. That
 // is safe by construction -- RebuildSnapshot may swap the snapshot, and the
 // old mapping survives until its last pin drops -- but it is a real memory
-// commitment, so maxPinnedRuns bounds how many are held and eviction is
-// least-recently-used. Close releases all of them plus the pool, and is
-// mandatory: callers defer it, including on error paths.
+// commitment, so maxPinnedRuns bounds how many are held and eviction drops
+// the least recently USED run (every lookup, hit or miss, refreshes the
+// run's use stamp). Least-recently-OPENED would be the wrong policy here:
+// a walk phase concentrates on the same hub set for its whole life, so
+// evicting by open order evicts the hottest hubs first and re-opens them
+// immediately. Close releases all of them plus the pool, and is mandatory:
+// callers defer it, including on error paths.
+//
+// CONCURRENCY. Every method except Close may be called from several
+// goroutines. OutDegree and SampleOut read the run under s.mu; OutNeighbors
+// cannot (its yield callback re-enters the sampler, so holding the lock
+// across it would deadlock) and instead marks the run in use for the
+// duration of the enumeration, which makes eviction skip it. Close is the
+// exception -- it releases every pin unconditionally -- so it must not run
+// concurrently with any other call. FORA drives one sampler from one
+// goroutine, which satisfies that trivially.
+//
+// STALENESS. A sampler captures the snapshot, delta and dirty set that
+// existed when it was opened, and memoizes each run on first touch for its
+// whole life. A sampler held across writes therefore serves increasingly
+// stale adjacency: neither a later RebuildSnapshot nor a newly dirtied
+// vertex is visible to it. That is exactly what an analytics run wants (a
+// consistent graph for the whole computation), but it means a long-lived
+// sampler is not a general read path. Open one per computation.
 type RingSampler struct {
 	src      exec.CursorSource
 	sampling exec.SamplingCursorSource // nil when src has no fast path
 	maxPins  int
 
-	mu       sync.Mutex
-	runs     map[uint64]*sampleRun
-	lru      []uint64 // vids with a live pin, oldest first
+	mu     sync.Mutex
+	runs   map[uint64]*sampleRun
+	pinned []uint64 // vids holding a live snapshot pin, unordered
+	// clock stamps each run's last use. A counter rather than an ordered
+	// list because the hot path is the lookup, not the eviction: stamping
+	// is O(1) per hit, and the O(len(pinned)) scan for the oldest run runs
+	// only when the cap is actually exceeded.
+	clock    uint64
 	pool     *arena.Pool
 	pinnedAr map[*arena.Arena]bool // materialization segments we hold pins on
 	fastHits uint64
@@ -66,6 +92,14 @@ type RingSampler struct {
 type sampleRun struct {
 	view *index.RunView // path 1
 	keys []uint64       // path 2
+	// used is the clock tick of this run's last lookup; eviction drops the
+	// smallest.
+	used uint64
+	// inUse is how many enumerations are currently reading this run.
+	// Eviction skips a run with inUse > 0, which is what keeps
+	// OutNeighbors from reading through a view that a re-entrant open
+	// released mid-iteration.
+	inUse int
 }
 
 func (r *sampleRun) len() int {
@@ -101,7 +135,9 @@ func NewRingSampler(src exec.CursorSource, maxPinnedRuns int) *RingSampler {
 }
 
 func (s *RingSampler) OutDegree(v uint64) int {
-	r := s.get(v)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.getLocked(v)
 	if r == nil {
 		return 0
 	}
@@ -110,11 +146,22 @@ func (s *RingSampler) OutDegree(v uint64) int {
 
 // OutNeighbors enumerates in ascending order, matching the sorted run
 // SampleOut draws from, so an index means the same vertex in both.
+//
+// The run is marked in use for the whole enumeration. It has to be: yield
+// re-enters the sampler (FORA's push callback asks for each neighbour's
+// out-degree, which can open a fresh run and trip eviction), and without
+// the mark the run being iterated is a normal eviction candidate -- so its
+// view gets Released() and the remaining r.at(i) calls read a mapping
+// nothing pins any more, which index.RunView explicitly forbids. Holding
+// s.mu across yield instead would deadlock on that same re-entrancy.
+// The release is deferred so an early `return false` from yield still
+// unmarks the run.
 func (s *RingSampler) OutNeighbors(v uint64, yield func(w uint64) bool) {
-	r := s.get(v)
+	r := s.acquire(v)
 	if r == nil {
 		return
 	}
+	defer s.releaseRun(r)
 	for i := 0; i < r.len(); i++ {
 		if !yield(r.at(i)) {
 			return
@@ -123,10 +170,14 @@ func (s *RingSampler) OutNeighbors(v uint64, yield func(w uint64) bool) {
 }
 
 func (s *RingSampler) SampleOut(v uint64, rng *rand.Rand) (uint64, bool) {
-	r := s.get(v)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.getLocked(v)
 	if r == nil || r.len() == 0 {
 		return 0, false
 	}
+	// Read under the lock: rng.IntN cannot re-enter the sampler, so unlike
+	// OutNeighbors there is no reason to expose the run to eviction here.
 	return r.at(rng.IntN(r.len())), true
 }
 
@@ -136,18 +187,25 @@ func (s *RingSampler) Err() error {
 	return s.err
 }
 
-// FastPathHits and PinnedRuns are for tests and metrics: the hit rate is
-// what tells an operator whether typed PPR is worth routing for.
+// FastPathHits counts zero-copy path-1 OPENS, not a hit rate: there is no
+// miss denominator in it, and a vertex re-opened after eviction is counted
+// again every time. So it can exceed the number of distinct vertices
+// touched (and does, at a small maxPinnedRuns), and it is a measure of how
+// much work the fast path absorbed rather than of what fraction of lookups
+// took it. Tests use it as proof the path ran at all; operators use it
+// against MaterializedRuns to see whether typed PPR is worth routing for.
 func (s *RingSampler) FastPathHits() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.fastHits
 }
 
+// PinnedRuns is how many path-1 runs currently hold a snapshot pin, bounded
+// by maxPinnedRuns except while an in-use run blocks its own eviction.
 func (s *RingSampler) PinnedRuns() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.lru)
+	return len(s.pinned)
 }
 
 // MaterializedRuns counts successful path-2 allocations: vertices drained
@@ -217,7 +275,7 @@ func (s *RingSampler) Close() {
 		}
 	}
 	s.runs = map[uint64]*sampleRun{}
-	s.lru = nil
+	s.pinned = nil
 	for a := range s.pinnedAr {
 		a.Unpin()
 	}
@@ -232,23 +290,24 @@ func (s *RingSampler) Close() {
 	s.closers = nil
 }
 
-// get returns v's memoized run, opening it on first touch. It returns nil
-// when the run could not be opened; the reason is on s.err if it was a
-// failure rather than a genuinely empty adjacency.
-func (s *RingSampler) get(v uint64) *sampleRun {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// getLocked returns v's memoized run, opening it on first touch, and
+// refreshes its use stamp so eviction sees a genuine LRU order. It returns
+// nil when the run could not be opened; the reason is on s.err if it was a
+// failure rather than a genuinely empty adjacency. s.mu must be held.
+func (s *RingSampler) getLocked(v uint64) *sampleRun {
 	if s.closed {
 		return nil
 	}
+	s.clock++
 	if r, ok := s.runs[v]; ok {
+		r.used = s.clock
 		return r
 	}
 	if s.sampling != nil {
 		if view, ok := s.sampling.OutRun(v); ok {
-			r := &sampleRun{view: view}
+			r := &sampleRun{view: view, used: s.clock}
 			s.runs[v] = r
-			s.lru = append(s.lru, v)
+			s.pinned = append(s.pinned, v)
 			s.fastHits++
 			s.evictLocked()
 			return r
@@ -261,9 +320,33 @@ func (s *RingSampler) get(v uint64) *sampleRun {
 		}
 		return nil
 	}
-	r := &sampleRun{keys: keys}
+	r := &sampleRun{keys: keys, used: s.clock}
 	s.runs[v] = r
 	return r
+}
+
+// acquire is getLocked plus a claim on the run, for a caller that must read
+// it after dropping s.mu. Every acquire is paired with a releaseRun.
+func (s *RingSampler) acquire(v uint64) *sampleRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.getLocked(v)
+	if r != nil {
+		r.inUse++
+	}
+	return r
+}
+
+// releaseRun drops a claim taken by acquire and re-runs eviction: the run
+// just freed may be the one that was over the cap all along, and eviction
+// skipped it while it was in use.
+func (s *RingSampler) releaseRun(r *sampleRun) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.inUse > 0 {
+		r.inUse--
+	}
+	s.evictLocked()
 }
 
 // materializeLocked drains v's cursor once into the pool. The cursor
@@ -309,13 +392,37 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	return view, nil
 }
 
-// evictLocked drops least-recently-opened pinned views back to the cap.
-// Only path-1 runs are evicted; materialized runs live in the pool until
-// Close, where they cost memory but hold no snapshot pin.
+// evictLocked drops least-recently-used pinned views back to the cap. Only
+// path-1 runs are evicted; materialized runs live in the pool until Close,
+// where they cost memory but hold no snapshot pin.
+//
+// A run that some enumeration is currently reading (inUse > 0) is skipped,
+// never released -- that is the whole guard against OutNeighbors reading
+// through a torn-down view. When every pinned run is in use the loop evicts
+// NOTHING and returns: exceeding the cap by the handful of runs a call
+// stack can hold at once is a bounded memory overshoot, whereas spinning or
+// blocking here would hang the push phase that is holding them.
 func (s *RingSampler) evictLocked() {
-	for len(s.lru) > s.maxPins {
-		v := s.lru[0]
-		s.lru = s.lru[1:]
+	for len(s.pinned) > s.maxPins {
+		oldest := -1
+		for i, v := range s.pinned {
+			r, ok := s.runs[v]
+			if !ok {
+				oldest = i // stale bookkeeping: drop the entry
+				break
+			}
+			if r.inUse > 0 {
+				continue
+			}
+			if oldest < 0 || r.used < s.runs[s.pinned[oldest]].used {
+				oldest = i
+			}
+		}
+		if oldest < 0 {
+			return // every pinned run is being read; evict nothing
+		}
+		v := s.pinned[oldest]
+		s.pinned = append(s.pinned[:oldest], s.pinned[oldest+1:]...)
 		if r, ok := s.runs[v]; ok {
 			if r.view != nil {
 				r.view.Release()

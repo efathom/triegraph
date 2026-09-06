@@ -286,6 +286,17 @@ func ssppr(args []string) int {
 		log.Printf("vertex count: %v", err)
 		return 1
 	}
+	// Delta and Pf are 1/vcount, so an empty partition makes both +Inf, W
+	// NaN and r_max NaN. That currently limps through only because
+	// uint64(math.Ceil(NaN)) happens to be 0 on this platform -- Go leaves
+	// the result of an out-of-range float-to-integer conversion
+	// implementation-defined -- and it would report a clean run over a
+	// graph that does not exist. Fail loudly instead.
+	if vcount == 0 {
+		log.Printf("no vertices in --data %q: ssppr needs a loaded graph, "+
+			"since Delta and Pf are 1/vertices and would be infinite", *data)
+		return 1
+	}
 	cfg := analytics.SSPPRConfig{
 		Alpha: 0.2, Epsilon: *epsilon,
 		Delta: 1 / float64(vcount), Pf: 1 / float64(vcount),

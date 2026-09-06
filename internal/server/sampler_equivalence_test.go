@@ -72,7 +72,7 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 	defer mem.Close()
 	// maxPins is deliberately small, not the production-scale default.
 	// Distinct opens (measured: 29) comfortably exceed it, which forces
-	// evictLocked to actually run: the least-recently-opened pinned view
+	// evictLocked to actually run: the least-recently-used pinned view
 	// is released and, if touched again, re-opened from scratch. That
 	// evict-and-reopen boundary is one of the four failure modes this
 	// test exists to catch (see the package doc above evictLocked in
@@ -126,7 +126,7 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 	// Breadth, not just size: FastPathHits counts every open of a
 	// zero-copy view, including a re-open after eviction, so at the small
 	// maxPins below it runs far higher than the ~29 distinct vertices
-	// touched -- measured 1175, since the walk phase keeps revisiting the
+	// touched -- measured 1118, since the walk phase keeps revisiting the
 	// same hub set and each revisit past the cap is a fresh open. The
 	// floor is still meaningful: it requires real, repeated pressure on
 	// the sampler, not the ~18 opens the original n=3000 fixture gave
@@ -139,7 +139,7 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 			"stressed broadly enough for this comparison to be meaningful", fastHits, minFastPathHits)
 	}
 	// Eviction must actually have fired, not merely been possible.
-	// evictLocked runs only when len(lru) > maxPins, so more distinct
+	// evictLocked runs only when len(pinned) > maxPins, so more distinct
 	// opens than the cap forces at least one release-and-later-reopen --
 	// the boundary where a memoized view is torn down and, if the vertex
 	// is touched again, rebuilt from scratch. FastPathHits exceeding
@@ -151,7 +151,10 @@ func TestSamplerEquivalenceInMemoryVersusStorage(t *testing.T) {
 			"(more opens than the pin cap allows) and did not -- the evict-and-reopen "+
 			"path went unexercised", fastHits, maxPins)
 	}
-	// PinnedRuns must never exceed the cap; evictLocked's invariant.
+	// PinnedRuns must be back at or below the cap. evictLocked skips a run
+	// an enumeration is currently reading, so the bound can be exceeded
+	// transiently mid-push; by the time FORA has returned nothing is in use
+	// and the cap must hold exactly.
 	if got := sto.PinnedRuns(); got > maxPins {
 		t.Fatalf("PinnedRuns = %d, want <= maxPins = %d: eviction failed to keep the "+
 			"pinned set bounded", got, maxPins)

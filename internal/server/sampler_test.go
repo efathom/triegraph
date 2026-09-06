@@ -64,8 +64,15 @@ func TestRingSamplerMaterializationPath(t *testing.T) {
 
 // The three views must agree inside one object. Merging GraphView and the
 // sampler into one interface makes cross-OBJECT disagreement impossible,
-// but not self-inconsistency: OutDegree and SampleOut answer from a
-// materialized run while OutNeighbors reads a live cursor.
+// but not self-inconsistency.
+//
+// The specific hazard this was first written against -- OutDegree and
+// SampleOut answering from a materialized run while OutNeighbors read a
+// live cursor, so the two could drift -- no longer exists: all three now
+// go through the same memoized sampleRun. The test stays as a regression
+// guard on that structure. It fails if anyone reintroduces a second read
+// path for one of the three, or breaks the ascending-order guarantee that
+// makes an index name the same vertex in an enumeration and a draw.
 func TestRingSamplerViewsAgreeInternally(t *testing.T) {
 	src := mapSource{out: map[uint64][]uint64{1: {9, 4, 7}}}
 	s := NewRingSampler(src, 8)

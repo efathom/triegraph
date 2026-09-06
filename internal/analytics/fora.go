@@ -142,6 +142,15 @@ type Result struct {
 // e_s). Global PageRank in internal/pie/algo uses uniform redistribution
 // instead; that divergence is intended, because Graphalytics fixes the
 // convention there and "personalized" fixes it here.
+//
+// FAILURE CONTRACT. FORA returns (nil, res) when the sampler reports an
+// error: a storage failure cannot be folded into an estimate, and returning
+// a partial map would look exactly like a clean answer over a sparser
+// graph. res is still filled in with the work done up to the failure, so a
+// caller can log it. A nil map is the only in-band signal, so callers MUST
+// check smp.Err() to learn what went wrong -- and should check it even on a
+// non-nil map if they hold the sampler afterwards, since the error field is
+// sticky.
 func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand) (map[uint64]float64, Result) {
 	cfg.defaults(n)
 
@@ -250,6 +259,14 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 			// damped by (1-alpha) and decays geometrically.
 			residue[src] += mass
 			pushIfActive(src)
+			// This branch pushes one edge too -- the virtual edge to s that
+			// deg()'s dangling convention invents -- so it must be counted.
+			// Leaving it out understates push work on a sink-heavy graph,
+			// which both inflates Tuner.Observe's measured per-push cost
+			// (the same duration divided by fewer edges) and shrinks the
+			// online guard's left-hand side, so the guard stops the push
+			// later than the cost model says it should.
+			res.PushEdges++
 			continue
 		}
 		smp.OutNeighbors(it.v, func(w uint64) bool {
