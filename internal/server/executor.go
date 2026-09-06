@@ -117,6 +117,116 @@ func (n *Node) Catalog() *catalog.KV { return n.cat }
 // PID reports the partition this node serves.
 func (n *Node) PID() uint32 { return n.pid }
 
+// HasSnapshot reports whether this node currently has a loaded Tier-1
+// snapshot. OpenSampler's edge count is the deduplicated OutEdges figure
+// only when this is true; a caller reporting m's provenance checks it
+// after OpenSampler returns.
+func (n *Node) HasSnapshot() bool {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return n.snapshot != nil
+}
+
+// VertexCount scans the vertex-stub tag and counts entries -- the same
+// scan storeFragment.Vertices uses to enumerate a partition's vertices
+// (see fragment.go).
+func (n *Node) VertexCount() (uint64, error) {
+	var count uint64
+	err := n.store.ViewAt(0, func(x *kv.Txn) error {
+		prefix := kv.PartitionTagPrefix(n.pid, kv.TagVertexStub)
+		return x.ScanPrefix(prefix, func(k, _ []byte) error {
+			if _, ok := kv.OwnerVID(k); ok {
+				count++
+			}
+			return nil
+		})
+	})
+	return count, err
+}
+
+// OpenSampler builds a neighbour sampler over this node's current index
+// stack, plus the edge count FORA's r_max wants.
+//
+// etypes empty means every type the node carries. maxPinnedRuns <= 0 takes
+// the sampler's default.
+//
+// The returned sampler owns the KV cursor source: Close releases it along
+// with the sampler's pins, so a caller has one thing to defer rather than
+// two.
+//
+// The edge count comes from the snapshot's OutEdges when a snapshot is
+// loaded -- the deduplicated count Equation 10 wants. With no snapshot
+// there is no deduplicated count available at all, so it falls back to
+// the raw per-type counters: a RAW count, since the counter is bumped
+// once per new (src, etype, dst, seq) adjacency row -- parallel edges
+// count separately, and it has no decrement path. That is acceptable
+// because m feeds a cost knob, not the epsilon/p_f guarantee. A caller
+// that needs to report which source was used can check HasSnapshot after
+// this call returns.
+func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, uint64, error) {
+	n.snapMu.RLock()
+	snap, delta := n.snapshot, n.delta
+	dirty := n.dirtySnapshot()
+	n.snapMu.RUnlock()
+
+	// When etypes is empty, ForEachEdgeTypeCount gives both the type list
+	// the cursor source needs AND the raw edge total the no-snapshot
+	// fallback needs, in one pass -- no separate enumeration call needed.
+	var rawTotal uint64
+	if len(etypes) == 0 {
+		var all []uint16
+		err := n.store.ViewAt(0, func(x *kv.Txn) error {
+			return x.ForEachEdgeTypeCount(n.pid, func(etype uint16, cnt uint64) error {
+				all = append(all, etype)
+				rawTotal += cnt
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		etypes = all
+	} else if snap == nil {
+		total, err := n.rawEdgeCount(etypes)
+		if err != nil {
+			return nil, 0, err
+		}
+		rawTotal = total
+	}
+
+	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
+	var src exec.CursorSource = kvSrc
+	m := rawTotal
+	if snap != nil {
+		src = exec.NewTieredCursorSource(snap, delta, kvSrc, etypes,
+			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
+		m = uint64(snap.OutEdges())
+	}
+
+	s := NewRingSampler(src, maxPinnedRuns)
+	s.AddCloser(kvSrc.Close)
+	return s, m, nil
+}
+
+// rawEdgeCount sums the per-type EdgeTypeCount counters for the given
+// types. Only used when the caller supplies an explicit non-empty etypes
+// and no snapshot is loaded -- the empty-etypes path above gets both the
+// type list and this sum from one ForEachEdgeTypeCount pass.
+func (n *Node) rawEdgeCount(etypes []uint16) (uint64, error) {
+	var total uint64
+	err := n.store.ViewAt(0, func(x *kv.Txn) error {
+		for _, et := range etypes {
+			c, err := x.EdgeTypeCount(n.pid, et)
+			if err != nil {
+				return err
+			}
+			total += c
+		}
+		return nil
+	})
+	return total, err
+}
+
 // plan parses and plans a query, reusing a cached plan when one matches.
 //
 // The cache key is the query's canonical form with literals stripped, and

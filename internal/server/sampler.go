@@ -54,6 +54,8 @@ type RingSampler struct {
 	pinnedAr map[*arena.Arena]bool // materialization segments we hold pins on
 	fastHits uint64
 	matRuns  uint64
+	matBytes int
+	closers  []func()
 	err      error
 	closed   bool
 }
@@ -158,6 +160,26 @@ func (s *RingSampler) MaterializedRuns() int {
 	return int(s.matRuns)
 }
 
+// MaterializedBytes reports the bytes copied into the materialization pool
+// across the sampler's life. Total materialization is sum-of-degrees over
+// touched vertices, unbounded in the worst case, so this is what sizes
+// maxPinnedRuns and the arena segment against a real workload rather than
+// a guess.
+func (s *RingSampler) MaterializedBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.matBytes
+}
+
+// AddCloser registers a cleanup to run at Close, so a caller that built the
+// underlying cursor source can tie its lifetime to the sampler's instead of
+// handing the caller a second thing to remember to close.
+func (s *RingSampler) AddCloser(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closers = append(s.closers, f)
+}
+
 // Close releases every pin and the pool. Idempotent.
 func (s *RingSampler) Close() {
 	s.mu.Lock()
@@ -181,6 +203,10 @@ func (s *RingSampler) Close() {
 		_ = s.pool.Close()
 		s.pool = nil
 	}
+	for _, f := range s.closers {
+		f()
+	}
+	s.closers = nil
 }
 
 // get returns v's memoized run, opening it on first touch. It returns nil
@@ -256,6 +282,7 @@ func (s *RingSampler) materializeLocked(v uint64) ([]uint64, error) {
 	// and copied. Counting earlier (e.g. right after Alloc) would count a
 	// run whose Pin() then failed, even though no data was ever copied.
 	s.matRuns++
+	s.matBytes += len(tmp) * 8
 	return view, nil
 }
 

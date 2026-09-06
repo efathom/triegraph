@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"sort"
 	"time"
 
+	"triegraph/internal/analytics"
 	"triegraph/internal/ldbc"
 	"triegraph/internal/obs"
 	"triegraph/internal/server"
@@ -28,6 +30,8 @@ func run() int {
 		return load(os.Args[2:])
 	case "query":
 		return query(os.Args[2:])
+	case "ssppr":
+		return ssppr(os.Args[2:])
 	default:
 		usage()
 		return 2
@@ -37,6 +41,7 @@ func run() int {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench query --data <dir> [--repeat N]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
 }
 
 func load(args []string) int {
@@ -231,4 +236,95 @@ func pct(sorted []time.Duration, p float64) time.Duration {
 		i = len(sorted) - 1
 	}
 	return sorted[i].Round(time.Microsecond)
+}
+
+// ssppr is the M3 exit-gate measurement: FORA over a real (or in-memory)
+// node, reporting the push/walk work split, p50/p99 latency, the snapshot
+// fast-path hit rate, and materialized runs/bytes -- the numbers the spec
+// needs to size maxPinnedRuns and the arena segment against a real
+// workload rather than a guess.
+func ssppr(args []string) int {
+	fs := flag.NewFlagSet("ssppr", flag.ExitOnError)
+	data := fs.String("data", "", "storage directory (empty = in-memory)")
+	source := fs.Uint64("source", 0, "source vertex id")
+	epsilon := fs.Float64("epsilon", 0.5, "relative error")
+	k := fs.Int("k", 20, "top-k for the recall measurement")
+	repeat := fs.Int("repeat", 20, "runs to time")
+	exact := fs.Bool("exact", false, "also compute exact PPR and report recall@k (slow)")
+	_ = fs.Parse(args)
+	if *repeat < 1 {
+		*repeat = 1
+	}
+
+	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	if err != nil {
+		log.Printf("open: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := n.Close(); err != nil {
+			log.Printf("close: %v", err)
+		}
+	}()
+
+	// A pinned cost ratio, so repeated runs are comparable. A learning
+	// tuner would make run 20 do different work than run 1 and turn the
+	// reported percentiles into a measurement of the tuner rather than of
+	// FORA.
+	tuner := analytics.NewTuner(1.0)
+
+	smp, m, err := n.OpenSampler(nil, 0)
+	if err != nil {
+		log.Printf("open sampler: %v", err)
+		return 1
+	}
+	defer smp.Close()
+	mSource := "raw per-type counters (not deduplicated)"
+	if n.HasSnapshot() {
+		mSource = "snapshot (deduplicated)"
+	}
+
+	vcount, err := n.VertexCount()
+	if err != nil {
+		log.Printf("vertex count: %v", err)
+		return 1
+	}
+	cfg := analytics.SSPPRConfig{
+		Alpha: 0.2, Epsilon: *epsilon,
+		Delta: 1 / float64(vcount), Pf: 1 / float64(vcount),
+		Tuner: tuner,
+	}
+
+	times := make([]time.Duration, 0, *repeat)
+	var last map[uint64]float64
+	var res analytics.Result
+	for i := 0; i < *repeat; i++ {
+		start := time.Now()
+		last, res = analytics.FORA(smp, *source, vcount, m,
+			cfg, rand.New(rand.NewPCG(uint64(i), 7)))
+		times = append(times, time.Since(start))
+		if err := smp.Err(); err != nil {
+			log.Printf("sampler: %v", err)
+			return 1
+		}
+		obs.ObserveSSPPR(res.PushEdges, res.WalkSteps, res.RMax,
+			res.PushDuration.Seconds(), res.WalkDuration.Seconds())
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+
+	fmt.Printf("vertices        %d\n", vcount)
+	fmt.Printf("edges (m)       %d (%s)\n", m, mSource)
+	fmt.Printf("r_max           %g (%s)\n", res.RMax, res.RMaxSource)
+	fmt.Printf("push edges      %d\n", res.PushEdges)
+	fmt.Printf("walks / steps   %d / %d\n", res.Walks, res.WalkSteps)
+	fmt.Printf("p50 / p99       %v / %v\n", pct(times, 0.50), pct(times, 0.99))
+	fmt.Printf("fast-path hits  %d\n", smp.FastPathHits())
+	fmt.Printf("materialized    %d runs, %d bytes\n",
+		smp.MaterializedRuns(), smp.MaterializedBytes())
+
+	if *exact {
+		ref := analytics.ExactPPR(smp, *source, cfg.Alpha)
+		fmt.Printf("recall@%d       %.3f\n", *k, analytics.RecallAtK(last, ref, *k))
+	}
+	return 0
 }

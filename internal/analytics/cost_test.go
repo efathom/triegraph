@@ -185,7 +185,7 @@ func TestLearningTunerFollowsObservations(t *testing.T) {
 func TestLearningTunerIgnoresDegenerateObservations(t *testing.T) {
 	tn := NewLearningTuner()
 	before := tn.CostRatio()
-	tn.Observe(Result{})                                          // all zero
+	tn.Observe(Result{})                                         // all zero
 	tn.Observe(Result{PushEdges: 10, PushDuration: time.Second}) // no walks
 	if got := tn.CostRatio(); got != before || math.IsNaN(got) || math.IsInf(got, 0) {
 		t.Fatalf("CostRatio = %g after degenerate observations, want %g", got, before)
