@@ -23,6 +23,15 @@ var ErrNoFixpoint = errors.New("pie: no fixpoint within the superstep cap")
 // names the partition that was lagging.
 var ErrBarrierInvariant = errors.New("pie: barrier invariant violated: sent/received counts disagree")
 
+// ErrFragmentFailed means a fragment reported that it cannot continue, and
+// the barrier aborted the run for everyone rather than letting the others
+// wait out their deadline on a run that is already over.
+//
+// It is distinct from ErrBarrierInvariant on purpose. An invariant violation
+// is "somebody stopped talking and we do not know why"; this is "somebody
+// told us why", and the message carries their reason.
+var ErrFragmentFailed = errors.New("pie: fragment failed")
+
 type Options struct {
 	// MaxSupersteps bounds a run. An algorithm that does not converge must
 	// fail loudly rather than spin: 0 means 100.
@@ -111,9 +120,13 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 	// reports them and hands them back for the fold, which is exactly what
 	// seeds IncEval's first call: no IncEval has run yet to change locals.
 	var global A
+	// converged holds each fragment's verdict on the IncEval that produced
+	// the messages for the superstep about to be reported. All false at
+	// step 0: no IncEval has run, so there is nothing to have converged.
+	converged := make([]bool, len(frags))
 
 	for step := uint64(0); ; step++ {
-		reported, err := r.barrier(ctx, ex, frags, locals, step)
+		reported, terminate, err := r.barrier(ctx, ex, frags, locals, converged, step)
 		if err != nil {
 			return Result[S]{}, err
 		}
@@ -122,6 +135,16 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 			return Result[S]{}, err
 		}
 		release(step)
+
+		// The barrier decides when the run is over, not this loop. It is the
+		// only place that sees every fragment's counts and every fragment's
+		// verdict at once, and under a distributed control plane it is the
+		// only place that CAN see them — which is why the decision lives
+		// there even while this loop still drives every fragment itself.
+		if terminate {
+			res.Values = alg.Assemble(states)
+			return res, nil
+		}
 
 		if step >= r.opts.MaxSupersteps {
 			return Result[S]{}, fmt.Errorf("%w after %d supersteps", ErrNoFixpoint, step)
@@ -133,22 +156,13 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 		// synchronisation point where every fragment has reported.
 		global = alg.Combine(reported)
 
-		converged := true
-		// sent counts what this superstep hands to step+1. It replaces the
-		// old inFlight() poll of every Exchange: Send increments a
-		// partition's counter by exactly len(msgs), so this sum IS the
-		// global sent count for step+1, and it is known without asking the
-		// exchanges — which a coordinator in another process could not do.
-		sent := 0
 		for i, f := range frags {
 			msgs, err := ex(f.Partition()).Recv(ctx, step)
 			if err != nil {
 				return Result[S]{}, err
 			}
 			st, a, done := alg.IncEval(ctx, f, states[i], msgs, global)
-			if !done {
-				converged = false
-			}
+			converged[i] = done
 			// Check before Send: a fragment that failed to resolve an
 			// owner during IncEval must never ship the partial message set
 			// it produced anyway — see FragmentView.Err.
@@ -159,32 +173,12 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 				return Result[S]{}, err
 			}
 			res.Messages += len(st.Out)
-			sent += len(st.Out)
 			st.Out = nil // consumed: a stale Out would be resent next superstep
 			states[i] = st
 			locals[i] = a
 		}
 
 		res.Supersteps = step + 1
-		// Terminate only on converged AND nothing sent for step+1 AND the
-		// step+1 barrier settling. Convergence alone trusts the fragments'
-		// own verdicts: a fragment that settles while a neighbour is still
-		// pushing residue at it would end the run and drop that residue.
-		//
-		// The step+1 barrier is driven for real rather than assumed. Nothing
-		// was sent, so it settles as soon as every fragment reports — but
-		// running it is what makes "every superstep passes through the
-		// barrier" true, including the last one, which is the property the
-		// distributed coordinator has to preserve.
-		if converged && sent == 0 {
-			if _, err := r.barrier(ctx, ex, frags, locals, step+1); err != nil {
-				return Result[S]{}, err
-			}
-			r.bar.Release(step + 1)
-			release(step + 1)
-			res.Values = alg.Assemble(states)
-			return res, nil
-		}
 	}
 }
 
@@ -200,9 +194,9 @@ func (r *Runtime[S, A]) Run(ctx context.Context, alg Algorithm[S, A], frags []Fr
 // distributed run this loop is what each fragment's own barrier client does;
 // here the coordinator drives every fragment, so it does it on their behalf.
 func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchange[S],
-	frags []FragmentView, locals []A, step uint64) ([]A, error) {
-	if err := r.reportAll(ctx, ex, frags, locals, step); err != nil {
-		return nil, err
+	frags []FragmentView, locals []A, converged []bool, step uint64) ([]A, bool, error) {
+	if err := r.reportAll(ctx, ex, frags, locals, converged, step); err != nil {
+		return nil, false, err
 	}
 
 	// bctx bounds the refresher AND the wait, so a failed refresh cancels
@@ -226,7 +220,7 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 				return
 			case <-t.C:
 			}
-			if err := r.reportAll(bctx, ex, frags, locals, step); err != nil {
+			if err := r.reportAll(bctx, ex, frags, locals, converged, step); err != nil {
 				mu.Lock()
 				reportErr = err
 				mu.Unlock()
@@ -236,7 +230,7 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 		}
 	}()
 
-	out, err := r.bar.Settled(bctx, step)
+	out, terminate, err := r.bar.Settled(bctx, step)
 	cancel()
 	<-refreshed
 
@@ -245,7 +239,7 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 		// fired will have failed with context.Canceled; that is this
 		// function shutting its own goroutine down, not a barrier failure,
 		// and reporting it would fail every run that succeeds.
-		return out, nil
+		return out, terminate, nil
 	}
 
 	mu.Lock()
@@ -254,17 +248,21 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 	if rerr != nil {
 		// Prefer the refresh failure: when it is what cancelled bctx, err is
 		// only the resulting context.Canceled and says nothing useful.
-		return nil, rerr
+		return nil, false, rerr
 	}
-	return nil, err
+	return nil, false, err
 }
 
 func (r *Runtime[S, A]) reportAll(ctx context.Context, ex func(PartitionID) Exchange[S],
-	frags []FragmentView, locals []A, step uint64) error {
+	frags []FragmentView, locals []A, converged []bool, step uint64) error {
 	for i, f := range frags {
 		pid := f.Partition()
 		x := ex(pid)
-		if err := r.bar.Report(ctx, step, pid, x.Sent(step), x.Received(step), locals[i]); err != nil {
+		in := ReportInput[A]{
+			Sent: x.Sent(step), Received: x.Received(step),
+			Local: locals[i], Converged: converged[i],
+		}
+		if err := r.bar.Report(ctx, step, pid, in); err != nil {
 			return fmt.Errorf("pie: superstep %d: reporting partition %d: %w", step, pid, err)
 		}
 	}

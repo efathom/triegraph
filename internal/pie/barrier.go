@@ -32,25 +32,60 @@ const recollectInterval = 50 * time.Millisecond
 // construction. On the wire the aggregate IS opaque bytes, exactly like
 // PieMsg.payload.
 type Barrier[A any] interface {
-	// Report hands one fragment's counts and local aggregate for a superstep.
+	// Report hands one fragment's counts, local aggregate and verdicts for a
+	// superstep.
 	//
 	// A report is a SNAPSHOT, and repeatable: a later Report for the same
 	// (step, partition) supersedes the earlier one. That is what lets a
 	// re-collect make progress — under an Exchange that is asynchronous to
 	// delivery a receiver's count rises after it has already reported, and a
 	// barrier re-reading a frozen first report would wait forever.
-	Report(ctx context.Context, step uint64, pid PartitionID, sent, received int, local A) error
+	Report(ctx context.Context, step uint64, pid PartitionID, in ReportInput[A]) error
 	// Settled blocks until every fragment has reported and sent == received,
 	// re-collecting on mismatch. It returns the aggregates in partition
-	// order, for the caller to Combine.
+	// order, for the caller to Combine, and the coordinator's verdict on
+	// whether the run is over.
+	//
+	// terminate is the COORDINATOR's verdict, never one fragment's: a
+	// fragment that has converged locally must keep going while a neighbour
+	// is still pushing residue at it, which is why convergence is reported
+	// rather than acted on.
 	//
 	// On ctx expiry it returns an error wrapping both ErrBarrierInvariant and
-	// the context error, naming the lagging partition and its counts.
-	Settled(ctx context.Context, step uint64) ([]A, error)
+	// the context error, naming the lagging partition and its counts. A
+	// failure reported by any fragment aborts here too, carrying that
+	// fragment's message rather than a timeout.
+	Settled(ctx context.Context, step uint64) (aggs []A, terminate bool, err error)
 	// Release opens the gate for step; AwaitRelease returns once it is
 	// called. Release is idempotent.
 	Release(step uint64)
 	AwaitRelease(ctx context.Context, step uint64) error
+}
+
+// ReportInput is one fragment's superstep report.
+//
+// A struct rather than five positional arguments because two of the five are
+// bools and a string: `Report(ctx, step, pid, 3, 3, agg, true, "")` is a call
+// nobody can read, and swapping the two counts is a mistake the compiler
+// cannot catch.
+type ReportInput[A any] struct {
+	// Sent and Received are this fragment's counts for the superstep, read
+	// from its Exchange. The barrier's whole correctness argument is the
+	// comparison of the global totals.
+	Sent, Received int
+	// Local is the algorithm's per-fragment aggregate for this superstep.
+	Local A
+	// Converged is this fragment's verdict on the IncEval that produced the
+	// messages for this superstep. False at superstep 0: no IncEval has run
+	// yet, so there is nothing to have converged.
+	Converged bool
+	// Failure, when non-empty, aborts the whole run with this message.
+	//
+	// A fragment that cannot continue says so once rather than falling
+	// silent. Silence surfaces as this partition's barrier deadline — the
+	// right partition named for the wrong reason, and only after the caller
+	// has spent its entire deadline finding out.
+	Failure string
 }
 
 // InProcBarrier is the single-process Barrier: today's behaviour, behind the
@@ -74,9 +109,11 @@ type InProcBarrier[A any] struct {
 }
 
 type barrierReport[A any] struct {
-	sent     int
-	received int
-	local    A
+	sent      int
+	received  int
+	local     A
+	converged bool
+	failure   string
 }
 
 func NewInProcBarrier[A any](pids []PartitionID) *InProcBarrier[A] {
@@ -91,7 +128,7 @@ func NewInProcBarrier[A any](pids []PartitionID) *InProcBarrier[A] {
 }
 
 func (b *InProcBarrier[A]) Report(ctx context.Context, step uint64, pid PartitionID,
-	sent, received int, local A) error {
+	in ReportInput[A]) error {
 	// ctx is unused: recording a snapshot never blocks. It is in the
 	// signature because the gRPC implementation's Report is an RPC.
 	_ = ctx
@@ -103,11 +140,14 @@ func (b *InProcBarrier[A]) Report(ctx context.Context, step uint64, pid Partitio
 	if b.steps[step] == nil {
 		b.steps[step] = map[PartitionID]barrierReport[A]{}
 	}
-	b.steps[step][pid] = barrierReport[A]{sent: sent, received: received, local: local}
+	b.steps[step][pid] = barrierReport[A]{
+		sent: in.Sent, received: in.Received, local: in.Local,
+		converged: in.Converged, failure: in.Failure,
+	}
 	return nil
 }
 
-func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, error) {
+func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool, error) {
 	// The re-collect loop lives here rather than in the caller so that both
 	// Barrier implementations share one policy. It exists even though
 	// in-process delivery is synchronous — so that the gRPC barrier, where a
@@ -117,44 +157,66 @@ func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, error
 	defer t.Stop()
 	for {
 		b.mu.Lock()
-		out, ok, why := b.collect(step)
+		out, done, ok, why, fail := b.collect(step)
 		b.mu.Unlock()
+		if fail != "" {
+			// A reported failure aborts NOW, not at the deadline. Every other
+			// fragment is blocked here, and telling them promptly is the
+			// entire reason a fragment reports a failure instead of exiting.
+			return nil, false, fmt.Errorf("pie: superstep %d: %w: %s",
+				step, ErrFragmentFailed, fail)
+		}
 		if ok {
-			return out, nil
+			return out, done, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("pie: superstep %d: %w: %s: %w",
+			return nil, false, fmt.Errorf("pie: superstep %d: %w: %s: %w",
 				step, ErrBarrierInvariant, why, ctx.Err())
 		case <-t.C:
 		}
 	}
 }
 
-// collect reports whether this superstep has settled, and if not, why —
-// phrased so the caller's deadline error names something actionable.
+// collect reports whether this superstep has settled, whether the run is
+// over, and if it has not settled, why — phrased so the caller's deadline
+// error names something actionable. fail is the first reported fragment
+// failure, checked before anything else.
 //
 // Callers hold b.mu.
-func (b *InProcBarrier[A]) collect(step uint64) ([]A, bool, string) {
+func (b *InProcBarrier[A]) collect(step uint64) (aggs []A, terminate, ok bool, why, fail string) {
 	reps := b.steps[step]
+
+	// A failure is checked before completeness: a fragment that has already
+	// said it cannot continue will never report again, so waiting for the
+	// rest is waiting for a run that is over.
+	for _, p := range b.pids {
+		if r, has := reps[p]; has && r.failure != "" {
+			return nil, false, false, "", fmt.Sprintf("partition %d: %s", p, r.failure)
+		}
+	}
 
 	var silent []string
 	for _, p := range b.pids {
-		if _, ok := reps[p]; !ok {
+		if _, has := reps[p]; !has {
 			silent = append(silent, fmt.Sprintf("partition %d", p))
 		}
 	}
 	if len(silent) > 0 {
-		return nil, false, "no report from " + strings.Join(silent, ", ")
+		return nil, false, false, "no report from " + strings.Join(silent, ", "), ""
 	}
 
 	var sent, received int
+	converged := true
 	out := make([]A, 0, len(b.pids))
 	counts := make([]string, 0, len(b.pids))
 	for _, p := range b.pids {
 		r := reps[p]
 		sent += r.sent
 		received += r.received
+		if !r.converged {
+			converged = false
+		}
 		out = append(out, r.local)
 		counts = append(counts, fmt.Sprintf("partition %d sent %d received %d", p, r.sent, r.received))
 	}
@@ -163,9 +225,16 @@ func (b *InProcBarrier[A]) collect(step uint64) ([]A, bool, string) {
 		// a report says what a fragment sent and what it received, never who
 		// owed it what — so every partition's counts go in the message rather
 		// than a guess at one.
-		return nil, false, fmt.Sprintf("sent %d != received %d: %s", sent, received, strings.Join(counts, "; "))
+		return nil, false, false,
+			fmt.Sprintf("sent %d != received %d: %s", sent, received, strings.Join(counts, "; ")), ""
 	}
-	return out, true, ""
+
+	// The run is over only when delivery is complete, nothing was sent for
+	// this superstep, and EVERY partition converged. All three are needed:
+	// convergence alone trusts each fragment's local verdict while a
+	// neighbour may still be pushing at it, and an empty superstep alone
+	// says nothing about whether anyone is still changing.
+	return out, sent == 0 && converged, true, "", ""
 }
 
 func (b *InProcBarrier[A]) Release(step uint64) {
