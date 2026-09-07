@@ -287,6 +287,19 @@ func (PageRank) Assemble(partials []pie.State[float64]) map[uint64]float64 {
 // a single boundary vertex at a 1e-12 tolerance and make Result.Messages
 // depend on map iteration order.
 //
+// That accumulation is also why Delta-Push is not here. M3-5 set out to hold a
+// boundary residue until the delta since the last push crossed r_max*deg(v)
+// and ship only the accumulation; it was implemented and measured, and it
+// reduced boundary volume by nothing that raising Tolerance would not have
+// reduced it by, bit for bit. The contributions delta-thresholding exists to
+// merge are already merged by the loop below, and the only ones left are in
+// different supersteps, which cannot be merged for free: the run must not end
+// with arrears outstanding, so a held delta is paid back either as a message
+// one superstep later or as lost mass. See
+// TestBoundaryVolumeIsBoughtOnlyWithAccuracy in boundary_volume_test.go for
+// the numbers, and do not reach for the mechanism again without a kernel that
+// changes this argument.
+//
 // Residues are non-negative throughout: each starts at (1-d)/N > 0 or arrives
 // from another fragment or from the dangling share, and every push multiplies
 // by d/outdeg > 0. So ranks only ever increase, and the rank change equals
