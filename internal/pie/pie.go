@@ -5,13 +5,18 @@
 // BSP loop runs in one process under test. internal/server does the wiring.
 //
 // Nothing outside tests constructs OpenFragment, NewGRPCExchange,
-// NewPieServer, NewInProc, NewRuntime, or StaticPlacement (or calls
-// rpc.RegisterPieServer) today, and that is expected at this milestone: the
-// run driver that wires these into a live cluster -- opening fragments,
-// placing partitions, driving Runtime.Run against real nodes -- is a later
-// milestone (M3-3 shipped the built-in algorithms, not the driver).
+// NewPieServer, NewInProc, NewInProcBarrier, NewRuntime, or StaticPlacement
+// (or calls rpc.RegisterPieServer) today, and that is expected at this
+// milestone: the run driver that wires these into a live cluster -- opening
+// fragments, placing partitions, driving Runtime.Run against real nodes -- is
+// a later milestone (M3-3 shipped the built-in algorithms, not the driver).
 // This milestone ships the runtime and proves it (against MaxID and the
-// in-process/gRPC equivalence test); it does not ship anything that runs it.
+// in-process/gRPC equivalence tests); it does not ship anything that runs it.
+//
+// The control plane is no longer pinned to one process: Runtime drives a
+// Barrier rather than reading counters off live Exchange handles, so the
+// coordinator and the fragments can be different processes (see barrier.go,
+// and server.GRPCBarrier for the distributed implementation).
 package pie
 
 import (
