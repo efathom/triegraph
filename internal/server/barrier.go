@@ -44,7 +44,7 @@ const (
 // same reason: the wire must not learn the algorithm's types.
 type GRPCBarrier[A any] struct {
 	runID string
-	cl    rpc.PieClient
+	cl    PiePeer
 	codec pie.Codec[A]
 
 	mu sync.Mutex
@@ -82,7 +82,7 @@ type sentReport struct {
 	failure        string
 }
 
-func NewGRPCBarrier[A any](runID string, cl rpc.PieClient, codec pie.Codec[A]) *GRPCBarrier[A] {
+func NewGRPCBarrier[A any](runID string, cl PiePeer, codec pie.Codec[A]) *GRPCBarrier[A] {
 	return &GRPCBarrier[A]{
 		runID: runID, cl: cl, codec: codec,
 		settled:  map[uint64]bool{},

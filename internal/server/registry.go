@@ -10,7 +10,6 @@ import (
 
 	"triegraph/internal/pie"
 	"triegraph/internal/pie/algo"
-	"triegraph/internal/rpc"
 )
 
 // RunConfig is everything one partition's fragment loop needs, assembled by
@@ -30,12 +29,12 @@ type RunConfig struct {
 	// Place resolves a partition to the node serving it.
 	Place pie.Placement
 	// Dial opens a Pie client to a node, for boundary messages.
-	Dial func(pie.NodeID) (rpc.PieClient, error)
+	Dial func(pie.NodeID) (PiePeer, error)
 	// Local is this run's server on this node: where this fragment's inbox
 	// lives, and what its Recv reads.
 	Local *PieServer
 	// Coordinator is the client for Report and AwaitRelease.
-	Coordinator   rpc.PieClient
+	Coordinator   PiePeer
 	MaxSupersteps uint64
 }
 
@@ -182,6 +181,7 @@ type loopRunner[S, A any] struct {
 
 func (r *loopRunner[S, A]) Run(ctx context.Context) error { return r.loop.Run(ctx) }
 func (r *loopRunner[S, A]) Messages() int                 { return r.loop.Messages() }
+func (r *loopRunner[S, A]) Supersteps() uint64            { return r.loop.Supersteps() }
 
 // Values returns the fragment's answer in ASCENDING vertex order.
 //

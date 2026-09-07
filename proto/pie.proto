@@ -64,9 +64,20 @@ message StartRunRequest {
   bytes params = 4;
   // partitions are the ones THIS node must open fragments for.
   repeated uint32 partitions = 5;
-  // all_partitions is every participant in the run, so a fragment's exchange
-  // can address them and the coordinator's barrier can name a silent one.
-  repeated uint32 all_partitions = 6;
+  // topology is the run's whole view of the world: every participating
+  // partition, the vertex-id range it owns, and the node serving it.
+  //
+  // Shipped with the run rather than looked up per node, and that is the
+  // point: every fragment must resolve a boundary vertex against ONE
+  // snapshot. Two fragments reading PD at slightly different moments can
+  // place the same boundary edge in two different partitions, and a run whose
+  // participants disagree about who owns what does not fail, it converges to
+  // a wrong answer. It is the same argument pdLocator makes for a single
+  // query's hops, with more at stake: a query's hops span milliseconds and a
+  // run spans supersteps over whole partitions.
+  //
+  // It also means a fragment node needs no PD client of its own.
+  repeated PartitionTopology topology = 6;
   // ts_read is the run's read timestamp, taken from PD before any fragment
   // opens. Every fragment reads the same snapshot of the graph.
   uint64 ts_read = 7;
@@ -75,6 +86,17 @@ message StartRunRequest {
   uint64 max_supersteps = 9;
 }
 message StartRunResponse {}
+
+// PartitionTopology is one partition's place in a run.
+message PartitionTopology {
+  uint32 partition = 1;
+  // node serves this partition for the run's duration.
+  uint64 node = 2;
+  // range_lo and range_hi are the half-open vertex-id range the partition
+  // owns, which is what resolves a boundary vertex to its owner.
+  uint64 range_lo = 3;
+  uint64 range_hi = 4;
+}
 
 message CollectRequest {
   string run_id = 1;
@@ -87,6 +109,14 @@ message CollectChunk {
   // values are encoded by the algorithm's Codec[S], parallel to vertices.
   // Same contract as PieMsg.payload: the wire never interprets one.
   repeated bytes values = 2;
+  // messages and supersteps are this NODE's totals, repeated on every chunk
+  // so a collect needs no second call and a caller that reads one chunk gets
+  // the same numbers as one that reads them all. They are what
+  // pie.Result.Messages and Supersteps are assembled from, and the milestone's
+  // headline measured outputs, so they travel with the answer rather than
+  // beside it.
+  int64 messages = 3;
+  uint64 supersteps = 4;
 }
 
 message EndRunRequest { string run_id = 1; }

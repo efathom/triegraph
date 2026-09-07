@@ -20,7 +20,7 @@ type GRPCExchange[S any] struct {
 	runID string
 	self  pie.PartitionID
 	place pie.Placement
-	dial  func(pie.NodeID) (rpc.PieClient, error)
+	dial  func(pie.NodeID) (PiePeer, error)
 	local *PieServer
 	codec pie.Codec[S]
 
@@ -29,7 +29,7 @@ type GRPCExchange[S any] struct {
 }
 
 func NewGRPCExchange[S any](runID string, self pie.PartitionID, p pie.Placement,
-	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer, codec pie.Codec[S]) pie.Exchange[S] {
+	dial func(pie.NodeID) (PiePeer, error), local *PieServer, codec pie.Codec[S]) pie.Exchange[S] {
 	return &GRPCExchange[S]{
 		runID: runID, self: self, place: p, dial: dial, local: local, codec: codec,
 		sent: map[uint64]int{},

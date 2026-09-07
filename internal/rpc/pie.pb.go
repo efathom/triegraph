@@ -38,9 +38,20 @@ type StartRunRequest struct {
 	Params []byte `protobuf:"bytes,4,opt,name=params,proto3" json:"params,omitempty"`
 	// partitions are the ones THIS node must open fragments for.
 	Partitions []uint32 `protobuf:"varint,5,rep,packed,name=partitions,proto3" json:"partitions,omitempty"`
-	// all_partitions is every participant in the run, so a fragment's exchange
-	// can address them and the coordinator's barrier can name a silent one.
-	AllPartitions []uint32 `protobuf:"varint,6,rep,packed,name=all_partitions,json=allPartitions,proto3" json:"all_partitions,omitempty"`
+	// topology is the run's whole view of the world: every participating
+	// partition, the vertex-id range it owns, and the node serving it.
+	//
+	// Shipped with the run rather than looked up per node, and that is the
+	// point: every fragment must resolve a boundary vertex against ONE
+	// snapshot. Two fragments reading PD at slightly different moments can
+	// place the same boundary edge in two different partitions, and a run whose
+	// participants disagree about who owns what does not fail, it converges to
+	// a wrong answer. It is the same argument pdLocator makes for a single
+	// query's hops, with more at stake: a query's hops span milliseconds and a
+	// run spans supersteps over whole partitions.
+	//
+	// It also means a fragment node needs no PD client of its own.
+	Topology []*PartitionTopology `protobuf:"bytes,6,rep,name=topology,proto3" json:"topology,omitempty"`
 	// ts_read is the run's read timestamp, taken from PD before any fragment
 	// opens. Every fragment reads the same snapshot of the graph.
 	TsRead uint64 `protobuf:"varint,7,opt,name=ts_read,json=tsRead,proto3" json:"ts_read,omitempty"`
@@ -116,9 +127,9 @@ func (x *StartRunRequest) GetPartitions() []uint32 {
 	return nil
 }
 
-func (x *StartRunRequest) GetAllPartitions() []uint32 {
+func (x *StartRunRequest) GetTopology() []*PartitionTopology {
 	if x != nil {
-		return x.AllPartitions
+		return x.Topology
 	}
 	return nil
 }
@@ -180,6 +191,78 @@ func (*StartRunResponse) Descriptor() ([]byte, []int) {
 	return file_proto_pie_proto_rawDescGZIP(), []int{1}
 }
 
+// PartitionTopology is one partition's place in a run.
+type PartitionTopology struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Partition uint32                 `protobuf:"varint,1,opt,name=partition,proto3" json:"partition,omitempty"`
+	// node serves this partition for the run's duration.
+	Node uint64 `protobuf:"varint,2,opt,name=node,proto3" json:"node,omitempty"`
+	// range_lo and range_hi are the half-open vertex-id range the partition
+	// owns, which is what resolves a boundary vertex to its owner.
+	RangeLo       uint64 `protobuf:"varint,3,opt,name=range_lo,json=rangeLo,proto3" json:"range_lo,omitempty"`
+	RangeHi       uint64 `protobuf:"varint,4,opt,name=range_hi,json=rangeHi,proto3" json:"range_hi,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PartitionTopology) Reset() {
+	*x = PartitionTopology{}
+	mi := &file_proto_pie_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PartitionTopology) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PartitionTopology) ProtoMessage() {}
+
+func (x *PartitionTopology) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_pie_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PartitionTopology.ProtoReflect.Descriptor instead.
+func (*PartitionTopology) Descriptor() ([]byte, []int) {
+	return file_proto_pie_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *PartitionTopology) GetPartition() uint32 {
+	if x != nil {
+		return x.Partition
+	}
+	return 0
+}
+
+func (x *PartitionTopology) GetNode() uint64 {
+	if x != nil {
+		return x.Node
+	}
+	return 0
+}
+
+func (x *PartitionTopology) GetRangeLo() uint64 {
+	if x != nil {
+		return x.RangeLo
+	}
+	return 0
+}
+
+func (x *PartitionTopology) GetRangeHi() uint64 {
+	if x != nil {
+		return x.RangeHi
+	}
+	return 0
+}
+
 type CollectRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -190,7 +273,7 @@ type CollectRequest struct {
 
 func (x *CollectRequest) Reset() {
 	*x = CollectRequest{}
-	mi := &file_proto_pie_proto_msgTypes[2]
+	mi := &file_proto_pie_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -202,7 +285,7 @@ func (x *CollectRequest) String() string {
 func (*CollectRequest) ProtoMessage() {}
 
 func (x *CollectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[2]
+	mi := &file_proto_pie_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -215,7 +298,7 @@ func (x *CollectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectRequest.ProtoReflect.Descriptor instead.
 func (*CollectRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{2}
+	return file_proto_pie_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *CollectRequest) GetRunId() string {
@@ -238,14 +321,22 @@ type CollectChunk struct {
 	Vertices []uint64               `protobuf:"varint,1,rep,packed,name=vertices,proto3" json:"vertices,omitempty"`
 	// values are encoded by the algorithm's Codec[S], parallel to vertices.
 	// Same contract as PieMsg.payload: the wire never interprets one.
-	Values        [][]byte `protobuf:"bytes,2,rep,name=values,proto3" json:"values,omitempty"`
+	Values [][]byte `protobuf:"bytes,2,rep,name=values,proto3" json:"values,omitempty"`
+	// messages and supersteps are this NODE's totals, repeated on every chunk
+	// so a collect needs no second call and a caller that reads one chunk gets
+	// the same numbers as one that reads them all. They are what
+	// pie.Result.Messages and Supersteps are assembled from, and the milestone's
+	// headline measured outputs, so they travel with the answer rather than
+	// beside it.
+	Messages      int64  `protobuf:"varint,3,opt,name=messages,proto3" json:"messages,omitempty"`
+	Supersteps    uint64 `protobuf:"varint,4,opt,name=supersteps,proto3" json:"supersteps,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CollectChunk) Reset() {
 	*x = CollectChunk{}
-	mi := &file_proto_pie_proto_msgTypes[3]
+	mi := &file_proto_pie_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -257,7 +348,7 @@ func (x *CollectChunk) String() string {
 func (*CollectChunk) ProtoMessage() {}
 
 func (x *CollectChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[3]
+	mi := &file_proto_pie_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -270,7 +361,7 @@ func (x *CollectChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectChunk.ProtoReflect.Descriptor instead.
 func (*CollectChunk) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{3}
+	return file_proto_pie_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *CollectChunk) GetVertices() []uint64 {
@@ -287,6 +378,20 @@ func (x *CollectChunk) GetValues() [][]byte {
 	return nil
 }
 
+func (x *CollectChunk) GetMessages() int64 {
+	if x != nil {
+		return x.Messages
+	}
+	return 0
+}
+
+func (x *CollectChunk) GetSupersteps() uint64 {
+	if x != nil {
+		return x.Supersteps
+	}
+	return 0
+}
+
 type EndRunRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
@@ -296,7 +401,7 @@ type EndRunRequest struct {
 
 func (x *EndRunRequest) Reset() {
 	*x = EndRunRequest{}
-	mi := &file_proto_pie_proto_msgTypes[4]
+	mi := &file_proto_pie_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -308,7 +413,7 @@ func (x *EndRunRequest) String() string {
 func (*EndRunRequest) ProtoMessage() {}
 
 func (x *EndRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[4]
+	mi := &file_proto_pie_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -321,7 +426,7 @@ func (x *EndRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndRunRequest.ProtoReflect.Descriptor instead.
 func (*EndRunRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{4}
+	return file_proto_pie_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *EndRunRequest) GetRunId() string {
@@ -339,7 +444,7 @@ type EndRunResponse struct {
 
 func (x *EndRunResponse) Reset() {
 	*x = EndRunResponse{}
-	mi := &file_proto_pie_proto_msgTypes[5]
+	mi := &file_proto_pie_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -351,7 +456,7 @@ func (x *EndRunResponse) String() string {
 func (*EndRunResponse) ProtoMessage() {}
 
 func (x *EndRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[5]
+	mi := &file_proto_pie_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -364,7 +469,7 @@ func (x *EndRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndRunResponse.ProtoReflect.Descriptor instead.
 func (*EndRunResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{5}
+	return file_proto_pie_proto_rawDescGZIP(), []int{6}
 }
 
 type ReportRequest struct {
@@ -398,7 +503,7 @@ type ReportRequest struct {
 
 func (x *ReportRequest) Reset() {
 	*x = ReportRequest{}
-	mi := &file_proto_pie_proto_msgTypes[6]
+	mi := &file_proto_pie_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -410,7 +515,7 @@ func (x *ReportRequest) String() string {
 func (*ReportRequest) ProtoMessage() {}
 
 func (x *ReportRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[6]
+	mi := &file_proto_pie_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -423,7 +528,7 @@ func (x *ReportRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportRequest.ProtoReflect.Descriptor instead.
 func (*ReportRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{6}
+	return file_proto_pie_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ReportRequest) GetRunId() string {
@@ -490,7 +595,7 @@ type ReportResponse struct {
 
 func (x *ReportResponse) Reset() {
 	*x = ReportResponse{}
-	mi := &file_proto_pie_proto_msgTypes[7]
+	mi := &file_proto_pie_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -502,7 +607,7 @@ func (x *ReportResponse) String() string {
 func (*ReportResponse) ProtoMessage() {}
 
 func (x *ReportResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[7]
+	mi := &file_proto_pie_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -515,7 +620,7 @@ func (x *ReportResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportResponse.ProtoReflect.Descriptor instead.
 func (*ReportResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{7}
+	return file_proto_pie_proto_rawDescGZIP(), []int{8}
 }
 
 type ReleaseRequest struct {
@@ -528,7 +633,7 @@ type ReleaseRequest struct {
 
 func (x *ReleaseRequest) Reset() {
 	*x = ReleaseRequest{}
-	mi := &file_proto_pie_proto_msgTypes[8]
+	mi := &file_proto_pie_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -540,7 +645,7 @@ func (x *ReleaseRequest) String() string {
 func (*ReleaseRequest) ProtoMessage() {}
 
 func (x *ReleaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[8]
+	mi := &file_proto_pie_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -553,7 +658,7 @@ func (x *ReleaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{8}
+	return file_proto_pie_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReleaseRequest) GetRunId() string {
@@ -587,7 +692,7 @@ type ReleaseResponse struct {
 
 func (x *ReleaseResponse) Reset() {
 	*x = ReleaseResponse{}
-	mi := &file_proto_pie_proto_msgTypes[9]
+	mi := &file_proto_pie_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -599,7 +704,7 @@ func (x *ReleaseResponse) String() string {
 func (*ReleaseResponse) ProtoMessage() {}
 
 func (x *ReleaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[9]
+	mi := &file_proto_pie_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -612,7 +717,7 @@ func (x *ReleaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{9}
+	return file_proto_pie_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReleaseResponse) GetGlobal() [][]byte {
@@ -646,7 +751,7 @@ type PieMsg struct {
 
 func (x *PieMsg) Reset() {
 	*x = PieMsg{}
-	mi := &file_proto_pie_proto_msgTypes[10]
+	mi := &file_proto_pie_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -658,7 +763,7 @@ func (x *PieMsg) String() string {
 func (*PieMsg) ProtoMessage() {}
 
 func (x *PieMsg) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[10]
+	mi := &file_proto_pie_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -671,7 +776,7 @@ func (x *PieMsg) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PieMsg.ProtoReflect.Descriptor instead.
 func (*PieMsg) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{10}
+	return file_proto_pie_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *PieMsg) GetDstPartition() uint32 {
@@ -722,7 +827,7 @@ type DeliverRequest struct {
 
 func (x *DeliverRequest) Reset() {
 	*x = DeliverRequest{}
-	mi := &file_proto_pie_proto_msgTypes[11]
+	mi := &file_proto_pie_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -734,7 +839,7 @@ func (x *DeliverRequest) String() string {
 func (*DeliverRequest) ProtoMessage() {}
 
 func (x *DeliverRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[11]
+	mi := &file_proto_pie_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -747,7 +852,7 @@ func (x *DeliverRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeliverRequest.ProtoReflect.Descriptor instead.
 func (*DeliverRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{11}
+	return file_proto_pie_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *DeliverRequest) GetRunId() string {
@@ -788,7 +893,7 @@ type DeliverResponse struct {
 
 func (x *DeliverResponse) Reset() {
 	*x = DeliverResponse{}
-	mi := &file_proto_pie_proto_msgTypes[12]
+	mi := &file_proto_pie_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -800,7 +905,7 @@ func (x *DeliverResponse) String() string {
 func (*DeliverResponse) ProtoMessage() {}
 
 func (x *DeliverResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pie_proto_msgTypes[12]
+	mi := &file_proto_pie_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -813,7 +918,7 @@ func (x *DeliverResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeliverResponse.ProtoReflect.Descriptor instead.
 func (*DeliverResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pie_proto_rawDescGZIP(), []int{12}
+	return file_proto_pie_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeliverResponse) GetAccepted() bool {
@@ -827,7 +932,7 @@ var File_proto_pie_proto protoreflect.FileDescriptor
 
 const file_proto_pie_proto_rawDesc = "" +
 	"\n" +
-	"\x0fproto/pie.proto\x12\x10triegraph.pie.v1\"\xaa\x02\n" +
+	"\x0fproto/pie.proto\x12\x10triegraph.pie.v1\"\xc4\x02\n" +
 	"\x0fStartRunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1c\n" +
 	"\talgorithm\x18\x02 \x01(\tR\talgorithm\x12\x18\n" +
@@ -835,18 +940,27 @@ const file_proto_pie_proto_rawDesc = "" +
 	"\x06params\x18\x04 \x01(\fR\x06params\x12\x1e\n" +
 	"\n" +
 	"partitions\x18\x05 \x03(\rR\n" +
-	"partitions\x12%\n" +
-	"\x0eall_partitions\x18\x06 \x03(\rR\rallPartitions\x12\x17\n" +
+	"partitions\x12?\n" +
+	"\btopology\x18\x06 \x03(\v2#.triegraph.pie.v1.PartitionTopologyR\btopology\x12\x17\n" +
 	"\ats_read\x18\a \x01(\x04R\x06tsRead\x12)\n" +
 	"\x10coordinator_node\x18\b \x01(\x04R\x0fcoordinatorNode\x12%\n" +
 	"\x0emax_supersteps\x18\t \x01(\x04R\rmaxSupersteps\"\x12\n" +
-	"\x10StartRunResponse\"E\n" +
+	"\x10StartRunResponse\"{\n" +
+	"\x11PartitionTopology\x12\x1c\n" +
+	"\tpartition\x18\x01 \x01(\rR\tpartition\x12\x12\n" +
+	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x19\n" +
+	"\brange_lo\x18\x03 \x01(\x04R\arangeLo\x12\x19\n" +
+	"\brange_hi\x18\x04 \x01(\x04R\arangeHi\"E\n" +
 	"\x0eCollectRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1c\n" +
-	"\tpartition\x18\x02 \x01(\rR\tpartition\"B\n" +
+	"\tpartition\x18\x02 \x01(\rR\tpartition\"~\n" +
 	"\fCollectChunk\x12\x1a\n" +
 	"\bvertices\x18\x01 \x03(\x04R\bvertices\x12\x16\n" +
-	"\x06values\x18\x02 \x03(\fR\x06values\"&\n" +
+	"\x06values\x18\x02 \x03(\fR\x06values\x12\x1a\n" +
+	"\bmessages\x18\x03 \x01(\x03R\bmessages\x12\x1e\n" +
+	"\n" +
+	"supersteps\x18\x04 \x01(\x04R\n" +
+	"supersteps\"&\n" +
 	"\rEndRunRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\"\x10\n" +
 	"\x0eEndRunResponse\"\xe0\x01\n" +
@@ -897,41 +1011,43 @@ func file_proto_pie_proto_rawDescGZIP() []byte {
 	return file_proto_pie_proto_rawDescData
 }
 
-var file_proto_pie_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_proto_pie_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_proto_pie_proto_goTypes = []any{
-	(*StartRunRequest)(nil),  // 0: triegraph.pie.v1.StartRunRequest
-	(*StartRunResponse)(nil), // 1: triegraph.pie.v1.StartRunResponse
-	(*CollectRequest)(nil),   // 2: triegraph.pie.v1.CollectRequest
-	(*CollectChunk)(nil),     // 3: triegraph.pie.v1.CollectChunk
-	(*EndRunRequest)(nil),    // 4: triegraph.pie.v1.EndRunRequest
-	(*EndRunResponse)(nil),   // 5: triegraph.pie.v1.EndRunResponse
-	(*ReportRequest)(nil),    // 6: triegraph.pie.v1.ReportRequest
-	(*ReportResponse)(nil),   // 7: triegraph.pie.v1.ReportResponse
-	(*ReleaseRequest)(nil),   // 8: triegraph.pie.v1.ReleaseRequest
-	(*ReleaseResponse)(nil),  // 9: triegraph.pie.v1.ReleaseResponse
-	(*PieMsg)(nil),           // 10: triegraph.pie.v1.PieMsg
-	(*DeliverRequest)(nil),   // 11: triegraph.pie.v1.DeliverRequest
-	(*DeliverResponse)(nil),  // 12: triegraph.pie.v1.DeliverResponse
+	(*StartRunRequest)(nil),   // 0: triegraph.pie.v1.StartRunRequest
+	(*StartRunResponse)(nil),  // 1: triegraph.pie.v1.StartRunResponse
+	(*PartitionTopology)(nil), // 2: triegraph.pie.v1.PartitionTopology
+	(*CollectRequest)(nil),    // 3: triegraph.pie.v1.CollectRequest
+	(*CollectChunk)(nil),      // 4: triegraph.pie.v1.CollectChunk
+	(*EndRunRequest)(nil),     // 5: triegraph.pie.v1.EndRunRequest
+	(*EndRunResponse)(nil),    // 6: triegraph.pie.v1.EndRunResponse
+	(*ReportRequest)(nil),     // 7: triegraph.pie.v1.ReportRequest
+	(*ReportResponse)(nil),    // 8: triegraph.pie.v1.ReportResponse
+	(*ReleaseRequest)(nil),    // 9: triegraph.pie.v1.ReleaseRequest
+	(*ReleaseResponse)(nil),   // 10: triegraph.pie.v1.ReleaseResponse
+	(*PieMsg)(nil),            // 11: triegraph.pie.v1.PieMsg
+	(*DeliverRequest)(nil),    // 12: triegraph.pie.v1.DeliverRequest
+	(*DeliverResponse)(nil),   // 13: triegraph.pie.v1.DeliverResponse
 }
 var file_proto_pie_proto_depIdxs = []int32{
-	10, // 0: triegraph.pie.v1.DeliverRequest.msgs:type_name -> triegraph.pie.v1.PieMsg
-	11, // 1: triegraph.pie.v1.Pie.Deliver:input_type -> triegraph.pie.v1.DeliverRequest
-	6,  // 2: triegraph.pie.v1.Pie.Report:input_type -> triegraph.pie.v1.ReportRequest
-	8,  // 3: triegraph.pie.v1.Pie.AwaitRelease:input_type -> triegraph.pie.v1.ReleaseRequest
-	0,  // 4: triegraph.pie.v1.Pie.StartRun:input_type -> triegraph.pie.v1.StartRunRequest
-	2,  // 5: triegraph.pie.v1.Pie.Collect:input_type -> triegraph.pie.v1.CollectRequest
-	4,  // 6: triegraph.pie.v1.Pie.EndRun:input_type -> triegraph.pie.v1.EndRunRequest
-	12, // 7: triegraph.pie.v1.Pie.Deliver:output_type -> triegraph.pie.v1.DeliverResponse
-	7,  // 8: triegraph.pie.v1.Pie.Report:output_type -> triegraph.pie.v1.ReportResponse
-	9,  // 9: triegraph.pie.v1.Pie.AwaitRelease:output_type -> triegraph.pie.v1.ReleaseResponse
-	1,  // 10: triegraph.pie.v1.Pie.StartRun:output_type -> triegraph.pie.v1.StartRunResponse
-	3,  // 11: triegraph.pie.v1.Pie.Collect:output_type -> triegraph.pie.v1.CollectChunk
-	5,  // 12: triegraph.pie.v1.Pie.EndRun:output_type -> triegraph.pie.v1.EndRunResponse
-	7,  // [7:13] is the sub-list for method output_type
-	1,  // [1:7] is the sub-list for method input_type
-	1,  // [1:1] is the sub-list for extension type_name
-	1,  // [1:1] is the sub-list for extension extendee
-	0,  // [0:1] is the sub-list for field type_name
+	2,  // 0: triegraph.pie.v1.StartRunRequest.topology:type_name -> triegraph.pie.v1.PartitionTopology
+	11, // 1: triegraph.pie.v1.DeliverRequest.msgs:type_name -> triegraph.pie.v1.PieMsg
+	12, // 2: triegraph.pie.v1.Pie.Deliver:input_type -> triegraph.pie.v1.DeliverRequest
+	7,  // 3: triegraph.pie.v1.Pie.Report:input_type -> triegraph.pie.v1.ReportRequest
+	9,  // 4: triegraph.pie.v1.Pie.AwaitRelease:input_type -> triegraph.pie.v1.ReleaseRequest
+	0,  // 5: triegraph.pie.v1.Pie.StartRun:input_type -> triegraph.pie.v1.StartRunRequest
+	3,  // 6: triegraph.pie.v1.Pie.Collect:input_type -> triegraph.pie.v1.CollectRequest
+	5,  // 7: triegraph.pie.v1.Pie.EndRun:input_type -> triegraph.pie.v1.EndRunRequest
+	13, // 8: triegraph.pie.v1.Pie.Deliver:output_type -> triegraph.pie.v1.DeliverResponse
+	8,  // 9: triegraph.pie.v1.Pie.Report:output_type -> triegraph.pie.v1.ReportResponse
+	10, // 10: triegraph.pie.v1.Pie.AwaitRelease:output_type -> triegraph.pie.v1.ReleaseResponse
+	1,  // 11: triegraph.pie.v1.Pie.StartRun:output_type -> triegraph.pie.v1.StartRunResponse
+	4,  // 12: triegraph.pie.v1.Pie.Collect:output_type -> triegraph.pie.v1.CollectChunk
+	6,  // 13: triegraph.pie.v1.Pie.EndRun:output_type -> triegraph.pie.v1.EndRunResponse
+	8,  // [8:14] is the sub-list for method output_type
+	2,  // [2:8] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proto_pie_proto_init() }
@@ -945,7 +1061,7 @@ func file_proto_pie_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_pie_proto_rawDesc), len(file_proto_pie_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

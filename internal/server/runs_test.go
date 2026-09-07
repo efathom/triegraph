@@ -19,6 +19,7 @@ type stubRunner struct {
 	verts   []uint64
 	vals    [][]byte
 	msgs    int
+	steps   uint64
 
 	mu      sync.Mutex
 	started bool
@@ -41,6 +42,7 @@ func (s *stubRunner) Run(ctx context.Context) error {
 }
 func (s *stubRunner) Values() ([]uint64, [][]byte) { return s.verts, s.vals }
 func (s *stubRunner) Messages() int                { return s.msgs }
+func (s *stubRunner) Supersteps() uint64           { return s.steps }
 func (s *stubRunner) cancelled() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -49,7 +51,7 @@ func (s *stubRunner) cancelled() error {
 
 func newStub() *stubRunner { return &stubRunner{release: make(chan struct{})} }
 
-func startRun(t *testing.T, r *Runs, id string, runners map[pie.PartitionID]Runner) {
+func beginRun(t *testing.T, r *Runs, id string, runners map[pie.PartitionID]Runner) {
 	t.Helper()
 	err := r.Start(id, nil, func(*PieServer) (map[pie.PartitionID]Runner, error) {
 		return runners, nil
@@ -69,8 +71,8 @@ func TestRunsKeepSeparateInboxes(t *testing.T) {
 	r := NewRuns(RunsOptions{})
 	defer r.CloseAll()
 
-	startRun(t, r, "run-a", nil)
-	startRun(t, r, "run-b", nil)
+	beginRun(t, r, "run-a", nil)
+	beginRun(t, r, "run-b", nil)
 
 	payload := pie.Uint64Codec{}.Encode(7)
 	for _, id := range []string{"run-a", "run-b"} {
@@ -104,7 +106,7 @@ func TestRunsEndFreesTheRun(t *testing.T) {
 	defer r.CloseAll()
 
 	stub := newStub()
-	startRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
+	beginRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
 	if r.Len() != 1 {
 		t.Fatalf("Len = %d, want 1", r.Len())
 	}
@@ -132,8 +134,8 @@ func TestRunsReapsAnIdleRun(t *testing.T) {
 	r := NewRuns(RunsOptions{IdleTimeout: time.Minute, Now: clock})
 	defer r.CloseAll()
 
-	startRun(t, r, "idle", map[pie.PartitionID]Runner{1: newStub()})
-	startRun(t, r, "busy", map[pie.PartitionID]Runner{1: newStub()})
+	beginRun(t, r, "idle", map[pie.PartitionID]Runner{1: newStub()})
+	beginRun(t, r, "busy", map[pie.PartitionID]Runner{1: newStub()})
 
 	// Half a timeout later, "busy" is touched and "idle" is not.
 	now = now.Add(30 * time.Second)
@@ -163,7 +165,7 @@ func TestRunsRecordsARunnerFailure(t *testing.T) {
 	boom := errors.New("fragment: cursor failed")
 	stub := newStub()
 	stub.err = boom
-	startRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
+	beginRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
 
 	close(stub.release)
 	if err := r.Wait(context.Background(), "run-a"); !errors.Is(err, boom) {
@@ -183,7 +185,7 @@ func TestRunsRefusesValuesBeforeTheRunFinishes(t *testing.T) {
 	stub := newStub()
 	stub.verts = []uint64{1}
 	stub.vals = [][]byte{{0}}
-	startRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
+	beginRun(t, r, "run-a", map[pie.PartitionID]Runner{1: stub})
 
 	if _, _, err := r.Values("run-a", 1); err == nil {
 		t.Fatal("Values answered while the fragment loop was still running")

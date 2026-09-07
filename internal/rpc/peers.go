@@ -24,6 +24,7 @@ type Peer struct {
 	conn      *grpc.ClientConn
 	client    RaftTransportClient
 	expansion ExpansionClient
+	pie       PieClient
 }
 
 // Client returns the raft transport stub for this peer.
@@ -34,6 +35,12 @@ func (p *Peer) Client() RaftTransportClient { return p.client }
 // double the HTTP/2 sessions for no benefit, and gRPC already multiplexes
 // concurrent streams over one.
 func (p *Peer) Expansion() ExpansionClient { return p.expansion }
+
+// Pie returns the PIE stub for this peer: boundary messages, barrier reports
+// and the run lifecycle. It shares the peer's single ClientConn for the same
+// reason Expansion does — a second connection to the same node would double
+// the HTTP/2 sessions for no benefit.
+func (p *Peer) Pie() PieClient { return p.pie }
 
 // Registry maps node ids to addresses and owns one gRPC connection per peer.
 //
@@ -129,6 +136,7 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 	p := &Peer{ID: id, Addr: addr, conn: conn,
 		client:    NewRaftTransportClient(conn),
 		expansion: NewExpansionClient(conn),
+		pie:       NewPieClient(conn),
 	}
 	r.peers[id] = p
 	return p, nil

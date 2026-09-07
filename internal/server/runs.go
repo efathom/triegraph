@@ -30,6 +30,7 @@ type Runner interface {
 	Run(ctx context.Context) error
 	Values() (vertices []uint64, values [][]byte)
 	Messages() int
+	Supersteps() uint64
 }
 
 // RunsOptions configures a node's run registry.
@@ -215,6 +216,27 @@ func (r *Runs) Values(runID string, pid pie.PartitionID) ([]uint64, [][]byte, er
 	}
 	verts, vals := runner.Values()
 	return verts, vals, nil
+}
+
+// Supersteps is how many IncEval rounds this node's fragments ran.
+//
+// The max, not a sum: every fragment passes the same barriers, so their
+// counts agree, and taking the max keeps that an assertion about the answer
+// rather than an assumption about the loops.
+func (r *Runs) Supersteps(runID string) (uint64, error) {
+	r.mu.Lock()
+	run, ok := r.runs[runID]
+	r.mu.Unlock()
+	if !ok {
+		return 0, fmt.Errorf("pie: no run %q on this node", runID)
+	}
+	var n uint64
+	for _, runner := range run.runners {
+		if s := runner.Supersteps(); s > n {
+			n = s
+		}
+	}
+	return n, nil
 }
 
 // Messages is this node's share of a run's boundary volume.

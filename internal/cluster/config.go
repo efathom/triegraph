@@ -9,6 +9,8 @@ import (
 	"net"
 	"path/filepath"
 	"time"
+
+	"google.golang.org/grpc"
 )
 
 // Partition is one partition's membership.
@@ -67,6 +69,29 @@ type Config struct {
 	PD map[uint64]string `json:"pd,omitempty"`
 	// HeartbeatInterval is how often to report to PD; 0 means 5s.
 	HeartbeatInterval time.Duration `json:"heartbeat_interval,omitempty"`
+
+	// RegisterServices are extra gRPC services registered on this node's
+	// server before it starts serving. Not serialisable; never in a config
+	// file.
+	//
+	// A hook rather than a registration in Open, because the PIE run service
+	// lives in internal/server, which imports THIS package — so this package
+	// cannot name it, and the dependency cannot be turned around without a
+	// cycle. rpc.ExpansionService avoids the problem by living in
+	// internal/rpc over an interface this package implements; the run service
+	// cannot, because it opens fragments and runs algorithms.
+	//
+	// Registered BEFORE Serve, and that is not a preference: grpc-go panics
+	// on a RegisterService that follows Serve, and a service registered too
+	// late is not a slow service, it is a missing one.
+	//
+	// The hook is handed the Node so a service that needs one can be built
+	// here rather than after Open returns. It cannot be built after: Open
+	// starts serving before it returns, so a caller that waited would be
+	// registering too late. The Node's stores, peer registry and id are set
+	// by this point; its raft groups are not, and nothing a service does at
+	// registration time may touch them.
+	RegisterServices []func(*grpc.Server, *Node) `json:"-"`
 }
 
 // Validate rejects topologies that would produce a node which starts and
