@@ -180,15 +180,106 @@ func (r *Ring) Close() {
 func (r *Ring) Out(src uint64, etype uint16) Cursor { return r.cursor(runKey(true, etype, src)) }
 func (r *Ring) In(dst uint64, etype uint16) Cursor  { return r.cursor(runKey(false, etype, dst)) }
 
+// RunView is a pinned, zero-copy view of one run's sorted keys. It holds
+// exactly one arena pin for its whole life; Release drops it.
+//
+// A view must not be used after Release: the mapping it points into may be
+// torn down by then. Release is idempotent, so an evicting cache can call
+// it without tracking whether it already did.
+type RunView struct {
+	a        *arena.Arena
+	keys     []uint64
+	released bool
+}
+
+func (v *RunView) Len() int { return len(v.keys) }
+
+// At returns the i'th key. It panics on an out-of-range index, matching the
+// arena view accessors: an out-of-range adjacency index is a caller bug,
+// and returning a zero vertex id instead would route a random walk to
+// vertex 0 and quietly bias the estimate.
+func (v *RunView) At(i int) uint64 { return v.keys[i] }
+
+// Release drops the pin. Idempotent.
+func (v *RunView) Release() {
+	if v.released {
+		return
+	}
+	v.released = true
+	if v.a != nil {
+		v.a.Unpin()
+	}
+}
+
+// Released reports whether this view has dropped its pin. It exists so a
+// consumer that memoizes views can assert its own release discipline: an
+// under-release is invisible from the outside, because the mapping simply
+// stays alive, so a leaked pin cannot be detected by reading through it.
+func (v *RunView) Released() bool { return v.released }
+
+// OutRun returns a random-access view of vid's out-adjacency for one edge
+// type, for O(1) uniform sampling (spec §10.2).
+//
+// ok is false when no such run exists, and also when the pin cannot be
+// taken because the Ring outlived its last reference -- never a view into
+// unmapped memory, mirroring the guard in cursor(). The two cases are not
+// distinguished: both mean "this Ring cannot answer", and every caller's
+// response is the same, to read the vertex some other way.
+func (r *Ring) OutRun(vid uint64, etype uint16) (*RunView, bool) {
+	e, found := r.entry(runKey(true, etype, vid))
+	if !found || e.len == 0 {
+		return nil, false
+	}
+	if !r.a.Pin() {
+		return nil, false
+	}
+	return &RunView{a: r.a, keys: r.a.Uint64s(r.base+e.off*8, int(e.len))}, true
+}
+
+// OutRunLen reports a run's length without taking a pin. It exists so a
+// caller deciding WHETHER to use the fast path (does exactly one edge type
+// contribute? does the delta run overlap?) can probe several runs without
+// the pin churn of opening and releasing a view for each.
+func (r *Ring) OutRunLen(vid uint64, etype uint16) int {
+	e, found := r.entry(runKey(true, etype, vid))
+	if !found {
+		return 0
+	}
+	return int(e.len)
+}
+
+// OutEdges reports the deduplicated out-edge count: the sum of run lengths
+// over OUT runs only.
+//
+// Build emits a run for every key in BOTH the out and the in map, so
+// summing every run gives exactly twice this number. Edges() answers a
+// different question -- how many Adds the builder saw, parallel edges and
+// all -- and the FORA autotune needs this one, because Equation 10's r_max
+// is 1/sqrt(m*W) with m the deduplicated edge count.
+func (r *Ring) OutEdges() int {
+	n := 0
+	for _, e := range r.runs {
+		if e.key>>63 == 1 {
+			n += int(e.len)
+		}
+	}
+	return n
+}
+
+// entry binary-searches the run table.
+func (r *Ring) entry(key uint64) (runEntry, bool) {
+	i := sort.Search(len(r.runs), func(i int) bool { return r.runs[i].key >= key })
+	if i >= len(r.runs) || r.runs[i].key != key {
+		return runEntry{}, false
+	}
+	return r.runs[i], true
+}
+
 // cursor binary-searches the run table and views the run's slice, holding a
 // pin for as long as the view is alive.
 func (r *Ring) cursor(key uint64) Cursor {
-	i := sort.Search(len(r.runs), func(i int) bool { return r.runs[i].key >= key })
-	if i >= len(r.runs) || r.runs[i].key != key {
-		return NewSliceCursor(nil)
-	}
-	e := r.runs[i]
-	if e.len == 0 {
+	e, found := r.entry(key)
+	if !found || e.len == 0 {
 		return NewSliceCursor(nil)
 	}
 	if !r.a.Pin() {
