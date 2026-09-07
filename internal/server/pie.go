@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"triegraph/internal/pie"
@@ -151,20 +152,41 @@ type RawMsg struct {
 	Payload []byte
 }
 
-// PieServer receives boundary messages for one run.
+// PieServer receives boundary messages for one run, and — on the one node
+// that is the run's coordinator — also runs its superstep barrier.
 //
-// Messages travel peer-to-peer, node to owning partition, so this is the data
-// plane; the coordinator only ever sees counts.
+// Messages travel peer-to-peer, node to owning partition, so Deliver/Inbox
+// are the data plane; the barrier half (Report/AwaitRelease, in barrier.go)
+// only ever sees counts and opaque aggregates. The two halves share a type
+// because they share a run and a run id, not because a node must do both: a
+// server constructed with no participants serves the data plane only and
+// refuses to settle a barrier.
 type PieServer struct {
 	rpc.UnimplementedPieServer
 
 	runID string
+	// participants is the barrier's expected partition set, sorted ascending.
+	// The coordinator needs it to tell "everyone agrees" from "not everyone
+	// has spoken yet", to name a partition that never reported, and to fix
+	// the order aggregates come back in. Empty means this node is not the
+	// coordinator.
+	participants []pie.PartitionID
 
 	mu    sync.Mutex
 	inbox map[pie.PartitionID]map[uint64][]RawMsg
 	// seen keys a batch by (superstep, src) — with runID fixed per server,
 	// that is the (run_id, superstep, src_partition) triple.
 	seen map[batchKey]bool
+
+	// barMu guards the barrier state alone. A separate lock from mu on
+	// purpose: AwaitRelease polls for as long as the caller's deadline
+	// allows, and sharing the inbox lock with it would stall every Deliver
+	// on this node behind a barrier that is waiting for one of them.
+	barMu   sync.Mutex
+	reports map[barrierKey]barrierReport
+	// releasedAggs makes settlement sticky: a superstep that has been
+	// released stays released, whatever later reports say.
+	releasedAggs map[uint64][][]byte
 }
 
 type batchKey struct {
@@ -172,11 +194,19 @@ type batchKey struct {
 	src       uint32
 }
 
-func NewPieServer(runID string) *PieServer {
+// NewPieServer builds a server for one run. Naming the run's participants
+// makes it that run's barrier coordinator as well as a data-plane node;
+// omitting them leaves it data-plane only.
+func NewPieServer(runID string, participants ...pie.PartitionID) *PieServer {
+	sorted := slices.Clone(participants)
+	slices.Sort(sorted)
 	return &PieServer{
-		runID: runID,
-		inbox: map[pie.PartitionID]map[uint64][]RawMsg{},
-		seen:  map[batchKey]bool{},
+		runID:        runID,
+		participants: sorted,
+		inbox:        map[pie.PartitionID]map[uint64][]RawMsg{},
+		seen:         map[batchKey]bool{},
+		reports:      map[barrierKey]barrierReport{},
+		releasedAggs: map[uint64][][]byte{},
 	}
 }
 
