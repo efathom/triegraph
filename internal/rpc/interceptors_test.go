@@ -108,3 +108,41 @@ type fakeStream struct {
 }
 
 func (f fakeStream) Context() context.Context { return f.ctx }
+
+// The PIE superstep barrier is unary and exempt. Adding it to
+// LongLivedStreams without teaching deadlineUnary to read that set would
+// leave the exemption inert: the barrier would still be capped at
+// MaxDeadline, and a run longer than 30 seconds would fail at the barrier
+// rather than at anything the caller asked for.
+func TestUnaryExemptsThePieBarrier(t *testing.T) {
+	in := deadlineUnary()
+	called := false
+	// No deadline at all: the strongest form of the exemption, and what a
+	// caller driving a long run without its own timeout looks like.
+	_, err := in(context.Background(), nil,
+		&grpc.UnaryServerInfo{FullMethod: PieAwaitReleaseMethod},
+		func(ctx context.Context, req any) (any, error) {
+			called = true
+			if _, ok := ctx.Deadline(); ok {
+				t.Error("the barrier's context was given a deadline; the exemption did not apply")
+			}
+			return nil, nil
+		})
+	if err != nil {
+		t.Fatalf("the PIE barrier was rejected for having no deadline: %v", err)
+	}
+	if !called {
+		t.Error("handler was not invoked")
+	}
+}
+
+// Report is not exempt: it records a snapshot and returns, so it is held to
+// the same rule as every other unary call.
+func TestUnaryDoesNotExemptPieReport(t *testing.T) {
+	in := deadlineUnary()
+	_, err := in(context.Background(), nil,
+		&grpc.UnaryServerInfo{FullMethod: "/triegraph.pie.v1.Pie/Report"}, okHandler)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err = %v (code %s), want InvalidArgument", err, status.Code(err))
+	}
+}

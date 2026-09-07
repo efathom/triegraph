@@ -37,14 +37,41 @@ const (
 	// deadline like everything else. A batch that hangs must fail, and the
 	// query above it must learn.
 	ExpandStreamMethod = "/triegraph.expand.v1.Expansion/Expand"
+
+	// PieAwaitReleaseMethod is a PIE superstep barrier. It blocks until every
+	// fragment has reported and the coordinator releases the superstep, which
+	// on a long run is legitimately longer than MaxDeadline -- a 150-superstep
+	// PageRank over a real graph is not a 30-second call.
+	//
+	// It is UNARY, not a stream, which is why deadlineUnary consults this set
+	// as well. The bound on it is the caller's own deadline: Runtime.Run's
+	// context is what decides how long a stuck fragment is tolerated, and the
+	// coordinator turns that expiry into ErrBarrierInvariant naming the
+	// lagging partition.
+	//
+	// Report is deliberately NOT here: it records a snapshot and returns
+	// immediately, so it carries a deadline like everything else.
+	//
+	// Taken from the generated constant rather than typed out: a method name
+	// that drifts from the service leaves an exemption that matches nothing,
+	// and nothing would fail to say so.
+	PieAwaitReleaseMethod = Pie_AwaitRelease_FullMethodName
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
-// explicit, named set is the point: a stream gets in by someone deciding it
+// explicit, named set is the point: a call gets in by someone deciding it
 // belongs, not by a caller forgetting to set a timeout.
+//
+// The name predates the set holding a unary method. Both deadlineStream and
+// deadlineUnary consult it, because the property that earns an exemption is
+// "this call legitimately runs longer than MaxDeadline", and that is not the
+// exclusive preserve of streams -- a superstep barrier is a blocking unary
+// call. An entry here that only the stream interceptor read would be an
+// exemption that silently did nothing for a unary method.
 var LongLivedStreams = map[string]bool{
-	RaftStreamMethod:   true,
-	ExpandStreamMethod: true,
+	RaftStreamMethod:      true,
+	ExpandStreamMethod:    true,
+	PieAwaitReleaseMethod: true,
 }
 
 // ServerOptions is the whole server-side policy: deadline enforcement, trace
@@ -75,6 +102,9 @@ func DialOptions() []grpc.DialOption {
 func deadlineUnary() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo,
 		h grpc.UnaryHandler) (any, error) {
+		if LongLivedStreams[info.FullMethod] {
+			return h(ctx, req)
+		}
 		ctx, cancel, err := enforceDeadline(ctx, info.FullMethod)
 		if err != nil {
 			return nil, err
