@@ -205,6 +205,10 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 	n.snapMu.RLock()
 	snap, delta := n.snapshot, n.delta
 	dirty := n.dirtySnapshot()
+	// Captured under the same read as the snapshot and the dirty set, so the
+	// table and the verdict on whether it still describes the partition
+	// cannot come from two different moments.
+	tables, drifted := n.walks, len(n.dirty) > 0
 	n.snapMu.RUnlock()
 
 	var m uint64
@@ -253,6 +257,13 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 	s := NewRingSampler(src, maxPinnedRuns)
 	s.AddCloser(kvSrc.Close)
 	s.setEdgeCountSource(mSource)
+	// A walk table covers ONE edge type, matching the Ring run it was sampled
+	// from, so a sampler spanning several of them gets none: a walk that may
+	// cross types cannot be answered by a table that followed only one, and
+	// the miss path is already the correct answer.
+	if len(etypes) == 1 {
+		s.setWalkTable(tables[etypes[0]], drifted)
+	}
 	return s, m, nil
 }
 

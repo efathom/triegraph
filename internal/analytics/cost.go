@@ -215,6 +215,15 @@ func (t *Tuner) Observe(res Result) {
 		res.PushDuration <= 0 || res.WalkDuration <= 0 {
 		return
 	}
+	// A run that served any walk from a pre-sampled table measured the table,
+	// not the walk: WalkDuration covers cache lookups that took no steps, so
+	// WalkDuration/WalkSteps overstates the per-step cost, and the ratio
+	// learned from it would move work onto the push phase on the strength of
+	// a number about something else. Refuse the sample rather than skew the
+	// EWMA with it.
+	if res.TabledWalks > 0 {
+		return
+	}
 	perWalk := float64(res.WalkDuration) / float64(res.WalkSteps)
 	perPush := float64(res.PushDuration) / float64(res.PushEdges)
 	ratio := perWalk / perPush
