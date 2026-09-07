@@ -167,7 +167,8 @@ func TestPageRankMatchesGraphalyticsEpsilonAtDefaultTolerance(t *testing.T) {
 		crossPartitionFragment(2, prGraph, []uint64{3, 4, 5}, 1, []uint64{1, 2}),
 	}
 	x := pie.NewInProc[float64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[float64, PRAgg](pie.Options{MaxSupersteps: 1000}).Run(
+	res, err := pie.NewRuntime[float64, PRAgg](pie.Options{MaxSupersteps: 1000},
+		pie.NewInProcBarrier[PRAgg]([]pie.PartitionID{1, 2})).Run(
 		context.Background(), pr, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
@@ -484,7 +485,8 @@ func TestPageRankPreservesRanksAcrossAnEmptySuperstep(t *testing.T) {
 func TestPageRankDefaultsMatchTheDocumentedKnobs(t *testing.T) {
 	frag := memFragment(1, prGraph, prVerts)
 	x := pie.NewInProc[float64]([]pie.PartitionID{1})
-	res, err := pie.NewRuntime[float64, PRAgg](pie.Options{}).Run(
+	res, err := pie.NewRuntime[float64, PRAgg](pie.Options{},
+		pie.NewInProcBarrier[PRAgg]([]pie.PartitionID{1})).Run(
 		context.Background(), PageRank{}, []pie.FragmentView{frag}, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
@@ -594,7 +596,7 @@ func TestPageRankNaNDampingAndToleranceFallBackToDefaults(t *testing.T) {
 func runPageRank(t *testing.T, pr PageRank, frags []pie.FragmentView, pids []pie.PartitionID) pie.Result[float64] {
 	t.Helper()
 	x := pie.NewInProc[float64](pids)
-	r := pie.NewRuntime[float64, PRAgg](pie.Options{MaxSupersteps: 1000})
+	r := pie.NewRuntime[float64, PRAgg](pie.Options{MaxSupersteps: 1000}, pie.NewInProcBarrier[PRAgg](pids))
 	res, err := r.Run(context.Background(), pr, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)

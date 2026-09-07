@@ -88,6 +88,97 @@ type RingSampler struct {
 	edgeSrc  string
 	err      error
 	closed   bool
+
+	// walks is the pre-sampled walk table for this sampler's snapshot and
+	// edge type, or nil. drifted reports whether anything in the partition
+	// has been written since that snapshot; see SampleWalk for why one dirty
+	// vertex anywhere retires the whole table.
+	walks    *index.WalkTable
+	drifted  bool
+	walkHits uint64
+	walkMiss uint64
+}
+
+var _ analytics.WalkSampler = (*RingSampler)(nil)
+
+// setWalkTable binds a pre-sampled walk table to this sampler. drifted is the
+// snapshot's own verdict on whether it still describes the partition,
+// captured at the same moment as the table so the two cannot disagree.
+func (s *RingSampler) setWalkTable(t *index.WalkTable, drifted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.walks = t
+	s.drifted = drifted
+}
+
+// SampleWalk answers one alpha-terminated walk from the pre-sampled table.
+//
+// ok is false on a miss, and a miss draws NOTHING from rng: FORA's live walk
+// is bit-reproducible from its seed, so a miss that drew first would shift
+// every subsequent walk on a graph that merely lacked a cache.
+//
+// A miss is returned for four reasons, none of them distinguished, because
+// the caller's response to all four is the same -- walk live:
+//
+//   - No table: none built yet, a build still running, or a build that failed.
+//   - An alpha the table was not sampled at. A table sampled at a different
+//     termination probability estimates a different quantity and nothing
+//     downstream could tell.
+//   - No entry for v, which is what a dangling vertex gets.
+//   - The partition has drifted: ANY vertex has been written since the
+//     snapshot the table was sampled from.
+//
+// That last rule is deliberately blunt, and it is the conservative choice
+// rather than an oversight. A walk traverses far beyond its start vertex, so
+// a single mutated vertex anywhere can invalidate walks that never started
+// near it, and deciding WHICH entries a given write invalidated is drift
+// accounting -- an M5 design this milestone explicitly does not pre-empt.
+// Until it exists, a written-to partition degrades all the way to live
+// walking: slower, never wrong.
+func (s *RingSampler) SampleWalk(v uint64, alpha float64, rng *rand.Rand) (uint64, bool) {
+	s.mu.Lock()
+	tbl, drifted := s.walks, s.drifted
+	if tbl == nil || drifted || tbl.Alpha() != alpha {
+		s.walkMiss++
+		s.mu.Unlock()
+		return 0, false
+	}
+	s.mu.Unlock()
+
+	view, ok := tbl.Walks(v)
+	if !ok {
+		s.mu.Lock()
+		s.walkMiss++
+		s.mu.Unlock()
+		return 0, false
+	}
+	defer view.Release()
+
+	// The draw happens only after the hit, so a miss leaves rng untouched.
+	end := view.At(rng.IntN(view.Len()))
+	s.mu.Lock()
+	s.walkHits++
+	s.mu.Unlock()
+	return end, true
+}
+
+// WalkTableHits and WalkTableMisses count walks served from the table and
+// walks sent to the live path.
+//
+// They exist so a test can prove the FALLBACK ran, not merely that it was
+// available: a miss path that no test ever executes is the shape of bug M3-4's
+// reviews found twice. Same reason FastPathHits exists, and the same caveat --
+// these are counts of work absorbed and deflected, not a hit rate.
+func (s *RingSampler) WalkTableHits() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.walkHits
+}
+
+func (s *RingSampler) WalkTableMisses() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.walkMiss
 }
 
 // sampleRun is one vertex's drawable out-adjacency: either a pinned

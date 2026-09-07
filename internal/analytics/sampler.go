@@ -42,6 +42,32 @@ type NeighborSampler interface {
 	Close()
 }
 
+// WalkSampler is a NeighborSampler that can answer a whole alpha-terminated
+// walk in one call, from walks pre-sampled over a snapshot.
+//
+// It is optional: FORA type-asserts for it and walks live when a sampler does
+// not implement it, or when a call misses. That is the whole design -- an
+// absent table and a stale one are indistinguishable to the caller, and both
+// resolve to a live walk, so the fallback is correct by construction rather
+// than by anyone remembering to check.
+type WalkSampler interface {
+	NeighborSampler
+	// SampleWalk returns where one pre-sampled alpha-terminated walk from v
+	// ended.
+	//
+	// alpha is passed rather than assumed: a table sampled at a different
+	// termination probability estimates a different quantity, and nothing
+	// downstream could tell. An implementation whose table disagrees MUST
+	// report a miss.
+	//
+	// ok is false on a miss -- no table, no entry for v, a table that no
+	// longer matches the graph, or an alpha it was not sampled at. A miss
+	// must consume NOTHING from rng: FORA's live walk is bit-reproducible
+	// from its seed, and a miss that drew first would shift every subsequent
+	// walk on a graph that merely lacked a cache.
+	SampleWalk(v uint64, alpha float64, rng *rand.Rand) (endpoint uint64, ok bool)
+}
+
 // GraphSampler adapts any GraphView to NeighborSampler by materializing a
 // sorted copy of each vertex's out-adjacency on first touch.
 //

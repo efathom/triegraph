@@ -93,7 +93,8 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 func runInProc(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 	t.Helper()
 	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50},
+		pie.NewInProcBarrier[struct{}]([]pie.PartitionID{1, 2})).
 		Run(context.Background(), pie.MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +144,8 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 		}
 	}
 
-	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50},
+		pie.NewInProcBarrier[struct{}]([]pie.PartitionID{1, 2})).
 		Run(context.Background(), pie.MaxID{}, frags, ex, func(uint64) {})
 	if err != nil {
 		t.Fatal(err)

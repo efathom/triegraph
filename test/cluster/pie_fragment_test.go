@@ -372,7 +372,8 @@ func TestPieRunOverStorage(t *testing.T) {
 	}
 
 	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50},
+		pie.NewInProcBarrier[struct{}]([]pie.PartitionID{1, 2})).
 		Run(ctx, pie.MaxID{}, []pie.FragmentView{frag1, frag2}, x.For, x.Release)
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -554,7 +555,8 @@ func TestWCCAcrossPartitionBoundary(t *testing.T) {
 	}
 
 	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50},
+		pie.NewInProcBarrier[struct{}]([]pie.PartitionID{1, 2})).
 		Run(ctx, algo.WCC{}, []pie.FragmentView{frag1, frag2}, x.For, x.Release)
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -718,7 +720,8 @@ func TestPieRunSurfacesCursorFailure(t *testing.T) {
 	}
 
 	x := pie.NewInProc[uint64]([]pie.PartitionID{1, 2})
-	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50}).
+	res, err := pie.NewRuntime[uint64, struct{}](pie.Options{MaxSupersteps: 50},
+		pie.NewInProcBarrier[struct{}]([]pie.PartitionID{1, 2})).
 		Run(ctx, algo.WCC{}, []pie.FragmentView{frag1, frag2}, x.For, x.Release)
 
 	if err == nil {

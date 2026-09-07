@@ -26,7 +26,7 @@ func TestRunReachesFixpointAcrossPartitions(t *testing.T) {
 		},
 	}
 	x := NewInProc[uint64]([]PartitionID{1, 2})
-	r := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50})
+	r := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50}, NewInProcBarrier[struct{}]([]PartitionID{1, 2}))
 
 	res, err := r.Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
@@ -58,7 +58,8 @@ func TestRunConvergesWithoutMessages(t *testing.T) {
 		owns:  map[uint64]bool{1: true, 2: true, 3: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
-	res, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50}).Run(context.Background(), MaxID{}, frags, x.For, x.Release)
+	res, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 50}, NewInProcBarrier[struct{}]([]PartitionID{1})).
+		Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +76,8 @@ func TestRunStopsAtTheSuperstepCap(t *testing.T) {
 		owns:  map[uint64]bool{1: true},
 	}}
 	x := NewInProc[uint64]([]PartitionID{1})
-	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 3}).Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
+	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 3}, NewInProcBarrier[struct{}]([]PartitionID{1})).
+		Run(context.Background(), neverConverges{}, frags, x.For, x.Release)
 	if !errors.Is(err, ErrNoFixpoint) {
 		t.Fatalf("err = %v, want ErrNoFixpoint", err)
 	}
@@ -114,7 +116,7 @@ func TestRunAbortsWhenAFragmentRecordsAnError(t *testing.T) {
 		failOwner: true,
 	}}
 	x := NewInProc[uint64]([]PartitionID{1, 2})
-	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 5}).
+	_, err := NewRuntime[uint64, struct{}](Options{MaxSupersteps: 5}, NewInProcBarrier[struct{}]([]PartitionID{1, 2})).
 		Run(context.Background(), MaxID{}, frags, x.For, x.Release)
 	if err == nil {
 		t.Fatal("Run succeeded despite a fragment reporting an unresolvable owner")
@@ -137,7 +139,7 @@ func TestRunFoldsAggregatesAcrossFragments(t *testing.T) {
 			owns: map[uint64]bool{2: true}, ownerOf: map[uint64]PartitionID{1: 1}},
 	}
 	x := NewInProc[uint64]([]PartitionID{1, 2})
-	res, err := NewRuntime[uint64, int](Options{MaxSupersteps: 20}).
+	res, err := NewRuntime[uint64, int](Options{MaxSupersteps: 20}, NewInProcBarrier[int]([]PartitionID{1, 2})).
 		Run(context.Background(), countingAlg{}, frags, x.For, x.Release)
 	if err != nil {
 		t.Fatal(err)

@@ -21,6 +21,11 @@
 //	0x0B partition range: (no payload) — the half-open vid range this
 //	                      partition owns, [lo:8 | hi:8]. Absent means "all".
 //	0x0A external ID dict
+//	0x0C walk table:     RESERVED. Nothing writes it. Walk tables are
+//	                     arena-resident and rebuilt at compaction like the
+//	                     Ring; the tag is held so a later milestone that does
+//	                     need them durable has one waiting rather than
+//	                     changing an on-disk format to get it.
 package kv
 
 import (
@@ -42,6 +47,19 @@ const (
 	TagApplyState     Tag = 0x09
 	TagExtID          Tag = 0x0A
 	TagPartitionRange Tag = 0x0B
+	// TagWalkTable is RESERVED and unwritten. index.WalkTable lives in an
+	// arena and is rebuilt from the Ring after every compaction, so nothing
+	// persists it today -- and that is not a compromise, it is what the miss
+	// path buys: an absent table and a stale one are indistinguishable to a
+	// caller, and both resolve to a live walk. Persisting one would add a
+	// durable format, a version, and a staleness question at load time in
+	// exchange for avoiding one rebuild after a restart.
+	//
+	// It gets its own tag rather than a TagStats sub-key because TagStats
+	// holds scalar counters that scanCounters iterates as fixed-width values,
+	// and a walk table is a variable-length run per start vertex -- a
+	// different shape that would have to fight that iterator.
+	TagWalkTable Tag = 0x0C
 )
 
 const (

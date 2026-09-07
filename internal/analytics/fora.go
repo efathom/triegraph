@@ -122,6 +122,15 @@ type Result struct {
 	RMaxSource   string
 	PushDuration time.Duration
 	WalkDuration time.Duration
+	// TabledWalks is how many of Walks were answered from a pre-sampled walk
+	// table instead of being walked live.
+	//
+	// It is not a diagnostic: Tuner.Observe refuses to learn from a run with
+	// any of them, because WalkDuration/WalkSteps then measures a cache
+	// lookup rather than a walk step, and the ratio it would learn would move
+	// work onto the push phase on the strength of a number about something
+	// else entirely.
+	TabledWalks uint64
 }
 
 // FORA computes approximate single-source personalized PageRank
@@ -281,6 +290,11 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 
 	// ---------- Phase 2: Monte Carlo random walks ----------
 	walkStart := time.Now()
+	// A sampler that can serve whole walks from a pre-sampled table serves
+	// them; one that cannot, or that misses, is walked live below. The type
+	// assertion is the only place this is decided, so a sampler with no table
+	// runs exactly the code it ran before walk tables existed.
+	ws, _ := smp.(WalkSampler)
 	walksPerUnit := WalkBudget(cfg)
 
 	est := make(map[uint64]float64, len(reserve)+len(residue))
@@ -316,6 +330,16 @@ func FORA(smp NeighborSampler, src, n, m uint64, cfg SSPPRConfig, rng *rand.Rand
 		counts := make(map[uint64]uint64, 64)
 		for i := uint64(0); i < omega; i++ {
 			res.Walks++
+			if ws != nil {
+				// A hit answers the whole walk; a miss must have consumed
+				// nothing from rng, so the live walk below is the same walk
+				// it would have been with no table at all.
+				if end, ok := ws.SampleWalk(v, cfg.Alpha, rng); ok {
+					res.TabledWalks++
+					counts[end]++
+					continue
+				}
+			}
 			cur := v
 			// The alpha-termination test lives in the loop condition. A
 			// `continue` below re-evaluates it, exactly as breaking out of a

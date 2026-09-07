@@ -14,6 +14,47 @@ service Pie {
   // Deliver hands one batch of boundary messages to the node owning the
   // destination partitions.
   rpc Deliver(DeliverRequest) returns (DeliverResponse);
+
+  // Report hands one fragment's superstep counts to the coordinator.
+  rpc Report(ReportRequest) returns (ReportResponse);
+
+  // AwaitRelease blocks until the coordinator has released this superstep.
+  //
+  // Blocking, rather than a coordinator-initiated push, so fragments need no
+  // inbound service of their own. It is in rpc.LongLivedStreams: a superstep
+  // barrier legitimately outlives the default deadline, and the bound on it
+  // is the caller's own deadline.
+  rpc AwaitRelease(ReleaseRequest) returns (ReleaseResponse);
+}
+
+message ReportRequest {
+  // run_id, superstep and partition identify a report. A gRPC retry can
+  // duplicate one; the coordinator keys reports by this triple so a repeat
+  // supersedes rather than double-counts -- the same hazard DeliverRequest
+  // documents, with a different resolution, because a report is a snapshot
+  // of a partition's counts rather than an increment to them.
+  string run_id = 1;
+  uint64 superstep = 2;
+  uint32 partition = 3;
+  int64 sent = 4;
+  int64 received = 5;
+  // local is the algorithm's per-fragment aggregate, encoded by the caller's
+  // codec. The wire never interprets it -- same contract as PieMsg.payload.
+  bytes local = 6;
+}
+
+message ReportResponse {}
+
+message ReleaseRequest {
+  string run_id = 1;
+  uint64 superstep = 2;
+}
+
+message ReleaseResponse {
+  // global is the folded aggregate for the released superstep: one entry per
+  // partition, in ascending partition order, each still encoded by the
+  // caller's codec.
+  repeated bytes global = 1;
 }
 
 message PieMsg {

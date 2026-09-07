@@ -19,7 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Pie_Deliver_FullMethodName = "/triegraph.pie.v1.Pie/Deliver"
+	Pie_Deliver_FullMethodName      = "/triegraph.pie.v1.Pie/Deliver"
+	Pie_Report_FullMethodName       = "/triegraph.pie.v1.Pie/Report"
+	Pie_AwaitRelease_FullMethodName = "/triegraph.pie.v1.Pie/AwaitRelease"
 )
 
 // PieClient is the client API for Pie service.
@@ -36,6 +38,15 @@ type PieClient interface {
 	// Deliver hands one batch of boundary messages to the node owning the
 	// destination partitions.
 	Deliver(ctx context.Context, in *DeliverRequest, opts ...grpc.CallOption) (*DeliverResponse, error)
+	// Report hands one fragment's superstep counts to the coordinator.
+	Report(ctx context.Context, in *ReportRequest, opts ...grpc.CallOption) (*ReportResponse, error)
+	// AwaitRelease blocks until the coordinator has released this superstep.
+	//
+	// Blocking, rather than a coordinator-initiated push, so fragments need no
+	// inbound service of their own. It is in rpc.LongLivedStreams: a superstep
+	// barrier legitimately outlives the default deadline, and the bound on it
+	// is the caller's own deadline.
+	AwaitRelease(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error)
 }
 
 type pieClient struct {
@@ -56,6 +67,26 @@ func (c *pieClient) Deliver(ctx context.Context, in *DeliverRequest, opts ...grp
 	return out, nil
 }
 
+func (c *pieClient) Report(ctx context.Context, in *ReportRequest, opts ...grpc.CallOption) (*ReportResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReportResponse)
+	err := c.cc.Invoke(ctx, Pie_Report_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pieClient) AwaitRelease(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReleaseResponse)
+	err := c.cc.Invoke(ctx, Pie_AwaitRelease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PieServer is the server API for Pie service.
 // All implementations must embed UnimplementedPieServer
 // for forward compatibility.
@@ -70,6 +101,15 @@ type PieServer interface {
 	// Deliver hands one batch of boundary messages to the node owning the
 	// destination partitions.
 	Deliver(context.Context, *DeliverRequest) (*DeliverResponse, error)
+	// Report hands one fragment's superstep counts to the coordinator.
+	Report(context.Context, *ReportRequest) (*ReportResponse, error)
+	// AwaitRelease blocks until the coordinator has released this superstep.
+	//
+	// Blocking, rather than a coordinator-initiated push, so fragments need no
+	// inbound service of their own. It is in rpc.LongLivedStreams: a superstep
+	// barrier legitimately outlives the default deadline, and the bound on it
+	// is the caller's own deadline.
+	AwaitRelease(context.Context, *ReleaseRequest) (*ReleaseResponse, error)
 	mustEmbedUnimplementedPieServer()
 }
 
@@ -82,6 +122,12 @@ type UnimplementedPieServer struct{}
 
 func (UnimplementedPieServer) Deliver(context.Context, *DeliverRequest) (*DeliverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Deliver not implemented")
+}
+func (UnimplementedPieServer) Report(context.Context, *ReportRequest) (*ReportResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Report not implemented")
+}
+func (UnimplementedPieServer) AwaitRelease(context.Context, *ReleaseRequest) (*ReleaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AwaitRelease not implemented")
 }
 func (UnimplementedPieServer) mustEmbedUnimplementedPieServer() {}
 func (UnimplementedPieServer) testEmbeddedByValue()             {}
@@ -122,6 +168,42 @@ func _Pie_Deliver_Handler(srv interface{}, ctx context.Context, dec func(interfa
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Pie_Report_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReportRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PieServer).Report(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pie_Report_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PieServer).Report(ctx, req.(*ReportRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Pie_AwaitRelease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PieServer).AwaitRelease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pie_AwaitRelease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PieServer).AwaitRelease(ctx, req.(*ReleaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Pie_ServiceDesc is the grpc.ServiceDesc for Pie service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -132,6 +214,14 @@ var Pie_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Deliver",
 			Handler:    _Pie_Deliver_Handler,
+		},
+		{
+			MethodName: "Report",
+			Handler:    _Pie_Report_Handler,
+		},
+		{
+			MethodName: "AwaitRelease",
+			Handler:    _Pie_AwaitRelease_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
