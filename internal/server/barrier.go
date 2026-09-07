@@ -51,10 +51,43 @@ type GRPCBarrier[A any] struct {
 	// settled records the supersteps this barrier has already seen released,
 	// so AwaitRelease after a successful Settled costs no second RPC.
 	settled map[uint64]bool
+	// lastSent is what was actually DELIVERED to the coordinator for each
+	// superstep, so the refresher can tell "the coordinator already knows
+	// this" from "the coordinator is holding an older snapshot".
+	//
+	// Comparing against a freshly taken snapshot instead is a bug with a very
+	// quiet failure: by the time the refresher starts, this fragment's
+	// Received count may ALREADY have moved past what the initial report
+	// carried, so the two agree, nothing is ever re-sent, and the coordinator
+	// waits out the caller's whole deadline holding a report it could have
+	// been told to replace. TestControlPlanesAgree caught exactly that.
+	// Keyed by (superstep, partition), not by superstep: one GRPCBarrier can
+	// serve several fragments — Runtime hands the same one to every loop in
+	// an in-process run — and keying by step alone lets one partition's
+	// report overwrite another's record of what it sent.
+	lastSent map[reportKey]sentReport
+}
+
+type reportKey struct {
+	step uint64
+	pid  pie.PartitionID
+}
+
+// sentReport is the comparable part of a report — everything a waiting
+// coordinator can act on. The aggregate is deliberately absent: A is not
+// comparable in general, and no settlement decision depends on it.
+type sentReport struct {
+	sent, received int
+	converged      bool
+	failure        string
 }
 
 func NewGRPCBarrier[A any](runID string, cl rpc.PieClient, codec pie.Codec[A]) *GRPCBarrier[A] {
-	return &GRPCBarrier[A]{runID: runID, cl: cl, codec: codec, settled: map[uint64]bool{}}
+	return &GRPCBarrier[A]{
+		runID: runID, cl: cl, codec: codec,
+		settled:  map[uint64]bool{},
+		lastSent: map[reportKey]sentReport{},
+	}
 }
 
 func (b *GRPCBarrier[A]) Report(ctx context.Context, step uint64, pid pie.PartitionID,
@@ -80,13 +113,38 @@ func (b *GRPCBarrier[A]) Report(ctx context.Context, step uint64, pid pie.Partit
 	if err != nil {
 		return fmt.Errorf("pie: reporting partition %d for superstep %d: %w", pid, step, err)
 	}
+	b.mu.Lock()
+	b.lastSent[reportKey{step: step, pid: pid}] = sentReport{
+		sent: in.Sent, received: in.Received,
+		converged: in.Converged, failure: in.Failure,
+	}
+	b.mu.Unlock()
 	return nil
 }
 
-func (b *GRPCBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool, error) {
-	// No deadline is added here, and that is the point of AwaitRelease's
-	// LongLivedStreams exemption: a superstep barrier legitimately outlives
-	// MaxDeadline, and the bound on it is the caller's own context.
+func (b *GRPCBarrier[A]) Settled(ctx context.Context, step uint64, pid pie.PartitionID,
+	refresh func() pie.ReportInput[A]) ([]A, bool, error) {
+
+	// AwaitRelease blocks on the coordinator, so this side cannot re-take its
+	// own snapshot in the same goroutine — hence a refresher. It re-reports
+	// only when something a waiter could act on has actually changed, so a
+	// settled-but-not-yet-released barrier costs no RPCs at all.
+	//
+	// This is not belt-and-braces: this fragment's Received count rises the
+	// moment a neighbour's Deliver lands, which is exactly while it is
+	// blocked here, and a coordinator re-collecting over a frozen report
+	// would wait out the caller's whole deadline on a run about to succeed.
+	rctx, stop := context.WithCancel(ctx)
+	defer stop()
+	if refresh != nil {
+		done := make(chan struct{})
+		defer func() { stop(); <-done }()
+		go b.refreshLoop(rctx, done, step, pid, refresh)
+	}
+
+	// No deadline is added to the wait itself, and that is the point of
+	// AwaitRelease's LongLivedStreams exemption: a superstep barrier
+	// legitimately outlives MaxDeadline, and the bound is the caller's ctx.
 	resp, err := b.cl.AwaitRelease(ctx, &rpc.ReleaseRequest{RunId: b.runID, Superstep: step})
 	if err != nil {
 		// A Go error does not survive a gRPC hop, so the sentinel is
@@ -128,6 +186,40 @@ func (b *GRPCBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool, e
 	return out, resp.GetTerminate(), nil
 }
 
+// refreshLoop re-reports this fragment's snapshot while Settled waits, and
+// only when it has changed. A repeat of an identical snapshot tells the
+// coordinator nothing and costs an RPC per fragment per interval.
+func (b *GRPCBarrier[A]) refreshLoop(ctx context.Context, done chan struct{}, step uint64,
+	pid pie.PartitionID, refresh func() pie.ReportInput[A]) {
+	defer close(done)
+	t := time.NewTicker(barrierPoll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		in := refresh()
+		b.mu.Lock()
+		last := b.lastSent[reportKey{step: step, pid: pid}]
+		b.mu.Unlock()
+		if in.Sent == last.sent && in.Received == last.received &&
+			in.Converged == last.converged && in.Failure == last.failure {
+			// The coordinator already holds this exact snapshot. Re-sending
+			// it tells it nothing and costs an RPC per fragment per tick.
+			continue
+		}
+		if err := b.Report(ctx, step, pid, in); err != nil {
+			// A refresh that cannot be delivered is not reported here: the
+			// wait it was helping along will fail on its own, with the
+			// coordinator's diagnosis, which is the better error. Returning
+			// stops the churn.
+			return
+		}
+	}
+}
+
 // Release is a no-op on this side.
 //
 // There is no separate release decision to make: a superstep is released
@@ -144,7 +236,7 @@ func (b *GRPCBarrier[A]) AwaitRelease(ctx context.Context, step uint64) error {
 	if done {
 		return nil
 	}
-	_, _, err := b.Settled(ctx, step)
+	_, _, err := b.Settled(ctx, step, 0, nil)
 	return err
 }
 
@@ -217,6 +309,11 @@ func (s *PieServer) Report(ctx context.Context, req *rpc.ReportRequest) (*rpc.Re
 		sent: req.GetSent(), received: req.GetReceived(), local: local,
 		converged: req.GetConverged(), failure: req.GetFailure(),
 	}
+	// Wake every waiter: this report may be the one that completes a
+	// superstep, and the fragment that sent it is now blocked in
+	// AwaitRelease waiting to find out.
+	close(s.barChanged)
+	s.barChanged = make(chan struct{})
 	return &rpc.ReportResponse{}, nil
 }
 
@@ -245,7 +342,7 @@ func (s *PieServer) AwaitRelease(ctx context.Context, req *rpc.ReleaseRequest) (
 	step := req.GetSuperstep()
 	deadline, timed := ctx.Deadline()
 	for {
-		globals, terminate, ok, why, fail := s.collectBarrier(step)
+		changed, globals, terminate, ok, why, fail := s.collectBarrier(step)
 		if fail != "" {
 			// Aborted, not DeadlineExceeded: a fragment told us why it
 			// stopped, and every other fragment is blocked here waiting to
@@ -270,6 +367,11 @@ func (s *PieServer) AwaitRelease(ctx context.Context, req *rpc.ReleaseRequest) (
 		case <-ctx.Done():
 			return nil, status.Errorf(codes.DeadlineExceeded,
 				"pie: superstep %d never settled: %s", step, why)
+		case <-changed:
+			// A report landed; re-collect now rather than waiting out the
+			// tick. The interval below stays as the bound: it is what the
+			// re-collect policy is specified in, and it covers the case where
+			// nothing new ever arrives.
 		case <-time.After(wait):
 		}
 	}
@@ -282,21 +384,26 @@ func (s *PieServer) AwaitRelease(ctx context.Context, req *rpc.ReleaseRequest) (
 // cannot un-release it. A released superstep's fragments have already moved
 // on, and re-opening a gate that was closed behind them would be worse than
 // any mismatch it could correct.
-func (s *PieServer) collectBarrier(step uint64) (aggs [][]byte, terminate, ok bool, why, fail string) {
+func (s *PieServer) collectBarrier(step uint64) (changed <-chan struct{}, aggs [][]byte, terminate, ok bool, why, fail string) {
 	s.barMu.Lock()
 	defer s.barMu.Unlock()
+
+	// Read under the SAME lock as the collection below, so a report landing
+	// between the two still wakes the waiter rather than being missed until
+	// the next tick.
+	changed = s.barChanged
 
 	// A failure is checked before completeness: a fragment that has already
 	// said it cannot continue will never report again, so waiting for the
 	// rest is waiting for a run that is over.
 	for _, p := range s.participants {
 		if r, has := s.reports[barrierKey{superstep: step, partition: uint32(p)}]; has && r.failure != "" {
-			return nil, false, false, "", fmt.Sprintf("partition %d: %s", p, r.failure)
+			return changed, nil, false, false, "", fmt.Sprintf("partition %d: %s", p, r.failure)
 		}
 	}
 
 	if rel, has := s.releasedAggs[step]; has {
-		return rel.aggs, rel.terminate, true, "", ""
+		return changed, rel.aggs, rel.terminate, true, "", ""
 	}
 
 	var silent []string
@@ -306,7 +413,7 @@ func (s *PieServer) collectBarrier(step uint64) (aggs [][]byte, terminate, ok bo
 		}
 	}
 	if len(silent) > 0 {
-		return nil, false, false, "no report from " + strings.Join(silent, ", "), ""
+		return changed, nil, false, false, "no report from " + strings.Join(silent, ", "), ""
 	}
 
 	var sent, received int64
@@ -328,7 +435,7 @@ func (s *PieServer) collectBarrier(step uint64) (aggs [][]byte, terminate, ok bo
 		// a report says what a fragment sent and what it received, never who
 		// owed it what — so every participant's counts go in the message
 		// rather than a guess at one.
-		return nil, false, false,
+		return changed, nil, false, false,
 			fmt.Sprintf("sent %d != received %d: %s", sent, received, strings.Join(counts, "; ")), ""
 	}
 
@@ -339,5 +446,5 @@ func (s *PieServer) collectBarrier(step uint64) (aggs [][]byte, terminate, ok bo
 	// nothing about whether anyone is still changing.
 	done := sent == 0 && converged
 	s.releasedAggs[step] = releasedStep{aggs: out, terminate: done}
-	return out, done, true, "", ""
+	return changed, out, done, true, "", ""
 }

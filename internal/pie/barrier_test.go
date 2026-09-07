@@ -23,7 +23,7 @@ func TestInProcBarrierSettlesWhenCountsAgree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, terminate, err := b.Settled(ctx, 0)
+	got, terminate, err := b.Settled(ctx, 0, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestInProcBarrierRecollectsUntilCountsAgree(t *testing.T) {
 	settled := make(chan []int, 1)
 	failed := make(chan error, 1)
 	go func() {
-		v, _, err := b.Settled(ctx, 0)
+		v, _, err := b.Settled(ctx, 0, 1, nil)
 		if err != nil {
 			failed <- err
 			return
@@ -104,7 +104,7 @@ func TestInProcBarrierDeadlineNamesTheLaggingPartition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, err := b.Settled(ctx, 0)
+	_, _, err := b.Settled(ctx, 0, 1, nil)
 	if err == nil {
 		t.Fatal("Settled succeeded with partition 2 never having reported")
 	}
@@ -170,7 +170,7 @@ func TestInProcBarrierTerminatesOnlyWhenEveryPartitionConverged(t *testing.T) {
 	b := NewInProcBarrier[int]([]PartitionID{1, 2})
 	mustReport(t, b, 0, 1, ReportInput[int]{Local: 10, Converged: true})
 	mustReport(t, b, 0, 2, ReportInput[int]{Local: 20, Converged: false})
-	if _, terminate, err := b.Settled(ctx, 0); err != nil {
+	if _, terminate, err := b.Settled(ctx, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	} else if terminate {
 		t.Error("the barrier ended the run while partition 2 reported it had not converged")
@@ -180,7 +180,7 @@ func TestInProcBarrierTerminatesOnlyWhenEveryPartitionConverged(t *testing.T) {
 	b2 := NewInProcBarrier[int]([]PartitionID{1, 2})
 	mustReport(t, b2, 0, 1, ReportInput[int]{Local: 10, Converged: true})
 	mustReport(t, b2, 0, 2, ReportInput[int]{Local: 20, Converged: true})
-	if _, terminate, err := b2.Settled(ctx, 0); err != nil {
+	if _, terminate, err := b2.Settled(ctx, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	} else if !terminate {
 		t.Error("every partition converged with nothing in flight, and the barrier kept going")
@@ -194,7 +194,7 @@ func TestInProcBarrierDoesNotTerminateWithMessagesInFlight(t *testing.T) {
 	mustReport(t, b, 0, 1, ReportInput[int]{Sent: 1, Local: 10, Converged: true})
 	mustReport(t, b, 0, 2, ReportInput[int]{Received: 1, Local: 20, Converged: true})
 
-	_, terminate, err := b.Settled(context.Background(), 0)
+	_, terminate, err := b.Settled(context.Background(), 0, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestInProcBarrierAbortsOnAReportedFailure(t *testing.T) {
 	mustReport(t, b, 0, 2, ReportInput[int]{Failure: "cannot resolve owner of vertex 8"})
 
 	start := time.Now()
-	_, _, err := b.Settled(ctx, 0)
+	_, _, err := b.Settled(ctx, 0, 1, nil)
 	if err == nil {
 		t.Fatal("Settled succeeded despite partition 2 reporting a failure")
 	}

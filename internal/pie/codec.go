@@ -59,3 +59,31 @@ func (Float64Codec) Decode(b []byte) (float64, error) {
 	}
 	return math.Float64frombits(binary.BigEndian.Uint64(b)), nil
 }
+
+// UnitCodec encodes the empty aggregate.
+//
+// MaxID, WCC and BFS are all Algorithm[uint64, struct{}]: they need no global
+// value, but a distributed barrier still carries an aggregate slot for them
+// and something has to fill it. encoding/gob cannot: it refuses a type with
+// no exported fields outright, which is what rules out a single reflective
+// codec for every A and is why this exists as its own two-line type.
+type UnitCodec struct{}
+
+// Encode returns nil rather than an empty non-nil slice, so the wire carries
+// nothing at all for an algorithm that has nothing to say.
+func (UnitCodec) Encode(struct{}) []byte { return nil }
+
+// Decode REFUSES a non-empty payload rather than shrugging and returning the
+// only value struct{} has.
+//
+// Bytes arriving for an empty aggregate mean the sender and the receiver
+// disagree about which algorithm is running — exactly what the run driver's
+// (name, version) check exists to catch — and accepting them would hide that
+// disagreement behind a success, leaving the mismatch to surface later as a
+// wrong answer instead of here as an error.
+func (UnitCodec) Decode(b []byte) (struct{}, error) {
+	if len(b) != 0 {
+		return struct{}{}, fmt.Errorf("pie: unit aggregate payload is %d bytes, want 0", len(b))
+	}
+	return struct{}{}, nil
+}

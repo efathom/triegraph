@@ -188,6 +188,12 @@ type PieServer struct {
 	// released stays released, with the verdict it was released under,
 	// whatever later reports say.
 	releasedAggs map[uint64]releasedStep
+	// barChanged is closed and replaced on every report, so AwaitRelease
+	// learns about a new report at once instead of on its next poll tick.
+	// Fragments report independently, so the last report of a superstep is
+	// what releases everybody, and polling for it costs a tick per superstep
+	// of every run.
+	barChanged chan struct{}
 }
 
 type batchKey struct {
@@ -217,6 +223,7 @@ func NewPieServer(runID string, participants ...pie.PartitionID) *PieServer {
 		seen:         map[batchKey]bool{},
 		reports:      map[barrierKey]barrierReport{},
 		releasedAggs: map[uint64]releasedStep{},
+		barChanged:   make(chan struct{}),
 	}
 }
 

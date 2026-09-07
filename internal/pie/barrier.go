@@ -46,6 +46,16 @@ type Barrier[A any] interface {
 	// order, for the caller to Combine, and the coordinator's verdict on
 	// whether the run is over.
 	//
+	// refresh re-takes THIS fragment's report, and the barrier calls it on
+	// every re-collect. It is not an optimisation: a report is a snapshot,
+	// and a waiting fragment's Received count rises the moment a neighbour
+	// sends to it — which is precisely while it is blocked here. A barrier
+	// re-collecting over the waiter's frozen first report can never settle
+	// on the waiter's own arrival, so every superstep would cost a full poll
+	// interval, and under an Exchange asynchronous to delivery it would not
+	// settle at all. Passing nil means "do not refresh", which is right only
+	// for a caller whose counts cannot change while it waits.
+	//
 	// terminate is the COORDINATOR's verdict, never one fragment's: a
 	// fragment that has converged locally must keep going while a neighbour
 	// is still pushing residue at it, which is why convergence is reported
@@ -55,7 +65,7 @@ type Barrier[A any] interface {
 	// the context error, naming the lagging partition and its counts. A
 	// failure reported by any fragment aborts here too, carrying that
 	// fragment's message rather than a timeout.
-	Settled(ctx context.Context, step uint64) (aggs []A, terminate bool, err error)
+	Settled(ctx context.Context, step uint64, pid PartitionID, refresh func() ReportInput[A]) (aggs []A, terminate bool, err error)
 	// Release opens the gate for step; AwaitRelease returns once it is
 	// called. Release is idempotent.
 	Release(step uint64)
@@ -106,6 +116,16 @@ type InProcBarrier[A any] struct {
 	// second close of the same channel panics.
 	gates map[uint64]chan struct{}
 	done  map[uint64]bool
+	// changed is closed and replaced whenever a report actually CHANGES
+	// something, so a waiter learns about it at once instead of on its next
+	// poll tick.
+	//
+	// This matters because fragments report INDEPENDENTLY: each one reports
+	// only itself and then waits, so the last report of a superstep is what
+	// releases everybody, and polling for it costs a tick on every superstep
+	// of every run. Measured on the existing suites, waiting for the tick
+	// instead of the report took internal/pie/algo from 1.9s to 26s.
+	changed chan struct{}
 }
 
 type barrierReport[A any] struct {
@@ -120,10 +140,11 @@ func NewInProcBarrier[A any](pids []PartitionID) *InProcBarrier[A] {
 	sorted := slices.Clone(pids)
 	slices.Sort(sorted)
 	return &InProcBarrier[A]{
-		pids:  sorted,
-		steps: map[uint64]map[PartitionID]barrierReport[A]{},
-		gates: map[uint64]chan struct{}{},
-		done:  map[uint64]bool{},
+		pids:    sorted,
+		steps:   map[uint64]map[PartitionID]barrierReport[A]{},
+		gates:   map[uint64]chan struct{}{},
+		done:    map[uint64]bool{},
+		changed: make(chan struct{}),
 	}
 }
 
@@ -137,17 +158,43 @@ func (b *InProcBarrier[A]) Report(ctx context.Context, step uint64, pid Partitio
 	if !slices.Contains(b.pids, pid) {
 		return fmt.Errorf("pie: barrier report from unregistered partition %d", pid)
 	}
+	b.recordLocked(step, pid, in)
+	return nil
+}
+
+// recordLocked stores one report and wakes every waiter if it changed
+// anything a waiter could act on.
+//
+// Only on a change, and that is what keeps two fragments from live-locking:
+// each one refreshes its own report on every re-collect, so an unconditional
+// signal would have each refresh wake the other, whose refresh wakes the
+// first, forever. Once the counts stop moving the signals stop and the
+// waiters fall back to the poll interval, which is where the deadline lives.
+//
+// Local is stored either way. It changes only alongside a new superstep's
+// counts, and no waiter's decision depends on it — only the final fold does,
+// and that reads whatever is stored.
+//
+// Callers hold b.mu.
+func (b *InProcBarrier[A]) recordLocked(step uint64, pid PartitionID, in ReportInput[A]) {
 	if b.steps[step] == nil {
 		b.steps[step] = map[PartitionID]barrierReport[A]{}
 	}
+	prev, had := b.steps[step][pid]
 	b.steps[step][pid] = barrierReport[A]{
 		sent: in.Sent, received: in.Received, local: in.Local,
 		converged: in.Converged, failure: in.Failure,
 	}
-	return nil
+	if had && prev.sent == in.Sent && prev.received == in.Received &&
+		prev.converged == in.Converged && prev.failure == in.Failure {
+		return
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
 }
 
-func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool, error) {
+func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64, pid PartitionID,
+	refresh func() ReportInput[A]) ([]A, bool, error) {
 	// The re-collect loop lives here rather than in the caller so that both
 	// Barrier implementations share one policy. It exists even though
 	// in-process delivery is synchronous — so that the gRPC barrier, where a
@@ -156,7 +203,14 @@ func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool,
 	t := time.NewTicker(recollectInterval)
 	defer t.Stop()
 	for {
+		// changed is read under the SAME lock as collect, so a report landing
+		// between the two still wakes this waiter rather than being missed
+		// until the next tick.
 		b.mu.Lock()
+		if refresh != nil {
+			b.recordLocked(step, pid, refresh())
+		}
+		changed := b.changed
 		out, done, ok, why, fail := b.collect(step)
 		b.mu.Unlock()
 		if fail != "" {
@@ -173,6 +227,11 @@ func (b *InProcBarrier[A]) Settled(ctx context.Context, step uint64) ([]A, bool,
 		case <-ctx.Done():
 			return nil, false, fmt.Errorf("pie: superstep %d: %w: %s: %w",
 				step, ErrBarrierInvariant, why, ctx.Err())
+		case <-changed:
+			// A report landed; re-collect now rather than waiting out the
+			// tick. The ticker below stays as the bound: it is what the
+			// re-collect policy is specified in, and it covers the case where
+			// nothing new ever arrives.
 		case <-t.C:
 		}
 	}

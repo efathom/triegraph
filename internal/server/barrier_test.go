@@ -35,7 +35,7 @@ func TestGRPCBarrierRecollectsWhenAReportArrivesLate(t *testing.T) {
 	settled := make(chan []uint64, 1)
 	failed := make(chan error, 1)
 	go func() {
-		v, _, err := b.Settled(ctx, 0)
+		v, _, err := b.Settled(ctx, 0, 1, nil)
 		if err != nil {
 			failed <- err
 			return
@@ -81,7 +81,7 @@ func TestGRPCBarrierDeadlineNamesTheSilentPartition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, err := b.Settled(ctx, 0)
+	_, _, err := b.Settled(ctx, 0, 1, nil)
 	if err == nil {
 		t.Fatal("Settled succeeded with partition 2 never having reported")
 	}
@@ -124,7 +124,7 @@ func TestGRPCBarrierReportIsIdempotentPerPartition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := b.Settled(ctx, 0); err == nil {
+	if _, _, err := b.Settled(ctx, 0, 1, nil); err == nil {
 		t.Fatal("the barrier settled: a duplicated report was counted twice, " +
 			"so sent and received agreed on totals no fragment reported")
 	}
@@ -153,7 +153,7 @@ func TestGRPCBarrierIgnoresAStaleReport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, _, err := b.Settled(ctx, 0)
+	got, _, err := b.Settled(ctx, 0, 1, nil)
 	if err != nil {
 		t.Fatalf("a stale duplicate un-settled the barrier: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestGRPCBarrierRefusesANonCoordinator(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	_, _, err := b.Settled(ctx, 0)
+	_, _, err := b.Settled(ctx, 0, 1, nil)
 	if err == nil {
 		t.Fatal("a server with no participants settled a barrier")
 	}
@@ -208,7 +208,7 @@ func TestGRPCBarrierTerminatesOnlyWhenEveryPartitionConverged(t *testing.T) {
 	b := newBarrierFixture(t, "run-term-a")
 	mustReportRPC(t, ctx, b, 0, 1, pie.ReportInput[uint64]{Local: 10, Converged: true})
 	mustReportRPC(t, ctx, b, 0, 2, pie.ReportInput[uint64]{Local: 20, Converged: false})
-	if _, terminate, err := b.Settled(ctx, 0); err != nil {
+	if _, terminate, err := b.Settled(ctx, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	} else if terminate {
 		t.Error("the run ended while partition 2 reported it had not converged")
@@ -218,7 +218,7 @@ func TestGRPCBarrierTerminatesOnlyWhenEveryPartitionConverged(t *testing.T) {
 	b2 := newBarrierFixture(t, "run-term-b")
 	mustReportRPC(t, ctx, b2, 0, 1, pie.ReportInput[uint64]{Local: 10, Converged: true})
 	mustReportRPC(t, ctx, b2, 0, 2, pie.ReportInput[uint64]{Local: 20, Converged: true})
-	if _, terminate, err := b2.Settled(ctx, 0); err != nil {
+	if _, terminate, err := b2.Settled(ctx, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	} else if !terminate {
 		t.Error("every partition converged with nothing in flight, and the run kept going")
@@ -228,7 +228,7 @@ func TestGRPCBarrierTerminatesOnlyWhenEveryPartitionConverged(t *testing.T) {
 	b3 := newBarrierFixture(t, "run-term-c")
 	mustReportRPC(t, ctx, b3, 0, 1, pie.ReportInput[uint64]{Sent: 1, Local: 10, Converged: true})
 	mustReportRPC(t, ctx, b3, 0, 2, pie.ReportInput[uint64]{Received: 1, Local: 20, Converged: true})
-	if _, terminate, err := b3.Settled(ctx, 0); err != nil {
+	if _, terminate, err := b3.Settled(ctx, 0, 1, nil); err != nil {
 		t.Fatal(err)
 	} else if terminate {
 		t.Error("the run ended with a message delivered but not yet consumed")
@@ -250,7 +250,7 @@ func TestGRPCBarrierAbortsOnAReportedFailure(t *testing.T) {
 		Failure: "cannot resolve owner of vertex 8"})
 
 	start := time.Now()
-	_, _, err := b.Settled(ctx, 0)
+	_, _, err := b.Settled(ctx, 0, 1, nil)
 	if err == nil {
 		t.Fatal("Settled succeeded despite partition 2 reporting a failure")
 	}
