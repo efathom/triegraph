@@ -264,6 +264,82 @@ func TestPieRunDriverFromANodeHostingNoPartition(t *testing.T) {
 	}
 }
 
+// A node that dies mid-run must surface as a FAILURE within the caller's
+// deadline, naming the partition, rather than as a hang.
+//
+// What it asserts is the bound, not which phase the death lands in. A node
+// can be lost while its fragment is still reporting -- where the barrier's
+// deadline is the bound, which is the case M3-5 built ErrBarrierInvariant for
+// -- or after the run converged but before its answer is collected, where the
+// RPC's own deadline is. On a three-vertex fixture the run is short enough
+// that either can happen, and the test does not pin which: both are bounded
+// failures naming what was lost, and a hang is neither.
+//
+// The run's deadline is deliberately short relative to the test's own
+// timeout, so the two outcomes are distinguishable: a hang blows the outer
+// timeout, while a working bound returns well before the inner one. A run
+// that beats the kill skips rather than passing, because it proved nothing.
+func TestPieRunDriverSurvivesANodeDyingMidRun(t *testing.T) {
+	const parts = 2
+	c := startPieCluster(t, 3, parts)
+	p := StartPD(t, 3)
+	setup, cancelSetup := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancelSetup()
+
+	if _, err := p.Client().Bootstrap(setup, bootstrapFor(parts)); err != nil {
+		t.Fatalf("bootstrap PD: %v", err)
+	}
+	seedStraddlingCycle(t, setup, c.Cluster)
+
+	// Coordinate from a node that leads a partition, and kill a DIFFERENT
+	// node that leads the other one — so the run loses a fragment rather than
+	// its coordinator, which is the case the barrier is supposed to report on.
+	coord := c.Leader(1)
+	victim := c.LeaderID(2)
+	if coord == nil || victim == 0 || victim == coord.ID() {
+		t.Skip("this run needs two different nodes leading the two partitions")
+	}
+	t.Logf("coordinating from node %d, killing node %d", coord.ID(), victim)
+
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelRun()
+
+	type outcome struct {
+		err error
+		dur time.Duration
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		start := time.Now()
+		_, err := server.RunPIE(runCtx, coord, p.Client(), c.svcs[coord.ID()],
+			server.PIERequest{Algorithm: "triegraph.maxid", Version: 1, MaxSupersteps: 500})
+		done <- outcome{err: err, dur: time.Since(start)}
+	}()
+
+	// Kill it while the run is in flight. The run is short, so this races the
+	// run's own completion; either way the assertion below is about what
+	// happens when it does NOT complete.
+	time.Sleep(50 * time.Millisecond)
+	c.Kill(victim)
+
+	select {
+	case o := <-done:
+		if o.err == nil {
+			// The run beat the kill. That is a legitimate outcome for a
+			// three-vertex fixture and not what this test is about, so say so
+			// rather than pretending it proved anything.
+			t.Skipf("the run completed in %v before the kill landed; nothing was tested", o.dur)
+		}
+		t.Logf("run failed after %v: %v", o.dur, o.err)
+		if o.dur >= 20*time.Second {
+			t.Errorf("the run took %v to fail, which is its whole deadline: it hung and "+
+				"was cut off rather than being bounded", o.dur)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the run neither finished nor failed after a node died; it hung")
+	}
+}
+
 // A version this cluster does not have must be refused before a single
 // fragment opens. Answering from whichever version a node happens to hold is
 // the failure the key exists to prevent, and it is silent: the run succeeds
