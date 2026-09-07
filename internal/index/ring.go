@@ -177,6 +177,51 @@ func (r *Ring) Close() {
 	}
 }
 
+// OutEtypes returns the distinct edge types that have at least one out-run,
+// ascending. A walk table covers one edge type, so a consumer that must cover
+// the whole snapshot has to learn which types are actually in it rather than
+// guessing from the catalog -- a type the catalog knows about but this
+// snapshot has no edges for would cost an empty table, and a type the catalog
+// has forgotten would be missed entirely.
+func (r *Ring) OutEtypes() []uint16 {
+	seen := map[uint16]bool{}
+	var out []uint16
+	for _, e := range r.runs {
+		if e.key>>63 != 1 || e.len == 0 {
+			continue
+		}
+		et := uint16(e.key >> vidBits)
+		if !seen[et] {
+			seen[et] = true
+			out = append(out, et)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// OutVertices yields every vertex that has an out-run for etype, in run-key
+// order (which for a fixed etype is ascending vertex id).
+//
+// It exists so a consumer that must visit the whole snapshot -- the walk-table
+// build in particular -- can enumerate the vertices the Ring actually holds
+// rather than being handed a candidate list from somewhere else. A list from
+// elsewhere goes stale against the snapshot, and a walk table sampled from
+// vertices the Ring does not have is a table full of entries whose only
+// possible answer is a teleport.
+//
+// yield returning false stops the enumeration.
+func (r *Ring) OutVertices(etype uint16, yield func(vid uint64) bool) {
+	for _, e := range r.runs {
+		if e.key>>63 != 1 || uint16(e.key>>vidBits) != etype || e.len == 0 {
+			continue
+		}
+		if !yield(e.key & vidMask) {
+			return
+		}
+	}
+}
+
 func (r *Ring) Out(src uint64, etype uint16) Cursor { return r.cursor(runKey(true, etype, src)) }
 func (r *Ring) In(dst uint64, etype uint16) Cursor  { return r.cursor(runKey(false, etype, dst)) }
 

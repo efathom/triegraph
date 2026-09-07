@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math/rand/v2"
 
 	"triegraph/internal/index"
 	"triegraph/internal/kv"
@@ -89,6 +90,14 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 	n.snapshot = ring
 	oldDelta := n.delta
 	n.delta = nil
+	// The table belongs to the snapshot it was sampled from, so it goes out
+	// with that snapshot rather than being left to answer for a graph it has
+	// never seen. Until the follow-on build publishes a new one, walks are
+	// live -- correct, and slower.
+	oldWalks := n.walks
+	n.walks = nil
+	n.walkEpoch++
+	epoch := n.walkEpoch
 	n.snapMu.Unlock()
 
 	if oldDelta != nil {
@@ -97,7 +106,150 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 	if old != nil {
 		old.Close()
 	}
+	for _, t := range oldWalks {
+		t.Close()
+	}
+
+	// The Ring is published FIRST and the walk table is built after it, in a
+	// goroutine, because a rebuild is something queries wait on and a cache
+	// is not worth lengthening it for. Queries served in between find no
+	// table and walk live, which is safe for exactly the reason the miss path
+	// exists: an absent table and a stale one are indistinguishable to a
+	// caller, and both resolve to a live walk. So an in-progress build is a
+	// longer miss window, not a new failure mode.
+	n.startWalkTableBuild(ring, epoch)
 	return nil
+}
+
+// WalkTableWalks is how many endpoints are pre-sampled per start vertex, and
+// WalkTableAlpha the termination probability they are sampled at.
+//
+// Alpha must match what the reader uses. A table sampled at a different alpha
+// estimates a different quantity and nothing downstream can tell, so it is a
+// constant here rather than a knob until there is a reader that needs to
+// negotiate it.
+const (
+	WalkTableWalks = 64
+	WalkTableAlpha = 0.2
+)
+
+// startWalkTableBuild samples a walk table for ring and publishes it when it
+// is done, unless the node has been closed or the snapshot has moved on
+// underneath it.
+//
+// A build that fails does NOT fail the rebuild and does not roll anything
+// back. It leaves the node with no table, which is the same state a query
+// sees while a build is still running, and every walk resolves live. That is
+// the whole design: degrading to correct-and-slower is the only failure mode
+// a walk table is allowed to have.
+func (n *Node) startWalkTableBuild(ring *index.Ring, epoch uint64) {
+	done := make(chan struct{})
+
+	n.snapMu.Lock()
+	if n.closed {
+		n.snapMu.Unlock()
+		close(done)
+		return
+	}
+	build := n.walkBuild
+	n.walkDone = done
+	n.snapMu.Unlock()
+
+	if build == nil {
+		build = buildWalkTables
+	}
+
+	go func() {
+		defer close(done)
+		tbls, err := build(ring, epoch)
+
+		n.snapMu.Lock()
+		defer n.snapMu.Unlock()
+		// Drop the table if the node closed, or if another rebuild has
+		// already moved the snapshot on: publishing it then would answer
+		// walks over a graph that no longer exists, which is the one thing
+		// worse than a miss.
+		if err != nil || n.closed || n.walkEpoch != epoch {
+			n.walkErr = err
+			for _, t := range tbls {
+				t.Close()
+			}
+			return
+		}
+		n.walkErr = nil
+		n.walks = tbls
+	}()
+}
+
+// buildWalkTables samples one table per edge type the snapshot actually
+// holds. A partial failure fails the whole set: half a set is a graph where
+// some edge types answer from a table and others do not, which is a
+// difference in accuracy no caller asked for and none can see.
+func buildWalkTables(r *index.Ring, epoch uint64) (map[uint16]*index.WalkTable, error) {
+	out := map[uint16]*index.WalkTable{}
+	for _, et := range r.OutEtypes() {
+		t, err := index.BuildWalkTable(r, index.WalkTableConfig{
+			Etype: et, Alpha: WalkTableAlpha, WalksPerVertex: WalkTableWalks, Epoch: epoch,
+		}, newSeededRand(epoch))
+		if err != nil {
+			for _, done := range out {
+				done.Close()
+			}
+			return nil, err
+		}
+		out[et] = t
+	}
+	return out, nil
+}
+
+// newSeededRand seeds a table build from its epoch, per the project rule that
+// randomness is always seeded: the same snapshot rebuilt at the same epoch
+// samples the same walks, so a surprising estimate can be reproduced rather
+// than blamed on the sampler.
+func newSeededRand(epoch uint64) *rand.Rand {
+	return rand.New(rand.NewPCG(epoch, 0x5115_a1c0))
+}
+
+// WalkTable returns the current snapshot's pre-sampled walk table for one
+// edge type, or nil when there is none -- no rebuild yet, a build still
+// running, a build that failed, or no edges of that type. Nil is an ordinary
+// answer and the caller's response to it is to walk live.
+func (n *Node) WalkTable(etype uint16) *index.WalkTable {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return n.walks[etype]
+}
+
+// WalkTables reports how many edge types the current snapshot has a table for.
+func (n *Node) WalkTables() int {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return len(n.walks)
+}
+
+// setWalkBuild replaces the table builder. Test-only, and under the lock
+// because a build goroutine reads the field.
+func (n *Node) setWalkBuild(f func(*index.Ring, uint64) (map[uint16]*index.WalkTable, error)) {
+	n.snapMu.Lock()
+	defer n.snapMu.Unlock()
+	n.walkBuild = f
+}
+
+// walkTableSettled returns a channel closed when the in-flight build
+// finishes, or nil when none is running. Unexported: production has no reason
+// to wait on a cache, and tests need to observe a build that is deliberately
+// asynchronous.
+func (n *Node) walkTableSettled() <-chan struct{} {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return n.walkDone
+}
+
+// walkTableErr reports the last build failure, for diagnosis only.
+func (n *Node) walkTableErr() error {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return n.walkErr
 }
 
 // SnapshotEdges reports how many edges the current snapshot holds.

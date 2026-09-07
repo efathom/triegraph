@@ -45,6 +45,27 @@ type Node struct {
 	snapshot *index.Ring         // Tier-1 immutable snapshot
 	delta    *index.Ring         // Tier-0 delta run (reserved for M2)
 	dirty    map[uint64]struct{} // vertices written since the snapshot
+	// walks is the pre-sampled walk table for the CURRENT snapshot, or nil.
+	// Nil is a first-class state, not a failure: it means every walk goes
+	// live, which is what a query gets between a snapshot being published and
+	// its table finishing, and what it gets forever if the build fails.
+	// walks holds one table per edge type present in the snapshot. A walk
+	// table covers a single edge type, matching the Ring run it samples from.
+	walks     map[uint16]*index.WalkTable
+	walkEpoch uint64
+	// walkDone is closed when the in-flight table build finishes. It exists
+	// so Close can wait for a build rather than racing it into a closed node,
+	// and so a test can observe a build that is deliberately asynchronous.
+	walkDone chan struct{}
+	// walkErr is the last build failure, kept for diagnosis only. Nothing
+	// reads it to decide behaviour: a failed build degrades to
+	// correct-and-slower, and the absent table is what the read path sees.
+	walkErr error
+	// walkBuild overrides how a table is built. Nil means the real build;
+	// a test replaces it to exercise the degrade path, which is otherwise
+	// unreachable and would be a fallback no test ever runs.
+	walkBuild func(*index.Ring, uint64) (map[uint16]*index.WalkTable, error)
+	closed    bool
 }
 
 // cacheEntry is one plan-cache row. The canonical query text is stored, not
@@ -95,7 +116,22 @@ func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
 }
 
 func (n *Node) Close() error {
+	// Wait for an in-flight walk-table build before tearing anything down:
+	// it holds pins on the snapshot arena and would otherwise publish a table
+	// into a node that has already released everything.
 	n.snapMu.Lock()
+	n.closed = true
+	done := n.walkDone
+	n.snapMu.Unlock()
+	if done != nil {
+		<-done
+	}
+
+	n.snapMu.Lock()
+	for _, t := range n.walks {
+		t.Close()
+	}
+	n.walks = nil
 	if n.snapshot != nil {
 		n.snapshot.Close()
 		n.snapshot = nil
