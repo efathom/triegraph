@@ -240,6 +240,14 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 	cancel()
 	<-refreshed
 
+	if err == nil {
+		// The superstep settled. A refresh that was in flight when cancel()
+		// fired will have failed with context.Canceled; that is this
+		// function shutting its own goroutine down, not a barrier failure,
+		// and reporting it would fail every run that succeeds.
+		return out, nil
+	}
+
 	mu.Lock()
 	rerr := reportErr
 	mu.Unlock()
@@ -248,10 +256,7 @@ func (r *Runtime[S, A]) barrier(ctx context.Context, ex func(PartitionID) Exchan
 		// only the resulting context.Canceled and says nothing useful.
 		return nil, rerr
 	}
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return nil, err
 }
 
 func (r *Runtime[S, A]) reportAll(ctx context.Context, ex func(PartitionID) Exchange[S],

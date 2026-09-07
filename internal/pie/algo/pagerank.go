@@ -2,6 +2,8 @@ package algo
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"math"
 
 	"triegraph/internal/pie"
@@ -393,4 +395,47 @@ func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64) 
 		})
 	}
 	return maxDelta, out, dangling
+}
+
+// prAggWidth is PRAgg's fixed wire width: three 8-byte fields.
+const prAggWidth = 24
+
+// PRAggCodec encodes PRAgg for a distributed control plane.
+//
+// The barrier carries a fragment's aggregate as opaque bytes — the wire must
+// not learn PageRank's types, exactly as with PieMsg.payload — so somebody has
+// to supply the encoding, and it belongs beside the type it encodes rather
+// than beside the transport that happens to carry it.
+//
+// Fixed width and big-endian, matching pie.Uint64Codec and pie.Float64Codec:
+// a truncated payload is then detectable, which matters more here than for a
+// message. A corrupted Vertices count does not damage one vertex's rank, it
+// changes the (1-d)/N base for the whole graph.
+//
+// The floats go over as their IEEE-754 bits, so a decode is exact. That is
+// what lets a run over the gRPC barrier be compared against an in-process run
+// for BIT equality rather than within an epsilon.
+type PRAggCodec struct{}
+
+func (PRAggCodec) Encode(a PRAgg) []byte {
+	b := make([]byte, prAggWidth)
+	binary.BigEndian.PutUint64(b[0:8], a.Vertices)
+	binary.BigEndian.PutUint64(b[8:16], math.Float64bits(a.MaxDelta))
+	binary.BigEndian.PutUint64(b[16:24], math.Float64bits(a.Dangling))
+	return b
+}
+
+func (PRAggCodec) Decode(b []byte) (PRAgg, error) {
+	// A short payload must be an error, never a zero-valued PRAgg: Vertices 0
+	// is the "nothing anywhere to rank" case IncEval returns early on, so a
+	// truncated message would look like an empty graph and hand back a result
+	// map full of zeroes with no error anywhere.
+	if len(b) != prAggWidth {
+		return PRAgg{}, fmt.Errorf("algo: PRAgg payload is %d bytes, want %d", len(b), prAggWidth)
+	}
+	return PRAgg{
+		Vertices: binary.BigEndian.Uint64(b[0:8]),
+		MaxDelta: math.Float64frombits(binary.BigEndian.Uint64(b[8:16])),
+		Dangling: math.Float64frombits(binary.BigEndian.Uint64(b[16:24])),
+	}, nil
 }
