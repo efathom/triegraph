@@ -66,7 +66,7 @@ func TestGRPCExchangeGroupsByNodeNotByPartition(t *testing.T) {
 	node100 := NewPieServer("run-1")
 	client := startBufconnPieServer(t, node100)
 
-	dial := func(pie.NodeID) (rpc.PieClient, error) { return client, nil }
+	dial := func(pie.NodeID) (PiePeer, error) { return client, nil }
 	ex := NewGRPCExchange[uint64]("run-1", 1, place, dial, NewPieServer("run-1"), pie.Uint64Codec{})
 
 	err := ex.Send(context.Background(), 0, []pie.Msg[uint64]{
@@ -114,7 +114,7 @@ func runOverGRPC(t *testing.T, frags []pie.FragmentView) pie.Result[uint64] {
 	// Partition 1 lives on node 1, partition 2 on node 2 -- two separate
 	// servers, exactly as two separate processes would be.
 	place := pie.StaticPlacement{1: 1, 2: 2}
-	dial := func(n pie.NodeID) (rpc.PieClient, error) {
+	dial := func(n pie.NodeID) (PiePeer, error) {
 		switch n {
 		case 1:
 			return client1, nil

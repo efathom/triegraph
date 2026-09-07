@@ -93,6 +93,12 @@ func Open(cfg Config) (*Node, error) {
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
 	rpc.RegisterExpansionServer(n.gsrv, rpc.NewExpansionService(n))
+	// Extra services go on before Serve: grpc-go panics on a
+	// RegisterService that follows it, so there is no "register it later"
+	// option, only a missing service.
+	for _, reg := range cfg.RegisterServices {
+		reg(n.gsrv, n)
+	}
 	go func() { _ = n.gsrv.Serve(n.lis) }()
 
 	for pid, p := range cfg.Partitions {

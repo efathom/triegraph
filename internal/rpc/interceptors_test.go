@@ -146,3 +146,19 @@ func TestUnaryDoesNotExemptPieReport(t *testing.T) {
 		t.Fatalf("err = %v (code %s), want InvalidArgument", err, status.Code(err))
 	}
 }
+
+// Collect is a stream and is deliberately NOT exempt. It transfers a
+// bounded, already-computed result, so a collect that hangs must fail rather
+// than hold a server goroutine open for as long as the client keeps the
+// connection. AwaitRelease is the opposite case and is exempt; the two sit
+// next to each other in the same service precisely so this distinction has to
+// be made on purpose.
+func TestStreamDoesNotExemptPieCollect(t *testing.T) {
+	in := deadlineStream()
+	err := in(nil, fakeStream{ctx: context.Background()},
+		&grpc.StreamServerInfo{FullMethod: Pie_Collect_FullMethodName},
+		func(srv any, ss grpc.ServerStream) error { return nil })
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("err = %v (code %s), want InvalidArgument", err, status.Code(err))
+	}
+}

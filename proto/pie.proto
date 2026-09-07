@@ -25,7 +25,102 @@ service Pie {
   // barrier legitimately outlives the default deadline, and the bound on it
   // is the caller's own deadline.
   rpc AwaitRelease(ReleaseRequest) returns (ReleaseResponse);
+
+  // StartRun opens fragments for the partitions this node hosts and launches
+  // their superstep loops. It returns as soon as the loops are running: the
+  // run advances through the barrier, not through this call.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+
+  // Collect streams one fragment's final values home once the run is over.
+  //
+  // Streamed, not unary, because a partition's value map has one entry per
+  // owned vertex and a whole-partition PageRank result does not fit a 32 MiB
+  // frame at scale. It is deliberately NOT in rpc.LongLivedStreams: it
+  // transfers a bounded, already-computed result, so a collect that hangs
+  // must fail rather than hold a server goroutine open indefinitely.
+  rpc Collect(CollectRequest) returns (stream CollectChunk);
+
+  // EndRun frees a run's fragments, state and inbox on this node. The
+  // coordinator calls it on every path, including failures; a node also
+  // reaps a run whose coordinator stopped talking to it, because a
+  // coordinator crash fails its run and nothing else would tell the
+  // fragments that.
+  rpc EndRun(EndRunRequest) returns (EndRunResponse);
 }
+
+message StartRunRequest {
+  string run_id = 1;
+  // algorithm and version name a registry entry. The version is not
+  // decoration: two nodes mid-rolling-upgrade running different
+  // implementations of the same name produce a plausible, wrong answer with
+  // nothing to flag it. M3-3's switch from the self-loop dangling convention
+  // to Graphalytics uniform redistribution moved the isolated vertex on the
+  // reference fixture from ~0.036 to exactly 0.2 -- a gap no epsilon-match
+  // survives, and one a mixed cluster would silently average.
+  string algorithm = 2;
+  uint32 version = 3;
+  // params is the algorithm's configuration, encoded by the registry entry
+  // that will decode it. The wire does not interpret it.
+  bytes params = 4;
+  // partitions are the ones THIS node must open fragments for.
+  repeated uint32 partitions = 5;
+  // topology is the run's whole view of the world: every participating
+  // partition, the vertex-id range it owns, and the node serving it.
+  //
+  // Shipped with the run rather than looked up per node, and that is the
+  // point: every fragment must resolve a boundary vertex against ONE
+  // snapshot. Two fragments reading PD at slightly different moments can
+  // place the same boundary edge in two different partitions, and a run whose
+  // participants disagree about who owns what does not fail, it converges to
+  // a wrong answer. It is the same argument pdLocator makes for a single
+  // query's hops, with more at stake: a query's hops span milliseconds and a
+  // run spans supersteps over whole partitions.
+  //
+  // It also means a fragment node needs no PD client of its own.
+  repeated PartitionTopology topology = 6;
+  // ts_read is the run's read timestamp, taken from PD before any fragment
+  // opens. Every fragment reads the same snapshot of the graph.
+  uint64 ts_read = 7;
+  // coordinator_node is where Report and AwaitRelease go.
+  uint64 coordinator_node = 8;
+  uint64 max_supersteps = 9;
+}
+message StartRunResponse {}
+
+// PartitionTopology is one partition's place in a run.
+message PartitionTopology {
+  uint32 partition = 1;
+  // node serves this partition for the run's duration.
+  uint64 node = 2;
+  // range_lo and range_hi are the half-open vertex-id range the partition
+  // owns, which is what resolves a boundary vertex to its owner.
+  uint64 range_lo = 3;
+  uint64 range_hi = 4;
+}
+
+message CollectRequest {
+  string run_id = 1;
+  uint32 partition = 2;
+}
+
+// CollectChunk is a slice of one fragment's final values.
+message CollectChunk {
+  repeated uint64 vertices = 1;
+  // values are encoded by the algorithm's Codec[S], parallel to vertices.
+  // Same contract as PieMsg.payload: the wire never interprets one.
+  repeated bytes values = 2;
+  // messages and supersteps are this NODE's totals, repeated on every chunk
+  // so a collect needs no second call and a caller that reads one chunk gets
+  // the same numbers as one that reads them all. They are what
+  // pie.Result.Messages and Supersteps are assembled from, and the milestone's
+  // headline measured outputs, so they travel with the answer rather than
+  // beside it.
+  int64 messages = 3;
+  uint64 supersteps = 4;
+}
+
+message EndRunRequest { string run_id = 1; }
+message EndRunResponse {}
 
 message ReportRequest {
   // run_id, superstep and partition identify a report. A gRPC retry can
@@ -41,6 +136,16 @@ message ReportRequest {
   // local is the algorithm's per-fragment aggregate, encoded by the caller's
   // codec. The wire never interprets it -- same contract as PieMsg.payload.
   bytes local = 6;
+  // converged is this fragment's verdict on the IncEval that produced the
+  // messages for this superstep. The coordinator ANDs it across partitions;
+  // a fragment cannot end a run alone, because a neighbour may still be
+  // pushing residue at it. False at superstep 0, where no IncEval has run.
+  bool converged = 7;
+  // failure, when non-empty, aborts the run. A fragment that cannot continue
+  // says so once rather than falling silent -- silence surfaces as this
+  // partition's barrier deadline, which names the right partition for the
+  // wrong reason and costs the caller the whole deadline to find out.
+  string failure = 8;
 }
 
 message ReportResponse {}
@@ -55,6 +160,11 @@ message ReleaseResponse {
   // partition, in ascending partition order, each still encoded by the
   // caller's codec.
   repeated bytes global = 1;
+  // terminate is the coordinator's verdict that the run is over: every
+  // partition reported, delivery is complete, nothing was sent for this
+  // superstep, and every partition converged. Fragments stop on this and
+  // never on their own local verdict.
+  bool terminate = 2;
 }
 
 message PieMsg {

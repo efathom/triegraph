@@ -22,6 +22,9 @@ const (
 	Pie_Deliver_FullMethodName      = "/triegraph.pie.v1.Pie/Deliver"
 	Pie_Report_FullMethodName       = "/triegraph.pie.v1.Pie/Report"
 	Pie_AwaitRelease_FullMethodName = "/triegraph.pie.v1.Pie/AwaitRelease"
+	Pie_StartRun_FullMethodName     = "/triegraph.pie.v1.Pie/StartRun"
+	Pie_Collect_FullMethodName      = "/triegraph.pie.v1.Pie/Collect"
+	Pie_EndRun_FullMethodName       = "/triegraph.pie.v1.Pie/EndRun"
 )
 
 // PieClient is the client API for Pie service.
@@ -47,6 +50,24 @@ type PieClient interface {
 	// barrier legitimately outlives the default deadline, and the bound on it
 	// is the caller's own deadline.
 	AwaitRelease(ctx context.Context, in *ReleaseRequest, opts ...grpc.CallOption) (*ReleaseResponse, error)
+	// StartRun opens fragments for the partitions this node hosts and launches
+	// their superstep loops. It returns as soon as the loops are running: the
+	// run advances through the barrier, not through this call.
+	StartRun(ctx context.Context, in *StartRunRequest, opts ...grpc.CallOption) (*StartRunResponse, error)
+	// Collect streams one fragment's final values home once the run is over.
+	//
+	// Streamed, not unary, because a partition's value map has one entry per
+	// owned vertex and a whole-partition PageRank result does not fit a 32 MiB
+	// frame at scale. It is deliberately NOT in rpc.LongLivedStreams: it
+	// transfers a bounded, already-computed result, so a collect that hangs
+	// must fail rather than hold a server goroutine open indefinitely.
+	Collect(ctx context.Context, in *CollectRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CollectChunk], error)
+	// EndRun frees a run's fragments, state and inbox on this node. The
+	// coordinator calls it on every path, including failures; a node also
+	// reaps a run whose coordinator stopped talking to it, because a
+	// coordinator crash fails its run and nothing else would tell the
+	// fragments that.
+	EndRun(ctx context.Context, in *EndRunRequest, opts ...grpc.CallOption) (*EndRunResponse, error)
 }
 
 type pieClient struct {
@@ -87,6 +108,45 @@ func (c *pieClient) AwaitRelease(ctx context.Context, in *ReleaseRequest, opts .
 	return out, nil
 }
 
+func (c *pieClient) StartRun(ctx context.Context, in *StartRunRequest, opts ...grpc.CallOption) (*StartRunResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartRunResponse)
+	err := c.cc.Invoke(ctx, Pie_StartRun_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pieClient) Collect(ctx context.Context, in *CollectRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CollectChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Pie_ServiceDesc.Streams[0], Pie_Collect_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[CollectRequest, CollectChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Pie_CollectClient = grpc.ServerStreamingClient[CollectChunk]
+
+func (c *pieClient) EndRun(ctx context.Context, in *EndRunRequest, opts ...grpc.CallOption) (*EndRunResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndRunResponse)
+	err := c.cc.Invoke(ctx, Pie_EndRun_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PieServer is the server API for Pie service.
 // All implementations must embed UnimplementedPieServer
 // for forward compatibility.
@@ -110,6 +170,24 @@ type PieServer interface {
 	// barrier legitimately outlives the default deadline, and the bound on it
 	// is the caller's own deadline.
 	AwaitRelease(context.Context, *ReleaseRequest) (*ReleaseResponse, error)
+	// StartRun opens fragments for the partitions this node hosts and launches
+	// their superstep loops. It returns as soon as the loops are running: the
+	// run advances through the barrier, not through this call.
+	StartRun(context.Context, *StartRunRequest) (*StartRunResponse, error)
+	// Collect streams one fragment's final values home once the run is over.
+	//
+	// Streamed, not unary, because a partition's value map has one entry per
+	// owned vertex and a whole-partition PageRank result does not fit a 32 MiB
+	// frame at scale. It is deliberately NOT in rpc.LongLivedStreams: it
+	// transfers a bounded, already-computed result, so a collect that hangs
+	// must fail rather than hold a server goroutine open indefinitely.
+	Collect(*CollectRequest, grpc.ServerStreamingServer[CollectChunk]) error
+	// EndRun frees a run's fragments, state and inbox on this node. The
+	// coordinator calls it on every path, including failures; a node also
+	// reaps a run whose coordinator stopped talking to it, because a
+	// coordinator crash fails its run and nothing else would tell the
+	// fragments that.
+	EndRun(context.Context, *EndRunRequest) (*EndRunResponse, error)
 	mustEmbedUnimplementedPieServer()
 }
 
@@ -128,6 +206,15 @@ func (UnimplementedPieServer) Report(context.Context, *ReportRequest) (*ReportRe
 }
 func (UnimplementedPieServer) AwaitRelease(context.Context, *ReleaseRequest) (*ReleaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AwaitRelease not implemented")
+}
+func (UnimplementedPieServer) StartRun(context.Context, *StartRunRequest) (*StartRunResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartRun not implemented")
+}
+func (UnimplementedPieServer) Collect(*CollectRequest, grpc.ServerStreamingServer[CollectChunk]) error {
+	return status.Error(codes.Unimplemented, "method Collect not implemented")
+}
+func (UnimplementedPieServer) EndRun(context.Context, *EndRunRequest) (*EndRunResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndRun not implemented")
 }
 func (UnimplementedPieServer) mustEmbedUnimplementedPieServer() {}
 func (UnimplementedPieServer) testEmbeddedByValue()             {}
@@ -204,6 +291,53 @@ func _Pie_AwaitRelease_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Pie_StartRun_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartRunRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PieServer).StartRun(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pie_StartRun_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PieServer).StartRun(ctx, req.(*StartRunRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Pie_Collect_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(CollectRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(PieServer).Collect(m, &grpc.GenericServerStream[CollectRequest, CollectChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Pie_CollectServer = grpc.ServerStreamingServer[CollectChunk]
+
+func _Pie_EndRun_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndRunRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PieServer).EndRun(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pie_EndRun_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PieServer).EndRun(ctx, req.(*EndRunRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Pie_ServiceDesc is the grpc.ServiceDesc for Pie service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -223,7 +357,21 @@ var Pie_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "AwaitRelease",
 			Handler:    _Pie_AwaitRelease_Handler,
 		},
+		{
+			MethodName: "StartRun",
+			Handler:    _Pie_StartRun_Handler,
+		},
+		{
+			MethodName: "EndRun",
+			Handler:    _Pie_EndRun_Handler,
+		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Collect",
+			Handler:       _Pie_Collect_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "proto/pie.proto",
 }

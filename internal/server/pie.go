@@ -20,7 +20,7 @@ type GRPCExchange[S any] struct {
 	runID string
 	self  pie.PartitionID
 	place pie.Placement
-	dial  func(pie.NodeID) (rpc.PieClient, error)
+	dial  func(pie.NodeID) (PiePeer, error)
 	local *PieServer
 	codec pie.Codec[S]
 
@@ -29,7 +29,7 @@ type GRPCExchange[S any] struct {
 }
 
 func NewGRPCExchange[S any](runID string, self pie.PartitionID, p pie.Placement,
-	dial func(pie.NodeID) (rpc.PieClient, error), local *PieServer, codec pie.Codec[S]) pie.Exchange[S] {
+	dial func(pie.NodeID) (PiePeer, error), local *PieServer, codec pie.Codec[S]) pie.Exchange[S] {
 	return &GRPCExchange[S]{
 		runID: runID, self: self, place: p, dial: dial, local: local, codec: codec,
 		sent: map[uint64]int{},
@@ -185,13 +185,29 @@ type PieServer struct {
 	barMu   sync.Mutex
 	reports map[barrierKey]barrierReport
 	// releasedAggs makes settlement sticky: a superstep that has been
-	// released stays released, whatever later reports say.
-	releasedAggs map[uint64][][]byte
+	// released stays released, with the verdict it was released under,
+	// whatever later reports say.
+	releasedAggs map[uint64]releasedStep
+	// barChanged is closed and replaced on every report, so AwaitRelease
+	// learns about a new report at once instead of on its next poll tick.
+	// Fragments report independently, so the last report of a superstep is
+	// what releases everybody, and polling for it costs a tick per superstep
+	// of every run.
+	barChanged chan struct{}
 }
 
 type batchKey struct {
 	superstep uint64
 	src       uint32
+}
+
+// releasedStep is what a released superstep was released WITH. The verdict is
+// stored beside the aggregates rather than recomputed, so a late report
+// cannot make a superstep that already ended look unfinished — the fragments
+// have moved on, and there is nothing left to change their minds about.
+type releasedStep struct {
+	aggs      [][]byte
+	terminate bool
 }
 
 // NewPieServer builds a server for one run. Naming the run's participants
@@ -206,7 +222,8 @@ func NewPieServer(runID string, participants ...pie.PartitionID) *PieServer {
 		inbox:        map[pie.PartitionID]map[uint64][]RawMsg{},
 		seen:         map[batchKey]bool{},
 		reports:      map[barrierKey]barrierReport{},
-		releasedAggs: map[uint64][][]byte{},
+		releasedAggs: map[uint64]releasedStep{},
+		barChanged:   make(chan struct{}),
 	}
 }
 
