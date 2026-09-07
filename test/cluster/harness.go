@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
 	"triegraph/internal/server"
@@ -23,10 +25,28 @@ type Cluster struct {
 	parts []uint32
 }
 
+// Option customises a cluster before its nodes open.
+type Option func(*startOptions)
+
+type startOptions struct {
+	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
+}
+
+// WithServices registers extra gRPC services on every node, before it starts
+// serving. The callback is given the node id so a test can hold a handle to
+// whatever it registers, per node.
+func WithServices(f func(nodeID uint64) []func(*grpc.Server, *cluster.Node)) Option {
+	return func(o *startOptions) { o.services = f }
+}
+
 // Start brings up `nodes` nodes hosting `parts` partitions, every node a
 // voter in every partition, and waits for each partition to elect.
-func Start(t *testing.T, nodes, parts int) *Cluster {
+func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	t.Helper()
+	var o startOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if nodes < 1 || parts < 1 {
 		t.Fatalf("Start(%d, %d): both must be positive", nodes, parts)
 	}
@@ -74,6 +94,11 @@ func Start(t *testing.T, nodes, parts int) *Cluster {
 			// that kills a FOLLOWER saw the leader step down anyway.
 			TickMS:          100,
 			SnapshotEntries: 64,
+		}
+		if o.services != nil {
+			cfg := c.cfgs[id]
+			cfg.RegisterServices = o.services(id)
+			c.cfgs[id] = cfg
 		}
 	}
 	for _, id := range ids {
