@@ -5,6 +5,7 @@ package server
 import (
 	"container/list"
 	"context"
+	"slices"
 	"sync"
 
 	"triegraph/internal/bolt"
@@ -267,6 +268,32 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 	return s, m, nil
 }
 
+// edgeTypes lists the edge types this node's partition holds, ascending.
+//
+// From the partition's own counters rather than the catalog: a type the
+// catalog knows about but this partition has no edges for costs an empty
+// cursor per vertex, and a type the catalog has forgotten would be missed
+// entirely. Ascending so a run is reproducible — the cursor source merges in
+// the order it is given.
+//
+// A nil result is NOT "every type" anywhere it is used: exec.NewKVCursorSource
+// given nil yields nothing, so a fragment built from it would see an edgeless
+// graph and converge in one superstep to a plausible wrong answer.
+func (n *Node) edgeTypes() ([]uint16, error) {
+	var out []uint16
+	err := n.store.ViewAt(0, func(x *kv.Txn) error {
+		return x.ForEachEdgeTypeCount(n.pid, func(etype uint16, _ uint64) error {
+			out = append(out, etype)
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
 // rawEdgeCount sums the per-type EdgeTypeCount counters for the given
 // types. Used whenever the caller supplies an explicit non-empty etypes,
 // snapshot or not -- the empty-etypes path above gets both the type list
@@ -422,6 +449,10 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 		Props:   exec.NewKVPropertySource(txn, n.pid),
 		Labels:  exec.NewKVLabelSource(txn, n.pid),
 		Txn:     txn, PID: n.pid, Params: params, Cat: n.cat,
+		// dist is nil: a single-node server runs a CALL in-process over its
+		// one partition. Same algorithms, same superstep loop — only the
+		// fragments' location differs.
+		Procedures: NewProcedureRunner(n, nil),
 	})
 	if err != nil {
 		txn.Discard()

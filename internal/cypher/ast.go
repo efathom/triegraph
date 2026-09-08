@@ -1,7 +1,7 @@
 // Package cypher implements the M1 language surface (spec §8.1): an
 // ANTLR4-generated parser over the official openCypher grammar (grammars-v4
 // mirror) lowered to a Triegraph AST, plus plan-cache normalization.
-// Unsupported constructs (CASE, comprehensions, subqueries, CALL, ...) are
+// Unsupported constructs (CASE, comprehensions, subqueries, ...) are
 // rejected with a classified error rather than mis-parsed.
 package cypher
 
@@ -34,6 +34,35 @@ type Unwind struct {
 	Expr Expr
 	As   string
 }
+
+// Call lowers CALL proc(args...) YIELD a, b [AS alias].
+//
+// YIELD is REQUIRED in both forms, standalone and mid-query. openCypher makes
+// it optional for a standalone call, meaning "every column"; requiring it
+// means a procedure that gains a column later cannot silently widen the
+// result shape of a query already in production.
+type Call struct {
+	// Name is the dotted procedure name, e.g. "triegraph.pagerank.global".
+	Name string
+	// Args are the call's arguments as written. The planner refuses any that
+	// references a bound variable — every procedure here is a whole-graph
+	// run, so a per-row invocation would be one cluster-wide job per row.
+	Args []Expr
+	// Yields name the procedure's columns, in the order written.
+	Yields []YieldItem
+}
+
+// YieldItem is one yielded column, with its output name.
+type YieldItem struct {
+	// Name is the procedure's own column name.
+	Name string
+	// Alias is what the row is keyed by downstream: the AS name, or Name
+	// when there was no AS. Never empty after parsing, so consumers never
+	// have to decide which of the two to use.
+	Alias string
+}
+
+func (*Call) clause() {}
 
 // Create lowers CREATE pattern.
 type Create struct{ Patterns []Pattern }

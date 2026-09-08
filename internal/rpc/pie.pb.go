@@ -264,9 +264,22 @@ func (x *PartitionTopology) GetRangeHi() uint64 {
 }
 
 type CollectRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RunId         string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	Partition     uint32                 `protobuf:"varint,2,opt,name=partition,proto3" json:"partition,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RunId     string                 `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	Partition uint32                 `protobuf:"varint,2,opt,name=partition,proto3" json:"partition,omitempty"`
+	// top_k, when positive, asks this fragment for only its best k values,
+	// ordered per top_k_desc.
+	//
+	// EACH fragment returns k, never k divided among them. The global top-k is
+	// contained in the union of the per-fragment top-k sets only if every
+	// fragment offers k; splitting the budget loses rows whenever the winners
+	// are unevenly distributed, which is the normal case rather than a corner
+	// one.
+	//
+	// The ranking happens in the Runner, which knows the algorithm's value
+	// type. The wire still carries opaque bytes and interprets nothing.
+	TopK          int64 `protobuf:"varint,3,opt,name=top_k,json=topK,proto3" json:"top_k,omitempty"`
+	TopKDesc      bool  `protobuf:"varint,4,opt,name=top_k_desc,json=topKDesc,proto3" json:"top_k_desc,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -313,6 +326,20 @@ func (x *CollectRequest) GetPartition() uint32 {
 		return x.Partition
 	}
 	return 0
+}
+
+func (x *CollectRequest) GetTopK() int64 {
+	if x != nil {
+		return x.TopK
+	}
+	return 0
+}
+
+func (x *CollectRequest) GetTopKDesc() bool {
+	if x != nil {
+		return x.TopKDesc
+	}
+	return false
 }
 
 // CollectChunk is a slice of one fragment's final values.
@@ -950,10 +977,13 @@ const file_proto_pie_proto_rawDesc = "" +
 	"\tpartition\x18\x01 \x01(\rR\tpartition\x12\x12\n" +
 	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x19\n" +
 	"\brange_lo\x18\x03 \x01(\x04R\arangeLo\x12\x19\n" +
-	"\brange_hi\x18\x04 \x01(\x04R\arangeHi\"E\n" +
+	"\brange_hi\x18\x04 \x01(\x04R\arangeHi\"x\n" +
 	"\x0eCollectRequest\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1c\n" +
-	"\tpartition\x18\x02 \x01(\rR\tpartition\"~\n" +
+	"\tpartition\x18\x02 \x01(\rR\tpartition\x12\x13\n" +
+	"\x05top_k\x18\x03 \x01(\x03R\x04topK\x12\x1c\n" +
+	"\n" +
+	"top_k_desc\x18\x04 \x01(\bR\btopKDesc\"~\n" +
 	"\fCollectChunk\x12\x1a\n" +
 	"\bvertices\x18\x01 \x03(\x04R\bvertices\x12\x16\n" +
 	"\x06values\x18\x02 \x03(\fR\x06values\x12\x1a\n" +

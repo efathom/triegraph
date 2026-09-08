@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mustParse(t *testing.T, text string) *Statement {
@@ -383,9 +384,13 @@ func TestParseErrors(t *testing.T) {
 	}
 
 	// Unsupported M1 features -> KindUnsupported with a hint.
+	//
+	// CALL is no longer in this list: M3-6 implemented it. `CALL db.labels()`
+	// is still rejected, but now for the reason that applies to every CALL —
+	// it names no YIELD columns — which is asserted just below rather than
+	// here, because the message no longer mentions M1 and should not.
 	for _, text := range []string{
 		"MATCH (n) RETURN CASE WHEN n.x > 0 THEN 1 END",
-		"CALL db.labels()",
 		"RETURN [x IN [1, 2] | x * 2]",
 		"MERGE (a)-[:R]->(b)", // rel-pattern MERGE (v1 is single-vertex only)
 	} {
@@ -399,6 +404,27 @@ func TestParseErrors(t *testing.T) {
 		}
 		if !strings.Contains(e.Msg, "M1") {
 			t.Fatalf("%q: msg %q should mention M1", text, e.Msg)
+		}
+	}
+
+	// A CALL naming no YIELD columns is rejected as unsupported, whatever the
+	// procedure: the parser does not know which procedures exist, so it
+	// cannot say "unknown procedure" — that is the planner's error. What it
+	// can say is that YIELD is required.
+	for _, text := range []string{
+		"CALL db.labels()",
+		"CALL triegraph.wcc({})",
+	} {
+		_, err := Parse(text)
+		if err == nil {
+			t.Fatalf("%q: expected error", text)
+		}
+		var e *Error
+		if !errors.As(err, &e) || e.Kind != KindUnsupported {
+			t.Fatalf("%q: err = %v (want KindUnsupported)", text, err)
+		}
+		if !strings.Contains(e.Msg, "YIELD") {
+			t.Fatalf("%q: msg %q should name YIELD", text, e.Msg)
 		}
 	}
 }
@@ -452,5 +478,174 @@ func TestParseStringEscapes(t *testing.T) {
 		if got := lit.(*Literal).Value; got != c.want {
 			t.Fatalf("%s: got %q want %q", c.in, got, c.want)
 		}
+	}
+}
+
+// Both CALL forms parse: standalone, and mid-query as a reading clause. The
+// grammar has supported both all along (Query.StandaloneCall and
+// ReadingStatement.QueryCallSt); only the visitor refused them.
+func TestParseCall(t *testing.T) {
+	for _, q := range []string{
+		`CALL triegraph.wcc({}) YIELD vid, component`,
+		`CALL triegraph.wcc({}) YIELD vid, component RETURN vid, component`,
+		`MATCH (p:Person) CALL triegraph.wcc({}) YIELD vid, component RETURN p, vid`,
+		`CALL triegraph.bfs($src, {maxSupersteps: 50}) YIELD vid, distance AS d RETURN vid, d`,
+	} {
+		st, err := Parse(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		var found *Call
+		for _, c := range st.Clauses {
+			if call, ok := c.(*Call); ok {
+				found = call
+			}
+		}
+		if found == nil {
+			t.Fatalf("%s: no Call clause in the statement", q)
+		}
+		if found.Name != "triegraph.wcc" && found.Name != "triegraph.bfs" {
+			t.Errorf("%s: procedure name = %q", q, found.Name)
+		}
+	}
+}
+
+// YIELD is required. Without it the result shape is whatever the procedure
+// happens to yield today, which a later column silently widens.
+func TestParseCallRequiresYield(t *testing.T) {
+	for _, q := range []string{
+		`CALL triegraph.wcc({})`,
+		`MATCH (n) CALL triegraph.wcc({}) RETURN n`,
+	} {
+		_, err := Parse(q)
+		if err == nil {
+			t.Errorf("%s: a CALL without YIELD was accepted", q)
+			continue
+		}
+		if !strings.Contains(err.Error(), "YIELD") {
+			t.Errorf("%s: err = %v, want it to name YIELD", q, err)
+		}
+	}
+}
+
+// YIELD * is refused for the same reason YIELD is required: expanding it here
+// binds the columns as they are today.
+func TestParseCallRefusesYieldStar(t *testing.T) {
+	_, err := Parse(`CALL triegraph.wcc({}) YIELD *`)
+	if err == nil {
+		t.Fatal("YIELD * was accepted")
+	}
+	if !strings.Contains(err.Error(), "name the columns") {
+		t.Errorf("err = %v, want it to say to name the columns", err)
+	}
+}
+
+// An alias renames the yielded column, and an un-aliased item keys the row by
+// its own name — Alias is never empty, so nothing downstream has to choose.
+func TestParseCallYieldAlias(t *testing.T) {
+	st, err := Parse(`CALL triegraph.bfs(1, {}) YIELD vid, distance AS hops RETURN vid, hops`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := st.Clauses[0].(*Call)
+	want := []YieldItem{{Name: "vid", Alias: "vid"}, {Name: "distance", Alias: "hops"}}
+	if len(call.Yields) != len(want) {
+		t.Fatalf("yields = %+v, want %+v", call.Yields, want)
+	}
+	for i, w := range want {
+		if call.Yields[i] != w {
+			t.Errorf("yield %d = %+v, want %+v", i, call.Yields[i], w)
+		}
+	}
+	if len(call.Args) != 2 {
+		t.Errorf("got %d args, want 2 (source and options map)", len(call.Args))
+	}
+}
+
+// Deeply nested brackets are refused before the parser sees them.
+//
+// ANTLR's adaptive prediction degrades superlinearly on this shape and Parse
+// compounds it by retrying in full-LL mode after an SLL syntax error:
+// measured, 3,719 nested brackets take 3.9 s, 8,000 take 31 s, and 20,000
+// take 6m19s. Parse is network-facing, so that is a denial of service, and
+// no byte cap can bound a superlinear cost.
+//
+// This surfaced as a CI fuzz failure ("fuzzing process hung or terminated"),
+// not as a crash, and it predates the CALL surface — the same input is just
+// as slow on the commit before it.
+func TestParseRefusesDeepNesting(t *testing.T) {
+	q := "WITH 00WHERE A" + strings.Repeat("[", 3719) + "(0%%"
+
+	start := time.Now()
+	_, err := Parse(q)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("a 3,719-deep query was accepted")
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindSyntax {
+		t.Fatalf("err = %v (kind %v), want a syntax error", err, e)
+	}
+	if !strings.Contains(e.Msg, "nests brackets") {
+		t.Errorf("msg %q should say what is wrong", e.Msg)
+	}
+	// The point is the SPEED of the refusal. Parsing this input takes
+	// seconds; refusing it must not.
+	if elapsed > time.Second {
+		t.Errorf("refusing took %v — the guard ran after the parser, not before it", elapsed)
+	}
+}
+
+// The limit is far above anything a person writes, and ordinary nesting is
+// untouched.
+func TestParseAcceptsOrdinaryNesting(t *testing.T) {
+	q := "RETURN " + strings.Repeat("[", 20) + "1" + strings.Repeat("]", 20)
+	if _, err := Parse(q); err != nil {
+		t.Fatalf("20-deep nesting was refused: %v", err)
+	}
+}
+
+// Brackets inside a string literal are not nesting. A query refused for the
+// contents of its own text would be a very confusing error.
+func TestParseIgnoresBracketsInStrings(t *testing.T) {
+	q := "RETURN '" + strings.Repeat("[", 200) + "'"
+	if _, err := Parse(q); err != nil {
+		t.Fatalf("brackets inside a string literal were counted as nesting: %v", err)
+	}
+	// Including when the literal contains an escaped quote before them.
+	q2 := `RETURN 'a\'` + strings.Repeat("[", 200) + `'`
+	if _, err := Parse(q2); err != nil {
+		t.Fatalf("an escaped quote broke the skip: %v", err)
+	}
+}
+
+// An unterminated quote must not hide the brackets after it.
+//
+// REGRESSION: the first version of this guard skipped an unterminated
+// literal to the end of the input, so `RETURN [[..[["[[..[[` counted only
+// the brackets BEFORE the quote — sixty of them — passed the depth check,
+// and then spent minutes in the parser. A fuzz run found it in 203 s.
+func TestParseCountsBracketsAfterAnUnterminatedQuote(t *testing.T) {
+	q := "RETURN " + strings.Repeat("[", 60) + `"` + strings.Repeat("[", 700)
+
+	start := time.Now()
+	_, err := Parse(q)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("the query was accepted")
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindSyntax {
+		t.Fatalf("err = %v, want a syntax error", err)
+	}
+	// The assertion is the SPEED, not which check refused it. The lexer
+	// rejects the unterminated quote before the parser sees a token, which
+	// is a perfectly good fast refusal; what must not happen is minutes of
+	// prediction. An earlier version of this test demanded the depth message
+	// specifically and so asserted the mechanism instead of the property.
+	if elapsed > time.Second {
+		t.Errorf("refusing took %v; the brackets after the quote reached the parser", elapsed)
 	}
 }

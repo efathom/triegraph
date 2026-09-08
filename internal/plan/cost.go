@@ -20,6 +20,16 @@ func EstimateRows(n Node, s Stats) float64 {
 			t.Est = s.LabelCount(t.Label)
 		}
 		return t.Est
+	case *ProcedureCall:
+		// Every procedure here computes one number per vertex, so its row
+		// count is the vertex count — unless a top-k was pushed into it, in
+		// which case the fragments were told to return only that many.
+		if t.TopK != nil {
+			t.Est = float64(t.TopK.K)
+		} else {
+			t.Est = s.TotalVertices()
+		}
+		return t.Est
 	case *ExpandOp:
 		in := EstimateRows(t.Input, s)
 		t.Est = in * fanout(t.Types, t.Dir, s)

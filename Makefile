@@ -55,7 +55,7 @@ GENDIRS     := internal/rpc internal/cypher/parser
 VETSTRICT   := ./internal/analytics/ ./internal/arena/ ./internal/bolt/ \
 	./internal/catalog/ ./internal/exec/ ./internal/hdrf/ ./internal/hlc/ \
 	./internal/index/ ./internal/kv/ ./internal/obs/ ./internal/pattern/ \
-	./internal/pd/ ./internal/pie/... ./internal/raftdb/ ./internal/raftx/ \
+	./internal/pd/ ./internal/pie/... ./internal/procs/ ./internal/raftdb/ ./internal/raftx/ \
 	./internal/rpc/ ./internal/txn/
 # NOTE: internal_docs/analyze-evidence is deliberately NOT listed: internal_docs/
 # is gitignored local tooling, so the directory does not exist on CI runners

@@ -23,6 +23,15 @@ func FuzzParse(f *testing.F) {
 		"RETURN 99999999999999999999",
 		"RETURN 0x1f, 0o17, 1_000, 1e5, 1.5f",
 		"RETURN '\\u0041\\t\\101'",
+		// CALL, both forms. Without these the fuzzer explores the procedure
+		// surface only by accident, which is how a Normalize panic on a Call
+		// clause reached CI instead of a local run.
+		"CALL triegraph.wcc({}) YIELD vid, component",
+		"CALL triegraph.pagerank.global({damping: 0.85}) YIELD vid, score RETURN vid, score",
+		"CALL triegraph.bfs($src, {maxSupersteps: 50}) YIELD vid, distance AS d RETURN d",
+		"MATCH (n) CALL a.b({}) YIELD x RETURN n, x",
+		"CALL a() YIELD *",
+		"CALL a({}) YIELD x WHERE x > 1 RETURN x",
 		"",
 	}
 	for _, s := range seeds {

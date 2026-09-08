@@ -33,6 +33,12 @@ func NewPieService(cn *cluster.Node, runs *Runs) *PieService {
 	return &PieService{cn: cn, runs: runs}
 }
 
+// maxCollectTopK bounds a top-k request. The proto's int64 is narrowed to an
+// int here, and a k larger than any plausible LIMIT is refused rather than
+// converted: a top-k the size of the graph is a full collect that has learnt
+// to say "limit", and the caller should ask for one honestly.
+const maxCollectTopK = 1 << 20
+
 // StartRun opens a fragment for every partition this node hosts and launches
 // their superstep loops.
 //
@@ -117,7 +123,7 @@ func (s *PieService) StartRun(ctx context.Context, req *rpc.StartRunRequest) (*r
 			}
 			r, err := build(RunConfig{
 				RunID: runID, Params: req.GetParams(), Frag: frag, Self: pid, All: all,
-				Place: topo, Dial: s.dial, Local: local, Coordinator: coord,
+				Place: topo, Dial: s.dial, LocalServer: local, Coordinator: coord,
 				MaxSupersteps: req.GetMaxSupersteps(),
 			})
 			if err != nil {
@@ -152,7 +158,23 @@ func (s *PieService) Collect(req *rpc.CollectRequest, stream rpc.Pie_CollectServ
 	if err := s.runs.Wait(stream.Context(), req.GetRunId()); err != nil {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}
-	verts, vals, err := s.runs.Values(req.GetRunId(), pie.PartitionID(req.GetPartition()))
+	pid := pie.PartitionID(req.GetPartition())
+	var verts []uint64
+	var vals [][]byte
+	var err error
+	if k := req.GetTopK(); k > 0 {
+		// EACH fragment returns k, never a share of it: the global top-k is
+		// contained in the union of per-fragment top-k sets only when every
+		// fragment offers k.
+		if k > maxCollectTopK {
+			return status.Errorf(codes.InvalidArgument,
+				"pie: top_k is %d, above the %d cap; a top-k that large is a full collect wearing a limit",
+				k, maxCollectTopK)
+		}
+		verts, vals, err = s.runs.TopKValues(req.GetRunId(), pid, int(k), req.GetTopKDesc())
+	} else {
+		verts, vals, err = s.runs.Values(req.GetRunId(), pid)
+	}
 	if err != nil {
 		return status.Error(codes.FailedPrecondition, err.Error())
 	}

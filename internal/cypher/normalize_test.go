@@ -71,3 +71,45 @@ func TestNormalizePureParam(t *testing.T) {
 		t.Fatalf("param names should not affect key: %x vs %x", key, key2)
 	}
 }
+
+// Literals inside a CALL must lift to $np parameters like everywhere else.
+//
+// This is not cosmetic. Node.plan's doc comment records the bug: caching on
+// the literal-stripped form while planning the ORIGINAL statement bakes the
+// first caller's literals into the plan, and every later caller with that
+// query shape silently gets the first caller's answers. A damping baked into
+// a cached plan is exactly that bug.
+func TestNormalizeLiftsCallLiterals(t *testing.T) {
+	a := mustParse(t, `CALL triegraph.pagerank.global({damping: 0.85}) YIELD vid, score RETURN vid`)
+	b := mustParse(t, `CALL triegraph.pagerank.global({damping: 0.90}) YIELD vid, score RETURN vid`)
+
+	ka, pa := Normalize(a)
+	kb, pb := Normalize(b)
+	if ka != kb {
+		t.Errorf("the two queries got different cache keys, so they share no plan")
+	}
+	if len(pa) == 0 || len(pb) == 0 {
+		t.Fatal("no literal was lifted out of the CALL")
+	}
+	same := len(pa) == len(pb)
+	for k, v := range pa {
+		if pb[k] != v {
+			same = false
+		}
+	}
+	if same {
+		t.Errorf("both queries lifted identical parameters %v; the damping was not lifted", pa)
+	}
+}
+
+// The procedure NAME is part of the query's shape, not a literal: two
+// different procedures must never share a cached plan.
+func TestNormalizeKeepsTheProcedureName(t *testing.T) {
+	a := mustParse(t, `CALL triegraph.wcc({}) YIELD vid, component RETURN vid`)
+	b := mustParse(t, `CALL triegraph.bfs({}) YIELD vid, distance RETURN vid`)
+	_, ca, _ := NormalizeCanonical(a)
+	_, cb, _ := NormalizeCanonical(b)
+	if ca == cb {
+		t.Fatalf("two different procedures produced the same canonical form %q; they would share a plan", ca)
+	}
+}
