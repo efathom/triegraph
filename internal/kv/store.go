@@ -81,6 +81,16 @@ func (o *Options) withDefaults() Options {
 	out := *o
 	if out.ValueThreshold == 0 {
 		out.ValueThreshold = 1 << 10 // 1 KiB (spec §4.2)
+		if out.InMemory {
+			// An in-memory store has no value log to spill to, so Badger
+			// refuses any value above the threshold outright rather than
+			// writing it out of line. Leaving the on-disk figure here
+			// makes the two modes silently non-interchangeable: an LDBC
+			// Post body of 2 KB stores fine on disk and fails in memory,
+			// which matters because most of this repository's tests run
+			// in memory. Badger caps the threshold at 1 MiB.
+			out.ValueThreshold = 1 << 20
+		}
 	}
 	if out.NumCompactors == 0 {
 		out.NumCompactors = 4

@@ -16,6 +16,7 @@ import (
 	"triegraph/internal/ldbc"
 	"triegraph/internal/obs"
 	"triegraph/internal/server"
+	"triegraph/internal/snbgen"
 )
 
 func main() { os.Exit(run()) }
@@ -26,6 +27,8 @@ func run() int {
 		return 2
 	}
 	switch os.Args[1] {
+	case "gen":
+		return gen(os.Args[2:])
 	case "load":
 		return load(os.Args[2:])
 	case "query":
@@ -39,9 +42,47 @@ func run() int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
+	fmt.Fprintln(os.Stderr, "usage: triegraph-bench gen   --out <dir> --scale 1 [--seed 42] [--jobs N]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench query --data <dir> [--repeat N]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
+}
+
+// gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen
+// and its output is not the SF10 gate; see internal/snbgen's doc comment
+// for exactly which properties it reproduces and which it does not.
+func gen(args []string) int {
+	fs := flag.NewFlagSet("gen", flag.ExitOnError)
+	out := fs.String("out", "", "output directory (required)")
+	scale := fs.Float64("scale", 1, "scale factor; 1.0 is the SF1 base")
+	seed := fs.Uint64("seed", snbgen.DefaultSeed, "generator seed")
+	jobs := fs.Int("jobs", 0, "concurrent files (0 = GOMAXPROCS)")
+	_ = fs.Parse(args)
+	if *out == "" {
+		log.Print("--out is required")
+		return 2
+	}
+	last := time.Now()
+	st, err := snbgen.Generate(snbgen.Options{
+		Dir: *out, Scale: *scale, Seed: *seed, Jobs: *jobs,
+		Progress: func(s snbgen.Stats) {
+			if time.Since(last) < 5*time.Second {
+				return
+			}
+			last = time.Now()
+			log.Printf("generated %d vertices, %d edges, %d MiB",
+				s.Vertices, s.Edges, s.Bytes>>20)
+		},
+	})
+	if err != nil {
+		log.Printf("gen: %v", err)
+		return 1
+	}
+	fmt.Printf("generated %d vertices, %d edges, %d MiB in %s\n",
+		st.Vertices, st.Edges, st.Bytes>>20, st.Elapsed)
+	fmt.Printf("NOTE: synthetic generator, scale %g, seed %d -- not the LDBC SF10 gate\n",
+		*scale, *seed)
+	return 0
 }
 
 func load(args []string) int {

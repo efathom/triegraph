@@ -55,15 +55,23 @@ func uniform(r *rand.Rand, n int64) int64 {
 	return r.Int64N(n)
 }
 
-// skewed picks an index in [0,n) biased hard toward the low end, so a few
+// skewExp shapes how hard skewed concentrates. Drawing index n*u^e makes
+// the lowest fraction f of ids take f^(1/e) of all draws, so e=2 gives
+// the top 1% of vertices 10% of the traffic and e=3 gives them 21%. Two
+// is deliberate: it is heavy enough that hot vertices dominate the
+// measured joins, and not so heavy that a handful of ids swamp the graph
+// and turn a benchmark into a measurement of those ids.
+const skewExp = 2
+
+// skewed picks an index in [0,n) biased toward the low end, so a few
 // people write most of the messages and receive most of the likes. A
-// uniform choice here would give every vertex the same in-degree and
-// erase the hot-vertex behaviour the cost model exists to handle.
+// uniform choice would give every vertex the same in-degree and erase
+// the hot-vertex behaviour the cost model exists to handle.
 func skewed(r *rand.Rand, n int64) int64 {
 	if n < 1 {
 		return -1
 	}
-	v := int64(float64(n) * math.Pow(r.Float64(), 3))
+	v := int64(float64(n) * math.Pow(r.Float64(), skewExp))
 	if v >= n {
 		v = n - 1
 	}
@@ -171,12 +179,19 @@ var edgeSpecs = []edgeSpec{
 		// KNOWS is emitted in both directions, as LDBC's CSV does: a
 		// one-directional friendship graph would make the triangle query
 		// count a different thing.
+		//
+		// Targets are drawn skewed, not uniformly. A person's degree is
+		// their own draws plus everyone else's incoming ones, and uniform
+		// incoming draws are Poisson -- which washed the outgoing power
+		// law out entirely, leaving a loaded p99/p50 of 2.2 where the
+		// sampler alone gives 5. Preferential attachment on the target
+		// side is also the more faithful model.
 		Prefix: "person_knows_person_0_0", From: Person, To: Person,
 		Rows: func(c Counts) int64 { return c.Of(Person) },
 		emit: func(row int64, c Counts, r *rand.Rand, _ uint64, yield func(int64, int64)) {
 			n := c.Of(Person)
 			for i, deg := 0, powerLaw(r, 16); i < deg; i++ {
-				f := uniform(r, n)
+				f := skewed(r, n)
 				if f < 0 || f == row {
 					continue
 				}

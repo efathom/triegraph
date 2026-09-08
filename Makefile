@@ -61,8 +61,8 @@ VETSTRICT   := ./internal/analytics/ ./internal/arena/ ./internal/bolt/ \
 # is gitignored local tooling, so the directory does not exist on CI runners
 # and `go vet` fails stat-ing it (CI broke on exactly this).
 VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
-	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./cmd/... \
-	./test/cluster/ ./test/acceptance/
+	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./internal/snbgen/ \
+	./cmd/... ./test/cluster/ ./test/acceptance/
 
 .PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci chaos \
 	bench-all bench-gc fuzz-parser clean

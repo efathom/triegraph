@@ -156,3 +156,32 @@ func TestTouchedAndOpsReturnCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An in-memory store has no value log, so a value above ValueThreshold
+// has nowhere to go and Badger refuses it. That must not make in-memory
+// and on-disk stores behave differently: a 2 KiB LDBC Post body stores
+// fine on disk, and most of this repository's tests run in memory.
+func TestInMemoryStoreAcceptsAValueLargerThanTheOnDiskThreshold(t *testing.T) {
+	s, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	key := VertexPropKey(1, 42, 7)
+	want := bytes.Repeat([]byte("x"), 4<<10)
+	if err := s.Update(func(x *Txn) error { return x.Set(key, want) }); err != nil {
+		t.Fatalf("storing a %d-byte value: %v", len(want), err)
+	}
+	var got []byte
+	if err := s.ViewAt(0, func(x *Txn) error {
+		v, err := x.Get(key)
+		got = append([]byte(nil), v...)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("read back %d bytes, wrote %d", len(got), len(want))
+	}
+}
