@@ -37,6 +37,8 @@ func estOf(n Node) float64 {
 		return t.Est
 	case *Intersect:
 		return t.Est
+	case *ProcedureCall:
+		return t.Est
 	}
 	return 0
 }

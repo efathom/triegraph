@@ -11,6 +11,7 @@ import (
 	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
 	"triegraph/internal/pattern"
+	"triegraph/internal/procs"
 )
 
 // Node is one logical plan operator. The tree is rewritten by rbo.go and
@@ -90,6 +91,51 @@ type RelRef struct {
 // nothing in common.
 type ProductOp struct {
 	Left, Right Node
+}
+
+// ProcedureCall evaluates a CALL and emits its rows.
+//
+// ONCE, not per input row. Procedure arguments may not reference bound
+// variables (validated in procedure.go), so every call is uncorrelated by
+// construction, and a CALL after a MATCH is therefore an ordinary ProductOp
+// over this node with no correlation analysis anywhere. That restriction is
+// not incidental: every procedure here is a whole-graph run, so a per-row
+// invocation would be one cluster-wide job per row.
+type ProcedureCall struct {
+	Sig    procs.Signature
+	Args   []cypher.Expr
+	Yields []cypher.YieldItem
+	// TopK, when set, asks the procedure for only its best K rows by Column.
+	// Set by pushTopK after Build, never by the builder itself.
+	TopK *TopK
+	Est  float64
+}
+
+func (p *ProcedureCall) children() []Node { return nil }
+
+func (p *ProcedureCall) String() string {
+	cols := make([]string, len(p.Yields))
+	for i, y := range p.Yields {
+		cols[i] = y.Alias
+	}
+	s := fmt.Sprintf("Procedure(%s) yields %s", p.Sig.Name, strings.Join(cols, ", "))
+	if p.TopK != nil {
+		dir := "asc"
+		if p.TopK.Desc {
+			dir = "desc"
+		}
+		s += fmt.Sprintf("  top %d by %s %s", p.TopK.K, p.TopK.Column, dir)
+	}
+	return s
+}
+
+// TopK is an ORDER BY ... LIMIT pushed into a procedure.
+type TopK struct {
+	// Column is the procedure's value column — the non-vid one. Ranking by
+	// vid is not expressible here; see pushTopK for why it declines.
+	Column string
+	Desc   bool
+	K      int64
 }
 
 type FilterOp struct {
@@ -413,6 +459,8 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		case *cypher.Unwind:
 			cur = &UnwindOp{Input: cur, Expr: t.Expr, As: t.As}
 			b.bound[t.As] = true
+		case *cypher.Call:
+			cur, err = b.call(cur, t)
 		case *cypher.Merge:
 			cur, err = b.merge(cur, t)
 		case *cypher.Return:
