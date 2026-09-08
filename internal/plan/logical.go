@@ -429,6 +429,9 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Push an ORDER BY ... LIMIT into a procedure before estimating, so the
+	// estimate reflects the rows the fragments will actually return.
+	pushTopK(n)
 	// Populate cardinality estimates so EXPLAIN can render them.
 	EstimateRows(n, s)
 	return n, nil

@@ -41,11 +41,20 @@ type PIERequest struct {
 	Params []byte
 	// MaxSupersteps bounds the run; 0 takes pie.Options' own default.
 	MaxSupersteps uint64
+	// TopK, when set, asks each fragment for only its best K values instead
+	// of all of them, so the coordinator never holds one row per vertex.
+	TopK *CollectTopK
 	// RunID names the run. Empty takes a generated one. It is exposed so a
 	// caller that retries can choose whether it is retrying the same run or
 	// starting a new one — a retry reusing an id lands on nodes that may
 	// still be holding the first attempt.
 	RunID string
+}
+
+// CollectTopK is an ORDER BY ... LIMIT pushed into the collect.
+type CollectTopK struct {
+	K    int64
+	Desc bool
 }
 
 // PIEResult is one run's answer, with the value type still encoded.
@@ -154,7 +163,7 @@ func RunPIE(ctx context.Context, cn *cluster.Node, cp ControlPlane, local *PieSe
 	counted := map[uint64]bool{}
 	for node, pids := range byNode {
 		for _, pid := range pids {
-			verts, vals, msgs, steps, err := collectPartition(ctx, cn, local, node, runID, pid)
+			verts, vals, msgs, steps, err := collectPartition(ctx, cn, local, node, runID, pid, req.TopK)
 			if err != nil {
 				return PIEResult{}, fmt.Errorf("pie: run %q: collecting partition %d from node %d: %w",
 					runID, pid, node, err)
@@ -266,13 +275,20 @@ func endRun(cn *cluster.Node, local *PieService, node uint64, runID string) {
 
 // collectPartition brings one partition's answer home.
 func collectPartition(ctx context.Context, cn *cluster.Node, local *PieService,
-	node uint64, runID string, pid pie.PartitionID) ([]uint64, [][]byte, int, uint64, error) {
+	node uint64, runID string, pid pie.PartitionID, topK *CollectTopK) ([]uint64, [][]byte, int, uint64, error) {
 
 	if node == cn.ID() {
 		if err := local.runs.Wait(ctx, runID); err != nil {
 			return nil, nil, 0, 0, err
 		}
-		verts, vals, err := local.runs.Values(runID, pid)
+		var verts []uint64
+		var vals [][]byte
+		var err error
+		if topK != nil && topK.K > 0 {
+			verts, vals, err = local.runs.TopKValues(runID, pid, int(topK.K), topK.Desc)
+		} else {
+			verts, vals, err = local.runs.Values(runID, pid)
+		}
 		if err != nil {
 			return nil, nil, 0, 0, err
 		}
@@ -287,7 +303,12 @@ func collectPartition(ctx context.Context, cn *cluster.Node, local *PieService,
 	}
 	dctx, cancel := context.WithTimeout(ctx, rpc.MaxDeadline)
 	defer cancel()
-	stream, err := p.Pie().Collect(dctx, &rpc.CollectRequest{RunId: runID, Partition: uint32(pid)})
+	creq := &rpc.CollectRequest{RunId: runID, Partition: uint32(pid)}
+	if topK != nil && topK.K > 0 {
+		creq.TopK = topK.K
+		creq.TopKDesc = topK.Desc
+	}
+	stream, err := p.Pie().Collect(dctx, creq)
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -173,7 +174,7 @@ type BFSParams struct {
 // buildFor is the ONE place the type parameters are bound. Each registration
 // instantiates it with its own S and A, and every caller above this line is
 // non-generic — which is what lets a node be told to run an algorithm by name.
-func buildFor[S, A any](alg pie.Algorithm[S, A], sc pie.Codec[S], ac pie.Codec[A]) Build {
+func buildFor[S cmp.Ordered, A any](alg pie.Algorithm[S, A], sc pie.Codec[S], ac pie.Codec[A]) Build {
 	return func(cfg RunConfig) (Runner, error) {
 		var ex pie.Exchange[S]
 		var bar pie.Barrier[A]
@@ -202,7 +203,7 @@ func buildFor[S, A any](alg pie.Algorithm[S, A], sc pie.Codec[S], ac pie.Codec[A
 
 // loopRunner erases a FragmentLoop's value type, encoding its answer on the
 // way out so nothing above it needs to know S.
-type loopRunner[S, A any] struct {
+type loopRunner[S cmp.Ordered, A any] struct {
 	loop  *pie.FragmentLoop[S, A]
 	codec pie.Codec[S]
 }
@@ -210,6 +211,48 @@ type loopRunner[S, A any] struct {
 func (r *loopRunner[S, A]) Run(ctx context.Context) error { return r.loop.Run(ctx) }
 func (r *loopRunner[S, A]) Messages() int                 { return r.loop.Messages() }
 func (r *loopRunner[S, A]) Supersteps() uint64            { return r.loop.Supersteps() }
+
+// TopK returns the fragment's best k values, ascending by vertex.
+//
+// Ranking here rather than in the Collect handler is what keeps the wire
+// ignorant of S: this is the only place that knows the value type at all.
+// S is constrained to cmp.Ordered for exactly this — every algorithm in the
+// registry has an ordered value (float64 or uint64), and one that did not
+// could not be ranked, so the constraint fails at compile time rather than
+// leaving a TopK that silently returned an arbitrary k.
+//
+// Ties break by vertex id, so two runs over the same data return the same k
+// rather than an arbitrary k of the tied set.
+func (r *loopRunner[S, A]) TopK(k int, desc bool) ([]uint64, [][]byte) {
+	vals := r.loop.Values()
+	if k <= 0 || k >= len(vals) {
+		return r.Values()
+	}
+	verts := make([]uint64, 0, len(vals))
+	for v := range vals {
+		verts = append(verts, v)
+	}
+	slices.SortFunc(verts, func(a, b uint64) int {
+		c := cmp.Compare(vals[a], vals[b])
+		if desc {
+			c = -c
+		}
+		if c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	verts = verts[:k]
+	// Back into vertex order, matching Values: the coordinator merges
+	// several fragments' answers and an order that depended on an internal
+	// ranking pass would make the merge's output depend on it too.
+	slices.Sort(verts)
+	out := make([][]byte, len(verts))
+	for i, v := range verts {
+		out[i] = r.codec.Encode(vals[v])
+	}
+	return verts, out
+}
 
 // Values returns the fragment's answer in ASCENDING vertex order.
 //

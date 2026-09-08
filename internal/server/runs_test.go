@@ -41,8 +41,14 @@ func (s *stubRunner) Run(ctx context.Context) error {
 	}
 }
 func (s *stubRunner) Values() ([]uint64, [][]byte) { return s.verts, s.vals }
-func (s *stubRunner) Messages() int                { return s.msgs }
-func (s *stubRunner) Supersteps() uint64           { return s.steps }
+func (s *stubRunner) TopK(k int, _ bool) ([]uint64, [][]byte) {
+	if k <= 0 || k >= len(s.verts) {
+		return s.verts, s.vals
+	}
+	return s.verts[:k], s.vals[:k]
+}
+func (s *stubRunner) Messages() int      { return s.msgs }
+func (s *stubRunner) Supersteps() uint64 { return s.steps }
 func (s *stubRunner) cancelled() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

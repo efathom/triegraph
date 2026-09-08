@@ -101,6 +101,19 @@ message PartitionTopology {
 message CollectRequest {
   string run_id = 1;
   uint32 partition = 2;
+  // top_k, when positive, asks this fragment for only its best k values,
+  // ordered per top_k_desc.
+  //
+  // EACH fragment returns k, never k divided among them. The global top-k is
+  // contained in the union of the per-fragment top-k sets only if every
+  // fragment offers k; splitting the budget loses rows whenever the winners
+  // are unevenly distributed, which is the normal case rather than a corner
+  // one.
+  //
+  // The ranking happens in the Runner, which knows the algorithm's value
+  // type. The wire still carries opaque bytes and interprets nothing.
+  int64 top_k = 3;
+  bool top_k_desc = 4;
 }
 
 // CollectChunk is a slice of one fragment's final values.

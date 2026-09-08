@@ -278,3 +278,115 @@ func seedCycle(t *testing.T, ctx context.Context, nodes []*pieNode, dir *pd.Dire
 }
 
 var _ = fmt.Sprintf
+
+// THE top-k gate: each fragment must return k, never k divided among them.
+//
+// The fixture puts every winner on ONE partition. That is what distinguishes
+// the two rules: with the winners spread evenly, a split budget still happens
+// to collect them and the bug hides. Four hub vertices live in partition 1
+// and every leaf in partition 2 points at them, so PageRank's four highest
+// scores are all on one side of the cut.
+func TestRunPIETopKAsksEachFragmentForK(t *testing.T) {
+	nodes := startPieCluster(t, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	dir := directoryFor(nodes)
+	hubs := seedHubsAndLeaves(t, ctx, nodes, dir)
+
+	const k = 4
+	res, err := RunPIE(ctx, nodes[0].node, &stubControlPlane{ts: 1, dir: dir}, nodes[0].svc,
+		PIERequest{
+			Algorithm: "triegraph.pagerank", Version: 1, MaxSupersteps: 200,
+			TopK: &CollectTopK{K: k, Desc: true},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two fragments each returning k gives at most 2k rows before the merge;
+	// the coordinator keeps them all and the caller's own LIMIT trims. What
+	// matters is which vertices survived.
+	got := map[uint64]bool{}
+	for v := range res.Values {
+		got[v] = true
+	}
+	t.Logf("collected %d vertices for k=%d across 2 fragments", len(got), k)
+
+	for _, h := range hubs {
+		if !got[h] {
+			t.Errorf("hub %d is one of the top %d scores and was dropped; each fragment "+
+				"must return k, not a share of it", h, k)
+		}
+	}
+}
+
+// seedHubsAndLeaves builds a star field: four hubs in partition 1, every leaf
+// in partition 2 pointing at all of them.
+func seedHubsAndLeaves(t *testing.T, ctx context.Context, nodes []*pieNode, dir *pd.Directory) []uint64 {
+	t.Helper()
+	const etype = uint16(9)
+
+	var hubs, leaves []uint64
+	for i := 0; i < 4; i++ {
+		v, err := nodes[0].node.NextVertexID(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hubs = append(hubs, v)
+	}
+	for i := 0; i < 8; i++ {
+		v, err := nodes[1].node.NextVertexID(ctx, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaves = append(leaves, v)
+	}
+	// Assert the split really is what the test claims.
+	for _, h := range hubs {
+		if p, err := dir.Route(h); err != nil || p.ID != 1 {
+			t.Fatalf("hub %d routes to partition %v, want 1", h, p.ID)
+		}
+	}
+	for _, l := range leaves {
+		if p, err := dir.Route(l); err != nil || p.ID != 2 {
+			t.Fatalf("leaf %d routes to partition %v, want 2", l, p.ID)
+		}
+	}
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(nodes[0].node.Write(ctx, 1, func(x *kv.Txn) error {
+		for _, h := range hubs {
+			if err := x.CreateVertex(1, h, []uint16{7}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	must(nodes[1].node.Write(ctx, 2, func(x *kv.Txn) error {
+		for _, l := range leaves {
+			if err := x.CreateVertex(2, l, []uint16{7}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	// Every leaf points at every hub: the halves of a cross-partition edge
+	// live on different partitions.
+	for _, l := range leaves {
+		for _, h := range hubs {
+			must(nodes[1].node.Write(ctx, 2, func(x *kv.Txn) error {
+				return x.SetEdgeOut(2, l, etype, h, 0, nil)
+			}))
+			must(nodes[0].node.Write(ctx, 1, func(x *kv.Txn) error {
+				return x.SetEdgeIn(1, h, etype, l, 0)
+			}))
+		}
+	}
+	return hubs
+}

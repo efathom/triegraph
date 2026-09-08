@@ -29,6 +29,12 @@ const defaultRunIdleTimeout = 10 * time.Minute
 type Runner interface {
 	Run(ctx context.Context) error
 	Values() (vertices []uint64, values [][]byte)
+	// TopK returns this fragment's best k values, ascending by vertex.
+	//
+	// Ranking lives here rather than in the Collect handler because this is
+	// the only place that knows the algorithm's value type; the wire carries
+	// opaque bytes and must keep doing so. k <= 0 means everything.
+	TopK(k int, desc bool) (vertices []uint64, values [][]byte)
 	Messages() int
 	Supersteps() uint64
 }
@@ -186,13 +192,24 @@ func (r *Runs) Wait(ctx context.Context, runID string) error {
 	return run.err
 }
 
-// Values returns one partition's final values, encoded.
+// TopKValues returns one partition's best k values.
 //
-// It refuses while the run is still going, and refuses a run that failed. A
-// partial value map is indistinguishable from a finished one to whoever
-// receives it — it is a complete-looking answer over a graph that was never
-// fully processed — so the only safe thing to hand back is an error.
-func (r *Runs) Values(runID string, pid pie.PartitionID) ([]uint64, [][]byte, error) {
+// Same refusals as Values: a run still going, or one that failed, has no
+// answer to give — and a partial top-k is worse than a partial result,
+// because it looks like a complete ranking.
+func (r *Runs) TopKValues(runID string, pid pie.PartitionID, k int, desc bool) ([]uint64, [][]byte, error) {
+	run, runner, err := r.finishedRunner(runID, pid)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = run
+	verts, vals := runner.TopK(k, desc)
+	return verts, vals, nil
+}
+
+// finishedRunner returns a run's runner for a partition, once the run has
+// finished successfully.
+func (r *Runs) finishedRunner(runID string, pid pie.PartitionID) (*liveRun, Runner, error) {
 	r.mu.Lock()
 	run, ok := r.runs[runID]
 	r.mu.Unlock()
@@ -213,6 +230,20 @@ func (r *Runs) Values(runID string, pid pie.PartitionID) ([]uint64, [][]byte, er
 	runner, ok := run.runners[pid]
 	if !ok {
 		return nil, nil, fmt.Errorf("pie: run %q does not host partition %d on this node", runID, pid)
+	}
+	return run, runner, nil
+}
+
+// Values returns one partition's final values, encoded.
+//
+// It refuses while the run is still going, and refuses a run that failed. A
+// partial value map is indistinguishable from a finished one to whoever
+// receives it — it is a complete-looking answer over a graph that was never
+// fully processed — so the only safe thing to hand back is an error.
+func (r *Runs) Values(runID string, pid pie.PartitionID) ([]uint64, [][]byte, error) {
+	_, runner, err := r.finishedRunner(runID, pid)
+	if err != nil {
+		return nil, nil, err
 	}
 	verts, vals := runner.Values()
 	return verts, vals, nil

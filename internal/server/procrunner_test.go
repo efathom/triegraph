@@ -169,3 +169,65 @@ func TestProcedureRunnerRefusesAFractionalSource(t *testing.T) {
 		t.Fatal("a fractional source vertex was accepted")
 	}
 }
+
+// A top-k request returns exactly the K best rows, and the same K every run.
+//
+// The tie-break by vertex id is what makes "the same K" true: without it, two
+// runs over tied values return an arbitrary K of the tied set and the answer
+// appears to flap.
+func TestProcedureRunnerHonoursTopK(t *testing.T) {
+	r := NewProcedureRunner(seedProcTriangle(t), nil)
+	req := exec.ProcedureRequest{
+		Name: "triegraph.pagerank.global", Args: []any{map[string]any{}},
+		Yields: []string{"vid", "score"},
+		TopK:   &exec.ProcedureTopK{Column: "score", Desc: true, K: 2},
+	}
+	rows, err := r.RunProcedure(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collectRows(t, rows)
+	if len(got) != 2 {
+		t.Fatalf("got %d rows, want 2 — the top-k was not honoured", len(got))
+	}
+
+	// The same two, twice.
+	rows2, err := r.RunProcedure(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := collectRows(t, rows2)
+	for i := range got {
+		if got[i][0] != again[i][0] {
+			t.Errorf("row %d differs between runs: %v then %v", i, got[i][0], again[i][0])
+		}
+	}
+
+	// And they really are the top two: no unselected vertex outscores them.
+	all, err := r.RunProcedure(context.Background(), exec.ProcedureRequest{
+		Name: "triegraph.pagerank.global", Args: []any{map[string]any{}},
+		Yields: []string{"vid", "score"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := map[exec.Value]bool{}
+	for _, row := range got {
+		kept[row[0]] = true
+	}
+	var minKept float64 = 2
+	for _, row := range got {
+		if f, _ := row[1].AsFloat(); f < minKept {
+			minKept = f
+		}
+	}
+	for _, row := range collectRows(t, all) {
+		if kept[row[0]] {
+			continue
+		}
+		if f, _ := row[1].AsFloat(); f > minKept {
+			t.Errorf("vertex %v scores %v, above the kept minimum %v, but was dropped",
+				row[0], f, minKept)
+		}
+	}
+}

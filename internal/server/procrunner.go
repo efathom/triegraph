@@ -46,6 +46,11 @@ func (p *procRunner) RunProcedure(ctx context.Context, req exec.ProcedureRequest
 		Algorithm: sig.Algorithm, Version: sig.Version,
 		Params: params, MaxSupersteps: maxSupersteps,
 	}
+	if req.TopK != nil && req.TopK.K > 0 {
+		// Ask each fragment for its own best K, so the coordinator never
+		// holds one row per vertex for a query that wants twenty.
+		pieReq.TopK = &CollectTopK{K: req.TopK.K, Desc: req.TopK.Desc}
+	}
 
 	var values map[uint64][]byte
 	if p.dist != nil {
@@ -114,8 +119,39 @@ func decodeRows(sig procs.Signature, values map[uint64][]byte, topK *exec.Proced
 		}
 		rows = append(rows, []exec.Value{exec.VID(v), val})
 	}
-	_ = topK // honoured by the fragments; see Task 6.
-	return &sliceRows{rows: rows}, nil
+	return &sliceRows{rows: applyTopK(rows, topK)}, nil
+}
+
+// applyTopK keeps the best K rows by value.
+//
+// This is the LAST line of defence, not the only one: the fragments are asked
+// for their own top K so the coordinator never holds the whole graph, and
+// this trims whatever survives the merge. On a single-node run there is one
+// fragment and this is the whole of it.
+//
+// The sort is stable and breaks ties by vertex id, so two runs over the same
+// data return the same K rows rather than an arbitrary K of the tied set —
+// which would look like a flapping answer to anyone running the query twice.
+func applyTopK(rows [][]exec.Value, topK *exec.ProcedureTopK) [][]exec.Value {
+	if topK == nil || topK.K <= 0 || int64(len(rows)) <= topK.K {
+		return rows
+	}
+	slices.SortStableFunc(rows, func(a, b []exec.Value) int {
+		c := exec.Compare(a[1], b[1])
+		if topK.Desc {
+			c = -c
+		}
+		if c != 0 {
+			return c
+		}
+		return exec.Compare(a[0], b[0])
+	})
+	rows = rows[:topK.K]
+	// Back into vertex order: the operator above re-sorts by the query's own
+	// ORDER BY, and a result whose row order depends on an internal ranking
+	// pass is one nobody can reason about.
+	slices.SortFunc(rows, func(a, b []exec.Value) int { return exec.Compare(a[0], b[0]) })
+	return rows
 }
 
 // sliceRows is a materialised result. It satisfies the cursor contract so

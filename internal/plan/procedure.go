@@ -247,3 +247,102 @@ func constArg(e cypher.Expr, env Env) (any, error) {
 	}
 	return nil, fmt.Errorf("%T is not a literal or a parameter", e)
 }
+
+// pushTopK annotates a ProcedureCall under an ORDER BY ... LIMIT so the
+// fragments return only the rows that can win.
+//
+// It does NOT remove the Sort or the Limit — it only shrinks their input.
+// Removing them would make the final order depend on the order fragments were
+// merged in, and sorting k rows per fragment costs nothing next to computing
+// them.
+//
+// It declines on anything it cannot honour exactly. A pushdown that fired on
+// a shape it could not honour would return the WRONG rows; declining only
+// costs memory.
+func pushTopK(n Node) {
+	if n == nil {
+		return
+	}
+	if l, ok := n.(*LimitOp); ok {
+		tryPushTopK(l)
+	}
+	for _, c := range n.children() {
+		pushTopK(c)
+	}
+}
+
+func tryPushTopK(l *LimitOp) {
+	// A SKIP needs rows the fragments would have been told not to send, and
+	// an unbounded LIMIT is not a top-k at all.
+	if l.Skip != 0 || l.Take <= 0 {
+		return
+	}
+	s, ok := l.Input.(*SortOp)
+	if !ok || len(s.Keys) != 1 {
+		// Several keys means the tiebreak is global: two fragments cannot
+		// each pick their own best k without seeing the other's ties.
+		return
+	}
+
+	// Walk down to the procedure through pass-through projections, tracking
+	// what the sort column is called at each level.
+	//
+	// The chain is not hypothetical: `RETURN vid, score ORDER BY score DESC
+	// LIMIT 20` builds the projection first and puts the sort above it, so
+	// there is always at least one ProjectOp between the two.
+	col := s.Keys[0].Col
+	cur := s.Input
+	for {
+		p, ok := cur.(*ProjectOp)
+		if !ok {
+			break
+		}
+		next, ok := traceColumn(p, col)
+		if !ok {
+			return
+		}
+		col = next
+		cur = p.Input
+	}
+
+	pc, ok := cur.(*ProcedureCall)
+	if !ok {
+		return
+	}
+	// Only the VALUE column can be ranked. Ordering by vid is a different
+	// query — the fragments would have to agree on a global vertex order,
+	// which is not what a per-fragment top-k gives.
+	value := pc.Sig.ValueColumn().Name
+	for _, y := range pc.Yields {
+		if y.Alias == col && y.Name == value {
+			pc.TopK = &TopK{Column: value, Desc: s.Keys[0].Desc, K: l.Take}
+			return
+		}
+	}
+}
+
+// traceColumn maps an output column name back through one projection.
+//
+// ok is false unless the projection is a pure rename or prune — every item a
+// bare variable reference. An item that computes something (score * 2, a
+// function call) cannot be pushed: the fragment holds the raw value and has
+// no way to rank by the expression.
+func traceColumn(p *ProjectOp, alias string) (string, bool) {
+	if len(p.Items) == 0 {
+		// Keep-only: a prune that renames nothing.
+		return alias, true
+	}
+	for _, it := range p.Items {
+		if it.Alias != alias {
+			continue
+		}
+		v, ok := it.Expr.(*cypher.Variable)
+		if !ok {
+			return "", false
+		}
+		return v.Name, true
+	}
+	// The sort column is not among this projection's outputs, which means
+	// the plan is not the shape this rewrite understands.
+	return "", false
+}
