@@ -46,6 +46,11 @@ type Env struct {
 	PID      uint32
 	Params   map[string]any
 	Cat      catalog.Catalog
+	// Procedures runs a CALL. nil means this server has no procedure
+	// support wired, and a CALL then fails at execution naming the
+	// procedure — not a panic, and not an empty result, which would read as
+	// "the graph has no vertices".
+	Procedures exec.ProcedureRunner
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -231,6 +236,17 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		return exec.NewUnwind(in, t.As, func(r exec.Row) ([]exec.Value, error) {
 			return listValues(t.Expr, r, env)
 		}), nil
+
+	case *ProcedureCall:
+		req, err := procedureRequest(t, env)
+		if err != nil {
+			return nil, err
+		}
+		aliases := make([]string, len(t.Yields))
+		for i, y := range t.Yields {
+			aliases[i] = y.Alias
+		}
+		return exec.NewProcedure(env.Procedures, req, aliases), nil
 
 	case *MergeOp:
 		in, err := Compile(t.Input, env)

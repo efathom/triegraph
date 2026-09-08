@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"triegraph/internal/exec"
+
 	"triegraph/internal/cypher"
 	"triegraph/internal/procs"
 )
@@ -175,4 +177,73 @@ func yieldNames(sig procs.Signature) string {
 		names[i] = y.Name
 	}
 	return strings.Join(names, ", ")
+}
+
+// procedureRequest evaluates a call's arguments once, at compile time.
+//
+// Once, not per row, and that is the semantics rather than an optimisation:
+// arguments may not reference bound variables, so there is nothing a row
+// could change about them.
+func procedureRequest(t *ProcedureCall, env Env) (exec.ProcedureRequest, error) {
+	req := exec.ProcedureRequest{Name: t.Sig.Name}
+	for _, y := range t.Yields {
+		req.Yields = append(req.Yields, y.Name)
+	}
+	for i, a := range t.Args {
+		v, err := constArg(a, env)
+		if err != nil {
+			return exec.ProcedureRequest{}, fmt.Errorf(
+				"plan: procedure %s: argument %d: %w", t.Sig.Name, i+1, err)
+		}
+		req.Args = append(req.Args, v)
+	}
+	if t.TopK != nil {
+		req.TopK = &exec.ProcedureTopK{Column: t.TopK.Column, Desc: t.TopK.Desc, K: t.TopK.K}
+	}
+	return req, nil
+}
+
+// constArg evaluates one argument: a literal, a map of literals, or a
+// parameter looked up in env.Params.
+//
+// A missing parameter is an ERROR, not nil. A procedure handed a nil source
+// vertex runs BFS from vertex 0, which seeds nothing and returns an empty
+// result that reads as "the source is isolated" rather than "you forgot to
+// bind $src".
+func constArg(e cypher.Expr, env Env) (any, error) {
+	switch t := e.(type) {
+	case *cypher.Literal:
+		// Through Param, NOT through Value, when Normalize lifted it.
+		// cypher.Literal's own doc comment states the rule and the reason:
+		// a planner that caches plans across queries differing only in
+		// their literals must read the value through Param, or the first
+		// caller's literals are baked into the cached plan and every later
+		// caller gets their answers. A damping read from Value here is
+		// exactly that bug.
+		if t.Param != "" {
+			v, ok := env.Params[t.Param]
+			if !ok {
+				return nil, fmt.Errorf("lifted literal $%s is not bound", t.Param)
+			}
+			return v, nil
+		}
+		return t.Value, nil
+	case *cypher.Parameter:
+		v, ok := env.Params[t.Name]
+		if !ok {
+			return nil, fmt.Errorf("parameter $%s is not bound", t.Name)
+		}
+		return v, nil
+	case *cypher.MapLit:
+		out := make(map[string]any, len(t.Pairs))
+		for _, kv := range t.Pairs {
+			v, err := constArg(kv.Val, env)
+			if err != nil {
+				return nil, fmt.Errorf("option %q: %w", kv.Key, err)
+			}
+			out[kv.Key] = v
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%T is not a literal or a parameter", e)
 }
