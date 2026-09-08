@@ -14,13 +14,29 @@ import (
 // any lexing or parsing work rather than letting request size translate
 // directly into server CPU.
 //
-// The limit is sized from the measured worst case. Parse costs roughly
-// 7 µs/byte on adversarial input (deeply nested or unclosed delimiters),
-// so 64 KiB caps one request at about half a second of CPU. Real Cypher is
-// three orders of magnitude smaller than this — the LDBC SNB Interactive
-// queries are a few hundred bytes — and anything approaching the limit
-// should be using parameters, which is what Normalize rewards.
+// Real Cypher is three orders of magnitude smaller than this — the LDBC SNB
+// Interactive queries are a few hundred bytes — and anything approaching the
+// limit should be using parameters, which is what Normalize rewards.
+//
+// This limit does NOT bound Parse's cost on its own, and an earlier version
+// of this comment claimed otherwise ("roughly 7 µs/byte ... about half a
+// second of CPU"). Measured on nested brackets, the cost is superlinear:
+// 3,719 bytes take 3.9 s, 8,000 take 31 s, and 20,000 take 6m19s. No byte
+// cap can bound a superlinear cost, which is what MaxNestingDepth is for.
 const MaxQueryBytes = 64 << 10 // 64 KiB
+
+// MaxNestingDepth bounds how deeply brackets may nest in a query.
+//
+// ANTLR's adaptive prediction degrades superlinearly on deeply nested
+// delimiters, and Parse compounds it by retrying in full-LL mode after an
+// SLL syntax error. A few kilobytes of "[[[[..." is minutes of CPU on one
+// request, which on a network-facing parser is a denial of service.
+//
+// 100 is far above anything a person writes. The deepest query anywhere in
+// this repository, fuzz seeds included, nests four — `CREATE (a {k: $p,
+// j: [1, {z: 2}]})`. A query that reaches a hundred is machine-generated or
+// hostile, and either way is better refused than served.
+const MaxNestingDepth = 100
 
 // Parse lowers Cypher text to the Triegraph AST (M1 surface, spec §8.1).
 // SLL prediction first, then LL for valid inputs that need adaptive
@@ -62,6 +78,31 @@ func Parse(text string) (*Statement, error) {
 	return parseWith(text, antlr.PredictionModeLL)
 }
 
+// nestingDepth reports the deepest run of open bracket TOKENS.
+//
+// It counts (, [ and { together rather than matching each opener to its own
+// closer. Depth is what costs prediction time, and an input that mixes them
+// is exactly the adversarial shape this guards; checking that brackets
+// balance is the parser's job, not this one's.
+func nestingDepth(tokens *antlr.CommonTokenStream) int {
+	tokens.Fill()
+	depth, deepest := 0, 0
+	for _, t := range tokens.GetAllTokens() {
+		switch t.GetTokenType() {
+		case parser.CypherLexerLPAREN, parser.CypherLexerLBRACK, parser.CypherLexerLBRACE:
+			depth++
+			if depth > deepest {
+				deepest = depth
+			}
+		case parser.CypherLexerRPAREN, parser.CypherLexerRBRACK, parser.CypherLexerRBRACE:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return deepest
+}
+
 func parseWith(text string, mode int) (*Statement, error) {
 	is := antlr.NewInputStream(text)
 	lexer := parser.NewCypherLexer(is)
@@ -69,6 +110,28 @@ func parseWith(text string, mode int) (*Statement, error) {
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(elist)
 	tokens := antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
+
+	// Depth is checked on the TOKEN stream, after lexing and before parsing.
+	//
+	// Lexing is linear and cheap; it is the parser's adaptive prediction that
+	// degrades superlinearly. Checking here rather than over the raw bytes is
+	// what makes the check EXACT: a byte scanner has to guess where string
+	// literals, escapes and comments begin and end, and every guess that
+	// disagrees with the real lexer is a hole. Two earlier versions of this
+	// guard scanned bytes, and the fuzzer walked through both — first an
+	// unterminated quote that hid the brackets after it, then a quote pair
+	// the lexer did not agree was a literal at all.
+	if d := nestingDepth(tokens); d > MaxNestingDepth {
+		return nil, &Error{
+			Kind: KindSyntax,
+			Line: 1,
+			Col:  1,
+			Msg: fmt.Sprintf("query nests brackets %d deep, limit is %d",
+				d, MaxNestingDepth),
+		}
+	}
+	tokens.Seek(0)
+
 	p := parser.NewCypherParser(tokens)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(elist)

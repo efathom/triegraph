@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mustParse(t *testing.T, text string) *Statement {
@@ -558,5 +559,93 @@ func TestParseCallYieldAlias(t *testing.T) {
 	}
 	if len(call.Args) != 2 {
 		t.Errorf("got %d args, want 2 (source and options map)", len(call.Args))
+	}
+}
+
+// Deeply nested brackets are refused before the parser sees them.
+//
+// ANTLR's adaptive prediction degrades superlinearly on this shape and Parse
+// compounds it by retrying in full-LL mode after an SLL syntax error:
+// measured, 3,719 nested brackets take 3.9 s, 8,000 take 31 s, and 20,000
+// take 6m19s. Parse is network-facing, so that is a denial of service, and
+// no byte cap can bound a superlinear cost.
+//
+// This surfaced as a CI fuzz failure ("fuzzing process hung or terminated"),
+// not as a crash, and it predates the CALL surface — the same input is just
+// as slow on the commit before it.
+func TestParseRefusesDeepNesting(t *testing.T) {
+	q := "WITH 00WHERE A" + strings.Repeat("[", 3719) + "(0%%"
+
+	start := time.Now()
+	_, err := Parse(q)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("a 3,719-deep query was accepted")
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindSyntax {
+		t.Fatalf("err = %v (kind %v), want a syntax error", err, e)
+	}
+	if !strings.Contains(e.Msg, "nests brackets") {
+		t.Errorf("msg %q should say what is wrong", e.Msg)
+	}
+	// The point is the SPEED of the refusal. Parsing this input takes
+	// seconds; refusing it must not.
+	if elapsed > time.Second {
+		t.Errorf("refusing took %v — the guard ran after the parser, not before it", elapsed)
+	}
+}
+
+// The limit is far above anything a person writes, and ordinary nesting is
+// untouched.
+func TestParseAcceptsOrdinaryNesting(t *testing.T) {
+	q := "RETURN " + strings.Repeat("[", 20) + "1" + strings.Repeat("]", 20)
+	if _, err := Parse(q); err != nil {
+		t.Fatalf("20-deep nesting was refused: %v", err)
+	}
+}
+
+// Brackets inside a string literal are not nesting. A query refused for the
+// contents of its own text would be a very confusing error.
+func TestParseIgnoresBracketsInStrings(t *testing.T) {
+	q := "RETURN '" + strings.Repeat("[", 200) + "'"
+	if _, err := Parse(q); err != nil {
+		t.Fatalf("brackets inside a string literal were counted as nesting: %v", err)
+	}
+	// Including when the literal contains an escaped quote before them.
+	q2 := `RETURN 'a\'` + strings.Repeat("[", 200) + `'`
+	if _, err := Parse(q2); err != nil {
+		t.Fatalf("an escaped quote broke the skip: %v", err)
+	}
+}
+
+// An unterminated quote must not hide the brackets after it.
+//
+// REGRESSION: the first version of this guard skipped an unterminated
+// literal to the end of the input, so `RETURN [[..[["[[..[[` counted only
+// the brackets BEFORE the quote — sixty of them — passed the depth check,
+// and then spent minutes in the parser. A fuzz run found it in 203 s.
+func TestParseCountsBracketsAfterAnUnterminatedQuote(t *testing.T) {
+	q := "RETURN " + strings.Repeat("[", 60) + `"` + strings.Repeat("[", 700)
+
+	start := time.Now()
+	_, err := Parse(q)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("the query was accepted")
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindSyntax {
+		t.Fatalf("err = %v, want a syntax error", err)
+	}
+	// The assertion is the SPEED, not which check refused it. The lexer
+	// rejects the unterminated quote before the parser sees a token, which
+	// is a perfectly good fast refusal; what must not happen is minutes of
+	// prediction. An earlier version of this test demanded the depth message
+	// specifically and so asserted the mechanism instead of the property.
+	if elapsed > time.Second {
+		t.Errorf("refusing took %v; the brackets after the quote reached the parser", elapsed)
 	}
 }
