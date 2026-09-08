@@ -75,3 +75,62 @@ func TestCompileRunsAgainstStore(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A single-partition scan compiles to the STREAMING operator, and a
+// cluster-wide one still materialises.
+//
+// This asserts the routing decision, which is the entire change: the local
+// path must not go through scanVIDs, because that reads the whole label
+// index into one slice before the query returns a row. The Scan node is
+// compiled on its own so the assertion is about the leaf and not about
+// whatever projection a full query would put above it.
+func TestCompileScanStreamsOnASinglePartition(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	const pid, person = uint32(1), uint16(1)
+	if err := s.Update(func(x *kv.Txn) error {
+		return x.CreateVertex(pid, 1, []uint16{person})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ViewAt(0, func(x *kv.Txn) error {
+		scan := &Scan{Var: "a", Label: person}
+
+		// Single partition: env.Scan is nil.
+		op, err := Compile(scan, Env{Txn: x, PID: pid})
+		if err != nil {
+			return err
+		}
+		defer op.Close()
+		if _, ok := op.(*exec.LabelScan); !ok {
+			t.Errorf("single-partition scan compiled to %T, want *exec.LabelScan — it is "+
+				"still materialising the whole label index", op)
+		}
+		if !op.Next() {
+			t.Error("the streaming scan bound no vertex")
+		}
+
+		// Cluster-wide: env.Scan set, and the materialising path stays.
+		rop, err := Compile(scan, Env{Txn: x, PID: pid, Scan: stubScanner{vids: []uint64{1}}})
+		if err != nil {
+			return err
+		}
+		defer rop.Close()
+		if _, ok := rop.(*exec.VertexScan); !ok {
+			t.Errorf("cluster-wide scan compiled to %T, want *exec.VertexScan", rop)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stubScanner stands in for the routed cluster-wide scanner.
+type stubScanner struct{ vids []uint64 }
+
+func (s stubScanner) ScanLabel(uint16) ([]uint64, error) { return s.vids, nil }

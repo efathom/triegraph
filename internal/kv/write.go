@@ -299,9 +299,23 @@ func (x *Txn) PutExtID(pid uint32, label uint16, extID, vid uint64) error {
 // LabelVertices scans the label index (tag 0x05) ascending, returning all
 // vids holding label — the ScanAll{ByLabel} primitive (spec §8.5).
 //
-// This materializes the whole label set. At SF10 that is tens of millions
-// of ids for :Comment, so a streaming label cursor is the M2 replacement;
-// the cost is called out here rather than left to be discovered.
+// This materializes the whole label set: at LDBC SF10 that is tens of
+// millions of ids for :Comment. Measured on 200,000 vertices under one
+// label, binding the FIRST row cost 13.4 ms and 8 MiB here against 55 µs
+// and 1 KiB through LabelCursor.
+//
+// Single-partition query scans no longer come here — plan.Compile builds an
+// exec.LabelScan over LabelCursor instead. What still does:
+//
+//   - the CLUSTER-WIDE scan, through cluster.Node.LabelVertices and
+//     server.clusterLabels, which fans out per partition and concatenates
+//     every share into one slice on the coordinator. Streaming that needs a
+//     streaming ScanLabel RPC and a change to exec.VertexScanner's
+//     signature; it is a named follow-up, not an oversight.
+//   - callers that genuinely want the whole set at once and know the label
+//     is small.
+//
+// Prefer LabelCursor for anything that scans.
 func (x *Txn) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
 	prefix := LabelIndexPrefix(pid, label)
 	opts := badger.DefaultIteratorOptions

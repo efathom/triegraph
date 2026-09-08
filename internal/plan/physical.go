@@ -62,6 +62,17 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	}
 	switch t := n.(type) {
 	case *Scan:
+		if t.Label == 0 {
+			return nil, fmt.Errorf(
+				"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
+				t.Var)
+		}
+		// Single-partition scans STREAM. env.Scan is the cluster-wide
+		// scanner and still materialises — see scanVIDs — so this is the
+		// path that a large label no longer allocates whole.
+		if env.Scan == nil && env.Txn != nil {
+			return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
+		}
 		vids, err := scanVIDs(t, env)
 		if err != nil {
 			return nil, err
@@ -369,8 +380,21 @@ func compileRelUnique(in exec.Operator, t *RelUnique) (exec.Operator, error) {
 	}), nil
 }
 
-// scanVIDs resolves a Scan to the vertex ids it binds. M1 materializes the
-// label index; a streaming label cursor is M2 work.
+// scanVIDs resolves a Scan to the vertex ids it binds, materialising them.
+//
+// The single-partition path no longer comes here — Compile builds an
+// exec.LabelScan over a streaming kv.LabelCursor instead. What is left is
+// the CLUSTER-WIDE scan (env.Scan), which fans out to every partition and
+// concatenates the answers into one slice, so the coordinator still holds
+// the whole label set and pays to serialise it over the network first.
+//
+// FOLLOW-UP, deliberately not done here: streaming that too. It needs a
+// streaming ScanLabel RPC (the Expansion service's Expand is the pattern)
+// and exec.VertexScanner's signature to change from
+// ScanLabel(label) ([]uint64, error) to a cursor, plus a merge across
+// partitions. The planner tempers the exposure by anchoring each component
+// on its RAREST label (see rbo.go), so the shapes that reach a large label
+// here are the ones with no smaller alternative.
 func scanVIDs(s *Scan, env Env) ([]uint64, error) {
 	if s.Label == 0 {
 		return nil, fmt.Errorf(
