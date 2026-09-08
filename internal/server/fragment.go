@@ -80,7 +80,7 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 	// (see OutDegree/OutNeighbors/InNeighbors below) can be recorded on
 	// f.err the same way OwnerOf's resolver failures are, instead of having
 	// nowhere to go.
-	f.graph = cursorGraph{src: src, frag: f}
+	f.graph = cursorGraph{src: src, record: f.recordCursorErr}
 	return f, nil
 }
 
@@ -214,6 +214,16 @@ func (f *storeFragment) Vertices(yield func(v uint64) bool) {
 
 func (f *storeFragment) Graph() analytics.GraphView { return f.graph }
 
+// recordCursorErr is cursorGraph's error sink for a cluster-backed fragment:
+// first-error-wins, under the same mutex OwnerOf and Vertices use.
+func (f *storeFragment) recordCursorErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err == nil {
+		f.err = fmt.Errorf("pie: partition %d: cursor: %w", f.pid, err)
+	}
+}
+
 // Err reports the first failure this fragment recorded: a resolver failure
 // from OwnerOf, a scan failure from Vertices, or a cursor failure from
 // cursorGraph's OutDegree/OutNeighbors/InNeighbors (see each's doc comment for why that
@@ -236,8 +246,16 @@ var _ analytics.GraphView = cursorGraph{}
 // same sticky, first-error-wins field OwnerOf uses — and so surface through
 // FragmentView.Err() instead of having nowhere to go.
 type cursorGraph struct {
-	src  exec.CursorSource
-	frag *storeFragment
+	src exec.CursorSource
+	// record sinks a cursor failure into whatever owns this graph.
+	//
+	// A function rather than a *storeFragment back-reference, because there
+	// are two kinds of fragment now: the cluster-backed one below, and the
+	// single-node one internal/server/procrunner.go builds for an in-process
+	// run. Both need the SAME discipline — a cursor error recorded rather
+	// than read back as "this vertex has no neighbours" — and duplicating it
+	// is how the two would drift.
+	record func(error)
 }
 
 // A fresh index.Cursor is already positioned at its first element (per the
@@ -302,15 +320,11 @@ func (g cursorGraph) InNeighbors(v uint64, yield func(w uint64) bool) {
 	g.recordErr(c.Err())
 }
 
-// recordErr sets frag.err to err's first non-nil occurrence, matching
+// recordErr forwards err's first non-nil occurrence to the owner, matching
 // OwnerOf's and Vertices's first-error-wins guard.
 func (g cursorGraph) recordErr(err error) {
 	if err == nil {
 		return
 	}
-	g.frag.mu.Lock()
-	defer g.frag.mu.Unlock()
-	if g.frag.err == nil {
-		g.frag.err = fmt.Errorf("pie: partition %d: cursor: %w", g.frag.pid, err)
-	}
+	g.record(err)
 }

@@ -107,7 +107,7 @@ func (s fakeCursorSource) In(vid uint64) index.Cursor {
 func TestCursorGraphInNeighborsReturnsEveryInNeighbor(t *testing.T) {
 	src := fakeCursorSource{in: map[uint64][]uint64{3: {1, 2}}}
 	frag := &storeFragment{pid: 1}
-	g := cursorGraph{src: src, frag: frag}
+	g := cursorGraph{src: src, record: frag.recordCursorErr}
 
 	var got []uint64
 	g.InNeighbors(3, func(w uint64) bool {
@@ -126,7 +126,7 @@ func TestCursorGraphInNeighborsReturnsEveryInNeighbor(t *testing.T) {
 func TestCursorGraphInNeighborsStopsEarly(t *testing.T) {
 	src := fakeCursorSource{in: map[uint64][]uint64{3: {1, 2}}}
 	frag := &storeFragment{pid: 1}
-	g := cursorGraph{src: src, frag: frag}
+	g := cursorGraph{src: src, record: frag.recordCursorErr}
 
 	n := 0
 	g.InNeighbors(3, func(uint64) bool { n++; return false })
@@ -142,7 +142,7 @@ func TestCursorGraphInNeighborsStopsEarly(t *testing.T) {
 func TestCursorGraphInNeighborsRecordsACursorFailure(t *testing.T) {
 	src := fakeCursorSource{inErr: errors.New("scan failed")}
 	frag := &storeFragment{pid: 1}
-	g := cursorGraph{src: src, frag: frag}
+	g := cursorGraph{src: src, record: frag.recordCursorErr}
 
 	g.InNeighbors(3, func(uint64) bool { return true })
 	if frag.Err() == nil {

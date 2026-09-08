@@ -117,7 +117,7 @@ func (s *PieService) StartRun(ctx context.Context, req *rpc.StartRunRequest) (*r
 			}
 			r, err := build(RunConfig{
 				RunID: runID, Params: req.GetParams(), Frag: frag, Self: pid, All: all,
-				Place: topo, Dial: s.dial, Local: local, Coordinator: coord,
+				Place: topo, Dial: s.dial, LocalServer: local, Coordinator: coord,
 				MaxSupersteps: req.GetMaxSupersteps(),
 			})
 			if err != nil {

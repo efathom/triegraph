@@ -164,6 +164,16 @@ type DistributedOptions struct {
 	// MetaCacheSize bounds the per-query vertex-metadata cache. 0 takes
 	// exec.DefaultMetaCacheSize.
 	MetaCacheSize int
+	// Pie, when set, makes CALL available on this node: it is the run
+	// service this node registered on its cluster.Node, and RunPIE needs it
+	// to start the coordinator's own run.
+	//
+	// Passed in rather than built here, because the service must be
+	// registered inside cluster.Open — before the node starts serving, since
+	// grpc-go panics on a RegisterService that follows Serve — and Open runs
+	// long before this. nil means CALL fails on this node with an error
+	// saying so, which is a wiring problem and reads as one.
+	Pie *PieService
 	// Batched selects the ExpandRemote path. Off means every expansion goes
 	// through the routed cursor source, which is slower and equivalent —
 	// the switch exists so the two can be compared on the same data, which
@@ -202,6 +212,19 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 		opts.StatsTTL = 30 * time.Second
 	}
 	return &Distributed{cn: cn, pc: pc, base: base, opts: opts}, nil
+}
+
+// RunPIE executes an analytics run across the cluster from this node.
+//
+// A method rather than a bare call to the package-level RunPIE so that a
+// caller holding a *Distributed does not also have to hold the cluster node,
+// the PD client and the run service, and keep them consistent.
+func (d *Distributed) RunPIE(ctx context.Context, req PIERequest) (PIEResult, error) {
+	if d.opts.Pie == nil {
+		return PIEResult{}, fmt.Errorf(
+			"server: this node has no PIE run service; CALL needs DistributedOptions.Pie set at startup")
+	}
+	return RunPIE(ctx, d.cn, d.pc, d.opts.Pie, req)
 }
 
 // Explain plans a query and renders it without executing.
@@ -391,6 +414,9 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		Props:  exec.NewKVPropertySource(txn, d.base.pid),
 		Labels: exec.NewKVLabelSource(txn, d.base.pid),
 		Txn:    txn, PID: d.base.pid, Params: merged, Cat: d.base.cat,
+		// A CALL here runs across the cluster: each partition's vertex work
+		// happens on the node that owns it, and this node only coordinates.
+		Procedures: NewProcedureRunner(d.base, d),
 	}
 	env.Scan = exec.NewRoutedScanner(ctx, loc, dial, clusterLabels{d.cn})
 	if d.opts.Batched {

@@ -30,12 +30,26 @@ type RunConfig struct {
 	Place pie.Placement
 	// Dial opens a Pie client to a node, for boundary messages.
 	Dial func(pie.NodeID) (PiePeer, error)
-	// Local is this run's server on this node: where this fragment's inbox
-	// lives, and what its Recv reads.
-	Local *PieServer
+	// LocalServer is this run's server on this node: where this fragment's
+	// inbox lives, and what its Recv reads. Unused by a Local run, which has
+	// no wire.
+	LocalServer *PieServer
 	// Coordinator is the client for Report and AwaitRelease.
 	Coordinator   PiePeer
 	MaxSupersteps uint64
+	// Local selects in-process transports instead of gRPC ones: one
+	// InProc exchange and one InProcBarrier, for a run whose only fragment
+	// lives in this process.
+	//
+	// It is a flag on the config rather than a second registry, so the
+	// algorithm and its codecs are bound in exactly ONE place. A single-node
+	// CALL and a distributed one must run the same algorithm; two bindings
+	// is how they would stop.
+	//
+	// Only valid for a single-fragment run (len(All) == 1). Each build makes
+	// its own barrier, so several local fragments would each get a private
+	// one and none would ever settle.
+	Local bool
 }
 
 // Build constructs one partition's Runner.
@@ -161,13 +175,27 @@ type BFSParams struct {
 // non-generic — which is what lets a node be told to run an algorithm by name.
 func buildFor[S, A any](alg pie.Algorithm[S, A], sc pie.Codec[S], ac pie.Codec[A]) Build {
 	return func(cfg RunConfig) (Runner, error) {
-		ex := NewGRPCExchange[S](cfg.RunID, cfg.Self, cfg.Place, cfg.Dial, cfg.Local, sc)
-		bar := NewGRPCBarrier[A](cfg.RunID, cfg.Coordinator, ac)
+		var ex pie.Exchange[S]
+		var bar pie.Barrier[A]
+		// gate opens the exchange's own delivery gate. InProc has one (its
+		// Recv blocks until it opens); GRPCExchange does not, because a
+		// delivered batch is already in the receiver's inbox.
+		var gate func(uint64)
+
+		if cfg.Local {
+			if len(cfg.All) != 1 {
+				return nil, fmt.Errorf("server: a local run needs exactly one fragment, got %d", len(cfg.All))
+			}
+			x := pie.NewInProc[S](cfg.All)
+			ex, gate = x.For(cfg.Self), x.Release
+			bar = pie.NewInProcBarrier[A](cfg.All)
+		} else {
+			ex = NewGRPCExchange[S](cfg.RunID, cfg.Self, cfg.Place, cfg.Dial, cfg.LocalServer, sc)
+			bar = NewGRPCBarrier[A](cfg.RunID, cfg.Coordinator, ac)
+		}
+
 		loop := pie.NewFragmentLoop[S, A](alg, cfg.Frag, ex, bar,
-			pie.Options{MaxSupersteps: cfg.MaxSupersteps},
-			// No exchange gate: GRPCExchange has no delivery gate of its own
-			// because a delivered batch is already in the receiver's inbox.
-			nil)
+			pie.Options{MaxSupersteps: cfg.MaxSupersteps}, gate)
 		return &loopRunner[S, A]{loop: loop, codec: sc}, nil
 	}
 }
