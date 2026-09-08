@@ -1,0 +1,143 @@
+# NFR-1 / NFR-4 baseline on a synthetic SNB dataset
+
+**Date:** 2026-09-08
+**Milestone:** M1-6 (LDBC SNB loader + driver), SF10 chain link 2/3
+**Generator:** `internal/snbgen`, driven by `triegraph-bench gen`
+
+## What this is, and what it is not
+
+This records the first measurement of NFR-1 and NFR-4 against a graph of
+realistic size. **It is not the LDBC SF10 gate.** The dataset is
+synthetic: `internal/snbgen` reproduces the shape the storage engine sees
+— file set, label cardinalities, degree skew, temporal ordering, byte
+volume — and nothing about why. LDBC's own generator simulates a social
+network, with correlated attributes and a friendship graph grown from
+clustered interests; this one draws every attribute from a hash of
+`(kind, id, seed)`.
+
+What that means for these numbers:
+
+- **They are real measurements of this engine**, on a graph with the right
+  vertex and edge counts and a heavy-tailed degree distribution.
+- **They are not comparable to published LDBC results**, and they do not
+  close the M1 exit gate, which asks for LDBC SNB Interactive SF10.
+- The scale factor is a linear multiplier on this generator's SF1 base
+  table, which approximates published SF1 cardinalities. LDBC's own person
+  count scales sublinearly, so "scale 10" here is not LDBC's SF10.
+
+Every dataset is reproducible from two integers — a scale and a seed.
+
+## Hardware
+
+Apple Silicon laptop, 11 cores, 18 GiB RAM, APFS on internal NVMe.
+Single process, single partition (`PID: 1`), no cluster. Badger with
+`internal/kv`'s defaults: 64 MiB memtable, 1 GiB block cache, 4
+compactors, `SyncWrites` off.
+
+The NFR table in the system design specification targets a 30-node
+storage tier on NVMe and 25 GbE. These are single-node numbers and are
+that much easier; they are a floor, not a substitute.
+
+## Commands
+
+```
+triegraph-bench gen   --out <csv-dir> --scale <N> --seed 42
+triegraph-bench load  --data <db-dir> --input <csv-dir>
+triegraph-bench nfr   --data <db-dir> --samples 1000 [--label L] [--type T]
+```
+
+## Dataset
+
+| | scale 1 | scale 10 |
+|---|---|---|
+| Vertices | 3,126,566 | 31,035,566 |
+| Edges | 15,824,003 | 158,074,566 |
+| CSV on disk | 588 MiB | 6,146 MiB |
+| Generation | 0.90 s | 9.23 s |
+| Badger directory after load | 923 MiB | *see below* |
+
+Generation is ~3.5M vertices/s and ~650 MiB/s of CSV, across 31 files
+written concurrently.
+
+## Load
+
+| | scale 1 | scale 10 |
+|---|---|---|
+| Wall time | 2 m 30 s | *see below* |
+| Vertices/s | 20,850 | |
+| Edges/s | 105,500 | |
+| CSV MiB/s | 3.9 | |
+| Snapshot build | 17.4 s for 15,820,092 edges | |
+
+The load is the slow half by two orders of magnitude, and it is not I/O
+bound at 3.9 MiB/s. Every row goes through `server.Node.Write`, which
+serialises writes per partition to keep read-then-write closures sound
+(see the M2-5 notes in `internal_docs/IMPLEMENTATION-STATUS.md`), and
+every property is an individual `Set`. A bulk ingest path that bypasses
+the latch is not in scope here, but this is the number that says one is
+worth building.
+
+## NFR-1 — point vertex/property read
+
+Target: p50 < 1 ms, p99 < 5 ms. Measured over 1000 seed vertices sampled
+at even stride across the label index (not the first 1000, which are the
+lowest vids and, in a skewed graph, the hubs). One measurement reads
+*every* property of the vertex, not one column.
+
+### scale 1
+
+| Label | Properties | p50 | p99 | Verdict |
+|---|---|---|---|---|
+| Person | 7 | 23 µs | 35 µs | PASS |
+| Post | 7 | 23 µs | 98 µs | PASS |
+| Comment | 5 | 17 µs | 25 µs | PASS |
+
+Post's p99 is four times its p50 because Post bodies are full size: the
+generator draws lengths from an exponential with mean 120 capped at 2000,
+so the tail of the latency distribution is the tail of the value-size
+distribution.
+
+## NFR-4 — 2-hop bounded expansion, fan-out ≤ 1k
+
+Target: p99 < 50 ms.
+
+### scale 1
+
+| Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
+|---|---|---|---|---|---|
+| KNOWS from :Person | 1000 | 435 µs | 2.04 ms | 1398.7 | PASS |
+
+Only a homogeneous edge type gives a real two-hop measurement. `HAS_TAG`
+from `:Post` reaches Tags on the first hop and nothing on the second,
+because Tags have no outgoing `HAS_TAG` — those runs measure one hop and
+are not recorded as NFR-4.
+
+## Why `nfr` is a separate subcommand from `query`
+
+`triegraph-bench query` runs IC-*shaped* queries, and they are unseeded:
+`MATCH (p:Person)-[:KNOWS]->(f:Person)<-[:HAS_CREATOR]-(m:Post)` joins
+every person against every friend's messages. Its cost is the size of that
+output, which grows without bound with the dataset — 7 s on a 87k-vertex
+graph, and roughly linearly in the scale factor from there.
+
+NFR-4 is explicitly a *bounded* expansion from a seed vertex, which is the
+shape an interactive read actually has. Measuring it through an unseeded
+scan would report a number with nothing to do with the target. The real
+LDBC Interactive complex reads are all seeded on a `$personId`; the
+harness cannot express that yet, because `id()` is not implemented in the
+planner and no property carries a unique key. That gap is why `query`'s
+shapes are unseeded, and it is the next thing to fix if these queries are
+to be run at scale.
+
+## What these numbers do not cover
+
+- **The LDBC gate.** Interactive SF10 correctness against reference output
+  remains unmet; so does everything requiring LDBC's own distributions.
+- **NFR-2/3/8** (write and ingest latency) and **NFR-6** (SSPPR) are not
+  measured here.
+- **Distribution.** One partition, one process. The cluster-wide label
+  scan still materialises every partition's share on the coordinator.
+- **Attribute correlation.** Nothing in this dataset correlates a person's
+  location with their friends', or their interests with their forums, so a
+  query whose selectivity depends on such a correlation would be measured
+  wrong.
