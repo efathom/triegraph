@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -35,8 +36,76 @@ func (b *astBuilder) VisitQuery(ctx *parser.QueryContext) interface{} {
 	if ctx.RegularQuery() != nil {
 		return ctx.RegularQuery().Accept(b)
 	}
-	b.fail(ctx, "CALL is not in the M1 surface (v1)")
+	if sc := ctx.StandaloneCall(); sc != nil {
+		c := b.standaloneCall(sc)
+		if b.err != nil {
+			return nil
+		}
+		return &Statement{Clauses: []Clause{c}}
+	}
+	b.fail(ctx, "unsupported query form")
 	return nil
+}
+
+// standaloneCall lowers a CALL that is the whole statement.
+//
+// YIELD * is refused rather than expanded. Expanding it here would bind the
+// procedure's columns as they are TODAY, so a procedure that later yields one
+// more column would silently widen an existing query's result — the same
+// reason YIELD is required at all.
+func (b *astBuilder) standaloneCall(ctx parser.IStandaloneCallContext) *Call {
+	if ctx.MULT() != nil {
+		b.fail(ctx, "CALL ... YIELD * is not supported; name the columns you want")
+		return nil
+	}
+	return b.callClause(ctx, ctx.InvocationName(), ctx.ParenExpressionChain(),
+		ctx.YIELD() != nil, ctx.YieldItems())
+}
+
+// callClause is the shared body of both CALL forms: they differ only in
+// whether YIELD * is spellable.
+func (b *astBuilder) callClause(ctx antlr.ParserRuleContext, name parser.IInvocationNameContext,
+	args parser.IParenExpressionChainContext, hasYield bool, items parser.IYieldItemsContext) *Call {
+
+	c := &Call{Name: b.invocationName(name)}
+	if args != nil {
+		if ec := args.ExpressionChain(); ec != nil {
+			for _, e := range ec.AllExpression() {
+				c.Args = append(c.Args, b.expr(e))
+			}
+		}
+	}
+	if !hasYield || items == nil {
+		b.fail(ctx, fmt.Sprintf("CALL %s requires YIELD naming the columns to return", c.Name))
+		return nil
+	}
+	if items.Where() != nil {
+		// A WHERE inside YIELD would filter before the columns are bound
+		// downstream. Refusing it costs the caller a following WHERE clause
+		// and avoids a second, subtly different filter position.
+		b.fail(ctx, "WHERE inside YIELD is not supported; use a following WHERE clause")
+		return nil
+	}
+	for _, it := range items.AllYieldItem() {
+		syms := it.AllSymbol()
+		if len(syms) == 0 {
+			b.fail(ctx, "YIELD item has no column name")
+			return nil
+		}
+		y := YieldItem{Name: b.symbol(syms[0])}
+		// Alias is never left empty, so nothing downstream has to decide
+		// which of the two names a row is keyed by.
+		y.Alias = y.Name
+		if it.AS() != nil && len(syms) > 1 {
+			y.Alias = b.symbol(syms[1])
+		}
+		c.Yields = append(c.Yields, y)
+	}
+	if len(c.Yields) == 0 {
+		b.fail(ctx, fmt.Sprintf("CALL %s requires YIELD naming the columns to return", c.Name))
+		return nil
+	}
+	return c
 }
 
 func (b *astBuilder) VisitRegularQuery(ctx *parser.RegularQueryContext) interface{} {
@@ -130,8 +199,16 @@ func (b *astBuilder) readingStmt(ctx parser.IReadingStatementContext) Clause {
 		out = c.MatchSt().Accept(b)
 	case c.UnwindSt() != nil:
 		out = c.UnwindSt().Accept(b)
+	case c.QueryCallSt() != nil:
+		qc := c.QueryCallSt().(*parser.QueryCallStContext)
+		call := b.callClause(qc, qc.InvocationName(), qc.ParenExpressionChain(),
+			qc.YIELD() != nil, qc.YieldItems())
+		if b.err != nil {
+			return nil
+		}
+		return call
 	default:
-		b.fail(c, "CALL is not in the M1 surface (v1)")
+		b.fail(c, "unsupported reading clause")
 		return nil
 	}
 	if b.err != nil {

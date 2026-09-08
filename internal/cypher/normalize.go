@@ -119,6 +119,13 @@ func checkClause(c Clause) error {
 		return checkExprOK(t.Where)
 	case *Unwind:
 		return checkExprOK(t.Expr)
+	case *Call:
+		for _, a := range t.Args {
+			if err := checkExprOK(a); err != nil {
+				return err
+			}
+		}
+		return nil
 	case *Create:
 		for _, p := range t.Patterns {
 			if err := checkPattern(&p); err != nil {
@@ -353,6 +360,30 @@ func canonClause(c Clause, b *strings.Builder, params map[string]any) {
 		b.WriteString("UNWIND")
 		canonExpr(t.Expr, b, params)
 		tok(b, "AS", t.As)
+	case *Call:
+		// The procedure NAME and the yielded columns are part of the query's
+		// shape and are written literally; only the ARGUMENTS are lifted to
+		// $np parameters.
+		//
+		// That split is load-bearing. Node.plan's doc comment records the
+		// bug it prevents: caching on the literal-stripped form while
+		// planning the ORIGINAL statement bakes the first caller's literals
+		// into the plan, so every later caller with that query shape gets
+		// the first caller's answers. A damping baked into a cached plan is
+		// that bug. Lifting the name instead would be the mirror mistake —
+		// two different procedures sharing one plan.
+		b.WriteString("CALL")
+		tok(b, "", t.Name)
+		b.WriteString("(")
+		for _, a := range t.Args {
+			canonExpr(a, b, params)
+		}
+		b.WriteString(")Y{")
+		for _, y := range t.Yields {
+			tok(b, "", y.Name)
+			tok(b, "AS", y.Alias)
+		}
+		b.WriteString("}")
 	case *Create:
 		b.WriteString("CREATE{")
 		for _, p := range t.Patterns {
