@@ -207,3 +207,112 @@ func TestALargeValuedFileLoadsAtTheDefaultBatchSize(t *testing.T) {
 		t.Errorf("loaded %d vertices, want %d", rep.Vertices, rows)
 	}
 }
+
+// The LDBC Interactive complex reads all seed on `person.id = $personId`.
+// LDBC's `id` is a property of the entity, not an engine-internal vertex
+// id, so it has to be readable as one: the loader parsed the column to
+// resolve vids and then dropped it, which left every IC-shaped query
+// with no way to name a starting vertex and made them unseeded scans
+// over the whole label.
+func TestExternalIDIsReadableAsAProperty(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if _, err := Load("testdata", n, Options{BatchSize: 8}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 933 is the first person in the fixture.
+	res, err := n.Run(context.Background(),
+		"MATCH (p:Person) WHERE p.id = $personId RETURN p.firstName AS name",
+		map[string]any{"personId": int64(933)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	var names []string
+	for res.Next() {
+		s, ok := res.Row()[0].(string)
+		if !ok {
+			t.Fatalf("firstName is %T, not a string", res.Row()[0])
+		}
+		names = append(names, s)
+	}
+	if err := res.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || names[0] != "Alice" {
+		t.Fatalf("seeding on p.id = 933 returned %v, want [Alice]", names)
+	}
+}
+
+// The id must be stored as an integer, not as the raw text LDBC ships:
+// against a string, `WHERE p.id = 933` compares an int to a string and
+// silently matches nothing, and an ordering on it would put 9 after 100.
+func TestExternalIDIsStoredAsAnInteger(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if _, err := Load("testdata", n, Options{BatchSize: 8}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := n.Run(context.Background(),
+		"MATCH (p:Person) WHERE p.id > $lo RETURN p.id AS id ORDER BY id ASC",
+		map[string]any{"lo": int64(932)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	var ids []int64
+	for res.Next() {
+		v, ok := res.Row()[0].(int64)
+		if !ok {
+			t.Fatalf("id is %T, not an int64", res.Row()[0])
+		}
+		ids = append(ids, v)
+	}
+	if err := res.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) < 3 || ids[0] != 933 {
+		t.Fatalf("ids = %v, want them ascending from 933", ids)
+	}
+}
+
+// Every entity file carries an id column, not just Person: IC7 and IC8
+// seed on a message author but return message ids, and a Forum or Tag id
+// is what a follow-up query names.
+func TestExternalIDIsStoredForEveryEntity(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if _, err := Load("testdata", n, Options{BatchSize: 8}); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"Person", "Post", "Place"} {
+		res, err := n.Run(context.Background(),
+			"MATCH (v:"+label+") WHERE v.id > $lo RETURN v.id AS id",
+			map[string]any{"lo": int64(-1)})
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		rows := 0
+		for res.Next() {
+			rows++
+		}
+		err = res.Err()
+		res.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if rows == 0 {
+			t.Errorf("no %s carries an id property", label)
+		}
+	}
+}

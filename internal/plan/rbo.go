@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
 )
 
@@ -159,7 +160,7 @@ func (b *builder) planComponent(p *Pattern, comp []int, bound map[string]bool,
 		names[i] = p.Vars[ix]
 	}
 	cur := in
-	order := VEO(p, names, bound, b.stats)
+	order := VEO(p, names, bound, b.stats, tightlyBound(pend.preds))
 	for _, v := range order {
 		if bound[v] {
 			continue
@@ -196,6 +197,85 @@ func (b *builder) planComponent(p *Pattern, comp []int, bound map[string]bool,
 		cur = pend.emitReady(cur, bound)
 	}
 	return cur
+}
+
+// extIDSeeks rewrites `Filter(Scan(v:L), v.<extID> = k)` into a point
+// lookup through the ext-id dictionary.
+//
+// It runs as a pass over the finished plan rather than inside
+// planComponent because that is where the shape is guaranteed: the anchor
+// scan is emitted first and the predicate is pushed onto it immediately
+// after (see pending.emitReady), so by the time the tree is built the two
+// are adjacent, and a pass matching that pair cannot be fooled by a
+// predicate that happens to mention the anchor but was not pushed there.
+func extIDSeeks(n Node, cat catalog.Catalog) Node {
+	if _, ok := cat.PropID(catalog.ExternalIDProp); !ok {
+		return n // nothing in this graph carries an external id
+	}
+	name := catalog.ExternalIDProp
+	return rewrite(n, func(x Node) Node {
+		f, ok := x.(*FilterOp)
+		if !ok {
+			return x
+		}
+		sc, ok := f.Input.(*Scan)
+		if !ok || sc.Label == 0 {
+			return x
+		}
+		cmp, ok := f.Pred.(*cypher.Comparison)
+		if !ok || cmp.Op != "=" {
+			return x
+		}
+		for _, sides := range [2][2]cypher.Expr{{cmp.L, cmp.R}, {cmp.R, cmp.L}} {
+			prop, other := sides[0], sides[1]
+			pa, ok := prop.(*cypher.Property)
+			if !ok || pa.Prop != name {
+				continue
+			}
+			v, ok := pa.Base.(*cypher.Variable)
+			if !ok || v.Name != sc.Var {
+				continue
+			}
+			switch other.(type) {
+			case *cypher.Literal, *cypher.Parameter:
+				return &ExtIDSeek{Var: sc.Var, Label: sc.Label, ExtID: other}
+			}
+		}
+		return x
+	})
+}
+
+// rewrite applies fn bottom-up, rebuilding only the nodes whose children
+// changed.
+func rewrite(n Node, fn func(Node) Node) Node {
+	switch t := n.(type) {
+	case *FilterOp:
+		t.Input = rewrite(t.Input, fn)
+	case *ExpandOp:
+		t.Input = rewrite(t.Input, fn)
+	case *Intersect:
+		t.Input = rewrite(t.Input, fn)
+	case *LabelFilter:
+		t.Input = rewrite(t.Input, fn)
+	case *RelUnique:
+		t.Input = rewrite(t.Input, fn)
+	case *ProjectOp:
+		t.Input = rewrite(t.Input, fn)
+	case *AggregateOp:
+		t.Input = rewrite(t.Input, fn)
+	case *SortOp:
+		t.Input = rewrite(t.Input, fn)
+	case *LimitOp:
+		t.Input = rewrite(t.Input, fn)
+	case *UnwindOp:
+		t.Input = rewrite(t.Input, fn)
+	case *MergeOp:
+		t.Input = rewrite(t.Input, fn)
+	case *ProductOp:
+		t.Left = rewrite(t.Left, fn)
+		t.Right = rewrite(t.Right, fn)
+	}
+	return fn(n)
 }
 
 // driveLabel picks the label a Scan drives from. The rest become a

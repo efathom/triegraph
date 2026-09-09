@@ -79,6 +79,32 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		}
 		return exec.NewVertexScan(t.Var, vids), nil
 
+	case *ExtIDSeek:
+		// The id is read here, at compile time for THIS execution, from
+		// this execution's parameters -- not folded into the cached plan.
+		v, err := EvalExpr(t.ExtID, nil, env)
+		if err != nil {
+			return nil, err
+		}
+		id, ok := v.AsInt()
+		if !ok {
+			// A non-integer cannot be an external id, so nothing matches.
+			// That is a legitimate empty result, not an error: the scan
+			// and filter this replaced would have returned the same.
+			return exec.NewVertexScan(t.Var, nil), nil
+		}
+		if env.Txn == nil {
+			return nil, fmt.Errorf("plan: seeking %q by external id needs a transaction", t.Var)
+		}
+		vid, found, err := env.Txn.LookupExtID(env.PID, t.Label, uint64(id))
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return exec.NewVertexScan(t.Var, nil), nil
+		}
+		return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+
 	case *ExpandOp:
 		in, err := Compile(t.Input, env)
 		if err != nil {

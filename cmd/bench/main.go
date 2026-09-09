@@ -15,6 +15,7 @@ import (
 
 	"triegraph/internal/analytics"
 	"triegraph/internal/catalog"
+	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/ldbc"
 	"triegraph/internal/obs"
@@ -387,46 +388,74 @@ type benchQuery struct {
 	Name   string
 	Cypher string
 	Params map[string]any
+
+	// Seeded marks a query that takes $personId. The LDBC Interactive
+	// complex reads are all seeded on one person, and their cost is
+	// bounded by that person's neighbourhood. Without the seed the same
+	// pattern joins every person against every friend's messages, so its
+	// cost is the size of that output and grows with the dataset without
+	// bound -- 7 s on an 87k-vertex graph, and hours at SF10. That is not
+	// a slower version of the LDBC query; it is a different question.
+	//
+	// A seeded query gets a DIFFERENT person per repeat, the way the LDBC
+	// driver works from a parameter set. Repeating one vertex would
+	// measure that vertex, and in a power-law graph the answer depends
+	// enormously on which one it is.
+	Seeded bool
 }
 
 var interactive = []benchQuery{
 	{
-		Name: "IC2-shape: friends' recent messages",
+		Name: "IC2: friends' recent messages",
 		Cypher: `MATCH (p:Person)-[:KNOWS]->(f:Person)<-[:HAS_CREATOR]-(m:Post)
+		         WHERE p.id = $personId
 		         RETURN f.firstName AS firstName, m.creationDate AS created
 		         ORDER BY created DESC LIMIT 20`,
+		Seeded: true,
 	},
 	{
-		Name: "IC3-shape: friends in a country",
+		Name: "IC3: friends in a country",
 		Cypher: `MATCH (p:Person)-[:KNOWS]->(f:Person)-[:IS_LOCATED_IN]->(c:City)
+		         WHERE p.id = $personId
 		         RETURN f.firstName AS firstName, c.name AS city LIMIT 20`,
+		Seeded: true,
 	},
 	{
-		Name: "IC4-shape: tag counts on posts",
+		// Global, not IC-shaped: no LDBC complex read scans a whole label.
+		// Kept because an analytics-shaped query is worth measuring too,
+		// and labelled so it is not mistaken for an Interactive number.
+		Name: "global: tag counts on posts",
 		Cypher: `MATCH (m:Post)-[:HAS_TAG]->(t:Tag)
 		         RETURN t.name AS tag, count(*) AS posts
 		         ORDER BY posts DESC, tag ASC LIMIT 10`,
 	},
 	{
-		Name: "IC7-shape: who liked my posts",
+		Name: "IC7: who liked my posts",
 		Cypher: `MATCH (liker:Person)-[:LIKES]->(m:Post)-[:HAS_CREATOR]->(author:Person)
-		         RETURN author.firstName AS author, count(*) AS likes
+		         WHERE author.id = $personId
+		         RETURN liker.firstName AS liker, count(*) AS likes
 		         ORDER BY likes DESC LIMIT 10`,
+		Seeded: true,
 	},
 	{
-		Name: "IC8-shape: replies to my posts",
+		Name: "IC8: replies to my posts",
 		Cypher: `MATCH (c:Comment)-[:REPLY_OF]->(m:Post)-[:HAS_CREATOR]->(author:Person)
-		         RETURN author.firstName AS author, c.creationDate AS created
+		         WHERE author.id = $personId
+		         RETURN c.id AS comment, c.creationDate AS created
 		         ORDER BY created DESC LIMIT 20`,
+		Seeded: true,
 	},
 	{
-		Name: "IC11-shape: friends working at companies",
+		Name: "IC11: friends working at companies",
 		Cypher: `MATCH (p:Person)-[:KNOWS]->(f:Person)-[:WORK_AT]->(o:Company)
+		         WHERE p.id = $personId
 		         RETURN f.lastName AS lastName, o.name AS company
 		         ORDER BY lastName ASC LIMIT 10`,
+		Seeded: true,
 	},
 	{
-		Name: "triangle: mutual acquaintance (WCOJ)",
+		// Global by design: this is NFR-5's shape, not an IC read.
+		Name: "global triangle: mutual acquaintance (WCOJ)",
 		Cypher: `MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a)
 		         RETURN count(*) AS triangles`,
 	},
@@ -436,6 +465,7 @@ func query(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	data := fs.String("data", "", "storage directory (empty = in-memory)")
 	repeat := fs.Int("repeat", 20, "runs per query")
+	explain := fs.Bool("explain", false, "print each query's plan instead of timing it")
 	_ = fs.Parse(args)
 	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
 	if err != nil {
@@ -451,6 +481,34 @@ func query(args []string) int {
 	if *repeat < 1 {
 		*repeat = 1
 	}
+
+	// The parameter set. Sampled once, before any timing, so the sampling
+	// scan is not charged to a query -- and sampled at even stride across
+	// the label index rather than taking the first N, because the lowest
+	// vids are the hubs in a power-law graph and would make every seeded
+	// query measure the worst case.
+	seeds, err := personIDs(n, *repeat)
+	if err != nil {
+		log.Printf("sampling $personId values: %v", err)
+		return 1
+	}
+	if len(seeds) == 0 {
+		log.Print("no :Person carries an id property: seeded queries need a loaded LDBC dataset")
+		return 1
+	}
+
+	if *explain {
+		for _, q := range interactive {
+			plan, err := n.Explain(q.Cypher)
+			if err != nil {
+				fmt.Printf("%s\n  FAILED: %v\n\n", q.Name, err)
+				continue
+			}
+			fmt.Printf("%s\n%s\n", q.Name, plan)
+		}
+		return 0
+	}
+
 	fmt.Printf("%-42s %8s %10s %10s %10s\n", "query", "rows", "p50", "p95", "p99")
 	failed := 0
 	for _, q := range interactive {
@@ -458,6 +516,9 @@ func query(args []string) int {
 		rows := 0
 		var qerr error
 		for i := 0; i < *repeat; i++ {
+			if q.Seeded {
+				q.Params = map[string]any{"personId": seeds[i%len(seeds)]}
+			}
 			start := time.Now()
 			got, err := runOnce(n, q)
 			elapsed := time.Since(start)
@@ -485,6 +546,74 @@ func query(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// personIDs samples up to want external Person ids, evenly spread across
+// the label index.
+//
+// It reads the ids through the storage layer rather than through a Cypher
+// query on purpose: the query that would fetch them is itself an unseeded
+// label scan, which is the thing seeding exists to avoid, and charging it
+// to the benchmark would measure the harness.
+func personIDs(n *server.Node, want int) ([]int64, error) {
+	lid, err := n.Catalog().EnsureLabel("Person")
+	if err != nil {
+		return nil, err
+	}
+	idProp, err := n.Catalog().EnsureProp("id")
+	if err != nil {
+		return nil, err
+	}
+	var vids []uint64
+	if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		c := x.LabelCursor(n.PID(), lid)
+		defer c.Close()
+		for !c.AtEnd() {
+			vids = append(vids, c.Key())
+			c.Next()
+		}
+		return c.Err()
+	}); err != nil {
+		return nil, err
+	}
+	if len(vids) == 0 {
+		return nil, nil
+	}
+	if want < 1 {
+		want = 1
+	}
+	stride := float64(len(vids)) / float64(want)
+	if stride < 1 {
+		stride = 1
+	}
+
+	out := make([]int64, 0, want)
+	err = n.Store().ViewAt(0, func(x *kv.Txn) error {
+		for i := 0; len(out) < want; i++ {
+			at := int(float64(i) * stride)
+			if at >= len(vids) {
+				break
+			}
+			v, err := x.Get(kv.VertexPropKey(n.PID(), vids[at], idProp))
+			if errors.Is(err, kv.ErrNotFound) {
+				continue // a stub minted from an edge file, with no row of its own
+			}
+			if err != nil {
+				return err
+			}
+			val, err := exec.DecodeValue(v)
+			if err != nil {
+				return err
+			}
+			id, ok := val.AsInt()
+			if !ok {
+				return fmt.Errorf("a Person id is %v, not an integer", val.Kind())
+			}
+			out = append(out, id)
+		}
+		return nil
+	})
+	return out, err
 }
 
 func runOnce(n *server.Node, q benchQuery) (int, error) {

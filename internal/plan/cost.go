@@ -2,6 +2,7 @@ package plan
 
 import (
 	"sort"
+	"strings"
 
 	"triegraph/internal/cypher"
 )
@@ -152,15 +153,94 @@ func filterSelectivity(e cypher.Expr) float64 {
 // Among adjacent candidates, one with two or more bound neighbours wins:
 // it binds by intersection, which is bounded by the smallest neighbourhood
 // instead of multiplying the intermediate.
-func VEO(p *Pattern, names []string, bound map[string]bool, s Stats) []string {
+// tightlyBound reports which variables an equality predicate pins to a
+// constant. See VEO for what it is used for.
+func tightlyBound(preds []cypher.Expr) map[string]bool {
+	out := map[string]bool{}
+	var walkPred func(cypher.Expr)
+	walkPred = func(e cypher.Expr) {
+		switch x := e.(type) {
+		case *cypher.Binary:
+			// Only AND: under OR neither side is guaranteed, so a
+			// disjunct pins nothing.
+			if strings.EqualFold(x.Op, "AND") {
+				walkPred(x.L)
+				walkPred(x.R)
+			}
+		case *cypher.Comparison:
+			if x.Op != "=" {
+				return
+			}
+			if v, ok := pinnedVar(x.L, x.R); ok {
+				out[v] = true
+			}
+			if v, ok := pinnedVar(x.R, x.L); ok {
+				out[v] = true
+			}
+		}
+	}
+	for _, pr := range preds {
+		walkPred(pr)
+	}
+	return out
+}
+
+// pinnedVar reports the variable in `prop` when it is a property access
+// compared against something constant. A comparison against another
+// variable's property constrains a join, not a single variable, and pins
+// nothing.
+func pinnedVar(prop, other cypher.Expr) (string, bool) {
+	pa, ok := prop.(*cypher.Property)
+	if !ok {
+		return "", false
+	}
+	v, ok := pa.Base.(*cypher.Variable)
+	if !ok {
+		return "", false
+	}
+	switch other.(type) {
+	case *cypher.Literal, *cypher.Parameter:
+		return v.Name, true
+	}
+	return "", false
+}
+
+// VEO orders the variables of a component: which one anchors, and in what
+// order the rest are bound.
+//
+// `tight` names the variables an equality predicate pins to a constant,
+// and those sort ahead of every unpinned variable regardless of label
+// cardinality. Pinning collapses everything downstream: the scan yields
+// exactly one row, so the anchor costs a label scan and nothing more,
+// while an unpinned anchor pays its own scan AND the fan-out of every
+// expansion off it. A linear cost once beats a multiplicative one.
+//
+// Both halves of that were measured, not assumed. The seeded LDBC IC7 and
+// IC8 name two :Person variables each, so cardinality could not separate
+// them and the anchor fell to whichever the user wrote first: IC8's
+// pinned variable came first and filtered at 600 rows, IC7's came last
+// and filtered after expanding 47,914, costing 207 ms against 1.3 ms.
+// And IC3 took 4.2 s at SF1 because :City (1,343) is rarer than :Person
+// (11,000), so a rarity-first rule anchored on City and expanded every
+// entity located in every city before applying a predicate selecting one
+// person.
+//
+// The remaining cost is the pinned scan itself, which still reads the
+// whole label because no property index exists. That is what an ext-id
+// seek removes.
+func VEO(p *Pattern, names []string, bound map[string]bool, s Stats, tight map[string]bool) []string {
 	remaining := make([]string, 0, len(names))
 	for _, v := range names {
 		if !bound[v] {
 			remaining = append(remaining, v)
 		}
 	}
-	// Stable, cheapest-first is the tiebreak everywhere below.
+	// Pinned first, then cheapest-first; stable, so the written order is
+	// the last tiebreak.
 	sort.SliceStable(remaining, func(i, j int) bool {
+		if ti, tj := tight[remaining[i]], tight[remaining[j]]; ti != tj {
+			return ti
+		}
 		return cardOf(p, remaining[i], s) < cardOf(p, remaining[j], s)
 	})
 
