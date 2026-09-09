@@ -607,7 +607,7 @@ func personIDs(n *server.Node, want int) ([]int64, error) {
 			}
 			id, ok := val.AsInt()
 			if !ok {
-				return fmt.Errorf("Person id is %v, not an integer", val.Kind())
+				return fmt.Errorf("a Person id is %v, not an integer", val.Kind())
 			}
 			out = append(out, id)
 		}
