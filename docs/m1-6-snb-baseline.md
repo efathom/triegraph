@@ -54,7 +54,7 @@ triegraph-bench nfr   --data <db-dir> --samples 1000 [--label L] [--type T]
 | Edges | 15,824,003 | 158,074,566 |
 | CSV on disk | 588 MiB | 6,146 MiB |
 | Generation | 0.90 s | 9.23 s |
-| Badger directory after load | 923 MiB | *see below* |
+| Badger directory after load | 923 MiB | 9.2 GiB |
 
 Generation is ~3.5M vertices/s and ~650 MiB/s of CSV, across 31 files
 written concurrently.
@@ -63,11 +63,15 @@ written concurrently.
 
 | | scale 1 | scale 10 |
 |---|---|---|
-| Wall time | 2 m 30 s | *see below* |
-| Vertices/s | 20,850 | |
-| Edges/s | 105,500 | |
-| CSV MiB/s | 3.9 | |
-| Snapshot build | 17.4 s for 15,820,092 edges | |
+| Wall time | 2 m 30 s | 29 m 41 s |
+| Vertices/s | 20,850 | 17,400 |
+| Edges/s | 105,500 | 88,700 |
+| CSV MiB/s | 3.9 | 3.5 |
+| Snapshot build | 17.4 s for 15,820,092 edges | 21 m 59 s for 158,068,769 edges |
+
+Throughput degrades by about 16% from scale 1 to scale 10, which is
+better than linear in the graph size and is consistent with the cost being
+per-row rather than per-graph.
 
 The load is the slow half by two orders of magnitude, and it is not I/O
 bound at 3.9 MiB/s. Every row goes through `server.Node.Write`, which
@@ -92,6 +96,17 @@ lowest vids and, in a skewed graph, the hubs). One measurement reads
 | Post | 7 | 23 µs | 98 µs | PASS |
 | Comment | 5 | 17 µs | 25 µs | PASS |
 
+### scale 10
+
+| Label | Properties | p50 | p99 | Verdict |
+|---|---|---|---|---|
+| Person | 7 | 21 µs | 202 µs | PASS |
+
+Ten times the graph moves the p50 by nothing and the p99 from 35 µs to
+202 µs — still a factor of 25 inside the target. The p50 not moving is the
+expected shape for an LSM point read: the extra data adds levels, not
+work per lookup, and the p99 is where the extra levels show up.
+
 Post's p99 is four times its p50 because Post bodies are full size: the
 generator draws lengths from an exponential with mean 120 capped at 2000,
 so the tail of the latency distribution is the tail of the value-size
@@ -106,6 +121,16 @@ Target: p99 < 50 ms.
 | Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
 |---|---|---|---|---|---|
 | KNOWS from :Person | 1000 | 435 µs | 2.04 ms | 1398.7 | PASS |
+
+### scale 10
+
+| Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
+|---|---|---|---|---|---|
+| KNOWS from :Person | 1000 | 527 µs | 2.20 ms | 1671.2 | PASS |
+
+The measurement is bounded by the fan-out cap, not by the graph, which is
+the point of the NFR: ten times the vertices costs 21% more because each
+seed reaches 19% more vertices, not because the graph got bigger.
 
 Only a homogeneous edge type gives a real two-hop measurement. `HAS_TAG`
 from `:Post` reaches Tags on the first hop and nothing on the second,
@@ -128,6 +153,67 @@ harness cannot express that yet, because `id()` is not implemented in the
 planner and no property carries a unique key. That gap is why `query`'s
 shapes are unseeded, and it is the next thing to fix if these queries are
 to be run at scale.
+
+## Memory: what the scale-10 run cost, and what it exposed
+
+The first scale-10 attempt was **killed by the OS for memory pressure** —
+after the load had finished, during the snapshot rebuild. Three structures
+grow with the graph on that path; two were defects and are fixed, and the
+third is inherent to the current design and is the real number.
+
+**Fixed — the rebuild's distinct-vertex counters.** `RebuildSnapshot`
+counts distinct sources and distinct destinations per edge type in order
+to write two statistics the cost model reads. It held those as
+`map[uint64]struct{}`, roughly fifty bytes a member, tens of millions of
+members, several edge types, for the length of the scan. They are now
+chunked bitmaps (`internal/server/vidset.go`): one bit per id where ids
+are dense, one 8 KiB chunk per occupied block where they are sparse, so
+neither regime degenerates. The counts are unchanged.
+
+Scanning the in-adjacency index instead — which would make both counts
+streaming and need no set at all — was considered and rejected:
+`internal/ingest` writes only the half of a crossing edge that the local
+partition owns, so the in-index is not a complete mirror of the out-index
+and the statistic would quietly start counting something else.
+
+**Fixed — the dirty set during a bulk load.** `Node.dirty` records every
+vertex written since the snapshot, so that a Tier-1 read knows to fall
+through to Badger. It is only ever consulted when a snapshot exists, so a
+bulk load into a fresh node was recording an entry per vertex it touched
+for no reader at all. Writes are no longer tracked when no snapshot is
+published *and* no rebuild is in flight — the second half matters, because
+a write landing between a rebuild clearing the set and publishing its Ring
+may be missing from that Ring and must re-mark itself.
+
+**Not fixed — `index.RingBuilder`.** With both of the above fixed, the
+rebuild ran to completion, and the numbers say where the memory actually
+goes:
+
+| | |
+|---|---|
+| Resident during the KV scan | 4.2 – 5.8 GiB |
+| Go heap after `Build` | 18,801 MiB |
+| Process `Sys` after `Build` | 22,033 MiB |
+| Per edge | ~119 bytes |
+
+`RingBuilder` accumulates the whole snapshot on the Go heap before packing
+it into the arena: two `map[uint64][]uint64`, one entry per run, each
+slice grown by `append`. That is a map entry and a slice header per run
+plus doubling slack per run, and the arena is allocated while all of it is
+still live. The Ring's *final* form is about 16 bytes an edge; the builder
+peaks at seven times that.
+
+At 158M edges this fits on an 18 GiB machine only by swapping. It is the
+binding constraint on snapshot size today, and it is a build-time cost,
+not a serving cost — the Ring itself is fine.
+
+The out-direction does not need the buffer at all: the KV scan visits
+adjacency-out keys in `(src, etype, dst)` order, so out-runs arrive
+contiguous and could stream straight into the arena. Only the in-direction
+genuinely needs to accumulate, and that could be a flat array sorted once
+rather than tens of millions of individually grown slices. That is a
+redesign of a core index structure rather than a fix, so it is written
+down here rather than done in passing.
 
 ## What these numbers do not cover
 
