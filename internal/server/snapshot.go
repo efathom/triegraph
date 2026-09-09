@@ -37,6 +37,17 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 	}()
 
 	var b index.RingBuilder
+	// Size the builder from the edge counters before scanning. The hint
+	// only saves append doubling -- a wrong hint builds the same snapshot
+	// -- but at 158M edges that slack is gigabytes, and the counters are
+	// already maintained per edge type by SetEdgeOut. A failure to read
+	// them is not worth failing a rebuild for: the builder grows anyway.
+	if etypes, err := n.edgeTypes(); err == nil {
+		if edges, err := n.rawEdgeCount(etypes); err == nil {
+			b.Grow(int(edges))
+		}
+	}
+
 	// The scan visits every edge once, so it is also where the per-direction
 	// degree statistics are recomputed: counting distinct sources per edge
 	// type needs a full pass, and this is the only one the node makes.

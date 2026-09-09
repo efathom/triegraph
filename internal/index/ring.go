@@ -1,7 +1,9 @@
 package index
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -53,28 +55,56 @@ func runKey(out bool, etype uint16, vid uint64) uint64 {
 }
 
 // RingBuilder accumulates edges then writes one immutable snapshot.
+//
+// Edges are held as one flat array of (run key, value) pairs rather than
+// as a map of runs to slices. The map form cost a map entry, a slice
+// header and append slack for every run, plus intermediate key and value
+// slices at Build, all live while the arena was being mapped: a scale-10
+// rebuild of 158M edges allocated 18.8 GiB of Go heap for a snapshot
+// about a fifth that size. The flat form is 16 bytes per direction per
+// edge and nothing per run until Build walks the sorted array.
+//
+// The cost is one sort of the whole array instead of many small ones.
+// That is the right trade here: it is modest work next to the
+// full-keyspace scan that feeds the builder, which dominates a rebuild.
 type RingBuilder struct {
-	out map[uint64][]uint64 // runKey -> dsts
-	in  map[uint64][]uint64
-	n   int
-	max uint64 // largest vid seen, checked against MaxRingVID at Build
+	ents []ringEntry
+	n    int
+	max  uint64 // largest vid seen, checked against MaxRingVID at Build
+}
+
+// ringEntry is one direction of one edge: which run it belongs to, and
+// the vertex on the other end.
+type ringEntry struct {
+	key uint64
+	val uint64
+}
+
+// Grow reserves room for n edges. It is a hint and nothing more -- a
+// wrong hint, or none, produces exactly the same snapshot -- but without
+// it append doubling leaves up to half the array as slack, which at 158M
+// edges is gigabytes.
+func (b *RingBuilder) Grow(n int) {
+	if n <= 0 {
+		return
+	}
+	if want := 2 * n; cap(b.ents)-len(b.ents) < want {
+		next := make([]ringEntry, len(b.ents), len(b.ents)+want)
+		copy(next, b.ents)
+		b.ents = next
+	}
 }
 
 func (b *RingBuilder) Add(src uint64, etype uint16, dst uint64) {
-	if b.out == nil {
-		b.out = map[uint64][]uint64{}
-		b.in = map[uint64][]uint64{}
-	}
 	if src > b.max {
 		b.max = src
 	}
 	if dst > b.max {
 		b.max = dst
 	}
-	outKey := runKey(true, etype, src)
-	inKey := runKey(false, etype, dst)
-	b.out[outKey] = append(b.out[outKey], dst)
-	b.in[inKey] = append(b.in[inKey], src)
+	b.ents = append(b.ents,
+		ringEntry{key: runKey(true, etype, src), val: dst},
+		ringEntry{key: runKey(false, etype, dst), val: src})
 	b.n++
 }
 
@@ -94,35 +124,42 @@ func (b *RingBuilder) Build() (*Ring, error) {
 			b.max, vidBits, uint64(MaxRingVID))
 	}
 
-	keys := make([]uint64, 0, len(b.out)+len(b.in))
-	for k := range b.out {
-		keys = append(keys, k)
-	}
-	for k := range b.in {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-
-	// Total dsts after dedup decides the allocation size.
-	runs := make([]runEntry, 0, len(keys))
-	values := make([][]uint64, 0, len(keys))
-	total := 0
-	for _, k := range keys {
-		src := b.out[k]
-		if k>>63 == 0 {
-			src = b.in[k]
+	// Sorting by key then value puts every run contiguous and each run's
+	// values ascending, so the dedup below is a linear scan and the runs
+	// come out in the order the cursor lookup expects.
+	slices.SortFunc(b.ents, func(x, y ringEntry) int {
+		if x.key != y.key {
+			return cmp.Compare(x.key, y.key)
 		}
-		v := sortUnique(src)
-		runs = append(runs, runEntry{key: k, len: uint32(len(v))})
-		values = append(values, v)
-		total += len(v)
+		return cmp.Compare(x.val, y.val)
+	})
+
+	// Compact in place: drop duplicates and count the runs. Writing back
+	// over the same array is what keeps this from needing a second copy of
+	// the whole snapshot at the moment the arena is also being mapped.
+	total, runCount := 0, 0
+	for _, e := range b.ents {
+		if total > 0 {
+			prev := b.ents[total-1]
+			if prev.key == e.key && prev.val == e.val {
+				continue // the same edge added twice
+			}
+			if prev.key != e.key {
+				runCount++
+			}
+		} else {
+			runCount++
+		}
+		b.ents[total] = e
+		total++
 	}
+	ents := b.ents[:total]
 
 	// An empty builder seals nothing: arena.New substitutes a 64 MiB default
 	// for a zero size, so without this early return every empty snapshot
 	// would hold a 64 MiB mapping behind zero runs.
 	if total == 0 {
-		return &Ring{runs: runs, edges: b.n}, nil
+		return &Ring{edges: b.n}, nil
 	}
 
 	a, err := arena.New("ring", total*8)
@@ -135,28 +172,24 @@ func (b *RingBuilder) Build() (*Ring, error) {
 		return nil, err
 	}
 	view := a.Uint64s(off, total)
-	at := 0
-	for i, v := range values {
-		runs[i].off = uint32(at)
-		copy(view[at:], v)
-		at += len(v)
+
+	runs := make([]runEntry, 0, runCount)
+	for i, e := range ents {
+		view[i] = e.val
+		if i == 0 || ents[i-1].key != e.key {
+			runs = append(runs, runEntry{key: e.key, off: uint32(i), len: 1})
+			continue
+		}
+		runs[len(runs)-1].len++
 	}
 	a.Seal()
-	return &Ring{a: a, runs: runs, base: off, edges: b.n}, nil
-}
 
-func sortUnique(v []uint64) []uint64 {
-	if len(v) == 0 {
-		return nil
-	}
-	sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
-	out := v[:1]
-	for _, x := range v[1:] {
-		if x != out[len(out)-1] {
-			out = append(out, x)
-		}
-	}
-	return out
+	// The entries are dead now and are the largest thing this function
+	// holds; dropping the reference lets the next GC reclaim them rather
+	// than keeping them alive for as long as the builder is in scope.
+	b.ents = nil
+
+	return &Ring{a: a, runs: runs, base: off, edges: b.n}, nil
 }
 
 func (r *Ring) Edges() int { return r.edges }
