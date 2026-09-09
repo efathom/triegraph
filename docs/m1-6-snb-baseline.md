@@ -192,20 +192,32 @@ goes:
 | | |
 |---|---|
 | Resident during the KV scan | 4.2 – 5.8 GiB |
-| Go heap after `Build` | 18,801 MiB |
-| Process `Sys` after `Build` | 22,033 MiB |
-| Per edge | ~119 bytes |
+| Go `HeapAlloc` after `Build` | 18,801 MiB |
+| Go `Sys` after `Build` | 22,033 MiB |
+| Maximum resident set (`time -l`) | 6.76 GiB |
+| Swaps | 0 |
+| Heap bytes per edge | ~119 |
 
 `RingBuilder` accumulates the whole snapshot on the Go heap before packing
 it into the arena: two `map[uint64][]uint64`, one entry per run, each
 slice grown by `append`. That is a map entry and a slice header per run
 plus doubling slack per run, and the arena is allocated while all of it is
 still live. The Ring's *final* form is about 16 bytes an edge; the builder
-peaks at seven times that.
+allocates seven times that.
 
-At 158M edges this fits on an 18 GiB machine only by swapping. It is the
-binding constraint on snapshot size today, and it is a build-time cost,
-not a serving cost — the Ring itself is fine.
+**Read the two memory figures carefully — they differ by 12 GiB and both
+are correct.** The process allocated 18.8 GiB of live heap objects while
+never exceeding 6.76 GiB resident, and `time -l` reports zero swaps: this
+is macOS memory compression, and the contents compress well because they
+are `[]uint64` of small vertex ids, mostly zero bytes. On a platform
+without compression the allocation figure is the one that must fit, in RAM
+or in swap.
+
+That is the binding constraint on snapshot size today, and it is a
+build-time cost rather than a serving one — the Ring itself is fine. It
+is also what killed the *first* scale-10 attempt, before the two fixes
+above: those added several more gigabytes on top of this, and the total
+did not fit even with compression.
 
 The out-direction does not need the buffer at all: the KV scan visits
 adjacency-out keys in `(src, etype, dst)` order, so out-runs arrive
