@@ -159,7 +159,7 @@ func (b *builder) planComponent(p *Pattern, comp []int, bound map[string]bool,
 		names[i] = p.Vars[ix]
 	}
 	cur := in
-	order := VEO(p, names, bound, b.stats)
+	order := VEO(p, names, bound, b.stats, tightlyBound(pend.preds))
 	for _, v := range order {
 		if bound[v] {
 			continue
