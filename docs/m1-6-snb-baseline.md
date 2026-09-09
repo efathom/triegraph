@@ -185,47 +185,46 @@ published *and* no rebuild is in flight — the second half matters, because
 a write landing between a rebuild clearing the set and publishing its Ring
 may be missing from that Ring and must re-mark itself.
 
-**Not fixed — `index.RingBuilder`.** With both of the above fixed, the
-rebuild ran to completion, and the numbers say where the memory actually
-goes:
+**Fixed — `index.RingBuilder`.** With the two fixes above the rebuild
+completed, and the measurement said the builder itself was the dominant
+cost: it held two `map[uint64][]uint64` — a map entry, a slice header and
+append slack per run — plus intermediate key and value slices, all live
+while the arena was being mapped. It now holds one flat array of
+`(run key, value)` pairs, 16 bytes per direction per edge and nothing per
+run until `Build` walks it sorted, compacting in place so there is never a
+second copy of the snapshot at the moment the arena is also mapped.
+`RebuildSnapshot` sizes it from the per-edge-type counters `SetEdgeOut`
+already maintains, which removes append doubling; a wrong hint or none
+builds exactly the same snapshot.
 
-| | |
-|---|---|
-| Resident during the KV scan | 4.2 – 5.8 GiB |
-| Go `HeapAlloc` after `Build` | 18,801 MiB |
-| Go `Sys` after `Build` | 22,033 MiB |
-| Maximum resident set (`time -l`) | 6.76 GiB |
-| Swaps | 0 |
-| Heap bytes per edge | ~119 |
+Measured on the same 158,068,769-edge database, same machine:
 
-`RingBuilder` accumulates the whole snapshot on the Go heap before packing
-it into the arena: two `map[uint64][]uint64`, one entry per run, each
-slice grown by `append`. That is a map entry and a slice header per run
-plus doubling slack per run, and the arena is allocated while all of it is
-still live. The Ring's *final* form is about 16 bytes an edge; the builder
-allocates seven times that.
+| | before | after |
+|---|---|---|
+| Rebuild wall time | 21 m 59 s | **1 m 50 s** |
+| Peak Go `HeapAlloc` | ≥ 18,801 MiB | **11,593 MiB** |
+| Live heap after a forced GC | — | 3,280 MiB |
+| Maximum resident set | 6.76 GiB | 9.93 GiB |
+| Swaps | 0 | 0 |
 
-**Read the two memory figures carefully — they differ by 12 GiB and both
-are correct.** The process allocated 18.8 GiB of live heap objects while
-never exceeding 6.76 GiB resident, and `time -l` reports zero swaps: this
-is macOS memory compression, and the contents compress well because they
-are `[]uint64` of small vertex ids, mostly zero bytes. On a platform
-without compression the allocation figure is the one that must fit, in RAM
-or in swap.
+**The resident figure went up, and that is the fix working.** The old run
+was resident-capped because macOS was compressing about 12 GiB it did not
+need to hold, and paying heavily in CPU to do it; the new run keeps its
+working set in real pages instead. That compression traffic, not the
+sorting, is where the twelve-fold time difference comes from — which is
+also a warning about the earlier figure in this document: a low resident
+number under memory pressure is a symptom, not a result.
 
-That is the binding constraint on snapshot size today, and it is a
-build-time cost rather than a serving one — the Ring itself is fine. It
-is also what killed the *first* scale-10 attempt, before the two fixes
-above: those added several more gigabytes on top of this, and the total
-did not fit even with compression.
+The 11.6 GiB peak is above the ~7.6 GiB the flat array alone implies. The
+remainder is the run table, Badger's 1 GiB block cache, the rebuild's
+distinct-vertex bitmaps, and `GOGC=100` allowing the heap to reach roughly
+twice its live size before collecting. Constraining that is a matter of a
+`GOMEMLIMIT` during rebuild rather than a further structural change.
 
-The out-direction does not need the buffer at all: the KV scan visits
-adjacency-out keys in `(src, etype, dst)` order, so out-runs arrive
-contiguous and could stream straight into the arena. Only the in-direction
-genuinely needs to accumulate, and that could be a flat array sorted once
-rather than tens of millions of individually grown slices. That is a
-redesign of a core index structure rather than a fix, so it is written
-down here rather than done in passing.
+What is left is a serving cost rather than a build one: `Ring.runs` is a
+Go-heap slice with one 16-byte entry per run, so a snapshot of this size
+holds about a gigabyte outside the arena for the life of the Ring. Moving
+the run table into the arena is the next structural step if that matters.
 
 ## What these numbers do not cover
 

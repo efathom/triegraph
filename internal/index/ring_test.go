@@ -2,6 +2,8 @@ package index
 
 import (
 	"math/rand/v2"
+	"runtime"
+	"slices"
 	"sort"
 	"testing"
 )
@@ -267,4 +269,109 @@ func TestRingOutRunPinOutlivesClose(t *testing.T) {
 		t.Fatal("OutRun succeeded after the last pin was released")
 	}
 	v.Release() // idempotent: must not panic with "unbalanced Unpin"
+}
+
+// The builder's memory is the binding constraint on snapshot size: a
+// scale-10 rebuild (158M edges) allocated 18.8 GiB of Go heap against a
+// final Ring of about a fifth that, because it held two
+// map[uint64][]uint64 -- a map entry, a slice header and append slack per
+// run -- plus intermediate slices, all live while the arena was mapped.
+//
+// This pins the shape that replaced it: one flat entry per direction per
+// edge, and nothing per run until Build walks the sorted array. The bound
+// is generous (48 bytes per edge against a designed 32) so that ordinary
+// allocator behaviour does not fail it, and tight enough that
+// reintroducing a per-run map or slice would.
+func TestBuilderAllocationIsBoundedPerEdge(t *testing.T) {
+	const edges = 200_000
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	var b RingBuilder
+	b.Grow(edges)
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := 0; i < edges; i++ {
+		b.Add(uint64(r.IntN(edges)), uint16(i%4), uint64(r.IntN(edges)))
+	}
+	runtime.ReadMemStats(&after)
+
+	held := after.HeapAlloc - before.HeapAlloc
+	if perEdge := float64(held) / edges; perEdge > 48 {
+		t.Errorf("builder holds %.1f bytes per edge before Build (%d edges, %d bytes); "+
+			"the flat-entry shape should be about 32", perEdge, edges, held)
+	}
+	ring, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring.Close()
+}
+
+// Grow is a hint, not a contract: a builder given the wrong hint, or none,
+// must still produce exactly the same snapshot. Otherwise a caller whose
+// edge counter is stale would silently build a different graph.
+func TestGrowDoesNotChangeTheResult(t *testing.T) {
+	edges := make([][3]uint64, 0, 400)
+	r := rand.New(rand.NewPCG(3, 4))
+	for i := 0; i < 400; i++ {
+		edges = append(edges, [3]uint64{uint64(r.IntN(50)), uint64(r.IntN(50)), uint64(i % 3)})
+	}
+	build := func(hint int) []uint64 {
+		var b RingBuilder
+		if hint >= 0 {
+			b.Grow(hint)
+		}
+		for _, e := range edges {
+			b.Add(e[0], uint16(e[2]), e[1])
+		}
+		ring, err := b.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ring.Close()
+		var out []uint64
+		for v := uint64(0); v < 50; v++ {
+			for et := uint16(0); et < 3; et++ {
+				out = append(out, drainCursor(ring.Out(v, et))...)
+				out = append(out, drainCursor(ring.In(v, et))...)
+			}
+		}
+		return out
+	}
+	none, exact, wrong := build(-1), build(400), build(7)
+	if !slices.Equal(none, exact) {
+		t.Error("Grow(exact) produced a different snapshot than no hint")
+	}
+	if !slices.Equal(none, wrong) {
+		t.Error("Grow(too small) produced a different snapshot than no hint")
+	}
+}
+
+// Add is called with the same edge twice by any caller that sees a
+// duplicate adjacency row, and both directions of a self-loop land in the
+// same run. Dedup happens at Build, so it must survive the sort rather
+// than depending on insertion order.
+func TestDuplicateAndSelfLoopEdges(t *testing.T) {
+	var b RingBuilder
+	b.Add(1, 7, 2)
+	b.Add(1, 7, 2) // exact duplicate
+	b.Add(3, 7, 3) // self-loop: out-run and in-run both hold 3
+	r, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if got := drainCursor(r.Out(1, 7)); len(got) != 1 || got[0] != 2 {
+		t.Errorf("Out(1,7) = %v, want [2] after a duplicate Add", got)
+	}
+	if got := drainCursor(r.In(2, 7)); len(got) != 1 || got[0] != 1 {
+		t.Errorf("In(2,7) = %v, want [1]", got)
+	}
+	if got := drainCursor(r.Out(3, 7)); len(got) != 1 || got[0] != 3 {
+		t.Errorf("Out(3,7) = %v, want [3] for a self-loop", got)
+	}
+	if got := drainCursor(r.In(3, 7)); len(got) != 1 || got[0] != 3 {
+		t.Errorf("In(3,7) = %v, want [3] for a self-loop", got)
+	}
 }
