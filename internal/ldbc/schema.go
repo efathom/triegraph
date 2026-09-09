@@ -61,6 +61,12 @@ type edgeFile struct {
 	// binding, not before.
 }
 
+// extIDProp is the property name every entity's external LDBC id is
+// stored under. It is not listed in any vertexFile's Props: every entity
+// file has an id column by definition, so the loader binds it centrally
+// rather than relying on eight schema entries to remember it.
+const extIDProp = "id"
+
 // vertexFiles covers every entity the Interactive complex reads touch.
 var vertexFiles = []vertexFile{
 	{Prefix: "person_0_0", Label: "Person", Props: with(

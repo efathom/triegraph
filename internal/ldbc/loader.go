@@ -66,6 +66,11 @@ func New(n *server.Node) *Loader {
 // registerSchema ensures every label, edge type and property name has a
 // stable id before any data is read, so ids are dense and deterministic.
 func (l *Loader) registerSchema() error {
+	// Registered first so it takes a low, stable property id: every vertex
+	// of every label carries it.
+	if _, err := l.cat.EnsureProp(extIDProp); err != nil {
+		return err
+	}
 	for _, vf := range vertexFiles {
 		if _, err := l.cat.EnsureLabel(vf.Label); err != nil {
 			return err
@@ -186,7 +191,28 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 	if !ok {
 		return fmt.Errorf("ldbc: %s: no id column", path)
 	}
-	props := make([]boundProp, 0, len(vf.Props))
+	props := make([]boundProp, 0, len(vf.Props)+1)
+
+	// The `id` column is stored as a property as well as being resolved to
+	// a vid. LDBC's `id` is a property of the entity, not an
+	// engine-internal vertex id, and every Interactive complex read seeds
+	// on it (`person.id = $personId`). Dropping it after resolution left
+	// those queries with no way to name a starting vertex, which is what
+	// made the IC-shaped benchmarks unseeded scans over a whole label.
+	//
+	// It is added here rather than in each vertexFile's Props because
+	// every entity file has an id column by definition, and a schema
+	// entry that omitted it would silently lose the seed for that label.
+	// propInt, not text: against a string, `WHERE p.id = 933` compares an
+	// int to a string and matches nothing.
+	idProp, err := l.cat.EnsureProp(extIDProp)
+	if err != nil {
+		return err
+	}
+	props = append(props, boundProp{
+		spec: propSpec{Name: extIDProp, Kind: propInt}, col: idCol, id: idProp,
+	})
+
 	for _, spec := range vf.Props {
 		i, ok := col[spec.Name]
 		if !ok {
