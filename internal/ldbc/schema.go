@@ -2,6 +2,8 @@
 // `csv_composite` serializer) into a Triegraph node (spec §13.4).
 package ldbc
 
+import "triegraph/internal/catalog"
+
 // LDBC SNB Interactive CSV layout (the `csv_composite` serializer). Each
 // entry names the file's prefix, the label it produces, and how each column
 // is stored.
@@ -65,7 +67,12 @@ type edgeFile struct {
 // stored under. It is not listed in any vertexFile's Props: every entity
 // file has an id column by definition, so the loader binds it centrally
 // rather than relying on eight schema entries to remember it.
-const extIDProp = "id"
+//
+// It is catalog's constant, not a local one, because the planner turns an
+// equality on that property into an ext-id dictionary lookup: the loader
+// and the planner have to mean the same property or the seek answers a
+// different question than the filter it replaced.
+const extIDProp = catalog.ExternalIDProp
 
 // vertexFiles covers every entity the Interactive complex reads touch.
 var vertexFiles = []vertexFile{

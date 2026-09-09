@@ -287,6 +287,25 @@ func (x *Txn) ResolveExtID(pid uint32, label uint16, extID uint64) (uint64, bool
 	return vid, true, nil
 }
 
+// LookupExtID resolves an external id to its vid without allocating one.
+//
+// ResolveExtID is the loader's call and mints a vid on a miss; a reader
+// must not, so this reports found=false instead. The planner turns
+// `WHERE v.id = k` into this lookup, which is only sound because every
+// writer that stores the external-id property also records it here.
+func (x *Txn) LookupExtID(pid uint32, label uint16, extID uint64) (uint64, bool, error) {
+	v, err := x.Get(ExtIDKey(pid, label, extID))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return 0, false, nil
+	case err != nil:
+		return 0, false, err
+	case len(v) != 8:
+		return 0, false, fmt.Errorf("kv: ext-id entry is %d bytes, want 8", len(v))
+	}
+	return binary.BigEndian.Uint64(v), true, nil
+}
+
 // PutExtID records the internal id assigned to a source's external id.
 //
 // ResolveExtID allocates a vid on a miss; this does not. A bulk loader

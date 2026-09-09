@@ -29,6 +29,26 @@ type Scan struct {
 	Est float64
 }
 
+// ExtIDSeek binds Var to the single vertex whose external id is ExtID,
+// resolved through the ext-id dictionary instead of by scanning Label.
+//
+// The dictionary maps (label, external id) to a vid exactly -- it is what
+// the loader allocates vids through -- so this is a point lookup where
+// the alternative reads the whole label and discards all but one row.
+// With LDBC SF1 loaded that scan was about 24 ms under every seeded
+// Interactive query.
+//
+// ExtID stays an expression rather than a resolved number because the
+// plan is cached: cypher.Literal carries the parameter name a caching
+// planner must read through, and baking the value in would let two
+// queries differing only in $personId share an entry, with the second
+// seeking the first one's vertex.
+type ExtIDSeek struct {
+	Var   string
+	Label uint16
+	ExtID cypher.Expr
+}
+
 // ExpandOp binds To from the adjacency of From.
 type ExpandOp struct {
 	Input    Node
@@ -210,6 +230,7 @@ type MergeOp struct {
 }
 
 func (n *Scan) children() []Node        { return nil }
+func (n *ExtIDSeek) children() []Node   { return nil }
 func (n *ExpandOp) children() []Node    { return []Node{n.Input} }
 func (n *Intersect) children() []Node   { return []Node{n.Input} }
 func (n *LabelFilter) children() []Node { return []Node{n.Input} }
@@ -228,6 +249,9 @@ func (n *Scan) String() string {
 		return fmt.Sprintf("ScanAll(%s)", n.Var)
 	}
 	return fmt.Sprintf("ScanAllByLabel(%s:%d)", n.Var, n.Label)
+}
+func (n *ExtIDSeek) String() string {
+	return fmt.Sprintf("SeekByExtID(%s:%d)", n.Var, n.Label)
 }
 func (n *ExpandOp) String() string {
 	return fmt.Sprintf("Expand(%s->%s, dir=%d, types=%v)", n.From, n.To, n.Dir, n.Types)
@@ -429,6 +453,10 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Turn an equality on the external id into a point lookup before
+	// estimating, so the estimate reflects the one row a seek returns
+	// rather than the label it would have scanned.
+	n = extIDSeeks(n, cat)
 	// Push an ORDER BY ... LIMIT into a procedure before estimating, so the
 	// estimate reflects the rows the fragments will actually return.
 	pushTopK(n)

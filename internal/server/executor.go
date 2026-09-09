@@ -5,6 +5,8 @@ package server
 import (
 	"container/list"
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -617,6 +619,10 @@ func (n *Node) markDirty(vids []uint64) {
 // vertex it never saw.
 func (n *Node) tracksDirt() bool { return n.snapshot != nil || n.rebuilding }
 
+// ErrDuplicateExternalID is returned when a write would give two vertices
+// of the same label the same external id.
+var ErrDuplicateExternalID = errors.New("server: duplicate external id")
+
 // Writer is the ingest seam used by Seed and the LDBC loader.
 type Writer interface {
 	Vertex(label string, props map[string]any) (uint64, error)
@@ -657,6 +663,35 @@ func (w *writer) VertexValue(label string, props map[string]exec.Value) (uint64,
 	if err := w.txn.CreateVertex(w.pid, vid, []uint16{lid}); err != nil {
 		return 0, err
 	}
+
+	// A vertex carrying an external id must also appear in the ext-id
+	// dictionary, because the planner turns `WHERE v.id = k` into a lookup
+	// there rather than a label scan. Without this the vertex is visible
+	// to a scan and invisible to a seeded query -- the same question
+	// answered differently depending on the plan.
+	//
+	// The duplicate is refused rather than overwritten for the same
+	// reason: the dictionary holds one vid per (label, external id), so a
+	// second vertex claiming an id would make the seek return one of two
+	// matches while a scan returns both. An external id that is not unique
+	// is not an id. The key is (label, id), so the same number under a
+	// different label is a different entity and is fine.
+	if ext, ok := props[catalog.ExternalIDProp]; ok {
+		if extID, isInt := ext.AsInt(); isInt {
+			switch _, taken, err := w.txn.LookupExtID(w.pid, lid, uint64(extID)); {
+			case err != nil:
+				return 0, err
+			case taken:
+				return 0, fmt.Errorf(
+					"server: external id %d is already used by another %s: %w",
+					extID, label, ErrDuplicateExternalID)
+			}
+			if err := w.txn.PutExtID(w.pid, lid, uint64(extID), vid); err != nil {
+				return 0, err
+			}
+		}
+	}
+
 	for name, val := range props {
 		pid, err := w.cat.EnsureProp(name)
 		if err != nil {
