@@ -92,6 +92,41 @@ func (l *Loader) registerSchema() error {
 // errEOF signals that a batch reached end-of-file: commit and stop.
 var errEOF = errors.New("ldbc: eof")
 
+// A row count alone cannot bound a write transaction. Badger refuses one
+// larger than 15% of MemTableSize -- 9.6 MiB at internal/kv's 64 MiB --
+// and charges every entry its key, its value and a skiplist node against
+// that ceiling. 10,000 Tags fit comfortably; 10,000 Posts with real
+// bodies do not, and the load dies partway through with "Txn is too big
+// to fit into one request". So a batch also stops when it has spent its
+// budget, whatever Options.BatchSize said.
+//
+// The figures are deliberately half of Badger's, because what is counted
+// here is an estimate: it charges a flat per-entry overhead rather than
+// walking Badger's own accounting.
+const (
+	batchBudgetBytes   = 4 << 20
+	batchBudgetEntries = 40_000
+
+	// entryOverhead approximates the key plus the skiplist node Badger
+	// charges for an entry whose value this loader knows the size of.
+	entryOverhead = 64
+)
+
+// budget tracks what one write transaction has spent.
+type budget struct {
+	bytes   int64
+	entries int64
+}
+
+func (b *budget) spend(entries int, valueBytes int) {
+	b.entries += int64(entries)
+	b.bytes += int64(valueBytes) + int64(entries)*entryOverhead
+}
+
+func (b *budget) full() bool {
+	return b.bytes >= batchBudgetBytes || b.entries >= batchBudgetEntries
+}
+
 // openCSV opens an LDBC pipe-separated file and reads its header, returning
 // both the header slice and a name->index map.
 //
@@ -178,6 +213,7 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 	line := 1 // the header
 	for {
 		done, err := l.batch(func(x *kv.Txn) error {
+			var spent budget
 			for i := 0; i < opts.BatchSize; i++ {
 				rec, err := r.Read()
 				if err == io.EOF {
@@ -206,6 +242,7 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 				if err := x.CreateVertex(l.pid, vid, labels); err != nil {
 					return err
 				}
+				spent.spend(1+len(labels), 0)
 				for _, p := range props {
 					if p.col >= len(rec) {
 						continue
@@ -217,11 +254,16 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 					if val.IsNull() {
 						continue
 					}
-					if err := x.Set(kv.VertexPropKey(l.pid, vid, p.id), exec.EncodeValue(val)); err != nil {
+					enc := exec.EncodeValue(val)
+					if err := x.Set(kv.VertexPropKey(l.pid, vid, p.id), enc); err != nil {
 						return err
 					}
+					spent.spend(1, len(enc))
 				}
 				rep.Vertices++
+				if spent.full() {
+					return nil // commit here; the outer loop opens another
+				}
 			}
 			return nil
 		})
@@ -346,6 +388,7 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 	line := 1
 	for {
 		done, err := l.batch(func(x *kv.Txn) error {
+			var spent budget
 			for i := 0; i < opts.BatchSize; i++ {
 				rec, err := r.Read()
 				if err == io.EOF {
@@ -379,7 +422,11 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 				if err := x.SetEdgeIn(l.pid, to, eid, from, 0); err != nil {
 					return err
 				}
+				spent.spend(2, 0)
 				rep.Edges++
+				if spent.full() {
+					return nil // commit here; the outer loop opens another
+				}
 			}
 			return nil
 		})

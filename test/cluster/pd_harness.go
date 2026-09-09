@@ -30,7 +30,24 @@ func StartPD(t *testing.T, nodes int) *PDCluster {
 	for id := range addrs {
 		c.cfgs[id] = pd.Config{
 			NodeID: id, Addr: addrs[id], Listener: lis[id], Peers: addrs,
-			RaftDir: t.TempDir(), TickMS: 20,
+			RaftDir: t.TempDir(),
+			// 100ms ticks give a 1s election timeout (ElectionTick is 10),
+			// matching the store harness for the same reason it is set
+			// there: at 20ms the timeout is 200ms, which a bare-quorum
+			// group under -race on a loaded CI runner exceeds on an
+			// ordinary scheduling hiccup. CheckQuorum then makes the
+			// leader resign, and until the next election every PD replica
+			// answers Unavailable.
+			//
+			// That is what failed CI on the merge of PR #34:
+			// TestSharedRouterNeverServesAStaleRead bootstrapped PD
+			// successfully -- so a leader existed -- and then died on a
+			// later timestamp request with "pd: no PD could serve the
+			// request: no leader elected yet", in a test that never
+			// touches PD after bootstrap. The store cluster it shares a
+			// process with was mid-restart at the time, which is exactly
+			// the sort of burst that starves a 200ms budget.
+			TickMS: 100,
 			// Short enough that a test exercises several window extensions,
 			// long enough that it is not one Raft write per timestamp.
 			SaveInterval: 200 * time.Millisecond,

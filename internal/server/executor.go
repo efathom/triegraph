@@ -46,6 +46,9 @@ type Node struct {
 	snapshot *index.Ring         // Tier-1 immutable snapshot
 	delta    *index.Ring         // Tier-0 delta run (reserved for M2)
 	dirty    map[uint64]struct{} // vertices written since the snapshot
+	// rebuilding is true between a rebuild clearing the dirty set and that
+	// rebuild publishing its Ring. See tracksDirt.
+	rebuilding bool
 	// walks is the pre-sampled walk table for the CURRENT snapshot, or nil.
 	// Nil is a first-class state, not a failure: it means every walk goes
 	// live, which is what a query gets between a snapshot being published and
@@ -588,11 +591,31 @@ func (n *Node) markDirty(vids []uint64) {
 		return
 	}
 	n.snapMu.Lock()
-	for _, v := range vids {
-		n.dirty[v] = struct{}{}
+	if n.tracksDirt() {
+		for _, v := range vids {
+			n.dirty[v] = struct{}{}
+		}
 	}
 	n.snapMu.Unlock()
 }
+
+// tracksDirt reports whether a write needs recording. Callers must hold
+// snapMu.
+//
+// Dirt is only ever consulted through the Tier-1 snapshot (see open), so
+// with no snapshot published there is nothing for a vertex to be dirty
+// against: every read already falls through to Badger. Recording it
+// anyway costs a map entry per vertex written, which during a bulk load
+// into a fresh node is a map entry per vertex in the graph -- about fifty
+// bytes each, and one of the two things that ran a scale-10 load out of
+// memory.
+//
+// The exception is a rebuild in flight. RebuildSnapshot clears the dirty
+// set before it scans and publishes its Ring afterwards, so a write that
+// lands in between may be missing from the Ring and must re-mark itself;
+// skipping it there would publish a snapshot claiming to answer for a
+// vertex it never saw.
+func (n *Node) tracksDirt() bool { return n.snapshot != nil || n.rebuilding }
 
 // Writer is the ingest seam used by Seed and the LDBC loader.
 type Writer interface {

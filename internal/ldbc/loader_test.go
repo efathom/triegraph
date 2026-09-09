@@ -2,6 +2,9 @@ package ldbc
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -167,4 +170,40 @@ func countRows(t *testing.T, n *server.Node, q string) int {
 		t.Fatalf("%s: %v", q, err)
 	}
 	return rows
+}
+
+// A row-count batch alone cannot respect Badger's transaction ceiling:
+// 10,000 Tags fit and 10,000 Posts with real bodies do not, and the
+// difference arrives as "Txn is too big to fit into one request" partway
+// through a load that had been running for an hour.
+//
+// The fixture is one file of large-bodied Posts, big enough that a
+// 10,000-row batch would exceed the ceiling if the budget did not cut it
+// short first.
+func TestALargeValuedFileLoadsAtTheDefaultBatchSize(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	b.WriteString("id|content|length\n")
+	body := strings.Repeat("x", 2000)
+	const rows = 12000
+	for i := 0; i < rows; i++ {
+		fmt.Fprintf(&b, "%d|%s|%d\n", i, body, len(body))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "post_0_0.csv"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+
+	rep, err := Load(dir, n, Options{BatchSize: 10_000})
+	if err != nil {
+		t.Fatalf("loading %d rows of %d-byte values: %v", rows, len(body), err)
+	}
+	if rep.Vertices != rows {
+		t.Errorf("loaded %d vertices, want %d", rep.Vertices, rows)
+	}
 }

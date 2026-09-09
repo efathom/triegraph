@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -13,9 +14,12 @@ import (
 	"time"
 
 	"triegraph/internal/analytics"
+	"triegraph/internal/catalog"
+	"triegraph/internal/kv"
 	"triegraph/internal/ldbc"
 	"triegraph/internal/obs"
 	"triegraph/internal/server"
+	"triegraph/internal/snbgen"
 )
 
 func main() { os.Exit(run()) }
@@ -26,10 +30,14 @@ func run() int {
 		return 2
 	}
 	switch os.Args[1] {
+	case "gen":
+		return gen(os.Args[2:])
 	case "load":
 		return load(os.Args[2:])
 	case "query":
 		return query(os.Args[2:])
+	case "nfr":
+		return nfr(os.Args[2:])
 	case "ssppr":
 		return ssppr(os.Args[2:])
 	default:
@@ -39,9 +47,48 @@ func run() int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
+	fmt.Fprintln(os.Stderr, "usage: triegraph-bench gen   --out <dir> --scale 1 [--seed 42] [--jobs N]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench query --data <dir> [--repeat N]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
+}
+
+// gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen
+// and its output is not the SF10 gate; see internal/snbgen's doc comment
+// for exactly which properties it reproduces and which it does not.
+func gen(args []string) int {
+	fs := flag.NewFlagSet("gen", flag.ExitOnError)
+	out := fs.String("out", "", "output directory (required)")
+	scale := fs.Float64("scale", 1, "scale factor; 1.0 is the SF1 base")
+	seed := fs.Uint64("seed", snbgen.DefaultSeed, "generator seed")
+	jobs := fs.Int("jobs", 0, "concurrent files (0 = GOMAXPROCS)")
+	_ = fs.Parse(args)
+	if *out == "" {
+		log.Print("--out is required")
+		return 2
+	}
+	last := time.Now()
+	st, err := snbgen.Generate(snbgen.Options{
+		Dir: *out, Scale: *scale, Seed: *seed, Jobs: *jobs,
+		Progress: func(s snbgen.Stats) {
+			if time.Since(last) < 5*time.Second {
+				return
+			}
+			last = time.Now()
+			log.Printf("generated %d vertices, %d edges, %d MiB",
+				s.Vertices, s.Edges, s.Bytes>>20)
+		},
+	})
+	if err != nil {
+		log.Printf("gen: %v", err)
+		return 1
+	}
+	fmt.Printf("generated %d vertices, %d edges, %d MiB in %s\n",
+		st.Vertices, st.Edges, st.Bytes>>20, st.Elapsed)
+	fmt.Printf("NOTE: synthetic generator, scale %g, seed %d -- not the LDBC SF10 gate\n",
+		*scale, *seed)
+	return 0
 }
 
 func load(args []string) int {
@@ -97,6 +144,237 @@ func load(args []string) int {
 	}
 	fmt.Printf("snapshot: %d edges in %s\n", n.SnapshotEdges(), time.Since(start))
 	return 0
+}
+
+// nfr measures NFR-1 and NFR-4 from the system design specification:
+//
+//	NFR-1  point vertex/property read      p50 < 1 ms,  p99 < 5 ms
+//	NFR-4  2-hop expansion, fan-out <= 1k  p99 < 50 ms
+//
+// It is a separate subcommand from `query` because the two measure
+// different things and only one of them is an NFR. The IC-shaped queries
+// in `query` are unseeded: they join every person against every friend's
+// messages, so their cost is the size of that output and grows with the
+// dataset without bound. NFR-4 is explicitly a *bounded* expansion from a
+// seed vertex, which is the shape an interactive read actually has, and
+// measuring it through an unseeded scan would report a number that has
+// nothing to do with the target.
+func nfr(args []string) int {
+	fs := flag.NewFlagSet("nfr", flag.ExitOnError)
+	data := fs.String("data", "", "storage directory (empty = in-memory)")
+	samples := fs.Int("samples", 1000, "seed vertices to measure")
+	label := fs.String("label", "Person", "label to seed from")
+	etype := fs.String("type", "KNOWS", "edge type to expand")
+	fanout := fs.Int("fanout", 1000, "per-hop fan-out cap (NFR-4 says 1k)")
+	_ = fs.Parse(args)
+	if *samples < 1 {
+		*samples = 1
+	}
+
+	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	if err != nil {
+		log.Printf("open: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := n.Close(); err != nil {
+			log.Printf("close: %v", err)
+		}
+	}()
+
+	cat := n.Catalog()
+	lid, err := cat.EnsureLabel(*label)
+	if err != nil {
+		log.Printf("label %s: %v", *label, err)
+		return 1
+	}
+	eid, err := cat.EnsureEdgeType(*etype)
+	if err != nil {
+		log.Printf("edge type %s: %v", *etype, err)
+		return 1
+	}
+
+	seeds, err := sampleSeeds(n, lid, *samples)
+	if err != nil {
+		log.Printf("sampling seeds: %v", err)
+		return 1
+	}
+	if len(seeds) == 0 {
+		log.Printf("no vertices carry label %s: nfr needs a loaded graph", *label)
+		return 1
+	}
+
+	props, err := propIDs(cat, *label)
+	if err != nil {
+		log.Printf("properties: %v", err)
+		return 1
+	}
+
+	read := make([]time.Duration, 0, len(seeds))
+	var readBytes int64
+	for _, vid := range seeds {
+		start := time.Now()
+		b, err := readVertex(n, vid, props)
+		read = append(read, time.Since(start))
+		if err != nil {
+			log.Printf("point read of %d: %v", vid, err)
+			return 1
+		}
+		readBytes += b
+	}
+
+	hop := make([]time.Duration, 0, len(seeds))
+	var reached int64
+	for _, vid := range seeds {
+		start := time.Now()
+		got, err := expand2(n, vid, eid, *fanout)
+		hop = append(hop, time.Since(start))
+		if err != nil {
+			log.Printf("expansion from %d: %v", vid, err)
+			return 1
+		}
+		reached += int64(got)
+	}
+
+	sort.Slice(read, func(i, j int) bool { return read[i] < read[j] })
+	sort.Slice(hop, func(i, j int) bool { return hop[i] < hop[j] })
+
+	fmt.Printf("seeds            %d of label %s\n", len(seeds), *label)
+	fmt.Printf("NFR-1 point read p50 %v  p99 %v   (target p50 < 1ms, p99 < 5ms)\n",
+		pct(read, 0.50), pct(read, 0.99))
+	fmt.Printf("      properties %d per vertex, %d bytes read\n", len(props), readBytes)
+	fmt.Printf("NFR-4 2-hop      p50 %v  p99 %v   (target p99 < 50ms)\n",
+		pct(hop, 0.50), pct(hop, 0.99))
+	fmt.Printf("      over %s, fan-out cap %d, %d vertices reached (%.1f per seed)\n",
+		*etype, *fanout, reached, float64(reached)/float64(len(seeds)))
+	if pass(pct(read, 0.50), time.Millisecond) && pass(pct(read, 0.99), 5*time.Millisecond) {
+		fmt.Println("NFR-1 PASS")
+	} else {
+		fmt.Println("NFR-1 FAIL")
+	}
+	if pass(pct(hop, 0.99), 50*time.Millisecond) {
+		fmt.Println("NFR-4 PASS")
+	} else {
+		fmt.Println("NFR-4 FAIL")
+	}
+	return 0
+}
+
+func pass(got, target time.Duration) bool { return got < target }
+
+// sampleSeeds walks the label index and keeps up to n vertices spread
+// across it, rather than the first n: the first n are the lowest vids,
+// which in a skewed graph are the hubs, and would turn a latency
+// measurement into a measurement of the hubs alone.
+func sampleSeeds(n *server.Node, label uint16, want int) ([]uint64, error) {
+	var all []uint64
+	err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		c := x.LabelCursor(n.PID(), label)
+		defer c.Close()
+		for !c.AtEnd() {
+			all = append(all, c.Key())
+			c.Next()
+		}
+		return c.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(all) <= want {
+		return all, nil
+	}
+	out := make([]uint64, 0, want)
+	stride := float64(len(all)) / float64(want)
+	for i := 0; i < want; i++ {
+		out = append(out, all[int(float64(i)*stride)])
+	}
+	return out, nil
+}
+
+// propIDs resolves the property ids a vertex of this label carries.
+func propIDs(cat *catalog.KV, label string) ([]uint16, error) {
+	names, ok := labelProps[label]
+	if !ok {
+		return nil, fmt.Errorf("no property list for label %s", label)
+	}
+	out := make([]uint16, 0, len(names))
+	for _, name := range names {
+		id, err := cat.EnsureProp(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// labelProps names the properties a point read fetches. NFR-1 is "point
+// vertex/property read", so the measurement reads a whole vertex, not one
+// column: reading a single column would report the cost of one Badger Get
+// and call it the cost of materialising a vertex.
+var labelProps = map[string][]string{
+	"Person":  {"firstName", "lastName", "gender", "birthday", "locationIP", "browserUsed", "creationDate"},
+	"Post":    {"imageFile", "locationIP", "browserUsed", "language", "content", "creationDate", "length"},
+	"Comment": {"locationIP", "browserUsed", "content", "creationDate", "length"},
+	"Forum":   {"title", "creationDate"},
+	"Place":   {"name", "url", "type"},
+	"Tag":     {"name", "url"},
+}
+
+// readVertex fetches every property of one vertex, returning the bytes
+// read. A missing property is not an error: LDBC leaves columns empty.
+func readVertex(n *server.Node, vid uint64, props []uint16) (int64, error) {
+	var total int64
+	err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		for _, p := range props {
+			v, err := x.Get(kv.VertexPropKey(n.PID(), vid, p))
+			if errors.Is(err, kv.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			total += int64(len(v))
+		}
+		return nil
+	})
+	return total, err
+}
+
+// expand2 walks two hops from src, capping the fan-out at each hop, and
+// returns how many distinct vertices the second hop reached. The cap is
+// NFR-4's own: it names a bounded expansion, and an uncapped one over a
+// hub would measure the hub's degree rather than the traversal.
+func expand2(n *server.Node, src uint64, etype uint16, fanout int) (int, error) {
+	first, err := neighbours(n, src, etype, fanout)
+	if err != nil {
+		return 0, err
+	}
+	seen := make(map[uint64]struct{}, len(first)*8)
+	for _, v := range first {
+		second, err := neighbours(n, v, etype, fanout)
+		if err != nil {
+			return 0, err
+		}
+		for _, w := range second {
+			seen[w] = struct{}{}
+		}
+	}
+	return len(seen), nil
+}
+
+func neighbours(n *server.Node, src uint64, etype uint16, limit int) ([]uint64, error) {
+	c, err := n.Store().NewAdjCursor(0, n.PID(), src, etype)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	out := make([]uint64, 0, min(limit, 16))
+	for !c.AtEnd() && len(out) < limit {
+		out = append(out, c.Key())
+		c.Next()
+	}
+	return out, c.Err()
 }
 
 // benchQuery is one measured query. The set is the subset of the LDBC SNB

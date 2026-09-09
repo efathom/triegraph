@@ -25,21 +25,36 @@ import (
 func (n *Node) RebuildSnapshot(ctx context.Context) error {
 	n.snapMu.Lock()
 	n.dirty = map[uint64]struct{}{}
+	// Writes landing between here and the publish below may be missing
+	// from the Ring this builds, so they must keep marking themselves even
+	// though no snapshot is published yet. See Node.tracksDirt.
+	n.rebuilding = true
 	n.snapMu.Unlock()
+	defer func() {
+		n.snapMu.Lock()
+		n.rebuilding = false
+		n.snapMu.Unlock()
+	}()
 
 	var b index.RingBuilder
 	// The scan visits every edge once, so it is also where the per-direction
 	// degree statistics are recomputed: counting distinct sources per edge
 	// type needs a full pass, and this is the only one the node makes.
-	outSrc := map[uint16]map[uint64]struct{}{}
-	inSrc := map[uint16]map[uint64]struct{}{}
-	note := func(m map[uint16]map[uint64]struct{}, etype uint16, vid uint64) {
+	//
+	// The two counters are held as bitmaps, not as maps of vids: a
+	// map[uint64]struct{} costs about fifty bytes a member, and at 31M
+	// vertices across a handful of edge types that is several gigabytes
+	// held for the whole scan. It is what ran a scale-10 rebuild out of
+	// memory after the load itself had finished.
+	outSrc := map[uint16]*vidSet{}
+	inSrc := map[uint16]*vidSet{}
+	note := func(m map[uint16]*vidSet, etype uint16, vid uint64) {
 		s := m[etype]
 		if s == nil {
-			s = map[uint64]struct{}{}
+			s = newVIDSet()
 			m[etype] = s
 		}
-		s[vid] = struct{}{}
+		s.add(vid)
 	}
 	if err := n.store.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.AdjOutPrefix(n.pid, 0, 0)[:kv.HdrLen], func(k, v []byte) error {
@@ -66,12 +81,12 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 
 	if err := n.store.Update(func(x *kv.Txn) error {
 		for et, s := range outSrc {
-			if err := x.SetCounter(kv.OutSourceCountKey(n.pid, et), uint64(len(s))); err != nil {
+			if err := x.SetCounter(kv.OutSourceCountKey(n.pid, et), uint64(s.len())); err != nil {
 				return err
 			}
 		}
 		for et, s := range inSrc {
-			if err := x.SetCounter(kv.InSourceCountKey(n.pid, et), uint64(len(s))); err != nil {
+			if err := x.SetCounter(kv.InSourceCountKey(n.pid, et), uint64(s.len())); err != nil {
 				return err
 			}
 		}
