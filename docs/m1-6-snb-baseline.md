@@ -137,6 +137,77 @@ from `:Post` reaches Tags on the first hop and nothing on the second,
 because Tags have no outgoing `HAS_TAG` — those runs measure one hop and
 are not recorded as NFR-4.
 
+## The Interactive query workload
+
+`triegraph-bench query` runs LDBC IC-*shaped* queries. Every LDBC
+Interactive complex read seeds on one person (`person.id = $personId`),
+and the numbers below are with that seed: each repeat draws a different
+person from a parameter set sampled at even stride across the label
+index, the way the LDBC driver works. Repeating one vertex would measure
+that vertex, and in a power-law graph the answer depends enormously on
+which one.
+
+### scale 1, p50 / p95 / p99 over 20 repeats
+
+| Query | p50 | p95 | p99 |
+|---|---|---|---|
+| IC2 friends' recent messages | 44.1 ms | 205 ms | 1.995 s |
+| IC3 friends in a country | 481 µs | 593 µs | 881 µs |
+| IC7 who liked my posts | 1.34 ms | 4.10 ms | 193 ms |
+| IC8 replies to my posts | 1.63 ms | 5.68 ms | 254 ms |
+| IC11 friends working at companies | 642 µs | 1.59 ms | 40.7 ms |
+| *global* tag counts on posts | 5.33 s | 5.78 s | 5.99 s |
+| *global* triangle count (WCOJ) | 36.7 s | 37.1 s | 37.2 s |
+
+The two marked *global* are not Interactive reads and are labelled so
+they are not mistaken for them: no LDBC complex read scans a whole label.
+The triangle count is NFR-5's shape and is meant to be global.
+
+### What each step was worth
+
+Three changes landed between the first seeded run and the table above,
+and each was measured before the next was written.
+
+| | unseeded | seeded | + anchor rule | + ext-id seek |
+|---|---|---|---|---|
+| IC3 @ SF1 | — | 4.234 s | 13.4 ms | **481 µs** |
+| IC7 @ SF1 | — | 24.8 ms | 24.8 ms | **1.34 ms** |
+| IC11 @ SF1 | — | 24.1 ms | 24.1 ms | **642 µs** |
+| IC2 @ 87k vertices | 7.13 s | 24.9 ms | 26.9 ms | 23.8 ms |
+| IC7 @ 87k vertices | — | 207 ms | 1.24 ms | 870 µs |
+
+**Seeding.** Unseeded, the IC patterns join every person against every
+friend's messages, so their cost is the size of that output and grows
+with the dataset without bound. That is not a slower version of the LDBC
+query; it is a different question.
+
+**The anchor rule.** A variable pinned by an equality predicate now
+anchors the scan ahead of any unpinned one, whatever the labels say.
+Pinning collapses everything downstream — the scan yields one row — so
+the anchor costs a label scan and nothing more, while an unpinned anchor
+pays its own scan *and* the fan-out of every expansion off it.
+
+This was written first as a tiebreak that fired only on equal
+cardinality, and the SF1 measurement corrected it: IC3 came back at
+4.2 s because `:City` (1,343) is rarer than `:Person` (11,000), so the
+anchor went to City and the query expanded every entity located in every
+city before applying a predicate that selects one person.
+
+**The ext-id seek.** Anchoring correctly still left the pinned scan
+reading the whole label, which is the flat ~24 ms that IC7, IC8 and IC11
+all sat at: 11,000 Persons at a property read each. IC3 escaped it only
+because `LIMIT` with no `ORDER BY` lets the pipeline stop early. The
+ext-id dictionary already maps (label, external id) to a vid exactly, so
+that scan is now a point lookup.
+
+### What is left
+
+IC2's p99 of 2.0 s against a 44 ms p50 is data skew, not a plan problem:
+a hub person has both many friends and many posts per friend, and the
+query sorts all of them. A per-parameter breakdown would show it as the
+few hub seeds in the set, which is exactly what the LDBC driver's
+parameter curation exists to control.
+
 ## Why `nfr` is a separate subcommand from `query`
 
 `triegraph-bench query` runs IC-*shaped* queries, and they are unseeded:
