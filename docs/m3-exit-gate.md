@@ -30,9 +30,16 @@ a client takes, rather than through the algorithm package in isolation.
 
 | | 31,768 vertices | 87,586 vertices |
 |---|---|---|
-| Mass (should be 1) | 0.999972740 | *see below* |
-| Worst relative error | 6.29e-05 | |
+| Mass (should be 1) | 0.999972740 | 0.999939926 |
+| Worst relative error | 6.29e-05 | 7.82e-05 |
 | Band | 1e-4 | 1e-4 |
+| Engine wall time | 2 m 10 s | 18 m 53 s |
+| Reference (200 iterations) | 0.38 s | 1.58 s |
+
+Both pass, and both pass with **less than a factor of two of headroom**
+against the band. That is worth knowing rather than rounding to "PASS":
+the margin is set by the default tolerance, so a graph a few times larger
+would need a tighter one to stay inside 1e-4.
 
 ### The defect this found: an absolute tolerance
 
@@ -104,6 +111,19 @@ sets, which is why the skip count is high.
 
 The distribution is reported, not just the mean: the gate is ≥ 0.95, and
 a mean that passes while a quarter of sources fail is not a pass.
+
+At 87,586 vertices, over 20 sampled sources:
+
+| | |
+|---|---|
+| Scored | 15 |
+| Skipped (fewer than 20 reachable) | 5 |
+| recall@20 | min **0.950**, p50 1.000, mean 0.997, max 1.000 |
+
+**The minimum is exactly the gate line.** One source in fifteen scored
+0.950 — it passes, and it passes by nothing. A mean of 0.997 would have
+looked comfortable; reporting the minimum is what makes the margin
+visible, and there is none.
 
 ## Leg 3 — W1 under W2 load
 
