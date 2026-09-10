@@ -36,6 +36,11 @@ const (
 	// below quorum. Remove-then-add would take a 3-voter group to 2 first,
 	// where any single failure is a lost quorum.
 	Operator_MOVE_REPLICA Operator_Kind = 6
+	// Learners are non-voting replicas that receive the log and never
+	// count toward quorum (spec 7.5). They exist so analytics can read a
+	// partition without touching the voters that serve OLTP.
+	Operator_ADD_LEARNER    Operator_Kind = 7
+	Operator_REMOVE_LEARNER Operator_Kind = 8
 )
 
 // Enum value maps for Operator_Kind.
@@ -48,6 +53,8 @@ var (
 		4: "SPLIT",
 		5: "MERGE",
 		6: "MOVE_REPLICA",
+		7: "ADD_LEARNER",
+		8: "REMOVE_LEARNER",
 	}
 	Operator_Kind_value = map[string]int32{
 		"NOOP":            0,
@@ -57,6 +64,8 @@ var (
 		"SPLIT":           4,
 		"MERGE":           5,
 		"MOVE_REPLICA":    6,
+		"ADD_LEARNER":     7,
+		"REMOVE_LEARNER":  8,
 	}
 )
 
@@ -510,8 +519,13 @@ type PartitionMetaPb struct {
 	Leader  uint64                 `protobuf:"varint,3,opt,name=leader,proto3" json:"leader,omitempty"`
 	ConfVer uint64                 `protobuf:"varint,4,opt,name=conf_ver,json=confVer,proto3" json:"conf_ver,omitempty"`
 	// The half-open vertex-id range this partition holds, [range_lo, range_hi).
-	RangeLo       uint64 `protobuf:"varint,5,opt,name=range_lo,json=rangeLo,proto3" json:"range_lo,omitempty"`
-	RangeHi       uint64 `protobuf:"varint,6,opt,name=range_hi,json=rangeHi,proto3" json:"range_hi,omitempty"`
+	RangeLo uint64 `protobuf:"varint,5,opt,name=range_lo,json=rangeLo,proto3" json:"range_lo,omitempty"`
+	RangeHi uint64 `protobuf:"varint,6,opt,name=range_hi,json=rangeHi,proto3" json:"range_hi,omitempty"`
+	// Non-voting replicas (spec 7.5). A learner receives and applies the
+	// log, never votes and never leads, and is NEVER counted toward quorum
+	// or replica health -- counting one would let an under-replicated
+	// partition look healthy.
+	Learners      []uint64 `protobuf:"varint,7,rep,packed,name=learners,proto3" json:"learners,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -586,6 +600,13 @@ func (x *PartitionMetaPb) GetRangeHi() uint64 {
 		return x.RangeHi
 	}
 	return 0
+}
+
+func (x *PartitionMetaPb) GetLearners() []uint64 {
+	if x != nil {
+		return x.Learners
+	}
+	return nil
 }
 
 type BootstrapRequest struct {
@@ -1220,14 +1241,15 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xa2\x01\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xbe\x01\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
 	"\x06leader\x18\x03 \x01(\x04R\x06leader\x12\x19\n" +
 	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
 	"\brange_lo\x18\x05 \x01(\x04R\arangeLo\x12\x19\n" +
-	"\brange_hi\x18\x06 \x01(\x04R\arangeHi\"\x86\x01\n" +
+	"\brange_hi\x18\x06 \x01(\x04R\arangeHi\x12\x1a\n" +
+	"\blearners\x18\a \x03(\x04R\blearners\"\x86\x01\n" +
 	"\x10BootstrapRequest\x120\n" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +
 	"\n" +
@@ -1255,7 +1277,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"Q\n" +
 	"\x16StoreHeartbeatResponse\x127\n" +
-	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xe5\x02\n" +
+	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\x8b\x03\n" +
 	"\bOperator\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\x12\x16\n" +
@@ -1263,7 +1285,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
 	"\bsplit_at\x18\x05 \x01(\x04R\asplitAt\x12\x16\n" +
 	"\x06source\x18\x06 \x01(\x04R\x06source\x12(\n" +
-	"\x10new_partition_id\x18\a \x01(\rR\x0enewPartitionId\"r\n" +
+	"\x10new_partition_id\x18\a \x01(\rR\x0enewPartitionId\"\x97\x01\n" +
 	"\x04Kind\x12\b\n" +
 	"\x04NOOP\x10\x00\x12\x0f\n" +
 	"\vADD_REPLICA\x10\x01\x12\x12\n" +
@@ -1271,7 +1293,9 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x0fTRANSFER_LEADER\x10\x03\x12\t\n" +
 	"\x05SPLIT\x10\x04\x12\t\n" +
 	"\x05MERGE\x10\x05\x12\x10\n" +
-	"\fMOVE_REPLICA\x10\x06\"\xa4\x01\n" +
+	"\fMOVE_REPLICA\x10\x06\x12\x0f\n" +
+	"\vADD_LEARNER\x10\a\x12\x12\n" +
+	"\x0eREMOVE_LEARNER\x10\b\"\xa4\x01\n" +
 	"\n" +
 	"PdSnapshot\x12C\n" +
 	"\tdirectory\x18\x01 \x01(\v2%.triegraph.pd.v1.GetDirectoryResponseR\tdirectory\x12\x1c\n" +

@@ -141,6 +141,10 @@ func operatorDone(op *rpc.Operator, d *Directory) bool {
 	case rpc.Operator_MOVE_REPLICA:
 		return (p.HasVoter(op.GetTarget()) && !p.HasVoter(op.GetSource())) ||
 			p.ConfVer != op.GetConfVer()
+	case rpc.Operator_ADD_LEARNER:
+		return p.HasLearner(op.GetTarget()) || p.ConfVer != op.GetConfVer()
+	case rpc.Operator_REMOVE_LEARNER:
+		return !p.HasLearner(op.GetTarget()) || p.ConfVer != op.GetConfVer()
 	case rpc.Operator_TRANSFER_LEADER:
 		return p.Leader == op.GetTarget()
 	case rpc.Operator_SPLIT:

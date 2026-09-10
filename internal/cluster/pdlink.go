@@ -118,12 +118,15 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			continue
 		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
-			Id:      pid,
-			Voters:  append([]uint64(nil), g.ConfState().GetVoters()...),
-			Leader:  lead,
-			ConfVer: g.ConfVer(),
-			RangeLo: r.Lo,
-			RangeHi: r.Hi,
+			Id:     pid,
+			Voters: append([]uint64(nil), g.ConfState().GetVoters()...),
+			// Reported from the ConfState, which is how PD learns a
+			// learner exists at all: nothing else tells it.
+			Learners: append([]uint64(nil), g.ConfState().GetLearners()...),
+			Leader:   lead,
+			ConfVer:  g.ConfVer(),
+			RangeLo:  r.Lo,
+			RangeHi:  r.Hi,
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz
