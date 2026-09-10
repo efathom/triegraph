@@ -18,6 +18,12 @@ type Partition struct {
 	// Voters are the node ids in this partition's Raft group. Every one must
 	// appear in Config.Peers.
 	Voters []uint64 `json:"voters"`
+	// Learners are non-voting replicas of this partition (spec §7.5). Each
+	// must appear in Config.Peers. A learner receives and applies the log
+	// and never votes, so it can never affect whether a write commits --
+	// which is what lets analytics read one without touching the voters
+	// serving OLTP.
+	Learners []uint64 `json:"learners,omitempty"`
 }
 
 // Config is the static cluster topology.
@@ -138,8 +144,23 @@ func (c Config) Validate() error {
 }
 
 // Hosts reports whether this node is a voter in a partition.
+//
+// Deliberately not extended to cover learners: every quorum and
+// replica-health decision reads this, and it must go on meaning voter.
+// HostsAsLearner is the separate question.
 func (c Config) Hosts(pid uint32) bool {
 	for _, v := range c.Partitions[pid].Voters {
+		if v == c.NodeID {
+			return true
+		}
+	}
+	return false
+}
+
+// HostsAsLearner reports whether this node is a non-voting replica of a
+// partition.
+func (c Config) HostsAsLearner(pid uint32) bool {
+	for _, v := range c.Partitions[pid].Learners {
 		if v == c.NodeID {
 			return true
 		}

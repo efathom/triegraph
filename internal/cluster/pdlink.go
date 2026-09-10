@@ -29,6 +29,11 @@ func (n *Node) Voters(pid uint32) ([]uint64, error) {
 
 // confVer is this node's local epoch for a partition: the number of
 // membership changes its own log has applied.
+// ConfVer is the partition group's current configuration version. An
+// operator carries the version it was computed against, and
+// ApplyOperator refuses one that no longer matches.
+func (n *Node) ConfVer(pid uint32) (uint64, error) { return n.confVer(pid) }
+
 func (n *Node) confVer(pid uint32) (uint64, error) {
 	g, err := n.group(pid)
 	if err != nil {
@@ -61,6 +66,14 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 	}
 
 	switch op.GetKind() {
+	case rpc.Operator_ADD_LEARNER:
+		typ, id := raftpb.ConfChangeAddLearnerNode, op.GetTarget()
+		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
+	case rpc.Operator_REMOVE_LEARNER:
+		// The same removal raft uses for a voter: a learner is a member of
+		// the configuration, just a non-voting one.
+		typ, id := raftpb.ConfChangeRemoveNode, op.GetTarget()
+		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
 	case rpc.Operator_ADD_REPLICA:
 		typ, id := raftpb.ConfChangeAddNode, op.GetTarget()
 		return g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id})
