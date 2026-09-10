@@ -108,16 +108,24 @@ func TestBoundaryVolumeIsBoughtOnlyWithAccuracy(t *testing.T) {
 	pids := []pie.PartitionID{1, 2}
 
 	// Measured on this fixture; deterministic across runs.
+	//
+	// RE-MEASURED when Tolerance became relative to the mean score 1/N
+	// rather than an absolute per-vertex quantity. Every row's effective
+	// cutoff is five times tighter on this five-vertex fixture, so every
+	// row retains more mass and sends more messages than it did before.
+	// The curve's SHAPE -- and this test's claim, that volume is bought
+	// only with accuracy -- is unchanged; the numbers moved because the
+	// knob means something different, not because the kernel does.
 	want := []struct {
 		tol      float64
 		messages int
 		mass     float64
 	}{
-		{1e-6, 1440, 0.999702551666},
-		{3e-6, 1200, 0.998908408527},
-		{1e-5, 1020, 0.997105679770},
-		{3e-5, 780, 0.989378272036},
-		{1e-4, 540, 0.961019826424},
+		{1e-6, 2160, 0.999993981812},
+		{3e-6, 1980, 0.999984042965},
+		{1e-5, 1740, 0.999941440037},
+		{3e-5, 1560, 0.999844730111},
+		{1e-4, 1320, 0.999430182429},
 	}
 
 	prevMessages, prevMass := 1<<30, 2.0
