@@ -114,3 +114,87 @@ func hasID(s []uint64, v uint64) bool {
 	}
 	return false
 }
+
+// A learner's read barrier goes to the LEADER, not to itself.
+//
+// This started out as a hand-written RPC on the assumption that a learner
+// is not part of the quorum that answers a ReadIndex and so has no path
+// of its own. That assumption was wrong: etcd/raft forwards a
+// non-leader's MsgReadIndex to the leader, learners included, which is
+// exactly the leader-progress check spec §7.4 describes. The RPC was
+// deleted rather than shipped alongside the mechanism it duplicated.
+//
+// What still needs asserting is that the barrier really does depend on
+// the leader, because a barrier answered locally would be worthless on an
+// async replica. Cutting the learner off from every voter is the proof:
+// if it were answering locally it would succeed.
+func TestALearnerBarrierDependsOnTheLeader(t *testing.T) {
+	c := Start(t, 3, 1, WithLearners(1))
+	learner := c.Node(4)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := learner.ReadBarrier(ctx, 1); err != nil {
+		t.Fatalf("a learner could not take a barrier while the leader was up: %v", err)
+	}
+
+	for _, id := range []uint64{1, 2, 3} {
+		c.Kill(id)
+	}
+	cctx, ccancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer ccancel()
+	if err := learner.ReadBarrier(cctx, 1); err == nil {
+		t.Error("the barrier succeeded with every voter dead; it is being answered locally")
+	}
+}
+
+// After the barrier, the learner must see what was committed before it.
+// That is the whole guarantee: a read behind the barrier is not stale.
+func TestAfterABarrierALearnerSeesTheLatestWrite(t *testing.T) {
+	c := Start(t, 3, 1, WithLearners(1))
+	for i := 0; i < 20; i++ {
+		putVal(t, c, 1, 100, "v")
+	}
+	putVal(t, c, 1, 100, "newest")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.Node(4).ReadBarrier(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := readLocal(t, c, 4, 1, 100); got != "newest" {
+		t.Errorf("after the barrier the learner read %q, want \"newest\"", got)
+	}
+}
+
+// A learner cut off from every voter must refuse rather than serving what
+// it happens to hold. A stale answer is worse than an error: the caller
+// cannot tell it apart from a fresh one.
+func TestACutOffLearnerRefusesRatherThanServingStaleData(t *testing.T) {
+	c := Start(t, 3, 1, WithLearners(1))
+	putVal(t, c, 1, 101, "before")
+	Eventually(t, "the learner to apply the write", func() bool {
+		return readLocal(t, c, 4, 1, 101) == "before"
+	})
+	for _, id := range []uint64{1, 2, 3} {
+		c.Kill(id)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := c.Node(4).ReadBarrier(ctx, 1); err == nil {
+		t.Error("a learner with no reachable leader returned a barrier instead of refusing")
+	}
+}
+
+// The voter path must keep working, so a caller does not have to know
+// which role it is talking to.
+func TestReadBarrierStillWorksOnAVoter(t *testing.T) {
+	c := Start(t, 3, 1, WithLearners(1))
+	putVal(t, c, 1, 102, "v")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.Leader(1).ReadBarrier(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+}
