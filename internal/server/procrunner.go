@@ -281,8 +281,31 @@ func (p *procRunner) runLocal(ctx context.Context, req PIERequest) (map[uint64][
 	// A nil edge-type list is not "every type", it is a cursor that yields
 	// nothing — every fragment would see an edgeless graph and the run would
 	// converge in one superstep to a plausible wrong answer.
-	src := exec.NewKVCursorSource(p.node.Store(), 0, uint32(pid), etypes)
-	defer src.Close()
+	kvSrc := exec.NewKVCursorSource(p.node.Store(), 0, uint32(pid), etypes)
+	defer kvSrc.Close()
+
+	// Read through the Tier-1 snapshot when there is one, exactly as a
+	// query does.
+	//
+	// Without this, every adjacency lookup opens a Badger transaction and
+	// iterator PER EDGE TYPE, and PIE's push loop looks a vertex up once
+	// per round for as many rounds as its residue takes to decay. Profiled
+	// on 31,768 vertices: 93% of the run was goroutine park/unpark and
+	// scheduler work-stealing -- pthread_cond_signal 53%, usleep 26% --
+	// with the actual cursor reads in single digits. That is the cost of
+	// tens of millions of iterator opens, not of reading a graph.
+	//
+	// The Ring is arena-resident and already built; this is what it is
+	// for.
+	var src exec.CursorSource = kvSrc
+	p.node.snapMu.RLock()
+	snap, delta := p.node.snapshot, p.node.delta
+	dirty := p.node.dirtySnapshot()
+	p.node.snapMu.RUnlock()
+	if snap != nil {
+		src = exec.NewTieredCursorSource(snap, delta, kvSrc, etypes,
+			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
+	}
 
 	frag := newNodeFragment(pid, src, p.node)
 	runner, err := build(RunConfig{
