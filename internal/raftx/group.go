@@ -393,18 +393,21 @@ func (g *Group) WaitApplied(ctx context.Context, idx uint64) error {
 	if ctx == nil {
 		return errors.New("raftx: WaitApplied requires a context")
 	}
-	// Checked BEFORE registering. The apply loop may already have passed
-	// idx, and on an idle group nothing would broadcast again -- the
-	// waiter would block until its context expired, waiting for data it
-	// already had.
+	// A lock-free fast path for the common case. It is not the guard --
+	// removing it alone changes nothing, because the check under the lock
+	// below catches the same case.
 	if g.applied.Load() >= idx {
 		return nil
 	}
 
 	ch := make(chan struct{})
 	g.waitMu.Lock()
-	// Re-checked under the lock, against the apply loop waking waiters
-	// between the check above and this registration.
+	// THIS is the guard, and it must stay under the lock. The apply loop
+	// may already have passed idx, and on an idle group nothing
+	// broadcasts again -- a waiter that registered anyway would block
+	// until its context expired, waiting for data it already had.
+	// Checking outside the lock instead leaves the same window open
+	// between the check and the registration.
 	if g.applied.Load() >= idx {
 		g.waitMu.Unlock()
 		return nil
