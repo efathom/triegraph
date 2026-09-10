@@ -212,17 +212,7 @@ func planRun(dir *pd.Directory) ([]*rpc.PartitionTopology, map[uint64][]pie.Part
 		if len(p.Voters) == 0 || p.Range.Empty() {
 			continue
 		}
-		node := p.Leader
-		if node == 0 || !p.HasVoter(node) {
-			// PD has not learned this partition's leader yet, which is the
-			// state right after every election. Any voter can serve a read,
-			// so pick the lowest — deterministically, so a retry of the same
-			// run asks the same node rather than reshuffling the whole
-			// topology under it.
-			vs := slices.Clone(p.Voters)
-			slices.Sort(vs)
-			node = vs[0]
-		}
+		node := analyticsTarget(p)
 		topo = append(topo, &rpc.PartitionTopology{
 			Partition: id, Node: node, RangeLo: p.Range.Lo, RangeHi: p.Range.Hi,
 		})
@@ -232,6 +222,37 @@ func planRun(dir *pd.Directory) ([]*rpc.PartitionTopology, map[uint64][]pie.Part
 		return nil, nil, fmt.Errorf("no partition in the directory can serve a run")
 	}
 	return topo, byNode, nil
+}
+
+// analyticsTarget picks the node that runs one partition's fragment.
+//
+// A LEARNER is preferred over any voter. That is the whole reason to
+// attach one: analytics that reaches a voter is analytics that can slow
+// the OLTP traffic the voters serve, and spec §7.5's claim that "W2/W3
+// load physically cannot stall W1 commit quorum" is only true if the work
+// actually lands off the voters.
+//
+// The fallback to a voter is not a nicety. A cluster with no learners
+// configured must behave exactly as it did before, which is also what
+// keeps every existing run and test meaningful.
+//
+// Both choices are deterministic — lowest id — so a retry of the same run
+// asks the same nodes rather than reshuffling the topology underneath it.
+func analyticsTarget(p pd.PartitionMeta) uint64 {
+	if len(p.Learners) > 0 {
+		ls := slices.Clone(p.Learners)
+		slices.Sort(ls)
+		return ls[0]
+	}
+	if p.Leader != 0 && p.HasVoter(p.Leader) {
+		return p.Leader
+	}
+	// PD has not learned this partition's leader yet, which is the state
+	// right after every election. Any voter can serve a read behind a
+	// barrier, so pick the lowest.
+	vs := slices.Clone(p.Voters)
+	slices.Sort(vs)
+	return vs[0]
 }
 
 // startRun sends StartRun to one node, calling straight into the service when
