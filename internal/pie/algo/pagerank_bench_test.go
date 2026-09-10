@@ -27,13 +27,19 @@ func ringGraph(n int) (map[uint64][]uint64, []uint64) {
 	return out, verts
 }
 
-// BenchmarkPageRank is the measurement behind the residue cutoff.
+// BenchmarkPageRank measures the push kernel.
 //
-// Scaling the tolerance by 1/N made PageRank correct at scale and 67x
-// slower at 87,586 vertices (16 s to 18 m 33 s), because the cutoff no
-// longer prunes: a residue must now decay to Tolerance/N rather than to
-// Tolerance before it stops being propagated. This is where any attempt
-// to buy that back is measured.
+// KNOW WHAT IT CANNOT SEE. The fragment is in memory, so this benchmark
+// never touches the read path -- and the read path is where the cost
+// actually was. Profiled here, the run is ~80% map operations; profiled
+// against a real store it was 93% scheduler churn from Badger iterator
+// opens, and rebuilding the Tier-1 snapshot took a 31,768-vertex run
+// from 2 m 2 s to 33.6 s while this benchmark would have reported no
+// change at all.
+//
+// So: use this for the kernel's own arithmetic and allocation, and
+// profile a real store for anything else. Reaching for this first cost a
+// detour once already.
 func BenchmarkPageRank(b *testing.B) {
 	for _, n := range []int{1000, 10000, 30000} {
 		out, verts := ringGraph(n)
