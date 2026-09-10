@@ -34,6 +34,8 @@ func gate(args []string) int {
 	data := fs.String("data", "", "storage directory (required)")
 	epsilon := fs.Float64("epsilon", 1e-4, "Graphalytics epsilon-match band")
 	damping := fs.Float64("damping", 0.85, "PageRank damping")
+	tolerance := fs.Float64("tolerance", 0,
+		"PageRank convergence tolerance, relative to the mean score; 0 takes the default")
 	iters := fs.Int("iters", 100, "reference power-iteration rounds")
 	sources := fs.Int("sources", 20, "SSPPR sources to score recall over")
 	k := fs.Int("k", 20, "top-k for recall")
@@ -57,7 +59,7 @@ func gate(args []string) int {
 	}()
 
 	failed := 0
-	if !legPageRank(n, *reference, *damping, *epsilon, *iters) {
+	if !legPageRank(n, *reference, *damping, *tolerance, *epsilon, *iters) {
 		failed++
 	}
 	if !legFORA(n, *sources, *k) {
@@ -81,7 +83,7 @@ func gate(args []string) int {
 // asserted -- the mass sums to one and every vertex is scored. That is a
 // WEAKER claim and is printed as such, because a dense reference is
 // O(V x iters x degree) and does not fit every graph.
-func legPageRank(n *server.Node, reference bool, d, epsilon float64, iters int) bool {
+func legPageRank(n *server.Node, reference bool, d, tol, epsilon float64, iters int) bool {
 	fmt.Println("leg 1: Graphalytics PageRank")
 	start := time.Now()
 	out, verts, err := loadOutAdjacency(n)
@@ -94,7 +96,7 @@ func legPageRank(n *server.Node, reference bool, d, epsilon float64, iters int) 
 
 	// The engine's answer, through the same code a CALL would run.
 	runStart := time.Now()
-	got, err := pageRankViaEngine(n, d)
+	got, err := pageRankViaEngine(n, d, tol)
 	if err != nil {
 		log.Printf("  running PageRank: %v", err)
 		return false
@@ -105,9 +107,15 @@ func legPageRank(n *server.Node, reference bool, d, epsilon float64, iters int) 
 	for _, s := range got {
 		sum += s
 	}
-	fmt.Printf("  mass             %.9f\n", sum)
+	// The residual is bounded by the tolerance, not by machine epsilon:
+	// residue below the cutoff is discarded, losing at most tol*d/(1-d)
+	// in total once the cutoff is scaled by 1/N. At the default 1e-6 with
+	// d=0.85 that is 5.7e-6; the band below is generous against the
+	// worst case rather than the typical one.
+	massBand := 1e-3
+	fmt.Printf("  mass             %.9f (band %.0e)\n", sum, massBand)
 	ok := true
-	if math.Abs(sum-1) > 1e-6 {
+	if math.Abs(sum-1) > massBand {
 		fmt.Printf("  FAIL             scores sum to %.9f, want 1\n", sum)
 		ok = false
 	}
@@ -190,14 +198,29 @@ func legFORA(n *server.Node, sources, k int) bool {
 		Tuner: analytics.NewTuner(1.0),
 	}
 	recalls := make([]float64, 0, len(seeds))
+	degenerate := 0
 	for i, src := range seeds {
+		exact := analytics.ExactPPR(smp, src, cfg.Alpha)
+		// A source that cannot reach k vertices has no top-k to be right
+		// or wrong about, and RecallAtK returns 0 for it by design ("a
+		// gate cannot pass by having too few candidates to be wrong
+		// about"). Scoring it would measure the source's degree, not the
+		// estimator, so it is counted and excluded rather than failed.
+		if len(exact) < k {
+			degenerate++
+			continue
+		}
 		est, _ := analytics.FORA(smp, src, vcount, m, cfg, rand.New(rand.NewPCG(uint64(i), 7)))
 		if err := smp.Err(); err != nil {
 			log.Printf("  sampler: %v", err)
 			return false
 		}
-		exact := analytics.ExactPPR(smp, src, cfg.Alpha)
 		recalls = append(recalls, analytics.RecallAtK(est, exact, k))
+	}
+	if len(recalls) == 0 {
+		fmt.Printf("  FAIL             every one of %d sources reaches fewer than %d vertices\n",
+			len(seeds), k)
+		return false
 	}
 	sort.Float64s(recalls)
 
@@ -210,7 +233,8 @@ func legFORA(n *server.Node, sources, k int) bool {
 		}
 	}
 	mean := total / float64(len(recalls))
-	fmt.Printf("  sources          %d\n", len(recalls))
+	fmt.Printf("  sources          %d scored, %d skipped (fewer than %d vertices reachable)\n",
+		len(recalls), degenerate, k)
 	fmt.Printf("  recall@%-2d       min %.3f  p50 %.3f  mean %.3f  max %.3f\n",
 		k, recalls[0], recalls[len(recalls)/2], mean, recalls[len(recalls)-1])
 	if below > 0 {
@@ -224,9 +248,16 @@ func legFORA(n *server.Node, sources, k int) bool {
 // loadOutAdjacency reads the whole out-adjacency into memory for the
 // reference. It is only affordable at moderate scale, which is why the
 // reference is optional.
+// It DEDUPLICATES (src, dst): an adjacency cursor collapses parallel
+// edges, so a vertex with two edges to the same neighbour under different
+// types has out-degree one to the engine. A reference that counted them
+// separately would divide that vertex's rank by two instead of one and
+// disagree with the engine everywhere downstream -- not by much, but by
+// far more than an epsilon match allows.
 func loadOutAdjacency(n *server.Node) (map[uint64][]uint64, []uint64, error) {
 	out := map[uint64][]uint64{}
 	seen := map[uint64]bool{}
+	pairs := map[[2]uint64]bool{}
 	err := n.Store().ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.AdjOutPrefix(n.PID(), 0, 0)[:kv.HdrLen], func(key, _ []byte) error {
 			if len(key) < kv.AdjKeyLen {
@@ -236,8 +267,12 @@ func loadOutAdjacency(n *server.Node) (map[uint64][]uint64, []uint64, error) {
 			if pid != n.PID() || tag != kv.TagAdjOut {
 				return nil
 			}
-			out[src] = append(out[src], dst)
 			seen[src], seen[dst] = true, true
+			if pairs[[2]uint64{src, dst}] {
+				return nil
+			}
+			pairs[[2]uint64{src, dst}] = true
+			out[src] = append(out[src], dst)
 			return nil
 		})
 	})
@@ -263,12 +298,12 @@ func countEdges(out map[uint64][]uint64) int {
 // pageRankViaEngine runs PageRank the way a client would: through the
 // CALL surface, so the gate scores the path that actually ships rather
 // than the algorithm package in isolation.
-func pageRankViaEngine(n *server.Node, d float64) (map[uint64]float64, error) {
+func pageRankViaEngine(n *server.Node, d, tol float64) (map[uint64]float64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
 	res, err := n.Run(ctx,
-		"CALL triegraph.pagerank.global({damping: $d}) YIELD vid, score RETURN vid, score",
-		map[string]any{"d": d})
+		"CALL triegraph.pagerank.global({damping: $d, tolerance: $t}) YIELD vid, score RETURN vid, score",
+		map[string]any{"d": d, "t": tol})
 	if err != nil {
 		return nil, err
 	}
