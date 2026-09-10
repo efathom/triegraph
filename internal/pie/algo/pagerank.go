@@ -33,6 +33,34 @@ const (
 	defaultTolerance = 1e-6
 )
 
+// scaledTolerance converts the caller's tolerance into the absolute
+// quantity the two cutoffs compare against.
+//
+// Tolerance is RELATIVE to the mean score, 1/N. Applied as a flat
+// absolute number it means something different at every graph size, and
+// specifically it stops meaning anything at all as N grows: a typical
+// score IS 1/N, so at N=5 a tolerance of 1e-6 is 5e-6 of a score and at
+// N=87,586 it is nine percent of one.
+//
+// The residue cutoff makes that concrete rather than merely imprecise.
+// Discarding residue below the cutoff loses at most cutoff*d/(1-d) per
+// vertex, so a flat cutoff loses N times that in total: at 1e-6 and
+// d=0.85, 2.8e-5 over five vertices and 0.496 over 87,586. Measured on a
+// loaded graph before this scaling: the scores summed to 0.523.
+//
+// Scaling by 1/N makes the total bound tol*d/(1-d) at every size, which
+// is what a caller naming a tolerance is entitled to assume.
+//
+// N of 0 cannot happen where this is called (IncEval returns early on an
+// empty aggregate) but is guarded anyway: dividing by it would make every
+// cutoff +Inf and discard the entire graph.
+func (p PageRank) scaledTolerance(n uint64) float64 {
+	if n == 0 {
+		return p.tolerance()
+	}
+	return p.tolerance() / float64(n)
+}
+
 // PRAgg is PageRank's per-superstep global aggregate.
 //
 // Vertices is the total vertex count. No fragment can know it — a fragment
@@ -111,7 +139,8 @@ type PageRank struct {
 	// d = 0 is degenerate — every rank is exactly 1/N — so treating it as
 	// "unset" costs nothing real.
 	Damping float64
-	// Tolerance is the per-vertex rank change below which a fragment reports
+	// Tolerance is the rank change, RELATIVE TO THE MEAN SCORE 1/N, below
+	// which a fragment reports
 	// converged, and equally the residue below which propagation stops.
 	// Zero or negative means defaultTolerance.
 	Tolerance float64
@@ -212,7 +241,7 @@ func (p PageRank) IncEval(ctx context.Context, frag pie.FragmentView, st pie.Sta
 		}
 	}
 
-	maxDelta, out, dangling := p.push(frag, st.Value, residue)
+	maxDelta, out, dangling := p.push(frag, st.Value, residue, p.scaledTolerance(global.Vertices))
 	st.Out = out
 	// Vertices is re-reported every superstep because Runtime.Run re-folds
 	// locals at every barrier: returning MaxDelta alone would collapse the
@@ -225,7 +254,7 @@ func (p PageRank) IncEval(ctx context.Context, frag pie.FragmentView, st pie.Sta
 	// ANDs this across fragments and additionally requires no messages in
 	// flight, so a fragment settling early cannot end the run while a
 	// neighbour is still pushing residue at it.
-	return st, agg, maxDelta < p.tolerance()
+	return st, agg, maxDelta < p.scaledTolerance(global.Vertices)
 }
 
 // Combine sums Vertices, takes the max of MaxDelta, and sums Dangling.
@@ -304,7 +333,8 @@ func (PageRank) Assemble(partials []pie.State[float64]) map[uint64]float64 {
 // from another fragment or from the dangling share, and every push multiplies
 // by d/outdeg > 0. So ranks only ever increase, and the rank change equals
 // its own absolute value — which is why no math.Abs appears below.
-func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64) (float64, []pie.Msg[float64], float64) {
+func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64,
+	tol float64) (float64, []pie.Msg[float64], float64) {
 	d := p.damping()
 	// tol doubles as the cutoff below which residue stops being propagated.
 	// Some cutoff is mandatory, not an optimisation: any cycle recirculates
@@ -316,7 +346,6 @@ func (p PageRank) push(frag pie.FragmentView, rank, residue map[uint64]float64) 
 	// This bound covers only this local case — see the boundary cutoff below
 	// (where val < tol is checked again) for the other place residue is
 	// discarded, whose worst case is a different shape entirely.
-	tol := p.tolerance()
 	g := frag.Graph()
 
 	boundary := map[[2]uint64]float64{}

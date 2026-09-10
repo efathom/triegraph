@@ -100,7 +100,8 @@ func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc
 			r = kv.FullRange()
 		}
 		b, err := EncodePutPartition(PartitionMeta{
-			ID: pp.GetId(), Voters: pp.GetVoters(), Leader: pp.GetLeader(), Range: r,
+			ID: pp.GetId(), Voters: pp.GetVoters(), Learners: pp.GetLearners(),
+			Leader: pp.GetLeader(), Range: r,
 		})
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())

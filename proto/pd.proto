@@ -71,6 +71,11 @@ message PartitionMetaPb {
   // The half-open vertex-id range this partition holds, [range_lo, range_hi).
   uint64 range_lo = 5;
   uint64 range_hi = 6;
+  // Non-voting replicas (spec 7.5). A learner receives and applies the
+  // log, never votes and never leads, and is NEVER counted toward quorum
+  // or replica health -- counting one would let an under-replicated
+  // partition look healthy.
+  repeated uint64 learners = 7;
 }
 
 // ---------------------------------------------------------------------
@@ -159,6 +164,11 @@ message Operator {
     // below quorum. Remove-then-add would take a 3-voter group to 2 first,
     // where any single failure is a lost quorum.
     MOVE_REPLICA = 6;
+    // Learners are non-voting replicas that receive the log and never
+    // count toward quorum (spec 7.5). They exist so analytics can read a
+    // partition without touching the voters that serve OLTP.
+    ADD_LEARNER = 7;
+    REMOVE_LEARNER = 8;
   }
   Kind kind = 1;
   uint32 partition_id = 2;

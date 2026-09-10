@@ -39,6 +39,8 @@ func run() int {
 		return query(os.Args[2:])
 	case "nfr":
 		return nfr(os.Args[2:])
+	case "gate":
+		return gate(os.Args[2:])
 	case "ssppr":
 		return ssppr(os.Args[2:])
 	default:
@@ -51,6 +53,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: triegraph-bench gen   --out <dir> --scale 1 [--seed 42] [--jobs N]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench load  --data <dir> --input <ldbc-csv-dir>")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench query --data <dir> [--repeat N]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench gate  --data <dir> [--reference] [--sources N] [--k 20]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
 }

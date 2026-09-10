@@ -111,6 +111,21 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
+	// Learners start with NO peer list, so they do not bootstrap
+	// themselves into a configuration. etcd/raft has no learner form of
+	// raft.Peer, so a node that bootstraps with a peer list is a voter
+	// whatever the directory says; a learner's membership arrives as the
+	// ConfChangeAddLearnerNode the leader replicates.
+	for pid := range cfg.Partitions {
+		if !cfg.HostsAsLearner(pid) || cfg.Hosts(pid) {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{}); err != nil {
+			_ = n.Close()
+			return nil, err
+		}
+	}
+
 	// Partitions created by a split are not in the static config; their
 	// range record is the evidence they exist.
 	discovered, err := n.discoverPartitions()
@@ -137,6 +152,35 @@ func Open(cfg Config) (*Node, error) {
 		AppliedFloor: n.appliedFloor,
 	})
 	return n, nil
+}
+
+// ConfState is the partition group's current Raft configuration. Voters
+// and learners are separate lists in it, which is the distinction
+// replica-health counting depends on.
+func (n *Node) ConfState(pid uint32) *raftpb.ConfState {
+	g, err := n.group(pid)
+	if err != nil {
+		return &raftpb.ConfState{}
+	}
+	return g.ConfState()
+}
+
+// IsLeader reports whether this node currently leads pid.
+func (n *Node) IsLeader(pid uint32) bool { return n.LeaderID(pid) == n.cfg.NodeID }
+
+// IsLearner reports whether this node is a non-voting replica of pid.
+//
+// Read from the group's ConfState rather than the static config, because
+// membership changes at runtime: a learner promoted to voter must stop
+// answering yes here the moment the ConfChange applies. Before the
+// ConfChange that adds it arrives, a learner is neither -- which is
+// honest, and is why ReadBarrier refuses rather than guessing.
+func (n *Node) IsLearner(pid uint32) bool {
+	g, err := n.group(pid)
+	if err != nil {
+		return false
+	}
+	return contains(g.ConfState().GetLearners(), n.cfg.NodeID)
 }
 
 func (n *Node) startGroup(pid uint32, p Partition) error {

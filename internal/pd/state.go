@@ -97,12 +97,14 @@ func (s *State) putStoreLocked(p *rpc.StorePb) {
 // every cached directory in the cluster several times a second.
 func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	next := PartitionMeta{
-		ID:     p.GetId(),
-		Voters: append([]uint64(nil), p.GetVoters()...),
-		Leader: p.GetLeader(),
-		Range:  kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+		ID:       p.GetId(),
+		Voters:   append([]uint64(nil), p.GetVoters()...),
+		Learners: append([]uint64(nil), p.GetLearners()...),
+		Leader:   p.GetLeader(),
+		Range:    kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
 	}
 	slices.Sort(next.Voters) // canonical order, so equality is comparable
+	slices.Sort(next.Learners)
 
 	cur, existed := s.dir.Partitions[next.ID]
 	switch {
@@ -190,11 +192,12 @@ func (s *State) Restore(data []byte) error {
 	}
 	for _, p := range snap.GetDirectory().GetPartitions() {
 		dir.Partitions[p.GetId()] = PartitionMeta{
-			ID:      p.GetId(),
-			Voters:  append([]uint64(nil), p.GetVoters()...),
-			Leader:  p.GetLeader(),
-			ConfVer: p.GetConfVer(),
-			Range:   kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+			ID:       p.GetId(),
+			Voters:   append([]uint64(nil), p.GetVoters()...),
+			Learners: append([]uint64(nil), p.GetLearners()...),
+			Leader:   p.GetLeader(),
+			ConfVer:  p.GetConfVer(),
+			Range:    kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
 		}
 	}
 	dir.NextPID = snap.GetNextPid() + 1
@@ -254,7 +257,8 @@ func pbToStore(p *rpc.StorePb) *Store {
 func partitionToPb(p PartitionMeta) *rpc.PartitionMetaPb {
 	return &rpc.PartitionMetaPb{
 		Id: p.ID, Voters: append([]uint64(nil), p.Voters...),
-		Leader: p.Leader, ConfVer: p.ConfVer,
+		Learners: append([]uint64(nil), p.Learners...),
+		Leader:   p.Leader, ConfVer: p.ConfVer,
 		RangeLo: p.Range.Lo, RangeHi: p.Range.Hi,
 	}
 }

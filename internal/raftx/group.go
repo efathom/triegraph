@@ -126,6 +126,12 @@ type Group struct {
 	readMu  sync.Mutex
 	readers map[string]chan uint64
 
+	// waiters are WaitApplied registrations keyed by the index each needs.
+	// The apply loop closes every channel whose index the new applied
+	// value covers.
+	waitMu  sync.Mutex
+	waiters map[uint64][]chan struct{}
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -167,6 +173,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		done:    make(chan struct{}),
 		pending: map[uint64]chan error{},
 		readers: map[string]chan uint64{},
+		waiters: map[uint64][]chan struct{}{},
 	}
 
 	hs, cs, err := st.InitialState()
@@ -375,6 +382,91 @@ func (g *Group) ReadIndexWait(ctx context.Context) (uint64, error) {
 	}
 }
 
+// WaitApplied blocks until this group's state machine has applied idx.
+//
+// ReadIndexWait establishes WHICH index a read must see; this is what
+// makes that answer actionable. Without it a caller holds a barrier index
+// and no way to honour it, which is why cluster reads were served at
+// whatever index the local replica happened to be at rather than behind
+// the barrier they had just computed.
+func (g *Group) WaitApplied(ctx context.Context, idx uint64) error {
+	if ctx == nil {
+		return errors.New("raftx: WaitApplied requires a context")
+	}
+	// A lock-free fast path for the common case. It is not the guard --
+	// removing it alone changes nothing, because the check under the lock
+	// below catches the same case.
+	if g.applied.Load() >= idx {
+		return nil
+	}
+
+	ch := make(chan struct{})
+	g.waitMu.Lock()
+	// THIS is the guard, and it must stay under the lock. The apply loop
+	// may already have passed idx, and on an idle group nothing
+	// broadcasts again -- a waiter that registered anyway would block
+	// until its context expired, waiting for data it already had.
+	// Checking outside the lock instead leaves the same window open
+	// between the check and the registration.
+	if g.applied.Load() >= idx {
+		g.waitMu.Unlock()
+		return nil
+	}
+	g.waiters[idx] = append(g.waiters[idx], ch)
+	g.waitMu.Unlock()
+
+	defer g.dropWaiter(idx, ch)
+
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return g.stoppedErr()
+	}
+}
+
+// dropWaiter deregisters ch. A cancelled waiter left registered is a slow
+// leak on a read-heavy replica, which is where this call belongs.
+func (g *Group) dropWaiter(idx uint64, ch chan struct{}) {
+	g.waitMu.Lock()
+	defer g.waitMu.Unlock()
+	w, ok := g.waiters[idx]
+	if !ok {
+		return // already woken
+	}
+	for i, c := range w {
+		if c == ch {
+			g.waiters[idx] = append(w[:i], w[i+1:]...)
+			break
+		}
+	}
+	if len(g.waiters[idx]) == 0 {
+		delete(g.waiters, idx)
+	}
+}
+
+// wakeApplied releases every waiter whose index applied now covers.
+//
+// It must be called from EVERY site that stores a new applied index. A
+// snapshot moves the state machine wholesale, so missing that one leaves
+// a replica caught up by snapshot with barriers waiting on an index no
+// entry is ever going to carry.
+func (g *Group) wakeApplied(applied uint64) {
+	g.waitMu.Lock()
+	defer g.waitMu.Unlock()
+	for idx, chans := range g.waiters {
+		if idx > applied {
+			continue
+		}
+		for _, ch := range chans {
+			close(ch)
+		}
+		delete(g.waiters, idx)
+	}
+}
+
 // wakeReaders delivers a ReadState to whoever is waiting on it. Unmatched
 // contexts are normal: a caller that timed out has already deregistered, and
 // the fire-and-forget ReadIndex above registers nothing at all.
@@ -504,6 +596,7 @@ func (g *Group) drainReady() error {
 			// no entry is ever going to carry.
 			if idx > g.applied.Load() {
 				g.applied.Store(idx)
+				g.wakeApplied(idx)
 			}
 		}
 		if len(rd.Entries) > 0 {
@@ -585,6 +678,7 @@ func (g *Group) drainReady() error {
 			// After Apply and after the store, so a barrier that observes
 			// this has the data behind it.
 			g.applied.Store(lastApplied)
+			g.wakeApplied(lastApplied)
 		}
 
 		if err := g.maybeSnapshot(); err != nil {

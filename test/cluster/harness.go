@@ -14,6 +14,7 @@ import (
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
 	"triegraph/internal/server"
 	"triegraph/internal/txn"
 )
@@ -30,6 +31,7 @@ type Option func(*startOptions)
 
 type startOptions struct {
 	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
+	learners int
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -37,6 +39,17 @@ type startOptions struct {
 // whatever it registers, per node.
 func WithServices(f func(nodeID uint64) []func(*grpc.Server, *cluster.Node)) Option {
 	return func(o *startOptions) { o.services = f }
+}
+
+// WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
+// partition.
+//
+// They are added the way production adds one -- the voters bootstrap
+// first, then the leader proposes ConfChangeAddLearnerNode -- because
+// etcd/raft has no learner form of raft.Peer: a node that bootstraps with
+// a peer list is a voter no matter what the directory says.
+func WithLearners(n int) Option {
+	return func(o *startOptions) { o.learners = n }
 }
 
 // Start brings up `nodes` nodes hosting `parts` partitions, every node a
@@ -63,10 +76,16 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		ids = append(ids, id)
 		peers[id], lis[id] = reservePort(t)
 	}
+	learnerIDs := make([]uint64, 0, o.learners)
+	for i := nodes + 1; i <= nodes+o.learners; i++ {
+		id := uint64(i)
+		learnerIDs = append(learnerIDs, id)
+		peers[id], lis[id] = reservePort(t)
+	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
-		pmap[uint32(p)] = cluster.Partition{Voters: ids}
+		pmap[uint32(p)] = cluster.Partition{Voters: ids, Learners: learnerIDs}
 		pids = append(pids, uint32(p))
 	}
 
@@ -75,7 +94,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		nodes: map[uint64]*cluster.Node{},
 		parts: pids,
 	}
-	for _, id := range ids {
+	for _, id := range append(append([]uint64(nil), ids...), learnerIDs...) {
 		c.cfgs[id] = cluster.Config{
 			NodeID:     id,
 			Addr:       peers[id],
@@ -108,6 +127,17 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 
 	for _, pid := range pids {
 		c.WaitForLeader(t, pid)
+	}
+
+	// Learners come up only once the voters have a leader to add them:
+	// a learner joins an existing configuration, it does not form one.
+	for _, id := range learnerIDs {
+		c.open(t, id)
+	}
+	for _, pid := range pids {
+		for _, id := range learnerIDs {
+			c.AddLearner(t, pid, id)
+		}
 	}
 
 	// Give each partition the slice of the keyspace it owns. A store whose
@@ -209,6 +239,30 @@ func reservePort(t *testing.T) (string, net.Listener) {
 }
 
 func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
+
+// AddLearner proposes ADD_LEARNER on the partition's leader and waits for
+// the membership change to appear in its ConfState.
+func (c *Cluster) AddLearner(t *testing.T, pid uint32, id uint64) {
+	t.Helper()
+	leader := c.Leader(pid)
+	if leader == nil {
+		t.Fatalf("partition %d has no leader to add a learner through", pid)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	confVer, err := leader.ConfVer(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_ADD_LEARNER, PartitionId: pid, Target: id, ConfVer: confVer,
+	}); err != nil {
+		t.Fatalf("adding learner %d to partition %d: %v", id, pid, err)
+	}
+	Eventually(t, fmt.Sprintf("learner %d to join partition %d", id, pid), func() bool {
+		return c.Node(id).IsLearner(pid)
+	})
+}
 
 // Nodes returns every live node, in ascending id order.
 func (c *Cluster) Nodes() []*cluster.Node {

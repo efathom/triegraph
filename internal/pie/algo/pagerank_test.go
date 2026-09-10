@@ -2,63 +2,12 @@ package algo
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 
 	"triegraph/internal/pie"
 )
-
-// powerIteration is the REFERENCE: a dense, deliberately slow power iteration
-// written straight from the PageRank definition
-//
-//	r(v) = (1-d)/N + d * (sum over u -> v of r(u)/outdeg(u) + D/N)
-//
-// where D is the total mass on dangling vertices, redistributed uniformly
-// (Graphalytics convention). It is written independently of pagerank.go —
-// different data structures, different iteration scheme (synchronous Jacobi
-// over a dense vertex list, not accumulative residue push) — so the two can
-// only agree by both being right.
-//
-// It is intentionally not clever: no convergence test, no sparsity, no
-// early exit. Errors shrink by a factor of d each iteration, so `iters` in the
-// hundreds puts it at machine precision and there is nothing left to get wrong.
-//
-// If this and PageRank disagree, that is the test working. Fix pagerank.go.
-func powerIteration(out map[uint64][]uint64, verts []uint64, d float64, iters int) map[uint64]float64 {
-	n := float64(len(verts))
-	rank := make(map[uint64]float64, len(verts))
-	for _, v := range verts {
-		rank[v] = 1 / n // any distribution summing to 1 converges to the same fixpoint
-	}
-	for i := 0; i < iters; i++ {
-		// Uniform dangling redistribution: the mass on vertices with no
-		// out-edges is dealt over all N vertices (Graphalytics). This is
-		// the convention pagerank.go's aggregate channel exists to serve.
-		var dangling float64
-		for _, v := range verts {
-			if len(out[v]) == 0 {
-				dangling += rank[v]
-			}
-		}
-		leak := d * dangling / n
-		next := make(map[uint64]float64, len(verts))
-		for _, v := range verts {
-			next[v] = (1-d)/n + leak
-		}
-		for _, v := range verts {
-			deg := len(out[v])
-			if deg == 0 {
-				continue
-			}
-			share := d * rank[v] / float64(deg)
-			for _, w := range out[v] {
-				next[w] += share
-			}
-		}
-		rank = next
-	}
-	return rank
-}
 
 // prGraph is the shared fixture: five vertices, one cycle (1 -> 2 -> 3 -> 1),
 // one source with no in-edges (4), and one isolated dangling vertex (5).
@@ -80,7 +29,7 @@ func TestPageRankMatchesPowerIteration(t *testing.T) {
 	frag := memFragment(1, prGraph, prVerts)
 	res := runPageRank(t, pr, []pie.FragmentView{frag}, []pie.PartitionID{1})
 
-	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	want := PowerIterationPageRank(prGraph, prVerts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-6)
 }
 
@@ -102,7 +51,7 @@ func TestPageRankUsesTheGlobalVertexCountAcrossPartitions(t *testing.T) {
 	}
 	res := runPageRank(t, pr, frags, []pie.PartitionID{1, 2})
 
-	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	want := PowerIterationPageRank(prGraph, prVerts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-6)
 	if res.Messages == 0 {
 		t.Error("Messages = 0; this split has boundary edges in both directions, " +
@@ -175,7 +124,7 @@ func TestPageRankMatchesGraphalyticsEpsilonAtDefaultTolerance(t *testing.T) {
 	}
 
 	const epsilon = 1e-4 // Graphalytics epsilon-match: |s-r| <= eps*|r|
-	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	want := PowerIterationPageRank(prGraph, prVerts, 0.85, 500)
 	if len(res.Values) != len(want) {
 		t.Fatalf("got %d ranks, want %d", len(res.Values), len(want))
 	}
@@ -273,7 +222,7 @@ func TestPageRankConvergesLocalChainInOnePartition(t *testing.T) {
 	res := runPageRank(t, pr, []pie.FragmentView{memFragment(1, out, verts)},
 		[]pie.PartitionID{1})
 
-	want := powerIteration(out, verts, 0.85, 500)
+	want := PowerIterationPageRank(out, verts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-6)
 	// Spelled out so the failure message names the actual gap, not just "close".
 	// (Compared with a 1e-12 band, not ==: the base is computed at run time
@@ -493,7 +442,7 @@ func TestPageRankDefaultsMatchTheDocumentedKnobs(t *testing.T) {
 	}
 	// 1e-6 tolerance leaves at most N*tol*d/(1-d) ~ 3e-5 of mass unpropagated,
 	// so compare against the reference at that scale rather than at 1e-6.
-	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	want := PowerIterationPageRank(prGraph, prVerts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-4)
 	// rank(1) is a damping-sensitive coordinate on this fixture: it is
 	// 0.372956 at d=0.85 and 0.307692 at d=0.5 (both checked against the
@@ -586,7 +535,7 @@ func TestPageRankNaNDampingAndToleranceFallBackToDefaults(t *testing.T) {
 	pr := PageRank{Damping: math.NaN(), Tolerance: math.NaN()}
 	frag := memFragment(1, prGraph, prVerts)
 	res := runPageRank(t, pr, []pie.FragmentView{frag}, []pie.PartitionID{1})
-	want := powerIteration(prGraph, prVerts, 0.85, 500)
+	want := PowerIterationPageRank(prGraph, prVerts, 0.85, 500)
 	assertRanksClose(t, res.Values, want, 1e-4)
 }
 
@@ -619,5 +568,51 @@ func assertRanksClose(t *testing.T, got, want map[uint64]float64, tol float64) {
 			t.Errorf("rank(%d) = %.12f, reference says %.12f (diff %.3g > %.3g)",
 				v, g, w, math.Abs(g-w), tol)
 		}
+	}
+}
+
+// PageRank scores are a probability distribution, so they sum to 1 at
+// EVERY scale. That is what the absolute tolerance broke.
+//
+// Tolerance was applied as a flat per-vertex quantity in two places: the
+// convergence test, and the cutoff below which residue stops being
+// propagated. The cutoff's own comment bounds the mass it discards at
+// Tolerance*d/(1-d) PER VERTEX -- which is fine for five vertices and is
+// multiplied by N for a real graph. At the default 1e-6 with d=0.85 that
+// is 5.67e-6 per vertex: 2.8e-5 lost on the five-vertex fixture, and
+// 0.496 lost on 87,586 vertices. Measured on a loaded graph before the
+// fix: mass 0.523.
+//
+// Both uses are now relative to 1/N, the mean score, so the guarantee
+// means the same thing at every size.
+func TestPageRankMassIsConservedAsTheGraphGrows(t *testing.T) {
+	for _, n := range []int{5, 500, 20000} {
+		t.Run(fmt.Sprintf("%d vertices", n), func(t *testing.T) {
+			// A ring plus one dangling vertex, so both the cutoff and the
+			// dangling redistribution are exercised at every size.
+			out := make(map[uint64][]uint64, n)
+			verts := make([]uint64, 0, n)
+			for i := 0; i < n; i++ {
+				v := uint64(i + 1)
+				verts = append(verts, v)
+				if i == n-1 {
+					out[v] = nil // dangling
+					continue
+				}
+				out[v] = []uint64{uint64(i + 2)}
+			}
+			frag := memFragment(1, out, verts)
+			res := runPageRank(t, PageRank{}, []pie.FragmentView{frag}, []pie.PartitionID{1})
+			var sum float64
+			for _, s := range res.Values {
+				sum += s
+			}
+			// The remaining shortfall must be bounded by the tolerance
+			// itself, not by the tolerance times the vertex count.
+			if math.Abs(sum-1) > 1e-4 {
+				t.Errorf("%d vertices: scores sum to %.9f, want 1 (lost %.4f)",
+					n, sum, 1-sum)
+			}
+		})
 	}
 }

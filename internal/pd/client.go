@@ -295,7 +295,8 @@ func (c *Client) RefreshDirectory(ctx context.Context) (*Directory, error) {
 	for _, p := range resp.GetPartitions() {
 		d.Partitions[p.GetId()] = PartitionMeta{
 			ID: p.GetId(), Voters: append([]uint64(nil), p.GetVoters()...),
-			Leader: p.GetLeader(), ConfVer: p.GetConfVer(),
+			Learners: append([]uint64(nil), p.GetLearners()...),
+			Leader:   p.GetLeader(), ConfVer: p.GetConfVer(),
 			// Without the range, Route finds no home for any vertex and
 			// every transactional write fails to route.
 			Range: kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},

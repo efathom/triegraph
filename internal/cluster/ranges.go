@@ -69,28 +69,27 @@ func (n *Node) ReadBarrier(ctx context.Context, pid uint32) error {
 	}
 	bctx, cancel := context.WithTimeout(ctx, ReadBarrierTimeout)
 	defer cancel()
+
 	idx, err := g.ReadIndexWait(bctx)
 	if err != nil {
 		return fmt.Errorf("cluster: read barrier on partition %d: %w", pid, err)
 	}
-	for {
-		// The RAFT-log applied index, not the data store's. The data index
-		// advances only when a data command applies, so it lags whenever
-		// the newest committed entries are raft's own — the empty entry a
-		// leader appends on election, or a conf change — and a barrier
-		// compared against it waits for an index that never arrives.
-		// Measured: "partition 1 applied 116, waiting for 117" on a healthy
-		// cluster whose entry 117 was an election no-op.
-		if g.AppliedIndex() >= idx {
-			return nil
-		}
-		select {
-		case <-bctx.Done():
-			return fmt.Errorf("cluster: partition %d applied %d, waiting for %d: %w",
-				pid, g.AppliedIndex(), idx, bctx.Err())
-		case <-time.After(2 * time.Millisecond):
-		}
+
+	// The RAFT-log applied index, not the data store's. The data index
+	// advances only when a data command applies, so it lags whenever the
+	// newest committed entries are raft's own — the empty entry a leader
+	// appends on election, or a conf change — and a barrier compared
+	// against it waits for an index that never arrives. Measured:
+	// "partition 1 applied 116, waiting for 117" on a healthy cluster
+	// whose entry 117 was an election no-op.
+	//
+	// WaitApplied blocks on the apply loop rather than polling it, so a
+	// barrier costs no 2ms round-up and no wakeups while it waits.
+	if err := g.WaitApplied(bctx, idx); err != nil {
+		return fmt.Errorf("cluster: partition %d applied %d, waiting for %d: %w",
+			pid, g.AppliedIndex(), idx, err)
 	}
+	return nil
 }
 
 // Range reports the vertex-id range a partition owns.

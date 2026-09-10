@@ -131,6 +131,16 @@ func (s *Store) clone() *Store {
 type PartitionMeta struct {
 	ID     uint32
 	Voters []uint64
+	// Learners are non-voting replicas (spec 7.5): they receive and apply
+	// the log, never vote, never lead, and are NEVER counted toward
+	// quorum or replica health. They exist so analytics can read a
+	// partition without touching the voters serving OLTP.
+	//
+	// Every replica-counting decision reads Voters, not this. A learner
+	// counted as a replica would let an under-replicated partition look
+	// healthy, which is the one way this field can cost data rather than
+	// a wrong answer.
+	Learners []uint64
 	// Leader is the last leader PD was told about, 0 if unknown. It is
 	// advisory: PD learns it from heartbeats and is always slightly behind.
 	Leader uint64
@@ -152,9 +162,21 @@ func (p PartitionMeta) HasVoter(id uint64) bool {
 	return false
 }
 
+// HasLearner reports whether id is a NON-VOTING replica. Deliberately
+// separate from HasVoter, which must go on meaning voter.
+func (p PartitionMeta) HasLearner(id uint64) bool {
+	for _, v := range p.Learners {
+		if v == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (p PartitionMeta) clone() PartitionMeta {
 	c := p
 	c.Voters = append([]uint64(nil), p.Voters...)
+	c.Learners = append([]uint64(nil), p.Learners...)
 	return c
 }
 
