@@ -67,6 +67,15 @@ type PIEResult struct {
 	Values     map[uint64][]byte
 	Supersteps uint64
 	Messages   int
+	// Topology is where each partition's fragment actually ran.
+	//
+	// Reported because "which node served this" is not otherwise
+	// recoverable, and it is the difference between analytics that landed
+	// on learners and analytics that quietly fell back onto the voters it
+	// exists to stay off. A caller measuring HTAP isolation has to be able
+	// to tell those apart; without this it would measure the second and
+	// report it as the first.
+	Topology []*rpc.PartitionTopology
 }
 
 // RunPIE executes one PIE run across the cluster.
@@ -159,7 +168,7 @@ func RunPIE(ctx context.Context, cn *cluster.Node, cp ControlPlane, local *PieSe
 	// thing. Collect is where the waiting belongs, because it waits on the
 	// node it is collecting from.
 
-	res := PIEResult{Values: map[uint64][]byte{}}
+	res := PIEResult{Values: map[uint64][]byte{}, Topology: topo}
 	counted := map[uint64]bool{}
 	for node, pids := range byNode {
 		for _, pid := range pids {

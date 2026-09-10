@@ -24,13 +24,13 @@ type pieCluster struct {
 	runs map[uint64]*server.Runs
 }
 
-func startPieCluster(t *testing.T, nodes, parts int) *pieCluster {
+func startPieCluster(t *testing.T, nodes, parts int, opts ...Option) *pieCluster {
 	t.Helper()
 	pc := &pieCluster{
 		svcs: map[uint64]*server.PieService{},
 		runs: map[uint64]*server.Runs{},
 	}
-	pc.Cluster = Start(t, nodes, parts, WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
+	opts = append(opts, WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
 		return []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, n *cluster.Node) {
 				runs := server.NewRuns(server.RunsOptions{})
@@ -41,6 +41,7 @@ func startPieCluster(t *testing.T, nodes, parts int) *pieCluster {
 			},
 		}
 	}))
+	pc.Cluster = Start(t, nodes, parts, opts...)
 	t.Cleanup(func() {
 		for _, r := range pc.runs {
 			r.CloseAll()

@@ -32,17 +32,30 @@ func txnCluster(t *testing.T, parts int) (*Cluster, *PDCluster, *txn.Coordinator
 // bootstrapFor builds the PD bootstrap request, using the SAME ShardBounds
 // the harness gave the stores.
 func bootstrapFor(parts int) *rpc.BootstrapRequest {
+	return bootstrapWithLearners(parts, nil)
+}
+
+// bootstrapWithLearners seeds the directory with non-voting replicas as
+// well as voters.
+//
+// It has to be explicit here because this harness has no PD heartbeat
+// loop: the directory comes from Bootstrap, not from stores reporting
+// their own ConfState, so a learner nobody names in the request is one
+// the run driver will never route to.
+func bootstrapWithLearners(parts int, learners []uint64) *rpc.BootstrapRequest {
 	req := &rpc.BootstrapRequest{}
-	for i := 1; i <= 3; i++ {
+	stores := append([]uint64{1, 2, 3}, learners...)
+	for _, id := range stores {
 		req.Stores = append(req.Stores, &rpc.StorePb{
-			Id: uint64(i), Addr: fmt.Sprintf("node-%d", i),
+			Id: id, Addr: fmt.Sprintf("node-%d", id),
 		})
 	}
 	for i := 0; i < parts; i++ {
 		r := ShardBounds(i, parts)
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id: uint32(i + 1), Voters: []uint64{1, 2, 3},
-			RangeLo: r.Lo, RangeHi: r.Hi,
+			Learners: append([]uint64(nil), learners...),
+			RangeLo:  r.Lo, RangeHi: r.Hi,
 		})
 	}
 	return req
