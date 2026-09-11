@@ -62,6 +62,16 @@ type Config struct {
 
 	// TickMS is the raft tick period; 0 means raftx's default.
 	TickMS int `json:"tick_ms,omitempty"`
+
+	// ManagedStore opens the data store in Badger's managed mode, where
+	// every write carries an explicit commit timestamp and a read can ask
+	// for a specific one. It is what makes a traversal spanning partitions
+	// able to read one moment rather than each partition's latest.
+	//
+	// Off by default: a managed write needs a timestamp that orders across
+	// partitions, which means PD, and today a cluster can write without
+	// one.
+	ManagedStore bool `json:"managed_store,omitempty"`
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`

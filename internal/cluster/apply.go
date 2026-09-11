@@ -14,8 +14,8 @@ import (
 )
 
 // encodeBatch marshals a write's effects as the replicated command.
-func encodeBatch(pid uint32, ops []kv.Op) ([]byte, error) {
-	wb := &rpc.WriteBatch{Pid: pid, Ops: make([]*rpc.Op, 0, len(ops))}
+func encodeBatch(pid uint32, ops []kv.Op, commitTS uint64) ([]byte, error) {
+	wb := &rpc.WriteBatch{Pid: pid, CommitTs: commitTS, Ops: make([]*rpc.Op, 0, len(ops))}
 	for _, op := range ops {
 		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete})
 	}
@@ -105,7 +105,24 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	// The applied index rides in the SAME batch as the data. kv.ApplyOps is
 	// one Badger write batch, so either both land or neither does.
 	ops = append(ops, appliedOp(pid, index))
-	return n.data.ApplyOps(ops)
+
+	if !n.data.Managed() {
+		return n.data.ApplyOps(ops)
+	}
+	// On a managed store the version is the timestamp, and it comes from
+	// the command. A timestamp chosen here would differ per replica and
+	// the replicas would stop being byte-for-byte identical, which is what
+	// TestReplicasConvergeAfterALeaderRestart exists to assert.
+	//
+	// Zero is refused rather than written: version 0 sorts below every
+	// read timestamp, so the batch would be accepted and then invisible to
+	// every reader -- data lost in a way that looks like success.
+	ts := wb.GetCommitTs()
+	if ts == 0 {
+		return raftx.Reject(fmt.Errorf(
+			"cluster: partition %d: managed write carries no commit timestamp", pid))
+	}
+	return n.data.ApplyOpsAt(ts, ops)
 }
 
 // applyTxn runs one transactional step against this replica's copy.

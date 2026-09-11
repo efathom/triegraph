@@ -243,9 +243,20 @@ type RoutedBatchExpander struct {
 	dial   Dialer
 	local  LocalSources
 	etypes []uint16
+	// readTS is the timestamp every remote expansion is served at. See
+	// SetReadTS.
+	readTS uint64
 }
 
 var _ BatchExpander = (*RoutedBatchExpander)(nil)
+
+// SetReadTS fixes the timestamp every remote expansion is served at.
+//
+// One timestamp for the whole traversal is what stops it seeing a write
+// that landed on one partition while it was reading another. Zero leaves
+// every partition at its own latest, which is the pre-managed behaviour
+// and the only thing an unmanaged store can do.
+func (r *RoutedBatchExpander) SetReadTS(ts uint64) { r.readTS = ts }
 
 func NewRoutedBatchExpander(loc Locator, dial Dialer, local LocalSources,
 	etypes []uint16) *RoutedBatchExpander {
@@ -363,7 +374,7 @@ func (r *RoutedBatchExpander) remote(ctx context.Context, cl rpc.ExpansionClient
 		etypes = append(etypes, uint32(e))
 	}
 	resp, err := cl.ExpandBatch(ctx, &rpc.ExpandBatchRequest{
-		Pid: pid, Out: out, Etypes: etypes, Vids: vids,
+		Pid: pid, Out: out, Etypes: etypes, Vids: vids, ReadTs: r.readTS,
 	})
 	if status.Code(err) == codes.ResourceExhausted && len(vids) > 1 {
 		half := len(vids) / 2

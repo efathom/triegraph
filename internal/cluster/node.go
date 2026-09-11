@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/pd"
 	"triegraph/internal/raftdb"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
@@ -31,6 +33,21 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+
+	// pd is the timestamp source for a managed store, set by StartPDLink.
+	// nil means no PD, which is legal for a single-partition cluster and
+	// refused for a larger one — see commitTS.
+	pd atomic.Pointer[pd.Client]
+	// localTS is the single-partition fallback when there is no PD. It
+	// orders writes within one partition and nowhere else, which is
+	// exactly the scope commitTS allows it.
+	//
+	// Seeded from the store's highest existing version at open, NOT from
+	// zero. A node restarted over data written at PD timestamps would
+	// otherwise stamp new writes below everything already there, where no
+	// read at a current timestamp can see them: accepted, acknowledged
+	// and gone.
+	localTS atomic.Uint64
 
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
@@ -72,10 +89,15 @@ func Open(cfg Config) (*Node, error) {
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
 		return nil, err
 	}
-	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir}); err != nil {
+	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: cfg.ManagedStore}); err != nil {
 		_ = n.raft.Close()
 		return nil, err
 	}
+	// Seed the fallback timestamp counter above whatever the store already
+	// holds. See the localTS field comment: starting from zero over
+	// existing data stamps new writes underneath it, where no current read
+	// can see them.
+	n.localTS.Store(n.data.MaxVersion())
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		_ = n.Close()
 		return nil, err
@@ -267,6 +289,43 @@ func (n *Node) group(pid uint32) (*raftx.Group, error) {
 // before they write: two nodes ingesting at once can allocate the same
 // vertex id. Nothing in the tree does that today, and it is recorded in
 // IMPLEMENTATION-STATUS.md rather than fixed here.
+// commitTS is the timestamp a write's versions are stamped with.
+//
+// Zero on an unmanaged store, which ignores it.
+//
+// On a managed store it must ORDER ACROSS PARTITIONS, because that is the
+// whole point: a traversal reads every partition as of one timestamp, and
+// timestamps that do not compare make that meaningless. Only PD can say
+// so, which is why a managed multi-partition cluster requires one.
+//
+// A single-partition managed cluster falls back to a local monotonic
+// counter. That is sound precisely because there is no second partition
+// to order against, and it is what keeps a single-node deployment working
+// without PD. The moment a second partition exists it is refused -- see
+// the check below -- because a silently non-ordering timestamp produces
+// wrong answers rather than errors.
+func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
+	if !n.data.Managed() {
+		return 0, nil
+	}
+	if c := n.pd.Load(); c != nil {
+		return c.Timestamp(ctx)
+	}
+	if n.partitionCount() > 1 {
+		return 0, fmt.Errorf(
+			"cluster: partition %d: a managed multi-partition cluster needs PD for "+
+				"commit timestamps; a local counter does not order across partitions", pid)
+	}
+	return n.localTS.Add(1), nil
+}
+
+// partitionCount is how many partitions this node hosts.
+func (n *Node) partitionCount() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return len(n.groups)
+}
+
 func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
 	g, err := n.group(pid)
 	if err != nil {
@@ -296,7 +355,11 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 	if err := checkRange(pid, r, ops); err != nil {
 		return err
 	}
-	b, err := encodeBatch(pid, ops)
+	ts, err := n.commitTS(ctx, pid)
+	if err != nil {
+		return err
+	}
+	b, err := encodeBatch(pid, ops, ts)
 	if err != nil {
 		return err
 	}
@@ -345,6 +408,42 @@ func (n *Node) Read(pid uint32, fn func(*kv.Txn) error) error {
 		return err
 	}
 	return n.data.ViewAt(0, fn)
+}
+
+// readAt reads at ts, or at latest when ts is zero.
+//
+// Zero means latest rather than "the beginning of time" because that is
+// what every caller predating managed mode passes, and what an unmanaged
+// store can offer at all.
+func (n *Node) readAt(ts uint64, pid uint32, fn func(*kv.Txn) error) error {
+	if ts == 0 {
+		return n.Read(pid, fn)
+	}
+	return n.ReadAt(ts, pid, fn)
+}
+
+// ReadAt reads a partition as of ts on a managed store.
+//
+// This is what a traversal spanning partitions uses: every partition read
+// at the SAME ts sees one moment, so the traversal cannot observe a write
+// that landed while it was running. On an unmanaged store there are no
+// timestamps to name and this is an error rather than a read at "latest",
+// because silently ignoring the timestamp would return exactly the
+// inconsistency the caller asked to avoid.
+func (n *Node) ReadAt(ts uint64, pid uint32, fn func(*kv.Txn) error) error {
+	if _, err := n.group(pid); err != nil {
+		return err
+	}
+	if !n.data.Managed() {
+		return fmt.Errorf("cluster: partition %d: reading at a timestamp needs a managed store", pid)
+	}
+	return n.data.ViewAt(ts, fn)
+}
+
+// CommitTSForTest exposes commitTS to the cluster test package, which
+// needs a timestamp between two writes to assert what a read at it sees.
+func (n *Node) CommitTSForTest(ctx context.Context, pid uint32) (uint64, error) {
+	return n.commitTS(ctx, pid)
 }
 
 // Deliver routes an inbound raft message to its group (rpc.Router).

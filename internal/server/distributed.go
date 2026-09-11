@@ -16,6 +16,35 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// advanceDiscard moves the store's discard timestamp up to the oldest
+// read still in flight.
+//
+// Called when a query registers rather than on a timer: that is exactly
+// when the answer can have changed, and a sweeper goroutine would add a
+// lifecycle to own without making it any fresher. A cluster with no
+// queries running stops advancing, which is correct -- there is nothing
+// to reclaim for.
+func (d *Distributed) advanceDiscard() {
+	if min := d.safe.Min(); min != 0 {
+		d.cn.Store().SetDiscardBelow(min)
+	}
+}
+
+// readTS is the timestamp this query reads every partition at.
+//
+// On an unmanaged store there is nothing to name and this is zero, which
+// every read path already understands as "latest".
+//
+// On a managed store it comes from PD, because a timestamp that does not
+// order across partitions makes a cross-partition snapshot meaningless --
+// the same requirement, and the same reasoning, as cluster.Node.commitTS.
+func (d *Distributed) readTS(ctx context.Context) (uint64, error) {
+	if !d.cn.Store().Managed() {
+		return 0, nil
+	}
+	return d.pc.Timestamp(ctx)
+}
+
 // pdLocator answers exec.Locator from a directory snapshot.
 //
 // A SNAPSHOT, not a live client: every expansion in one query must route
@@ -119,6 +148,11 @@ type localSources struct {
 	store  *kv.Store
 	hosts  func(pid uint32) bool
 	etypes []uint16
+	// readTS is the timestamp local partitions are read at, matching what
+	// the remote ones are told. A traversal that read its local partition
+	// at latest and its remote ones at a timestamp would be exactly as
+	// inconsistent as one that read everything at latest.
+	readTS uint64
 
 	mu    sync.Mutex
 	built map[uint32]*exec.KVCursorSource
@@ -133,7 +167,7 @@ func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 	if s, ok := l.built[pid]; ok {
 		return s, true
 	}
-	s := exec.NewKVCursorSource(l.store, 0, pid, l.etypes)
+	s := exec.NewKVCursorSource(l.store, l.readTS, pid, l.etypes)
 	l.built[pid] = s
 	return s, true
 }
@@ -193,6 +227,11 @@ type Distributed struct {
 	base *Node
 	opts DistributedOptions
 
+	// safe tracks which read timestamps are in use, so the store can
+	// reclaim superseded versions without deleting a snapshot a running
+	// query is still reading. See SafePoint.
+	safe *SafePoint
+
 	// statsMu guards the summed cluster statistics and when they were taken.
 	statsMu sync.Mutex
 	stats   plan.Stats
@@ -211,7 +250,14 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	if opts.StatsTTL <= 0 {
 		opts.StatsTTL = 30 * time.Second
 	}
-	return &Distributed{cn: cn, pc: pc, base: base, opts: opts}, nil
+	return &Distributed{
+		cn: cn, pc: pc, base: base, opts: opts,
+		// The TTL bounds how long a crashed query can pin the store. It
+		// is generous because a legitimate analytics run holds its
+		// timestamp for minutes, and expiring one of those early costs a
+		// retry where expiring none at all costs the disk.
+		safe: NewSafePoint(30 * time.Minute),
+	}, nil
 }
 
 // RunPIE executes an analytics run across the cluster from this node.
@@ -394,11 +440,33 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	etypes := planEdgeTypes(lp)
 	loc := &pdLocator{dir: dir, self: d.cn.ID()}
 	dial := peerDialer{reg: d.cn.Peers()}
+	// ONE read timestamp for the whole query, taken once here and used by
+	// every partition it touches. That is what makes a traversal spanning
+	// partitions see a single moment rather than each partition's latest,
+	// which is the inconsistency M2-7 shipped with and its exit gate
+	// quiesced the graph to avoid.
+	//
+	// Zero on an unmanaged store, where there are no timestamps to name
+	// and every read is at latest -- unchanged behaviour for a cluster
+	// that has not opted in.
+	readTS, err := d.readTS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Pinned for the life of the result, not of this function: the query
+	// reads lazily as rows are pulled, so releasing here would let the
+	// versions it is about to read be reclaimed underneath it.
+	release := func() {}
+	if readTS != 0 {
+		release = d.safe.Register(readTS)
+		d.advanceDiscard()
+	}
+
 	local := &localSources{store: d.cn.Store(), hosts: d.cn.Hosts,
-		etypes: etypes, built: map[uint32]*exec.KVCursorSource{}}
+		etypes: etypes, readTS: readTS, built: map[uint32]*exec.KVCursorSource{}}
 	src := exec.NewRoutedCursorSource(ctx, loc, dial, local, etypes)
 
-	txn, err := d.cn.Store().NewReadTxn(0)
+	txn, err := d.cn.Store().NewReadTxn(readTS)
 	if err != nil {
 		src.Close()
 		local.Close()
@@ -420,7 +488,9 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	}
 	env.Scan = exec.NewRoutedScanner(ctx, loc, dial, clusterLabels{d.cn})
 	if d.opts.Batched {
-		env.Remote = exec.NewRoutedBatchExpander(loc, dial, local, etypes)
+		be := exec.NewRoutedBatchExpander(loc, dial, local, etypes)
+		be.SetReadTS(readTS)
+		env.Remote = be
 	}
 
 	// Vertex metadata: labels and properties, wherever the vertex lives.
@@ -448,7 +518,8 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		local.Close()
 		return nil, err
 	}
-	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols, ctx: ctx}, nil
+	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols,
+		ctx: ctx, release: release}, nil
 }
 
 // clusterLabels reads a label's vertices from a partition this node serves.

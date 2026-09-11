@@ -36,7 +36,7 @@ func (f *fakeLocal) VertexProp(uint32, uint64, uint16) ([]byte, bool, error) {
 }
 func (f *fakeLocal) VertexHasLabel(uint32, uint64, uint16) (bool, error) { return false, nil }
 
-func (f *fakeLocal) LabelVertices(_ uint32, _ uint16) ([]uint64, error) {
+func (f *fakeLocal) LabelVertices(_ uint64, _ uint32, _ uint16) ([]uint64, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
