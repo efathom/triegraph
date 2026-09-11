@@ -490,6 +490,11 @@ type opResult struct {
 	row  []any
 	err  error
 	done bool
+	// release unpins this query's read timestamp, letting the store
+	// reclaim versions below it. It runs on Close, not when the query was
+	// planned: rows are pulled lazily, so an earlier release would let
+	// the versions this result is still reading be discarded.
+	release func()
 }
 
 func (r *opResult) Columns() []string { return r.cols }
@@ -533,6 +538,15 @@ func (r *opResult) Close() {
 	r.op.Close()
 	r.src.Close()
 	r.txn.Discard()
+	r.closeRelease()
+}
+
+// closeRelease unpins this query's read timestamp. Separate from Close so
+// a test can assert the pin's lifetime without standing up an operator.
+func (r *opResult) closeRelease() {
+	if r.release != nil {
+		r.release()
+	}
 }
 
 // planEdgeTypes collects every edge type the plan touches, so the cursor

@@ -16,6 +16,20 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// advanceDiscard moves the store's discard timestamp up to the oldest
+// read still in flight.
+//
+// Called when a query registers rather than on a timer: that is exactly
+// when the answer can have changed, and a sweeper goroutine would add a
+// lifecycle to own without making it any fresher. A cluster with no
+// queries running stops advancing, which is correct -- there is nothing
+// to reclaim for.
+func (d *Distributed) advanceDiscard() {
+	if min := d.safe.Min(); min != 0 {
+		d.cn.Store().SetDiscardBelow(min)
+	}
+}
+
 // readTS is the timestamp this query reads every partition at.
 //
 // On an unmanaged store there is nothing to name and this is zero, which
@@ -213,6 +227,11 @@ type Distributed struct {
 	base *Node
 	opts DistributedOptions
 
+	// safe tracks which read timestamps are in use, so the store can
+	// reclaim superseded versions without deleting a snapshot a running
+	// query is still reading. See SafePoint.
+	safe *SafePoint
+
 	// statsMu guards the summed cluster statistics and when they were taken.
 	statsMu sync.Mutex
 	stats   plan.Stats
@@ -231,7 +250,14 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	if opts.StatsTTL <= 0 {
 		opts.StatsTTL = 30 * time.Second
 	}
-	return &Distributed{cn: cn, pc: pc, base: base, opts: opts}, nil
+	return &Distributed{
+		cn: cn, pc: pc, base: base, opts: opts,
+		// The TTL bounds how long a crashed query can pin the store. It
+		// is generous because a legitimate analytics run holds its
+		// timestamp for minutes, and expiring one of those early costs a
+		// retry where expiring none at all costs the disk.
+		safe: NewSafePoint(30 * time.Minute),
+	}, nil
 }
 
 // RunPIE executes an analytics run across the cluster from this node.
@@ -427,6 +453,14 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	if err != nil {
 		return nil, err
 	}
+	// Pinned for the life of the result, not of this function: the query
+	// reads lazily as rows are pulled, so releasing here would let the
+	// versions it is about to read be reclaimed underneath it.
+	release := func() {}
+	if readTS != 0 {
+		release = d.safe.Register(readTS)
+		d.advanceDiscard()
+	}
 
 	local := &localSources{store: d.cn.Store(), hosts: d.cn.Hosts,
 		etypes: etypes, readTS: readTS, built: map[uint32]*exec.KVCursorSource{}}
@@ -484,7 +518,8 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		local.Close()
 		return nil, err
 	}
-	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols, ctx: ctx}, nil
+	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols,
+		ctx: ctx, release: release}, nil
 }
 
 // clusterLabels reads a label's vertices from a partition this node serves.
