@@ -83,3 +83,119 @@ func TestALaggingManagedReplicaCatchesUpBySnapshotWithItsHistory(t *testing.T) {
 		}
 	}
 }
+
+// A managed cluster splits, the replicas of BOTH resulting partitions
+// converge byte-for-byte, and the moved rows keep their history: a read
+// at an old timestamp on the new partition returns what it would have on
+// the old one. A split that moved latest values only would pass the
+// convergence check and fail this.
+func TestAManagedSplitMovesRowsWithTheirHistory(t *testing.T) {
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
+		t.Fatal(err)
+	}
+	c := Start(t, 3, 1, WithManagedStore(), WithPD(p))
+
+	// A key ABOVE the cut, rewritten so it has history, with a timestamp
+	// captured between versions.
+	const cut = 1 << 62
+	key := kv.VertexPropKey(1, cut+7, 1)
+	write := func(v string) {
+		if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+			return x.Set(key, []byte(v))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("old")
+	between, err := c.Leader(1).CommitTSForTest(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("new")
+	Eventually(t, "convergence", func() bool { return converged(t, c, 1) })
+
+	c.SplitPartition(t, 1, 2, cut)
+	c.WaitForLeader(t, 2)
+	for _, pid := range []uint32{1, 2} {
+		pid := pid
+		Eventually(t, "replicas to agree after the split", func() bool { return converged(t, c, pid) })
+	}
+
+	// The row now lives under partition 2, with BOTH its versions.
+	moved := kv.VertexPropKey(2, cut+7, 1)
+	var atBetween, atLatest []byte
+	if err := c.Leader(2).ReadAt(between, 2, func(x *kv.Txn) error {
+		v, _ := x.Get(moved)
+		atBetween = append([]byte(nil), v...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Leader(2).Read(2, func(x *kv.Txn) error {
+		v, _ := x.Get(moved)
+		atLatest = append([]byte(nil), v...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if string(atBetween) != "old" {
+		t.Errorf("moved row at the between-timestamp reads %q, want \"old\": history was lost in the split", atBetween)
+	}
+	if string(atLatest) != "new" {
+		t.Errorf("moved row at latest reads %q, want \"new\"", atLatest)
+	}
+}
+
+// And a managed merge, which is the inverse move plus a physical drop of
+// the donor. The donor is gone from the directory, so nothing routes to
+// it; dropping it physically is fine and dropping it versioned would
+// only defer the same outcome to GC.
+func TestAManagedMergeMovesRowsWithTheirHistory(t *testing.T) {
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
+		t.Fatal(err)
+	}
+	c := Start(t, 3, 1, WithManagedStore(), WithPD(p))
+
+	const cut = 1 << 62
+	c.SplitPartition(t, 1, 2, cut)
+	c.WaitForLeader(t, 2)
+	key := kv.VertexPropKey(2, cut+7, 1)
+	write := func(v string) {
+		if err := c.Leader(2).Write(ctx, 2, func(x *kv.Txn) error {
+			return x.Set(key, []byte(v))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("old")
+	between, err := c.Leader(2).CommitTSForTest(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("new")
+	Eventually(t, "convergence", func() bool { return converged(t, c, 2) })
+
+	if err := c.Leader(1).Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	Eventually(t, "replicas to agree after the merge", func() bool { return converged(t, c, 1) })
+
+	merged := kv.VertexPropKey(1, cut+7, 1)
+	var atBetween []byte
+	if err := c.Leader(1).ReadAt(between, 1, func(x *kv.Txn) error {
+		v, _ := x.Get(merged)
+		atBetween = append([]byte(nil), v...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if string(atBetween) != "old" {
+		t.Errorf("merged row at the between-timestamp reads %q, want \"old\": history was lost in the merge", atBetween)
+	}
+}

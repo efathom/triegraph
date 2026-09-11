@@ -149,7 +149,7 @@ func TestDeleteRangeRemovesExactlyTheRange(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	seedPartition(t, s, 1, 10, 90)
 
-	if err := s.DeleteRange(1, 50, ^uint64(0)); err != nil {
+	if err := s.DeleteRange(1, 50, ^uint64(0), 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ViewAt(0, func(x *Txn) error {

@@ -506,6 +506,10 @@ func (x *GCCommand) GetCommitTs() uint64 {
 // a partition holds identical bytes at a given applied index.
 type SplitCommand struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// As on WriteBatch.commit_ts: the Badger version the split's fresh rows
+	// (range records, applied index, the moved rows' tombstones) land at on
+	// a managed store. The MOVED rows themselves keep the versions they had.
+	StoreTs uint64 `protobuf:"varint,3,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
 	// new_pid is allocated by PD and never reused.
 	NewPid uint32 `protobuf:"varint,1,opt,name=new_pid,json=newPid,proto3" json:"new_pid,omitempty"`
 	// split_at is the first vertex id that moves. The old partition keeps
@@ -545,6 +549,13 @@ func (*SplitCommand) Descriptor() ([]byte, []int) {
 	return file_proto_cluster_proto_rawDescGZIP(), []int{4}
 }
 
+func (x *SplitCommand) GetStoreTs() uint64 {
+	if x != nil {
+		return x.StoreTs
+	}
+	return 0
+}
+
 func (x *SplitCommand) GetNewPid() uint32 {
 	if x != nil {
 		return x.NewPid
@@ -561,8 +572,10 @@ func (x *SplitCommand) GetSplitAt() uint64 {
 
 // MergeCommand absorbs an adjacent partition.
 type MergeCommand struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FromPid       uint32                 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As on SplitCommand.store_ts.
+	StoreTs       uint64 `protobuf:"varint,2,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	FromPid       uint32 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -595,6 +608,13 @@ func (x *MergeCommand) ProtoReflect() protoreflect.Message {
 // Deprecated: Use MergeCommand.ProtoReflect.Descriptor instead.
 func (*MergeCommand) Descriptor() ([]byte, []int) {
 	return file_proto_cluster_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *MergeCommand) GetStoreTs() uint64 {
+	if x != nil {
+		return x.StoreTs
+	}
+	return 0
 }
 
 func (x *MergeCommand) GetFromPid() uint32 {
@@ -851,11 +871,13 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x1d\n" +
 	"\n" +
 	"safe_point\x18\x02 \x01(\x04R\tsafePoint\x12\x1b\n" +
-	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\"B\n" +
-	"\fSplitCommand\x12\x17\n" +
+	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\"]\n" +
+	"\fSplitCommand\x12\x19\n" +
+	"\bstore_ts\x18\x03 \x01(\x04R\astoreTs\x12\x17\n" +
 	"\anew_pid\x18\x01 \x01(\rR\x06newPid\x12\x19\n" +
-	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\")\n" +
+	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\"D\n" +
 	"\fMergeCommand\x12\x19\n" +
+	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\x12\x19\n" +
 	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\"\xea\x02\n" +
 	"\n" +
 	"TxnCommand\x12+\n" +

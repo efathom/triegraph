@@ -82,6 +82,10 @@ message GCCommand {
 // OWN copy of the data — no transfer. That is safe because every replica of
 // a partition holds identical bytes at a given applied index.
 message SplitCommand {
+  // As on WriteBatch.commit_ts: the Badger version the split's fresh rows
+  // (range records, applied index, the moved rows' tombstones) land at on
+  // a managed store. The MOVED rows themselves keep the versions they had.
+  uint64 store_ts = 3;
   // new_pid is allocated by PD and never reused.
   uint32 new_pid = 1;
   // split_at is the first vertex id that moves. The old partition keeps
@@ -91,6 +95,8 @@ message SplitCommand {
 
 // MergeCommand absorbs an adjacent partition.
 message MergeCommand {
+  // As on SplitCommand.store_ts.
+  uint64 store_ts = 2;
   uint32 from_pid = 1;
 }
 

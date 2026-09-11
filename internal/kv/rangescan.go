@@ -49,6 +49,12 @@ var vidTags = []Tag{
 // are read whole and classified row by row. That is the expensive half of a
 // split, and it is bounded by the size of the two indexes rather than by the
 // size of the range being moved.
+//
+// On a managed store every VERSION of every row comes out, tombstones
+// included, each carrying its version -- so the rows keep their history
+// where they land. A row moved at latest only would let the new partition
+// answer a read at an old timestamp differently from where the row came
+// from.
 func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, error) {
 	if newPID == 0 {
 		return nil, fmt.Errorf("kv: partition 0 is reserved")
@@ -59,6 +65,7 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 			prefix := PartitionTagPrefix(pid, tg)
 			opts := badger.DefaultIteratorOptions
 			opts.Prefix = prefix
+			opts.AllVersions = s.managed
 			it := txn.NewIterator(opts)
 
 			// Range-scannable tags start at the range's low bound; the
@@ -80,12 +87,21 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 					}
 					continue
 				}
-				val, err := item.ValueCopy(nil)
-				if err != nil {
-					it.Close()
-					return err
+				op := Op{Key: RewritePID(item.KeyCopy(nil), newPID)}
+				if s.managed {
+					op.Version = item.Version()
 				}
-				ops = append(ops, Op{Key: RewritePID(item.KeyCopy(nil), newPID), Val: val})
+				if item.IsDeletedOrExpired() {
+					op.Delete = true
+				} else {
+					val, err := item.ValueCopy(nil)
+					if err != nil {
+						it.Close()
+						return err
+					}
+					op.Val = val
+				}
+				ops = append(ops, op)
 			}
 			it.Close()
 		}
@@ -98,7 +114,14 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 }
 
 // DeleteRange removes every row in [lo, hi) from a partition.
-func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
+//
+// On an unmanaged store the rows are physically deleted. On a managed
+// store, when ts is non-zero, they are TOMBSTONED at ts: a reader at an
+// older timestamp -- one routed by a directory from before the split --
+// still finds them, and a reader at or after ts does not. That is the
+// version of "gone" a snapshot read can live with. One tombstone per key,
+// not per version; the old versions stay until GC reclaims them.
+func (s *Store) DeleteRange(pid uint32, lo, hi uint64, ts uint64) error {
 	var keys [][]byte
 	err := s.db.View(func(txn *badger.Txn) error {
 		for _, tg := range vidTags {
@@ -123,6 +146,16 @@ func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
 	}
 	if len(keys) == 0 {
 		return nil
+	}
+	if s.managed {
+		if ts == 0 {
+			return fmt.Errorf("kv: managed DeleteRange needs a timestamp for its tombstones")
+		}
+		ops := make([]Op, 0, len(keys))
+		for _, k := range keys {
+			ops = append(ops, Op{Key: k, Delete: true})
+		}
+		return s.ApplyOpsAt(ts, ops)
 	}
 	wb := s.db.NewWriteBatch()
 	defer wb.Cancel()
