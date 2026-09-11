@@ -32,6 +32,7 @@ type Option func(*startOptions)
 type startOptions struct {
 	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
 	learners int
+	managed  bool
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -39,6 +40,13 @@ type startOptions struct {
 // whatever it registers, per node.
 func WithServices(f func(nodeID uint64) []func(*grpc.Server, *cluster.Node)) Option {
 	return func(o *startOptions) { o.services = f }
+}
+
+// WithManagedStore opens every node's data store in Badger's managed
+// mode, where a write carries an explicit commit timestamp and a read can
+// name one.
+func WithManagedStore() Option {
+	return func(o *startOptions) { o.managed = true }
 }
 
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
@@ -113,6 +121,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// that kills a FOLLOWER saw the leader step down anyway.
 			TickMS:          100,
 			SnapshotEntries: 64,
+			ManagedStore:    o.managed,
 		}
 		if o.services != nil {
 			cfg := c.cfgs[id]

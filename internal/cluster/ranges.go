@@ -165,7 +165,11 @@ func (n *Node) SetRange(ctx context.Context, pid uint32, r kv.VIDRange) error {
 	if err != nil {
 		return err
 	}
-	b, err := encodeBatch(pid, []kv.Op{rangeOp(pid, r)})
+	ts, err := n.commitTS(ctx, pid)
+	if err != nil {
+		return err
+	}
+	b, err := encodeBatch(pid, []kv.Op{rangeOp(pid, r)}, ts)
 	if err != nil {
 		return err
 	}

@@ -148,8 +148,19 @@ type WriteBatch struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Partition the ops belong to. Present so a misrouted batch is detectable
 	// rather than silently applied to the wrong keyspace.
-	Pid           uint32 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
-	Ops           []*Op  `protobuf:"bytes,2,rep,name=ops,proto3" json:"ops,omitempty"`
+	Pid uint32 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Ops []*Op  `protobuf:"bytes,2,rep,name=ops,proto3" json:"ops,omitempty"`
+	// The commit timestamp this batch's versions are written at, on a
+	// managed store.
+	//
+	// Chosen by the PROPOSER and carried here so every replica writes the
+	// same versioned keys. Chosen at apply time instead it would differ per
+	// replica, and the replicas would stop being byte-for-byte identical --
+	// which is the property test/cluster/m2_foundation_test.go exists to
+	// assert, failing in a way that is very hard to read after the fact.
+	//
+	// Zero on an unmanaged store, where it is ignored.
+	CommitTs      uint64 `protobuf:"varint,3,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -196,6 +207,13 @@ func (x *WriteBatch) GetOps() []*Op {
 		return x.Ops
 	}
 	return nil
+}
+
+func (x *WriteBatch) GetCommitTs() uint64 {
+	if x != nil {
+		return x.CommitTs
+	}
+	return 0
 }
 
 type Op struct {
@@ -698,11 +716,12 @@ var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\x13proto/cluster.proto\x12\x14triegraph.cluster.v1\"J\n" +
+	"\x13proto/cluster.proto\x12\x14triegraph.cluster.v1\"g\n" +
 	"\n" +
 	"WriteBatch\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12*\n" +
-	"\x03ops\x18\x02 \x03(\v2\x18.triegraph.cluster.v1.OpR\x03ops\":\n" +
+	"\x03ops\x18\x02 \x03(\v2\x18.triegraph.cluster.v1.OpR\x03ops\x12\x1b\n" +
+	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\":\n" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +

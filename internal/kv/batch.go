@@ -3,6 +3,7 @@ package kv
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -66,9 +67,28 @@ type Op struct {
 // panics there rather than returning an error.
 func (s *Store) Simulate(fn func(*Txn) error) ([]Op, error) {
 	if s.managed {
-		return nil, ErrManaged
+		// A managed read needs an explicit timestamp, and the one this
+		// wants is "everything committed so far": Simulate exists to run
+		// a closure against current state and capture its effects, and
+		// the caller holds a per-partition write lock across Simulate and
+		// the propose precisely so that state cannot move underneath it.
+		//
+		// MaxUint64 is how Badger spells latest in managed mode. It is a
+		// READ timestamp only; nothing is written at it.
+		return s.simulateAt(math.MaxUint64, fn)
 	}
 	t := s.db.NewTransaction(true)
+	defer t.Discard()
+	x := &Txn{t: t}
+	x.Record()
+	if err := fn(x); err != nil {
+		return nil, err
+	}
+	return x.Ops(), nil
+}
+
+func (s *Store) simulateAt(readTs uint64, fn func(*Txn) error) ([]Op, error) {
+	t := s.db.NewTransactionAt(readTs, true)
 	defer t.Discard()
 	x := &Txn{t: t}
 	x.Record()

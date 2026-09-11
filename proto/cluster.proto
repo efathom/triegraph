@@ -15,6 +15,17 @@ message WriteBatch {
   // rather than silently applied to the wrong keyspace.
   uint32 pid = 1;
   repeated Op ops = 2;
+  // The commit timestamp this batch's versions are written at, on a
+  // managed store.
+  //
+  // Chosen by the PROPOSER and carried here so every replica writes the
+  // same versioned keys. Chosen at apply time instead it would differ per
+  // replica, and the replicas would stop being byte-for-byte identical --
+  // which is the property test/cluster/m2_foundation_test.go exists to
+  // assert, failing in a way that is very hard to read after the fact.
+  //
+  // Zero on an unmanaged store, where it is ignored.
+  uint64 commit_ts = 3;
 }
 
 message Op {

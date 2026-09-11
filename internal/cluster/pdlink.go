@@ -156,6 +156,10 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 // briefly unreachable must not stop a store from serving traffic it already
 // has the data for.
 func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
+	// Retained, not just used for heartbeats: on a managed store every
+	// write needs a timestamp that orders across partitions, and PD is
+	// the only thing that can supply one.
+	n.pd.Store(c)
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}

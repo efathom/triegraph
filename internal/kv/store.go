@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -31,6 +32,11 @@ import (
 type Store struct {
 	db      *badger.DB
 	managed bool
+
+	// discard is the safe point: no read below it is answered, because
+	// the versions it would need may already have been reclaimed. See
+	// SetDiscardBelow.
+	discard atomic.Uint64
 
 	// dropMu serialises bulk prefix drops against writes.
 	//
@@ -176,6 +182,13 @@ func (s *Store) UpdateAt(commitTs uint64, fn func(*Txn) error) error {
 // Pass ts=0 for "latest", which works in either mode; a specific ts
 // requires a managed store.
 func (s *Store) ViewAt(ts uint64, fn func(*Txn) error) error {
+	// Refused rather than answered. Below the discard timestamp the
+	// versions this read needs may already be reclaimed, and answering
+	// from whatever survived would be a wrong answer presented as a
+	// correct one.
+	if ts != 0 && ts < s.discard.Load() {
+		return fmt.Errorf("kv: read at ts %d: %w", ts, ErrSnapshotTooOld)
+	}
 	if ts == 0 {
 		return s.db.View(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
 	}
@@ -352,6 +365,31 @@ func (x *Txn) SetEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) e
 	x.touched = append(x.touched, dst)
 	return nil
 }
+
+// ErrSnapshotTooOld is returned by a read below the discard timestamp:
+// the versions it would need may already have been reclaimed, so the
+// answer would be silently wrong rather than merely old.
+var ErrSnapshotTooOld = errors.New("kv: read timestamp is below the discard timestamp")
+
+// SetDiscardBelow tells the store that no reader will ask for a timestamp
+// below ts, which is what lets compaction reclaim superseded versions.
+//
+// Without it a managed store keeps EVERY version forever: Badger cannot
+// know which past timestamps a future read might name, so it must assume
+// all of them. The read cost of a versioned key grows with its version
+// count, so unbounded retention is unbounded read cost -- the same
+// property the Percolator route was rejected for.
+//
+// The caller owns the safe point. It must be at or below the oldest read
+// timestamp any in-flight or future reader can use, or a reader will ask
+// for a snapshot that no longer exists.
+func (s *Store) SetDiscardBelow(ts uint64) {
+	s.discard.Store(ts)
+	s.db.SetDiscardTs(ts)
+}
+
+// DiscardBelow is the current safe point.
+func (s *Store) DiscardBelow() uint64 { return s.discard.Load() }
 
 // RunValueLogGC is invoked by the node's janitor loop (spec §4.5).
 func (s *Store) RunValueLogGC() error { return s.db.RunValueLogGC(0.5) }
