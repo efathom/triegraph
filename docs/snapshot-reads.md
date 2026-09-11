@@ -1,0 +1,142 @@
+# Snapshot-consistent reads
+
+**Date:** 2026-09-10
+**Debt item:** "The Cypher engine is not on the transactional keyspace"
+(M2-5/M2-7)
+**Spec:** `internal_docs/superpowers/specs/2026-09-10-engine-snapshot-reads-design.md`
+
+## What was wrong
+
+Each partition answered from its own applied index, so a traversal
+spanning partitions could see a write that landed mid-traversal. M2-7's
+expansion gate quiesces the graph before asserting anything for exactly
+this reason.
+
+## What changed
+
+A query takes **one read timestamp** and uses it for every partition it
+touches: the local read transaction, the per-partition cursor sources, and
+the expansion RPCs, which previously had no way to carry one. The Ring is
+built at a timestamp too, so analytics does not inherit the inconsistency
+queries just shed.
+
+This runs on Badger's **managed mode**, which was implemented in
+`internal/kv` and had never been switched on. It is **off by default**:
+`cluster.Config.ManagedStore` opts in, and an unmanaged cluster behaves
+exactly as before, with zero meaning "latest" throughout.
+
+## Why not the transactional keyspace
+
+The debt item's title and its symptom are different requirements. The
+title asks for Percolator semantics on every graph row; the symptom asks
+for one consistent read timestamp. `BenchmarkReadCost` in `internal/txn`
+priced the first:
+
+| Committed versions | Direct read | Snapshot read | Ratio |
+|---|---|---|---|
+| 1 | 778 ns | 2.28 µs | 2.9× |
+| 4 | 579 ns | 4.35 µs | 7.5× |
+| 16 | 469 ns | 8.10 µs | 17× |
+| 64 | 454 ns | 20.3 µs | 45× |
+
+A Percolator read is a lock check, a walk of write records newest-first,
+then a data read — so it grows linearly in how often a key has been
+written. On 158M adjacency rows a full scan goes from ~71 s to ~6 min at
+one version and ~21 min at sixteen. That is 3–45× on every traversal row
+to buy conflict detection on rows nothing ever conflicts on.
+
+Badger is internally MVCC already, so reading at an explicit timestamp
+costs essentially nothing: the version machinery is on the path either
+way.
+
+## The recorded objection, resolved
+
+M2-5 wrote that "managed mode conflicts with the replication path plan 1
+established". **The conflict was two `ErrManaged` guards.** `ApplyOps` and
+`Simulate` refused a managed store outright; `ApplyOpsAt` already existed
+for the first, and `Simulate` gained a managed form reading at
+`MaxUint64` — the right read timestamp for it precisely because the caller
+holds a per-partition write lock across Simulate and the propose, so that
+state cannot move underneath it.
+
+The real constraint is subtler and is what shapes the design: replicas
+must stay byte-for-byte identical, so the commit timestamp cannot be
+chosen per replica at apply time. It is chosen once by the proposer and
+travels in `WriteBatch.commit_ts`.
+
+## What the spike found that the design had not
+
+**A managed store keeps every version forever unless told a discard
+timestamp.** Badger cannot know which past timestamp a future read might
+name, so it must assume all of them. Twenty rewrites leave all twenty
+versions readable. That is unbounded read cost — the exact property the
+Percolator route was rejected for, arriving by a different door.
+
+`kv.Store.SetDiscardBelow` wires Badger's `SetDiscardTs`, `ViewAt` refuses
+a read below the safe point with `ErrSnapshotTooOld` rather than answering
+from whichever versions survived, and `server.SafePoint` owns the policy:
+the discard timestamp follows the oldest read still in flight.
+
+A registration that is never released — a crashed query, a coordinator
+that died mid-traversal — expires on a TTL. That is the case that matters
+in production: **a safe point held by a dead reader is indistinguishable
+from one working correctly until the disk fills.** The TTL errs toward the
+recoverable failure (a very long reader finds its snapshot gone and
+retries) over the unrecoverable one.
+
+## The PD coupling this introduces
+
+A managed write needs a timestamp that orders **across** partitions, which
+means PD. Today `cluster.Node.Write` needs no PD at all.
+
+- A managed **multi-partition** cluster without PD is **refused**, loudly.
+  A local counter cannot order against another partition's, and the
+  resulting failure is silent: the write succeeds and the snapshot read it
+  was meant to support returns the wrong moment.
+- A managed **single-partition** cluster falls back to a local counter,
+  which is sound because there is nothing to order against. It is seeded
+  from the store's highest existing version at open — starting from zero
+  over data written at PD timestamps would stamp new writes *below*
+  everything already there, where no current read can see them: accepted,
+  acknowledged, and gone.
+
+## Cost on the path everything currently runs
+
+Managed mode is off by default, so the change must cost an unmanaged
+cluster nothing. Measured on the SF1 synthetic dataset against the warm
+baseline in `docs/m1-6-snb-baseline.md`, p50 per query:
+
+| Query | baseline | after |
+|---|---|---|
+| IC2 | 42.7 ms | 33.8 ms |
+| IC3 | 258 µs | 200 µs |
+| IC7 | 1.34 ms | 1.22 ms |
+| IC8 | 2.73 ms | 2.91 ms |
+| IC11 | 426 µs | 356 µs |
+| *global* tag counts | 4.85 s | 3.84 s |
+| *global* triangle | 1.32 s | 1.13 s |
+
+Every query is the same or marginally faster, which is what a no-op
+should look like: on an unmanaged store the read timestamp is zero and
+every path takes the branch it always took. The spread is run-to-run
+noise on a laptop — these same queries show p99s an order of magnitude
+above their p50s — and none of it should be read as an improvement.
+
+## What this does not give
+
+- **No serializability.** Write skew stays possible (ADR-5).
+- **No write-conflict detection on graph rows.** `internal/txn` remains
+  the answer for cross-partition atomic *writes*; this is about reads.
+- **The race itself is not directly gated.** The test asserts the
+  mechanism end to end — take a timestamp, write to both partitions after
+  it, and a read at that timestamp sees neither while a read at latest
+  sees both, proven against the break. Constructing the actual race needs
+  a write landing atomically on two partitions, or "saw one and not the
+  other" is a legitimate observation of a real intermediate state rather
+  than an inconsistency, and the engine does not write through 2PC.
+- **Managed mode is not exercised at scale.** Every measurement in
+  `docs/m1-6-snb-baseline.md` is from an unmanaged store. Turning it on
+  changes the write path (a PD round trip per write, mitigated by the
+  TSO's leased ranges) and the storage profile (versions retained until
+  the safe point advances), and neither has been measured on a real
+  dataset.
