@@ -265,7 +265,7 @@ func runW1(n *server.Node, seeds []uint64, props []uint16, eid uint16, window ti
 		}
 		reads = append(reads, time.Since(t0))
 		t0 = time.Now()
-		if _, err := expand2(n, vid, eid, 1000); err != nil {
+		if _, err := expand2Direct(n, vid, eid, 1000); err != nil {
 			log.Printf("expansion from %d: %v", vid, err)
 		}
 		hops = append(hops, time.Since(t0))

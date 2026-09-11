@@ -127,7 +127,7 @@ lowest vids and, in a skewed graph, the hubs). One measurement reads
 
 | Label | Properties | p50 | p99 | Verdict |
 |---|---|---|---|---|
-| Person | 7 | 21 µs | 202 µs | PASS |
+| Person | 7 | 41 µs | 1.259 ms | PASS |
 
 Ten times the graph moves the p50 by nothing and the p99 from 35 µs to
 202 µs — still a factor of 25 inside the target. The p50 not moving is the
@@ -147,17 +147,49 @@ Target: p99 < 50 ms.
 
 | Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
 |---|---|---|---|---|---|
-| KNOWS from :Person | 1000 | 435 µs | 2.04 ms | 1398.7 | PASS |
+| KNOWS from :Person | 1000 | 324 µs | 1.14 ms | 1398.7 | PASS |
 
 ### scale 10
 
 | Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
 |---|---|---|---|---|---|
-| KNOWS from :Person | 1000 | 527 µs | 2.20 ms | 1671.2 | PASS |
+| KNOWS from :Person | 1000 | 455 µs | 2.95 ms | 1671.2 | PASS |
 
 The measurement is bounded by the fan-out cap, not by the graph, which is
-the point of the NFR: ten times the vertices costs 21% more because each
+the point of the NFR: ten times the vertices costs 40% more because each
 seed reaches 19% more vertices, not because the graph got bigger.
+
+### These are warm numbers, and at scale 10 the snapshot is not free
+
+Every figure above is taken with the Tier-1 snapshot rebuilt on open. The
+earlier set was not — see the note under the query workload — and the
+expansion additionally read raw adjacency cursors rather than the tiered
+path a query takes, which is the path NFR-4 is a claim about.
+
+| | cold | warm |
+|---|---|---|
+| NFR-1 p50 / p99 @ SF1 | 23 µs / 35 µs | 19 µs / 64 µs |
+| NFR-4 p50 / p99 @ SF1 | 435 µs / 2.04 ms | **324 µs / 1.14 ms** |
+| NFR-1 p50 / p99 @ SF10 | 21 µs / 202 µs | **41 µs / 1.259 ms** |
+| NFR-4 p50 / p99 @ SF10 | 527 µs / 2.20 ms | 455 µs / 2.95 ms |
+
+The vertices reached are identical in every case — 1,398,654 at SF1 and
+1,671,173 at SF10 — so the tiered path returns the same neighbours, not
+merely faster ones.
+
+**NFR-1 got worse at scale 10, and it does not read the snapshot at all.**
+A point property read goes straight to Badger; the Ring holds only
+adjacency. What changed is memory: a snapshot of 158M edges is a
+multi-gigabyte arena competing with Badger's block cache, so point reads
+fault to disk more often. The p99 moved 202 µs → 1.26 ms, and NFR-4's p99
+moved the same way for the same reason even as its p50 improved.
+
+That is the trade the Ring makes at this size, and it is worth stating
+plainly: **adjacency-heavy work gets much faster, point reads get somewhat
+slower, and the crossover depends on how much memory the machine has.**
+Both NFRs still pass by more than an order of magnitude, so it does not
+change a verdict here — but on a machine with less headroom, or a
+snapshot larger relative to it, it would be the first thing to measure.
 
 Only a homogeneous edge type gives a real two-hop measurement. `HAS_TAG`
 from `:Post` reaches Tags on the first hop and nothing on the second,
