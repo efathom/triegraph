@@ -67,7 +67,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	if from == pid || !a.Adjacent(b) || b.Empty() {
 		// Already applied, or not valid against this state. Idempotent
 		// rather than fatal: a replayed entry must not kill the replica.
-		return n.recordApplied(pid, index)
+		return n.recordApplied(pid, index, 0)
 	}
 
 	n.stopGroup(from)

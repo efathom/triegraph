@@ -631,7 +631,13 @@ type TxnCommand struct {
 	// write different records from the same entry.
 	NowMs uint64 `protobuf:"varint,9,opt,name=now_ms,json=nowMs,proto3" json:"now_ms,omitempty"`
 	// RESOLVE: the fate read from the primary.
-	Status        TxnStatus `protobuf:"varint,10,opt,name=status,proto3,enum=triegraph.cluster.v1.TxnStatus" json:"status,omitempty"`
+	Status TxnStatus `protobuf:"varint,10,opt,name=status,proto3,enum=triegraph.cluster.v1.TxnStatus" json:"status,omitempty"`
+	// The Badger version this command's rows land at on a managed store,
+	// chosen once by the proposer -- the same role WriteBatch.commit_ts
+	// plays, and distinct from commit_ts above, which is Percolator's own
+	// commit timestamp and is zero for a prewrite. Zero on an unmanaged
+	// store, where it is ignored.
+	StoreTs       uint64 `protobuf:"varint,11,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -736,6 +742,13 @@ func (x *TxnCommand) GetStatus() TxnStatus {
 	return TxnStatus_TXN_STATUS_PENDING
 }
 
+func (x *TxnCommand) GetStoreTs() uint64 {
+	if x != nil {
+		return x.StoreTs
+	}
+	return 0
+}
+
 // TxnMutation is one key's intended change.
 type TxnMutation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -829,7 +842,7 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\anew_pid\x18\x01 \x01(\rR\x06newPid\x12\x19\n" +
 	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\")\n" +
 	"\fMergeCommand\x12\x19\n" +
-	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\"\xcf\x02\n" +
+	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\"\xea\x02\n" +
 	"\n" +
 	"TxnCommand\x12+\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x1b.triegraph.cluster.v1.TxnOpR\x02op\x12\x10\n" +
@@ -842,7 +855,8 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\tcommit_ts\x18\b \x01(\x04R\bcommitTs\x12\x15\n" +
 	"\x06now_ms\x18\t \x01(\x04R\x05nowMs\x127\n" +
 	"\x06status\x18\n" +
-	" \x01(\x0e2\x1f.triegraph.cluster.v1.TxnStatusR\x06status\"E\n" +
+	" \x01(\x0e2\x1f.triegraph.cluster.v1.TxnStatusR\x06status\x12\x19\n" +
+	"\bstore_ts\x18\v \x01(\x04R\astoreTs\"E\n" +
 	"\vTxnMutation\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x12\n" +

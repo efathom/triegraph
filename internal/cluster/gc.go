@@ -30,15 +30,7 @@ func (n *Node) applyGC(pid uint32, index uint64, c *rpc.GCCommand) error {
 	if err != nil {
 		return fmt.Errorf("cluster: partition %d: gc at %d: %w", pid, index, err)
 	}
-	ops = append(ops, appliedOp(pid, index))
-	if !n.data.Managed() {
-		return n.data.ApplyOps(ops)
-	}
-	if c.GetCommitTs() == 0 {
-		return raftx.Reject(fmt.Errorf(
-			"cluster: partition %d: managed gc carries no commit timestamp", pid))
-	}
-	return n.data.ApplyOpsAt(c.GetCommitTs(), ops)
+	return n.applyOps(pid, c.GetCommitTs(), append(ops, appliedOp(pid, index)))
 }
 
 // ProposeGC replicates a GC of pid at safePoint. Only the leader can

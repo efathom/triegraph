@@ -64,7 +64,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// Already applied, or not valid against this state. Idempotent
 		// rather than fatal: a replayed entry must not kill the replica
 		// applying it.
-		return n.recordApplied(pid, index)
+		return n.recordApplied(pid, index, 0)
 	}
 
 	moved, err := n.data.ExtractRange(pid, splitAt, r.Hi, newPID)

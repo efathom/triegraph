@@ -133,6 +133,13 @@ message TxnCommand {
 
   // RESOLVE: the fate read from the primary.
   TxnStatus status = 10;
+
+  // The Badger version this command's rows land at on a managed store,
+  // chosen once by the proposer -- the same role WriteBatch.commit_ts
+  // plays, and distinct from commit_ts above, which is Percolator's own
+  // commit timestamp and is zero for a prewrite. Zero on an unmanaged
+  // store, where it is ignored.
+  uint64 store_ts = 11;
 }
 
 // TxnOp names the step. UNSPECIFIED is rejected rather than defaulted: a

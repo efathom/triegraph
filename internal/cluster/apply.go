@@ -59,8 +59,31 @@ func appliedOp(pid uint32, index uint64) kv.Op {
 	return kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
 }
 
-func (n *Node) recordApplied(pid uint32, index uint64) error {
-	return n.data.ApplyOps([]kv.Op{appliedOp(pid, index)})
+func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
+	return n.applyOps(pid, storeTS, []kv.Op{appliedOp(pid, index)})
+}
+
+// applyOps lands a replicated batch on either kind of store.
+//
+// On a managed store the version is the timestamp the proposer chose and
+// carried in the command; refusing zero rather than writing at it is what
+// keeps a batch from being accepted and then invisible to every reader.
+//
+// Split and merge pass zero and so are refused on a managed store. That
+// is deliberate and loud: they move rows with DropPrefix and
+// ExtractRange, bulk operations Badger runs outside any transaction and
+// refuses in managed mode, so a managed partition cannot split today no
+// matter what timestamp it carried. Supporting it needs a different
+// mechanism for the bulk move, not a field on the command.
+func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
+	if !n.data.Managed() {
+		return n.data.ApplyOps(ops)
+	}
+	if storeTS == 0 {
+		return raftx.Reject(fmt.Errorf(
+			"cluster: partition %d: managed apply carries no store timestamp", pid))
+	}
+	return n.data.ApplyOpsAt(storeTS, ops)
 }
 
 // apply is the state machine: it runs on every replica, including the one
@@ -106,25 +129,11 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	}
 	// The applied index rides in the SAME batch as the data. kv.ApplyOps is
 	// one Badger write batch, so either both land or neither does.
-	ops = append(ops, appliedOp(pid, index))
-
-	if !n.data.Managed() {
-		return n.data.ApplyOps(ops)
-	}
-	// On a managed store the version is the timestamp, and it comes from
-	// the command. A timestamp chosen here would differ per replica and
-	// the replicas would stop being byte-for-byte identical, which is what
+	// On a managed store the version comes from the command. A timestamp
+	// chosen here would differ per replica and the replicas would stop
+	// being byte-for-byte identical, which is what
 	// TestReplicasConvergeAfterALeaderRestart exists to assert.
-	//
-	// Zero is refused rather than written: version 0 sorts below every
-	// read timestamp, so the batch would be accepted and then invisible to
-	// every reader -- data lost in a way that looks like success.
-	ts := wb.GetCommitTs()
-	if ts == 0 {
-		return raftx.Reject(fmt.Errorf(
-			"cluster: partition %d: managed write carries no commit timestamp", pid))
-	}
-	return n.data.ApplyOpsAt(ts, ops)
+	return n.applyOps(pid, wb.GetCommitTs(), append(ops, appliedOp(pid, index)))
 }
 
 // applyTxn runs one transactional step against this replica's copy.
@@ -160,7 +169,7 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 			return fmt.Errorf("cluster: partition %d: transactional step at %d: %w",
 				pid, index, verdict)
 		}
-		return n.rejectTxn(pid, index, verdict)
+		return n.rejectTxn(pid, index, c.GetStoreTs(), verdict)
 	}
 	if err != nil {
 		return err
@@ -178,11 +187,11 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		// path as a write conflict, applied index included — the previous
 		// version returned here directly, leaving the data store's applied
 		// index behind until some later command advanced it.
-		return n.rejectTxn(pid, index, err)
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
 	// land or neither does.
-	return n.data.ApplyOps(append(ops, appliedOp(pid, index)))
+	return n.applyOps(pid, c.GetStoreTs(), append(ops, appliedOp(pid, index)))
 }
 
 // rejectTxn records a rejected step's applied index and marks the reason as
@@ -197,8 +206,8 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 // That failure is NOT a verdict and is returned unwrapped, which stops the
 // group: a replica that cannot record how far it has applied is a replica
 // that will replay from the wrong place.
-func (n *Node) rejectTxn(pid uint32, index uint64, verdict error) error {
-	if err := n.recordApplied(pid, index); err != nil {
+func (n *Node) rejectTxn(pid uint32, index uint64, storeTS uint64, verdict error) error {
+	if err := n.recordApplied(pid, index, storeTS); err != nil {
 		return fmt.Errorf("cluster: partition %d: record applied index %d: %w", pid, index, err)
 	}
 	return raftx.Reject(verdict)

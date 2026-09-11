@@ -21,7 +21,7 @@ func TestAManagedWriteWithoutATimestampIsRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("a managed batch with no commit timestamp was accepted")
 	}
-	if !strings.Contains(err.Error(), "commit timestamp") {
+	if !strings.Contains(err.Error(), "timestamp") {
 		t.Errorf("error %q does not say what was missing", err)
 	}
 }

@@ -391,6 +391,12 @@ func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) erro
 	if err != nil {
 		return err
 	}
+	// The store version, chosen here so every replica lands the rows at
+	// the same one. Distinct from the Percolator commit_ts the command may
+	// also carry.
+	if c.StoreTs, err = n.commitTS(ctx, pid); err != nil {
+		return err
+	}
 	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
 	if err != nil {
 		return err
