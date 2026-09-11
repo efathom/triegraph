@@ -178,7 +178,7 @@ func nfr(args []string) int {
 		*samples = 1
 	}
 
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -200,6 +200,24 @@ func nfr(args []string) int {
 		log.Printf("edge type %s: %v", *etype, err)
 		return 1
 	}
+
+	// The 2-hop expansion reads through the sampler, which is the TIERED
+	// path -- the Ring where it covers a vertex, Badger where it does not.
+	// Reading raw adjacency cursors instead would measure the storage
+	// layer rather than what an expansion in a query actually costs, and
+	// NFR-4 is a statement about the latter.
+	//
+	// NFR-1 is left on the direct read: "point vertex/property read" is a
+	// storage metric, and properties do not live in the Ring at all.
+	// Restricted to the named edge type, so --type still means what it
+	// says: a sampler opened over every type would expand along all of
+	// them and report a fan-out the flag never asked for.
+	smp, _, err := n.OpenSampler([]uint16{eid}, 0)
+	if err != nil {
+		log.Printf("open sampler: %v", err)
+		return 1
+	}
+	defer smp.Close()
 
 	seeds, err := sampleSeeds(n, lid, *samples)
 	if err != nil {
@@ -234,7 +252,7 @@ func nfr(args []string) int {
 	var reached int64
 	for _, vid := range seeds {
 		start := time.Now()
-		got, err := expand2(n, vid, eid, *fanout)
+		got, err := expand2(smp, vid, *fanout)
 		hop = append(hop, time.Since(start))
 		if err != nil {
 			log.Printf("expansion from %d: %v", vid, err)
@@ -352,36 +370,24 @@ func readVertex(n *server.Node, vid uint64, props []uint16) (int64, error) {
 // returns how many distinct vertices the second hop reached. The cap is
 // NFR-4's own: it names a bounded expansion, and an uncapped one over a
 // hub would measure the hub's degree rather than the traversal.
-func expand2(n *server.Node, src uint64, etype uint16, fanout int) (int, error) {
-	first, err := neighbours(n, src, etype, fanout)
-	if err != nil {
-		return 0, err
-	}
+func expand2(smp *server.RingSampler, src uint64, fanout int) (int, error) {
+	first := neighbours(smp, src, fanout)
 	seen := make(map[uint64]struct{}, len(first)*8)
 	for _, v := range first {
-		second, err := neighbours(n, v, etype, fanout)
-		if err != nil {
-			return 0, err
-		}
-		for _, w := range second {
+		for _, w := range neighbours(smp, v, fanout) {
 			seen[w] = struct{}{}
 		}
 	}
-	return len(seen), nil
+	return len(seen), smp.Err()
 }
 
-func neighbours(n *server.Node, src uint64, etype uint16, limit int) ([]uint64, error) {
-	c, err := n.Store().NewAdjCursor(0, n.PID(), src, etype)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
+func neighbours(smp *server.RingSampler, src uint64, limit int) []uint64 {
 	out := make([]uint64, 0, min(limit, 16))
-	for !c.AtEnd() && len(out) < limit {
-		out = append(out, c.Key())
-		c.Next()
-	}
-	return out, c.Err()
+	smp.OutNeighbors(src, func(w uint64) bool {
+		out = append(out, w)
+		return len(out) < limit
+	})
+	return out
 }
 
 // benchQuery is one measured query. The set is the subset of the LDBC SNB
@@ -691,7 +697,11 @@ func ssppr(args []string) int {
 		*repeat = 1
 	}
 
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	// Rebuilt, not merely opened: OpenSampler only builds a tiered source
+	// when a snapshot exists, so without this FORA samples straight out of
+	// Badger and the walk-table fast path it is designed around is absent
+	// entirely.
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
