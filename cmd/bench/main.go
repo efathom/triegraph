@@ -10,6 +10,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -100,6 +101,7 @@ func load(args []string) int {
 	data := fs.String("data", "", "storage directory (required: an in-memory load is discarded)")
 	input := fs.String("input", "", "LDBC CSV directory")
 	batch := fs.Int("batch", 10_000, "rows per write transaction")
+	managed := fs.Bool("managed", false, "open the store in Badger's managed mode (versioned; snapshot reads)")
 	_ = fs.Parse(args)
 	if *input == "" {
 		log.Print("--input is required")
@@ -111,7 +113,7 @@ func load(args []string) int {
 		log.Print("--data is required: a load with no storage directory is discarded on exit")
 		return 2
 	}
-	n, err := server.Open(server.Options{Dir: *data, PID: 1})
+	n, err := server.Open(server.Options{Dir: *data, PID: 1, Managed: *managed})
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -138,6 +140,12 @@ func load(args []string) int {
 		return 1
 	}
 	fmt.Printf("loaded %d vertices, %d edges in %s\n", rep.Vertices, rep.Edges, rep.Elapsed)
+	if *managed {
+		if err := os.WriteFile(filepath.Join(*data, managedMarker), nil, 0o644); err != nil {
+			log.Printf("marking the store managed: %v", err)
+			return 1
+		}
+	}
 
 	// Build the Tier-1 snapshot here so the load's own cost is reported.
 	//
@@ -476,9 +484,13 @@ var interactive = []benchQuery{
 // tiered one. Every number this harness produced before this existed was
 // a cold-path number.
 func openForRead(dir string) (*server.Node, error) {
-	n, err := server.Open(server.Options{Dir: dir, PID: 1, InMemory: dir == ""})
+	managed := storeIsManaged(dir)
+	n, err := server.Open(server.Options{Dir: dir, PID: 1, InMemory: dir == "", Managed: managed})
 	if err != nil {
 		return nil, err
+	}
+	if managed {
+		log.Print("store is managed: reads are at a timestamp")
 	}
 	start := time.Now()
 	if err := n.RebuildSnapshot(context.Background()); err != nil {
@@ -488,6 +500,23 @@ func openForRead(dir string) (*server.Node, error) {
 	log.Printf("snapshot: %d edges in %s", n.SnapshotEdges(), time.Since(start).Round(time.Millisecond))
 	return n, nil
 }
+
+// storeIsManaged reports whether a directory was loaded managed.
+//
+// A managed and an unmanaged Badger directory are not interchangeable --
+// opening one as the other panics deep in Badger on the first read -- and
+// the caller of a read-only subcommand should not have to remember which
+// flag the load used. `load --managed` leaves a marker file; its presence
+// is the answer.
+func storeIsManaged(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, managedMarker))
+	return err == nil
+}
+
+const managedMarker = "MANAGED"
 
 func query(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)

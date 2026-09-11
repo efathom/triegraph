@@ -316,3 +316,19 @@ func TestExternalIDIsStoredForEveryEntity(t *testing.T) {
 		}
 	}
 }
+
+// A missing input directory must be an error, not an empty load. Every
+// vertex file is optional -- a dataset may legitimately omit one -- so
+// with no directory at all the loader found nothing to open and reported
+// success with zero rows. A benchmark then ran against an empty store
+// and printed numbers for it.
+func TestAMissingInputDirectoryIsAnError(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist"), n, Options{}); err == nil {
+		t.Fatal("loading from a directory that does not exist reported success")
+	}
+}
