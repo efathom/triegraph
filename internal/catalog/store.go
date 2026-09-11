@@ -111,7 +111,7 @@ func (c *KV) ensure(n ns, name string) (uint16, error) {
 	c.toName[n][id] = name
 	c.mu.Unlock()
 
-	if err := c.store.Update(func(x *kv.Txn) error {
+	if err := c.store.UpdateAuto(func(x *kv.Txn) error {
 		return x.Set(nameKey(c.pid, n, id), []byte(name))
 	}); err != nil {
 		// Roll the in-memory mapping back; the id itself is burned, which

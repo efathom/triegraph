@@ -40,16 +40,7 @@ import (
 // is argued rather than tested -- but a counter above every live read is
 // free to produce (one MaxVersion call per rebuild, next to a full scan)
 // and cannot be collected out from under a reader.
-func (n *Node) writeDerived(fn func(*kv.Txn) error) error {
-	if !n.store.Managed() {
-		return n.store.Update(fn)
-	}
-	ops, err := n.store.Simulate(fn)
-	if err != nil {
-		return err
-	}
-	return n.store.ApplyOpsAt(n.store.MaxVersion()+1, ops)
-}
+func (n *Node) writeDerived(fn func(*kv.Txn) error) error { return n.store.UpdateAuto(fn) }
 
 // RebuildSnapshot rebuilds the Tier-1 snapshot from the latest state.
 func (n *Node) RebuildSnapshot(ctx context.Context) error {

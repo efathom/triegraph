@@ -115,13 +115,14 @@ func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
 	if size <= 0 {
 		size = DefaultPlanCacheSize
 	}
-	return &Node{
+	n := &Node{
 		store: s, cat: cat, pid: pid,
 		cache: map[string]*list.Element{},
 		lru:   list.New(),
 		cap:   size,
 		dirty: map[uint64]struct{}{},
-	}, nil
+	}
+	return n, nil
 }
 
 func (n *Node) Close() error {
@@ -592,18 +593,24 @@ func planEdgeTypes(n plan.Node) []uint16 {
 // it leaves the snapshot claiming to be complete for a vertex it is not.
 func (n *Node) Write(fn func(*kv.Txn) error) error {
 	var touched []uint64
-	if err := n.store.Update(func(x *kv.Txn) error {
+	record := func(x *kv.Txn) error {
 		if err := fn(x); err != nil {
 			return err
 		}
 		touched = append(touched, x.Touched()...)
 		return nil
-	}); err != nil {
+	}
+	if err := n.write(record); err != nil {
 		return err
 	}
 	n.markDirty(touched)
 	return nil
 }
+
+// write runs one write transaction on either kind of store. This node
+// is a single partition with nothing to order against, which is exactly
+// the case kv.Store.UpdateAuto's local counter is sound for.
+func (n *Node) write(fn func(*kv.Txn) error) error { return n.store.UpdateAuto(fn) }
 
 func (n *Node) markDirty(vids []uint64) {
 	if len(vids) == 0 {
