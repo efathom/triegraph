@@ -1,11 +1,34 @@
 package txn
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
 	"triegraph/internal/kv"
 )
+
+// ErrSnapshotTooOld is returned by a read below the partition's safe
+// point. The versions it would need may already be reclaimed, and
+// answering from whatever survived would be a wrong answer that looks
+// exactly like a right one.
+var ErrSnapshotTooOld = errors.New("txn: read timestamp is below the GC safe point")
+
+// SafePoint is how far GC has advanced in pid: no read below it is
+// answered. Zero means GC has never run.
+func SafePoint(x *kv.Txn, pid uint32) (uint64, error) {
+	v, err := x.Get(kv.TxnGCSafePointKey(pid))
+	if errors.Is(err, kv.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(v) != 8 {
+		return 0, fmt.Errorf("%w: safe point is %d bytes, want 8", ErrCorruptRecord, len(v))
+	}
+	return binary.BigEndian.Uint64(v), nil
+}
 
 // Reclaimed counts what one GC pass removed.
 type Reclaimed struct {
@@ -47,6 +70,16 @@ func GC(x *kv.Txn, pid uint32, safePoint uint64) (Reclaimed, error) {
 	if safePoint == 0 {
 		return out, nil
 	}
+	// Monotonic. A GC at a lower point than one already applied must not
+	// un-refuse reads the higher one made unsafe, and there is nothing
+	// below the recorded point left to reclaim anyway.
+	cur, err := SafePoint(x, pid)
+	if err != nil {
+		return out, err
+	}
+	if safePoint <= cur {
+		return out, nil
+	}
 
 	// One pass over the write family for the whole partition. Records
 	// for one key are contiguous and newest-first (the timestamp is
@@ -59,7 +92,7 @@ func GC(x *kv.Txn, pid uint32, safePoint uint64) (Reclaimed, error) {
 	flush := func() {
 		curKey, keptOne = nil, false
 	}
-	err := x.ScanPrefix(kv.PartitionTagPrefix(pid, kv.TagTxnWrite), func(k, v []byte) error {
+	err = x.ScanPrefix(kv.PartitionTagPrefix(pid, kv.TagTxnWrite), func(k, v []byte) error {
 		userKey, commitTS, ok := kv.ParseVersionedKey(k)
 		if !ok {
 			return nil
@@ -102,6 +135,14 @@ func GC(x *kv.Txn, pid uint32, safePoint uint64) (Reclaimed, error) {
 	})
 	if err != nil {
 		return out, fmt.Errorf("txn: gc scan partition %d: %w", pid, err)
+	}
+
+	// The safe point is recorded in the SAME transaction as the deletes,
+	// so a read can never observe reclaimed versions without also
+	// observing the point that would have refused it.
+	if err := x.Set(kv.TxnGCSafePointKey(pid),
+		binary.BigEndian.AppendUint64(nil, safePoint)); err != nil {
+		return out, err
 	}
 
 	// Deletes happen after the scan, not during it: mutating the keyspace

@@ -40,6 +40,14 @@ func IsLocked(err error) (Lock, []byte, bool) {
 // Three steps: check for a lock that could affect this snapshot, find the
 // newest commit record at or below readTS, then read the version it names.
 func Get(x *kv.Txn, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
+	// Refused, not answered. Below the safe point the versions this read
+	// needs may be gone, and whatever survived would look like data.
+	if safe, err := SafePoint(x, pid); err != nil {
+		return nil, false, err
+	} else if readTS < safe {
+		return nil, false, fmt.Errorf("read at %d, safe point %d: %w", readTS, safe, ErrSnapshotTooOld)
+	}
+
 	// A lock ABOVE readTS belongs to a transaction that started after our
 	// snapshot and cannot affect it, however far along it is. Blocking on
 	// every lock would let one long transaction stall every reader.

@@ -86,6 +86,8 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 		return n.applyMerge(pid, index, c.Merge)
 	case *rpc.ClusterCommand_Txn:
 		return n.applyTxn(pid, index, c.Txn)
+	case *rpc.ClusterCommand_Gc:
+		return n.applyGC(pid, index, c.Gc)
 	}
 	return raftx.Reject(fmt.Errorf(
 		"cluster: partition %d: unrecognised command at index %d", pid, index))

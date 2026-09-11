@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"errors"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -252,5 +253,51 @@ func TestGCAtZeroReclaimsNothing(t *testing.T) {
 	r := runGC(t, s, 0)
 	if r.Writes != 0 || r.Data != 0 {
 		t.Errorf("GC at safe point 0 reclaimed %d writes and %d data", r.Writes, r.Data)
+	}
+}
+
+// GC records how far it has advanced, and a read below that must be
+// REFUSED. The versions such a read would need are gone, and answering
+// from whatever survived is a wrong answer that looks exactly like a
+// right one -- the worst outcome available.
+func TestAReadBelowTheSafePointIsRefused(t *testing.T) {
+	key := []byte("k")
+	s := historyOf(t, key,
+		version{10, KindPut, "v10"},
+		version{20, KindPut, "v20"},
+		version{30, KindPut, "v30"},
+	)
+	runGC(t, s, 25)
+
+	err := s.ViewAt(0, func(x *kv.Txn) error {
+		_, _, err := Get(x, 1, key, 15)
+		return err
+	})
+	if !errors.Is(err, ErrSnapshotTooOld) {
+		t.Errorf("read at 15 below safe point 25 returned %v, want ErrSnapshotTooOld", err)
+	}
+	// At and above the safe point, reads are unaffected.
+	if got, _ := readAt(t, s, key, 25); got != "v20" {
+		t.Errorf("read at the safe point = %q, want v20", got)
+	}
+}
+
+// The safe point never moves backwards. A second GC at a lower point
+// must not un-refuse reads that a higher one already made unsafe.
+func TestTheSafePointIsMonotonic(t *testing.T) {
+	key := []byte("k")
+	s := historyOf(t, key, version{10, KindPut, "v10"}, version{20, KindPut, "v20"})
+	runGC(t, s, 25)
+	runGC(t, s, 15)
+	var got uint64
+	if err := s.ViewAt(0, func(x *kv.Txn) error {
+		var err error
+		got, err = SafePoint(x, 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got != 25 {
+		t.Errorf("safe point is %d after GC at 25 then 15, want 25", got)
 	}
 }

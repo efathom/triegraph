@@ -49,7 +49,25 @@ message ClusterCommand {
     SplitCommand split = 2;
     MergeCommand merge = 3;
     TxnCommand txn = 4;
+    GCCommand gc = 5;
   }
+}
+
+// GCCommand reclaims MVCC versions in the transactional keyspace that no
+// reader at or above safe_point can observe.
+//
+// A command rather than a local janitor because GC deletes rows: run
+// locally on a timer, replicas would reclaim at different moments and
+// stop being byte-for-byte identical. Proposed by the leader, applied by
+// every replica in log order, it is just another deterministic mutation.
+message GCCommand {
+  uint32 pid = 1;
+  // No reader will use a timestamp below this. The proposer's promise;
+  // see txn.GC for what happens to reads below it afterwards.
+  uint64 safe_point = 2;
+  // As on WriteBatch: the Badger version the deletes land at on a managed
+  // store, chosen once by the proposer. Zero on an unmanaged store.
+  uint64 commit_ts = 3;
 }
 
 // SplitCommand cuts a partition at a vertex id.
