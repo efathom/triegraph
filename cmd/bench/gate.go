@@ -9,6 +9,8 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"os"
+	"runtime/pprof"
 	"sort"
 	"time"
 
@@ -41,13 +43,27 @@ func gate(args []string) int {
 	k := fs.Int("k", 20, "top-k for recall")
 	reference := fs.Bool("reference", true,
 		"score PageRank against a dense reference; off asserts only the properties that need none")
+	cpuprofile := fs.String("cpuprofile", "", "write a CPU profile here")
 	_ = fs.Parse(args)
+	if *cpuprofile != "" {
+		f, err := os.Create(*cpuprofile)
+		if err != nil {
+			log.Printf("create profile: %v", err)
+			return 1
+		}
+		defer func() { _ = f.Close() }()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			log.Printf("start profile: %v", err)
+			return 1
+		}
+		defer pprof.StopCPUProfile()
+	}
 	if *data == "" {
 		log.Print("--data is required")
 		return 2
 	}
 
-	n, err := server.Open(server.Options{Dir: *data, PID: 1})
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1

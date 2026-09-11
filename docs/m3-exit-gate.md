@@ -33,7 +33,7 @@ a client takes, rather than through the algorithm package in isolation.
 | Mass (should be 1) | 0.999972740 | 0.999939926 |
 | Worst relative error | 6.29e-05 | 7.82e-05 |
 | Band | 1e-4 | 1e-4 |
-| Engine wall time | 2 m 10 s | 18 m 53 s |
+| Engine wall time | 33.6 s | 4 m 50 s |
 | Reference (200 iterations) | 0.38 s | 1.58 s |
 
 Both pass, and both pass with **less than a factor of two of headroom**
@@ -67,10 +67,46 @@ Both uses are now relative to the mean score, bounding the loss at
 PageRank fixture is five vertices, where the two forms differ by a factor
 of five and both look correct.
 
-**It cost 67× in runtime.** At 87,586 vertices a default-tolerance run
-went from 16 s to 18 m 33 s, because the residue cutoff no longer prunes
-aggressively. That is the price of converging to the accuracy the
+**It cost about 17× in runtime.** At 87,586 vertices a default-tolerance
+run went from 16 s to 4 m 50 s, because the residue cutoff no longer
+prunes aggressively. That is the price of converging to the accuracy the
 tolerance names; the tolerance is the knob for trading it back.
+
+*(This was first recorded as 67×, from an 18 m 33 s run. That number was
+inflated by a harness defect — see below — and about three quarters of
+the apparent slowdown was the harness, not the fix.)*
+
+### The harness was measuring a cold path
+
+**The Tier-1 Ring is arena-resident, so it does not survive the process
+that built it.** `triegraph-bench load` builds one and exits; every other
+subcommand reopened the directory and read raw Badger, with no snapshot
+at all. `load`'s own comment said it built the snapshot "so `query`
+measures the tiered read path rather than a cold Badger-only one" — which
+the process boundary defeated, and nothing checked.
+
+Profiling the real run is what exposed it, after a benchmark pointed the
+wrong way. An in-memory fragment profiled as 80% map operations; the real
+run profiled as **93% scheduler churn** — `pthread_cond_signal` 53%,
+`usleep` 26% out of `runqgrab` and `osyield` — with cursor work in single
+digits. That is tens of millions of Badger iterator opens, one per edge
+type per vertex per push round, because PIE was reading adjacency from
+the store rather than from the snapshot.
+
+Routing PIE through the tiered source first gave 2 m 8 s → 2 m 2 s, and
+that near-zero result is what proved the snapshot was nil rather than
+slow. Rebuilding it on open:
+
+| | before | after | rebuild cost |
+|---|---|---|---|
+| 31,768 vertices | 2 m 2 s | **33.6 s** | 36 ms |
+| 87,586 vertices | 18 m 53 s | **4 m 50 s** | 187 ms |
+
+Results are identical to every digit — mass and worst relative error
+unchanged — so this is purely the read path.
+
+**Every `cmd/bench` number taken before this was a cold-path number**,
+including the Interactive query latencies in `docs/m1-6-snb-baseline.md`.
 
 ### A correction to the first diagnosis
 

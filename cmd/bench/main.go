@@ -139,8 +139,11 @@ func load(args []string) int {
 	}
 	fmt.Printf("loaded %d vertices, %d edges in %s\n", rep.Vertices, rep.Edges, rep.Elapsed)
 
-	// Build the Tier-1 snapshot so `query` measures the tiered read path
-	// rather than a cold Badger-only one.
+	// Build the Tier-1 snapshot here so the load's own cost is reported.
+	//
+	// It does NOT carry over to a later `query` or `gate`: the Ring is
+	// arena-resident and dies with this process, so every subcommand that
+	// reads has to rebuild it after opening. See openForRead.
 	start := time.Now()
 	if err := n.RebuildSnapshot(context.Background()); err != nil {
 		log.Printf("snapshot: %v", err)
@@ -464,13 +467,35 @@ var interactive = []benchQuery{
 	},
 }
 
+// openForRead opens a node AND rebuilds its Tier-1 snapshot.
+//
+// The rebuild is not optional bookkeeping. The Ring lives in an arena in
+// memory, so it does not survive the process that built it: a subcommand
+// that opens a loaded directory and starts reading has no snapshot at
+// all, and measures the cold Badger path while believing it measures the
+// tiered one. Every number this harness produced before this existed was
+// a cold-path number.
+func openForRead(dir string) (*server.Node, error) {
+	n, err := server.Open(server.Options{Dir: dir, PID: 1, InMemory: dir == ""})
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		_ = n.Close()
+		return nil, fmt.Errorf("rebuild the Tier-1 snapshot: %w", err)
+	}
+	log.Printf("snapshot: %d edges in %s", n.SnapshotEdges(), time.Since(start).Round(time.Millisecond))
+	return n, nil
+}
+
 func query(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)
 	data := fs.String("data", "", "storage directory (empty = in-memory)")
 	repeat := fs.Int("repeat", 20, "runs per query")
 	explain := fs.Bool("explain", false, "print each query's plan instead of timing it")
 	_ = fs.Parse(args)
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1

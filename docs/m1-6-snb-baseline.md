@@ -151,13 +151,43 @@ which one.
 
 | Query | p50 | p95 | p99 |
 |---|---|---|---|
-| IC2 friends' recent messages | 44.1 ms | 205 ms | 1.995 s |
-| IC3 friends in a country | 481 µs | 593 µs | 881 µs |
-| IC7 who liked my posts | 1.34 ms | 4.10 ms | 193 ms |
-| IC8 replies to my posts | 1.63 ms | 5.68 ms | 254 ms |
-| IC11 friends working at companies | 642 µs | 1.59 ms | 40.7 ms |
-| *global* tag counts on posts | 5.33 s | 5.78 s | 5.99 s |
-| *global* triangle count (WCOJ) | 36.7 s | 37.1 s | 37.2 s |
+| IC2 friends' recent messages | 42.7 ms | 190 ms | 2.424 s |
+| IC3 friends in a country | 258 µs | 414 µs | 1.92 ms |
+| IC7 who liked my posts | 1.34 ms | 3.61 ms | 135 ms |
+| IC8 replies to my posts | 2.73 ms | 9.90 ms | 941 ms |
+| IC11 friends working at companies | 426 µs | 1.00 ms | 29.3 ms |
+| *global* tag counts on posts | 4.85 s | 4.87 s | 4.97 s |
+| *global* triangle count (WCOJ) | 1.32 s | 1.33 s | 1.33 s |
+
+### These replace a set of cold-path numbers
+
+**The Tier-1 Ring is arena-resident and does not survive the process that
+built it.** `triegraph-bench load` builds one and exits; every other
+subcommand reopened the directory and read raw Badger with no snapshot at
+all. `load`'s own comment claimed it built the snapshot "so `query`
+measures the tiered read path rather than a cold Badger-only one", which
+the process boundary defeated and nothing checked. Every subcommand that
+reads now rebuilds it on open — 9.8 s for this dataset's 15.8M edges — and
+reports the cost.
+
+What that changes depends entirely on the query:
+
+| | cold | warm |
+|---|---|---|
+| IC2 p50 | 44.1 ms | 42.7 ms |
+| IC7 p50 | 1.34 ms | 1.34 ms |
+| IC11 p50 | 642 µs | 426 µs |
+| *global* triangle p50 | 36.7 s | **1.32 s** |
+
+The seeded Interactive queries barely move. They are seeded — they touch
+one person's neighbourhood — so the per-cursor cost of the cold path is
+amortised over very little work, and the differences here are within the
+run-to-run noise their p99s already show.
+
+The triangle count is **28× faster**, and that is the result worth
+reading: it intersects adjacency repeatedly, which is precisely the
+access pattern an arena-resident snapshot exists to serve. NFR-5 is that
+query's shape.
 
 The two marked *global* are not Interactive reads and are labelled so
 they are not mistaken for them: no LDBC complex read scans a whole label.
