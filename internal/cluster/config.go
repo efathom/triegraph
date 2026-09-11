@@ -75,6 +75,15 @@ type Config struct {
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`
+
+	// MVCCGCHorizon is how far behind the wall clock the transactional
+	// keyspace's GC safe point trails. A snapshot read older than this is
+	// refused with txn.ErrSnapshotTooOld rather than answered from
+	// reclaimed versions, so it must sit far above any read a client is
+	// expected to hold, and above the Percolator lock TTL so no live
+	// transaction's versions are ever reclaimed. 0 means the default, 10
+	// minutes; anything under a minute is clamped up. See Node.RunGC.
+	MVCCGCHorizon time.Duration `json:"mvcc_gc_horizon,omitempty"`
 	// SnapshotEntries is how many applied entries to accumulate before
 	// taking a snapshot; 0 means raftx's default.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`

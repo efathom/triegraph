@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -173,6 +174,11 @@ func Open(cfg Config) (*Node, error) {
 		// replays from the data store's. See GCConfig.AppliedFloor.
 		AppliedFloor: n.appliedFloor,
 	})
+	horizon := cfg.MVCCGCHorizon
+	if horizon == 0 {
+		horizon = 10 * time.Minute
+	}
+	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
 	return n, nil
 }
 
