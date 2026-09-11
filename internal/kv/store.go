@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,10 @@ type Store struct {
 	// the versions it would need may already have been reclaimed. See
 	// SetDiscardBelow.
 	discard atomic.Uint64
+
+	// autoTS is the commit counter UpdateAuto uses on a managed store.
+	// Seeded from MaxVersion at open; see UpdateAuto for why.
+	autoTS atomic.Uint64
 
 	// dropMu serialises bulk prefix drops against writes.
 	//
@@ -142,7 +147,11 @@ func Open(opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kv: open badger: %w", err)
 	}
-	return &Store{db: db, managed: o.Managed}, nil
+	st := &Store{db: db, managed: o.Managed}
+	if o.Managed {
+		st.autoTS.Store(db.MaxVersion())
+	}
+	return st, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -152,6 +161,30 @@ func (s *Store) Managed() bool { return s.managed }
 
 // Update runs fn in a read-write transaction, letting Badger assign the
 // commit timestamp. Unmanaged stores only — a managed store must use
+// UpdateAuto runs one write transaction on either kind of store.
+//
+// Unmanaged, it is Update. Managed, it stamps the write with a local
+// counter -- which is sound ONLY where there is nothing to order against:
+// a single-node store, or a single partition with no PD. A cluster with
+// several partitions must not use this, because a local counter does not
+// order across partitions and the failure is silent; cluster.Node takes
+// its timestamps from PD instead.
+//
+// The counter is seeded from the store's highest existing version at
+// open. Starting from zero over data written at higher timestamps would
+// stamp new writes underneath it, where no read at a current timestamp
+// can see them: accepted, acknowledged and gone.
+func (s *Store) UpdateAuto(fn func(*Txn) error) error {
+	if !s.managed {
+		return s.Update(fn)
+	}
+	ops, err := s.Simulate(fn)
+	if err != nil {
+		return err
+	}
+	return s.ApplyOpsAt(s.autoTS.Add(1), ops)
+}
+
 // UpdateAt (single-partition txns commit through the Raft apply path in
 // production; direct Update is the single-node/test path).
 func (s *Store) Update(fn func(*Txn) error) error {
@@ -251,16 +284,28 @@ func (x *Txn) Discard() { x.t.Discard() }
 // the persistent-snapshot path for a Result that outlives a single ViewAt
 // (a Bolt query streams rows after the plan is compiled).
 func (s *Store) NewReadTxn(ts uint64) (*Txn, error) {
-	var t *badger.Txn
-	switch {
-	case ts == 0:
-		t = s.db.NewTransaction(false)
-	case !s.managed:
+	if ts != 0 && !s.managed {
 		return nil, ErrUnmanaged
-	default:
-		t = s.db.NewTransactionAt(ts, false)
 	}
-	return &Txn{t: t}, nil
+	return &Txn{t: s.readTxn(ts)}, nil
+}
+
+// readTxn opens a Badger read transaction at ts, where zero means latest
+// on either kind of store.
+//
+// The managed case is the one to get right: Badger's plain NewTransaction
+// PANICS on a managed DB ("ReadTs should not be retrieved for managed
+// DB"), and every pre-managed caller passes zero. MaxUint64 is how Badger
+// spells latest in managed mode.
+func (s *Store) readTxn(ts uint64) *badger.Txn {
+	switch {
+	case !s.managed:
+		return s.db.NewTransaction(false)
+	case ts == 0:
+		return s.db.NewTransactionAt(math.MaxUint64, false)
+	default:
+		return s.db.NewTransactionAt(ts, false)
+	}
 }
 
 var ErrNotFound = errors.New("kv: not found")

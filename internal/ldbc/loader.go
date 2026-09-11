@@ -35,6 +35,15 @@ func Load(dir string, n *server.Node, opts Options) (Report, error) {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 1000
 	}
+	// Every individual file is optional, because a dataset may omit one.
+	// The directory is not: with no directory at all there is nothing to
+	// open, and reporting a successful zero-row load let a benchmark run
+	// against an empty store and print numbers for it.
+	if st, err := os.Stat(dir); err != nil {
+		return Report{}, fmt.Errorf("ldbc: input directory: %w", err)
+	} else if !st.IsDir() {
+		return Report{}, fmt.Errorf("ldbc: input %q is not a directory", dir)
+	}
 	start := time.Now()
 	l := New(n)
 	if err := l.registerSchema(); err != nil {

@@ -52,15 +52,10 @@ func (s *Store) NewAdjInCursor(ts uint64, pid uint32, dst uint64, etype uint16) 
 }
 
 func (s *Store) newAdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, reverse bool) (*AdjCursor, error) {
-	var txn *badger.Txn
-	switch {
-	case ts == 0:
-		txn = s.db.NewTransaction(false)
-	case !s.managed:
+	if ts != 0 && !s.managed {
 		return nil, ErrUnmanaged
-	default:
-		txn = s.db.NewTransactionAt(ts, false)
 	}
+	txn := s.readTxn(ts)
 	var prefix []byte
 	if reverse {
 		prefix = AdjInPrefix(pid, vid, etype)
