@@ -26,9 +26,12 @@ const DefaultPlanCacheSize = 512
 
 // Options configures a Node.
 type Options struct {
-	Dir           string
-	PID           uint32
-	InMemory      bool
+	Dir      string
+	PID      uint32
+	InMemory bool
+	// Managed opens the store in Badger's managed mode, where a write
+	// carries an explicit commit timestamp and a read can name one.
+	Managed       bool
 	PlanCacheSize int
 }
 
@@ -84,7 +87,7 @@ type cacheEntry struct {
 
 // Open opens the store and catalog for a partition.
 func Open(opts Options) (*Node, error) {
-	s, err := kv.Open(kv.Options{Dir: opts.Dir, InMemory: opts.InMemory})
+	s, err := kv.Open(kv.Options{Dir: opts.Dir, InMemory: opts.InMemory, Managed: opts.Managed})
 	if err != nil {
 		return nil, err
 	}

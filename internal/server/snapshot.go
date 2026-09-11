@@ -22,7 +22,44 @@ import (
 //
 // M1 rebuilds on demand (tests and triegraph-bench load); wiring it to
 // Badger's compaction callback is M2 work.
+// writeDerived writes state the rebuild recomputed -- the per-direction
+// degree counters -- which is derived from the graph rather than part of
+// it.
+//
+// On a managed store it needs a commit timestamp, and it must be ABOVE
+// everything already stored: these counters are read by the planner at
+// latest, so one written below an existing version would be invisible and
+// the cost model would go on using the previous rebuild's numbers. The
+// store's max version is consulted once per rebuild, which is free next
+// to the full scan that just ran.
+func (n *Node) writeDerived(fn func(*kv.Txn) error) error {
+	if !n.store.Managed() {
+		return n.store.Update(fn)
+	}
+	ops, err := n.store.Simulate(fn)
+	if err != nil {
+		return err
+	}
+	return n.store.ApplyOpsAt(n.store.MaxVersion()+1, ops)
+}
+
+// RebuildSnapshot rebuilds the Tier-1 snapshot from the latest state.
 func (n *Node) RebuildSnapshot(ctx context.Context) error {
+	return n.RebuildSnapshotAt(ctx, 0)
+}
+
+// RebuildSnapshotAt rebuilds the Tier-1 snapshot as of readTS.
+//
+// The timestamp matters because the rebuild SCANS: with none, a managed
+// store reads each key at whatever was latest when the scan reached it,
+// and the resulting Ring is a graph that never existed -- one edge as of
+// one instant, another as of a later one. That is the inconsistency this
+// work removes from queries, and a snapshot without a timestamp would
+// hand it to every analytics run instead.
+//
+// Zero means latest, which is what an unmanaged store has and what every
+// caller predating managed mode wants.
+func (n *Node) RebuildSnapshotAt(ctx context.Context, readTS uint64) error {
 	n.snapMu.Lock()
 	n.dirty = map[uint64]struct{}{}
 	// Writes landing between here and the publish below may be missing
@@ -67,7 +104,7 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 		}
 		s.add(vid)
 	}
-	if err := n.store.ViewAt(0, func(x *kv.Txn) error {
+	if err := n.store.ViewAt(readTS, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.AdjOutPrefix(n.pid, 0, 0)[:kv.HdrLen], func(k, v []byte) error {
 			select {
 			case <-ctx.Done():
@@ -90,7 +127,7 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 		return err
 	}
 
-	if err := n.store.Update(func(x *kv.Txn) error {
+	writeCounters := func(x *kv.Txn) error {
 		for et, s := range outSrc {
 			if err := x.SetCounter(kv.OutSourceCountKey(n.pid, et), uint64(s.len())); err != nil {
 				return err
@@ -102,7 +139,8 @@ func (n *Node) RebuildSnapshot(ctx context.Context) error {
 			}
 		}
 		return nil
-	}); err != nil {
+	}
+	if err := n.writeDerived(writeCounters); err != nil {
 		return err
 	}
 
