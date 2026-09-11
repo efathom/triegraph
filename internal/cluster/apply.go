@@ -30,7 +30,7 @@ func encodeBatch(pid uint32, ops []kv.Op, commitTS uint64) ([]byte, error) {
 func encodeSnapshotBatch(pid uint32, ops []kv.Op) ([]byte, error) {
 	wb := &rpc.WriteBatch{Pid: pid, Ops: make([]*rpc.Op, 0, len(ops))}
 	for _, op := range ops {
-		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete})
+		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete, Version: op.Version})
 	}
 	return proto.Marshal(wb)
 }

@@ -223,7 +223,13 @@ type Op struct {
 	// del distinguishes a delete from a set-to-empty. They are different
 	// operations and an empty val is a legitimate value in this keyspace —
 	// vertex stubs and in-edge rows are both written with nil values.
-	Del           bool `protobuf:"varint,3,opt,name=del,proto3" json:"del,omitempty"`
+	Del bool `protobuf:"varint,3,opt,name=del,proto3" json:"del,omitempty"`
+	// version is the Badger version this row is written at, on a managed
+	// store. Carried by a snapshot -- every version of every key, tombstones
+	// included -- so the replica installing it ends up with the history its
+	// peers have, not just their latest values. Zero on an unmanaged store,
+	// and on a live WriteBatch, whose rows take the batch's commit_ts.
+	Version       uint64 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -277,6 +283,13 @@ func (x *Op) GetDel() bool {
 		return x.Del
 	}
 	return false
+}
+
+func (x *Op) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
 }
 
 // ClusterCommand is one entry in a partition's Raft log.
@@ -821,11 +834,12 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"WriteBatch\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12*\n" +
 	"\x03ops\x18\x02 \x03(\v2\x18.triegraph.cluster.v1.OpR\x03ops\x12\x1b\n" +
-	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\":\n" +
+	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\"T\n" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
-	"\x03del\x18\x03 \x01(\bR\x03del\"\xb2\x02\n" +
+	"\x03del\x18\x03 \x01(\bR\x03del\x12\x18\n" +
+	"\aversion\x18\x04 \x01(\x04R\aversion\"\xb2\x02\n" +
 	"\x0eClusterCommand\x128\n" +
 	"\x05write\x18\x01 \x01(\v2 .triegraph.cluster.v1.WriteBatchH\x00R\x05write\x12:\n" +
 	"\x05split\x18\x02 \x01(\v2\".triegraph.cluster.v1.SplitCommandH\x00R\x05split\x12:\n" +

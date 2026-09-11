@@ -35,6 +35,12 @@ message Op {
   // operations and an empty val is a legitimate value in this keyspace —
   // vertex stubs and in-edge rows are both written with nil values.
   bool del = 3;
+  // version is the Badger version this row is written at, on a managed
+  // store. Carried by a snapshot -- every version of every key, tombstones
+  // included -- so the replica installing it ends up with the history its
+  // peers have, not just their latest values. Zero on an unmanaged store,
+  // and on a live WriteBatch, whose rows take the batch's commit_ts.
+  uint64 version = 4;
 }
 
 // ClusterCommand is one entry in a partition's Raft log.

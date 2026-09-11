@@ -52,6 +52,12 @@ type Op struct {
 	Key    []byte
 	Val    []byte
 	Delete bool
+	// Version is the Badger version this op carries, on a managed store.
+	// Set by the versioned dumps (a snapshot, an extracted range) so a row
+	// moved or installed elsewhere keeps the history it had, and applied
+	// by ApplyVersionedOps. Zero means "not versioned": the batch-level
+	// timestamp applies, or none on an unmanaged store.
+	Version uint64
 }
 
 // Simulate runs fn against a read-write transaction, records the effects, and
@@ -156,16 +162,61 @@ func (s *Store) ApplyOpsAt(commitTs uint64, ops []Op) error {
 	})
 }
 
+// ApplyVersionedOps writes each op at ITS OWN version on a managed store.
+//
+// This is what lets a moved or installed row keep the history it had.
+// ApplyOpsAt stamps a whole batch with one timestamp, which is right for
+// a fresh write and wrong for a copy: a replica installed from a snapshot
+// of latest values would answer a read at an old timestamp differently
+// from the peers it was copied from, which is the one thing managed mode
+// exists to prevent.
+//
+// On an unmanaged store versions are meaningless and this is ApplyOps.
+func (s *Store) ApplyVersionedOps(ops []Op) error {
+	if !s.managed {
+		return s.ApplyOps(ops)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	return retryWhileBlocked(func() error {
+		return s.write(func() error {
+			wb := s.db.NewManagedWriteBatch()
+			defer wb.Cancel()
+			for _, op := range ops {
+				if op.Version == 0 {
+					return fmt.Errorf("kv: versioned apply of %x carries no version", op.Key)
+				}
+				var err error
+				if op.Delete {
+					err = wb.DeleteAt(op.Key, op.Version)
+				} else {
+					err = wb.SetEntryAt(badger.NewEntry(op.Key, op.Val), op.Version)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return wb.Flush()
+		})
+	})
+}
+
 // DropPrefix removes every key under prefix.
 //
 // Badger's DropPrefix is a bulk operation that bypasses transactions, which
 // is exactly what a snapshot install wants: it replaces a partition wholesale
 // rather than accumulating one delete per key in a transaction that may not
 // fit in memory.
+//
+// It is PHYSICAL, on either kind of store: every version under the
+// prefix is gone, and a snapshot read in flight against it will not find
+// what it was reading. That is the right tool for a snapshot install --
+// the replica is abandoning its history by definition -- and for dropping
+// a merge donor nothing routes to any more. It is the wrong tool for
+// anything a reader at an older timestamp may still be routed to; that
+// wants a versioned delete, which DeleteRangeAt provides.
 func (s *Store) DropPrefix(prefix []byte) error {
-	if s.managed {
-		return ErrManaged
-	}
 	// Exclusive: no commit may be in flight when Badger stops the write
 	// goroutine. See Store.dropMu.
 	s.dropMu.Lock()

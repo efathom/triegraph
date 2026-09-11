@@ -157,3 +157,44 @@ func (s *Store) PartitionSize(pid uint32) (uint64, error) {
 	onDisk, _ := s.db.EstimateSize(PartitionPrefix(pid))
 	return onDisk, nil
 }
+
+// ScanVersions walks every version of every key under prefix on a managed
+// store, newest version first per key, including tombstones.
+//
+// This is the read half of moving or copying rows between partitions or
+// replicas without losing their history. On an unmanaged store there is
+// one version per key and no tombstones, and it degrades to a plain
+// prefix scan with Version left zero.
+//
+// The whole point is the tombstones. A key deleted at version 30 and
+// written at 10 must arrive at its destination as both, or a read there
+// at 40 finds the value a read at the source would not.
+func (s *Store) ScanVersions(prefix []byte, fn func(op Op) error) error {
+	return s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		opts.AllVersions = s.managed
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			item := it.Item()
+			op := Op{Key: item.KeyCopy(nil)}
+			if s.managed {
+				op.Version = item.Version()
+			}
+			if item.IsDeletedOrExpired() {
+				op.Delete = true
+			} else {
+				v, err := item.ValueCopy(nil)
+				if err != nil {
+					return err
+				}
+				op.Val = v
+			}
+			if err := fn(op); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
