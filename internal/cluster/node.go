@@ -41,6 +41,12 @@ type Node struct {
 	// localTS is the single-partition fallback when there is no PD. It
 	// orders writes within one partition and nowhere else, which is
 	// exactly the scope commitTS allows it.
+	//
+	// Seeded from the store's highest existing version at open, NOT from
+	// zero. A node restarted over data written at PD timestamps would
+	// otherwise stamp new writes below everything already there, where no
+	// read at a current timestamp can see them: accepted, acknowledged
+	// and gone.
 	localTS atomic.Uint64
 
 	mu     sync.RWMutex
@@ -87,6 +93,11 @@ func Open(cfg Config) (*Node, error) {
 		_ = n.raft.Close()
 		return nil, err
 	}
+	// Seed the fallback timestamp counter above whatever the store already
+	// holds. See the localTS field comment: starting from zero over
+	// existing data stamps new writes underneath it, where no current read
+	// can see them.
+	n.localTS.Store(n.data.MaxVersion())
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		_ = n.Close()
 		return nil, err
