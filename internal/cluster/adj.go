@@ -33,12 +33,12 @@ func (n *Node) AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bo
 
 // LabelVertices lists a label's vertices in one partition, for a remote
 // anchor scan.
-func (n *Node) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
+func (n *Node) LabelVertices(readTs uint64, pid uint32, label uint16) ([]uint64, error) {
 	if !n.Hosts(pid) {
 		return nil, ErrNotHosted
 	}
 	var out []uint64
-	err := n.Read(pid, func(x *kv.Txn) error {
+	err := n.readAt(readTs, pid, func(x *kv.Txn) error {
 		vids, err := x.LabelVertices(pid, label)
 		out = vids
 		return err

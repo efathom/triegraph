@@ -26,7 +26,7 @@ func (m *metaLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map
 func (m *metaLocal) AdjCursor(uint64, uint32, uint64, uint16, bool) (index.Cursor, error) {
 	return index.NewSliceCursor(nil), nil
 }
-func (m *metaLocal) LabelVertices(uint32, uint16) ([]uint64, error) { return nil, nil }
+func (m *metaLocal) LabelVertices(uint64, uint32, uint16) ([]uint64, error) { return nil, nil }
 
 func (m *metaLocal) VertexExists(_ uint32, vid uint64) (bool, error) {
 	if m.err != nil {

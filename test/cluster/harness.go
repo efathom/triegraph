@@ -33,6 +33,7 @@ type startOptions struct {
 	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
 	learners int
 	managed  bool
+	pd       *PDCluster
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -40,6 +41,17 @@ type startOptions struct {
 // whatever it registers, per node.
 func WithServices(f func(nodeID uint64) []func(*grpc.Server, *cluster.Node)) Option {
 	return func(o *startOptions) { o.services = f }
+}
+
+// WithPD attaches a PD client to every node as it comes up, BEFORE the
+// harness sets partition ranges.
+//
+// The ordering is the point. Setting a range is a write, and on a managed
+// multi-partition cluster a write needs a timestamp that orders across
+// partitions — so a cluster that attached PD afterwards could not finish
+// starting.
+func WithPD(p *PDCluster) Option {
+	return func(o *startOptions) { o.pd = p }
 }
 
 // WithManagedStore opens every node's data store in Badger's managed
@@ -131,6 +143,10 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 	for _, id := range ids {
 		c.open(t, id)
+		if o.pd != nil {
+			// Before any range is set: see WithPD.
+			c.nodes[id].StartPDLink(o.pd.Client(), time.Hour)
+		}
 	}
 	t.Cleanup(c.Stop)
 
@@ -248,6 +264,18 @@ func reservePort(t *testing.T) (string, net.Listener) {
 }
 
 func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
+
+// AttachPD gives every node a PD client.
+//
+// A managed multi-partition cluster needs one: commit and read timestamps
+// have to order ACROSS partitions and only PD can say so, which
+// cluster.Node.commitTS refuses to fake. The heartbeat interval is long
+// because these tests want the timestamp source, not the scheduler.
+func (c *Cluster) AttachPD(p *PDCluster) {
+	for _, n := range c.nodes {
+		n.StartPDLink(p.Client(), time.Hour)
+	}
+}
 
 // AddLearner proposes ADD_LEARNER on the partition's leader and waits for
 // the membership change to appear in its ConfState.

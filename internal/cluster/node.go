@@ -410,6 +410,18 @@ func (n *Node) Read(pid uint32, fn func(*kv.Txn) error) error {
 	return n.data.ViewAt(0, fn)
 }
 
+// readAt reads at ts, or at latest when ts is zero.
+//
+// Zero means latest rather than "the beginning of time" because that is
+// what every caller predating managed mode passes, and what an unmanaged
+// store can offer at all.
+func (n *Node) readAt(ts uint64, pid uint32, fn func(*kv.Txn) error) error {
+	if ts == 0 {
+		return n.Read(pid, fn)
+	}
+	return n.ReadAt(ts, pid, fn)
+}
+
 // ReadAt reads a partition as of ts on a managed store.
 //
 // This is what a traversal spanning partitions uses: every partition read

@@ -427,9 +427,17 @@ func (x *PropertyPb) GetValue() []byte {
 }
 
 type ScanLabelRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Pid           uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
-	Label         uint32                 `protobuf:"varint,2,opt,name=label,proto3" json:"label,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Pid   uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Label uint32                 `protobuf:"varint,2,opt,name=label,proto3" json:"label,omitempty"`
+	// read_ts is the timestamp this read is served at, on a managed store.
+	//
+	// It is what makes a traversal spanning partitions see ONE moment: every
+	// partition is read at the same timestamp, so the traversal cannot
+	// observe a write that landed on one partition while it was reading
+	// another. Zero means "latest", which is what an unmanaged store has
+	// and is the only thing it can offer.
+	ReadTs        uint64 `protobuf:"varint,3,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -474,6 +482,13 @@ func (x *ScanLabelRequest) GetPid() uint32 {
 func (x *ScanLabelRequest) GetLabel() uint32 {
 	if x != nil {
 		return x.Label
+	}
+	return 0
+}
+
+func (x *ScanLabelRequest) GetReadTs() uint64 {
+	if x != nil {
+		return x.ReadTs
 	}
 	return 0
 }
@@ -786,8 +801,16 @@ type ExpandBatchRequest struct {
 	// has any neighbour does not drag a hub's whole adjacency across the
 	// network.
 	LimitPerVertex uint32 `protobuf:"varint,5,opt,name=limit_per_vertex,json=limitPerVertex,proto3" json:"limit_per_vertex,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// read_ts is the timestamp this read is served at, on a managed store.
+	//
+	// It is what makes a traversal spanning partitions see ONE moment: every
+	// partition is read at the same timestamp, so the traversal cannot
+	// observe a write that landed on one partition while it was reading
+	// another. Zero means "latest", which is what an unmanaged store has
+	// and is the only thing it can offer.
+	ReadTs        uint64 `protobuf:"varint,6,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ExpandBatchRequest) Reset() {
@@ -851,6 +874,13 @@ func (x *ExpandBatchRequest) GetVids() []uint64 {
 func (x *ExpandBatchRequest) GetLimitPerVertex() uint32 {
 	if x != nil {
 		return x.LimitPerVertex
+	}
+	return 0
+}
+
+func (x *ExpandBatchRequest) GetReadTs() uint64 {
+	if x != nil {
+		return x.ReadTs
 	}
 	return 0
 }
@@ -1018,10 +1048,11 @@ const file_proto_expand_proto_rawDesc = "" +
 	"\n" +
 	"PropertyPb\x12\x12\n" +
 	"\x04prop\x18\x01 \x01(\rR\x04prop\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\":\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"S\n" +
 	"\x10ScanLabelRequest\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x14\n" +
-	"\x05label\x18\x02 \x01(\rR\x05label\"A\n" +
+	"\x05label\x18\x02 \x01(\rR\x05label\x12\x17\n" +
+	"\aread_ts\x18\x03 \x01(\x04R\x06readTs\"A\n" +
 	"\x11ScanLabelResponse\x12\x16\n" +
 	"\x04vids\x18\x01 \x03(\x04B\x02\x10\x01R\x04vids\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\"y\n" +
@@ -1039,13 +1070,14 @@ const file_proto_expand_proto_rawDesc = "" +
 	"\x0eExpandResponse\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x15\n" +
 	"\x06at_end\x18\x02 \x01(\bR\x05atEnd\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\x8e\x01\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\"\xa7\x01\n" +
 	"\x12ExpandBatchRequest\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x10\n" +
 	"\x03out\x18\x02 \x01(\bR\x03out\x12\x16\n" +
 	"\x06etypes\x18\x03 \x03(\rR\x06etypes\x12\x12\n" +
 	"\x04vids\x18\x04 \x03(\x04R\x04vids\x12(\n" +
-	"\x10limit_per_vertex\x18\x05 \x01(\rR\x0elimitPerVertex\"q\n" +
+	"\x10limit_per_vertex\x18\x05 \x01(\rR\x0elimitPerVertex\x12\x17\n" +
+	"\aread_ts\x18\x06 \x01(\x04R\x06readTs\"q\n" +
 	"\x13ExpandBatchResponse\x12D\n" +
 	"\n" +
 	"expansions\x18\x01 \x03(\v2$.triegraph.expand.v1.VertexExpansionR\n" +

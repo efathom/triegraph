@@ -16,6 +16,21 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// readTS is the timestamp this query reads every partition at.
+//
+// On an unmanaged store there is nothing to name and this is zero, which
+// every read path already understands as "latest".
+//
+// On a managed store it comes from PD, because a timestamp that does not
+// order across partitions makes a cross-partition snapshot meaningless --
+// the same requirement, and the same reasoning, as cluster.Node.commitTS.
+func (d *Distributed) readTS(ctx context.Context) (uint64, error) {
+	if !d.cn.Store().Managed() {
+		return 0, nil
+	}
+	return d.pc.Timestamp(ctx)
+}
+
 // pdLocator answers exec.Locator from a directory snapshot.
 //
 // A SNAPSHOT, not a live client: every expansion in one query must route
@@ -119,6 +134,11 @@ type localSources struct {
 	store  *kv.Store
 	hosts  func(pid uint32) bool
 	etypes []uint16
+	// readTS is the timestamp local partitions are read at, matching what
+	// the remote ones are told. A traversal that read its local partition
+	// at latest and its remote ones at a timestamp would be exactly as
+	// inconsistent as one that read everything at latest.
+	readTS uint64
 
 	mu    sync.Mutex
 	built map[uint32]*exec.KVCursorSource
@@ -133,7 +153,7 @@ func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 	if s, ok := l.built[pid]; ok {
 		return s, true
 	}
-	s := exec.NewKVCursorSource(l.store, 0, pid, l.etypes)
+	s := exec.NewKVCursorSource(l.store, l.readTS, pid, l.etypes)
 	l.built[pid] = s
 	return s, true
 }
@@ -394,11 +414,25 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	etypes := planEdgeTypes(lp)
 	loc := &pdLocator{dir: dir, self: d.cn.ID()}
 	dial := peerDialer{reg: d.cn.Peers()}
+	// ONE read timestamp for the whole query, taken once here and used by
+	// every partition it touches. That is what makes a traversal spanning
+	// partitions see a single moment rather than each partition's latest,
+	// which is the inconsistency M2-7 shipped with and its exit gate
+	// quiesced the graph to avoid.
+	//
+	// Zero on an unmanaged store, where there are no timestamps to name
+	// and every read is at latest -- unchanged behaviour for a cluster
+	// that has not opted in.
+	readTS, err := d.readTS(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	local := &localSources{store: d.cn.Store(), hosts: d.cn.Hosts,
-		etypes: etypes, built: map[uint32]*exec.KVCursorSource{}}
+		etypes: etypes, readTS: readTS, built: map[uint32]*exec.KVCursorSource{}}
 	src := exec.NewRoutedCursorSource(ctx, loc, dial, local, etypes)
 
-	txn, err := d.cn.Store().NewReadTxn(0)
+	txn, err := d.cn.Store().NewReadTxn(readTS)
 	if err != nil {
 		src.Close()
 		local.Close()
@@ -420,7 +454,9 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	}
 	env.Scan = exec.NewRoutedScanner(ctx, loc, dial, clusterLabels{d.cn})
 	if d.opts.Batched {
-		env.Remote = exec.NewRoutedBatchExpander(loc, dial, local, etypes)
+		be := exec.NewRoutedBatchExpander(loc, dial, local, etypes)
+		be.SetReadTS(readTS)
+		env.Remote = be
 	}
 
 	// Vertex metadata: labels and properties, wherever the vertex lives.

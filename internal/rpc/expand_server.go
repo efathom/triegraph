@@ -25,8 +25,10 @@ const MaxNeighboursPerVertex = 1 << 20
 // marked truncated is a slow way to test a boolean.
 type LocalStore interface {
 	AdjCursor(ts uint64, pid uint32, vid uint64, etype uint16, out bool) (index.Cursor, error)
-	// LabelVertices lists a label's vertices in one partition, ascending.
-	LabelVertices(pid uint32, label uint16) ([]uint64, error)
+	// LabelVertices lists a label's vertices in one partition, ascending,
+	// as of readTs. Zero means latest, which is all an unmanaged store
+	// can offer.
+	LabelVertices(readTs uint64, pid uint32, label uint16) ([]uint64, error)
 	// VertexExists reports whether the vertex stub (tag 0x04) is here. It
 	// is the only row that says a vertex belongs to this partition at all.
 	VertexExists(pid uint32, vid uint64) (bool, error)
@@ -96,7 +98,9 @@ func (s *ExpansionService) ExpandBatch(ctx context.Context, req *ExpandBatchRequ
 func (s *ExpansionService) neighbours(req *ExpandBatchRequest, vid uint64, limit int) ([]uint64, bool, error) {
 	cs := make([]index.Cursor, 0, len(req.GetEtypes()))
 	for _, et := range req.GetEtypes() {
-		c, err := s.local.AdjCursor(0, req.GetPid(), vid, uint16(et), req.GetOut())
+		// The caller's read timestamp, not "latest": every partition in
+		// one traversal reads the same moment, which is the whole point.
+		c, err := s.local.AdjCursor(req.GetReadTs(), req.GetPid(), vid, uint16(et), req.GetOut())
 		if err != nil {
 			index.CloseAll(cs)
 			return nil, false, err
@@ -220,7 +224,7 @@ func (s *ExpansionService) ScanLabel(ctx context.Context, req *ScanLabelRequest)
 		return nil, status.Error(codes.InvalidArgument,
 			"rpc: a scan needs a label; an unlabelled scan has no index to drive it")
 	}
-	vids, err := s.local.LabelVertices(req.GetPid(), uint16(req.GetLabel()))
+	vids, err := s.local.LabelVertices(req.GetReadTs(), req.GetPid(), uint16(req.GetLabel()))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal,
 			"rpc: scan label %d in partition %d: %v", req.GetLabel(), req.GetPid(), err)

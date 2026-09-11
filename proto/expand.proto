@@ -128,6 +128,15 @@ message PropertyPb {
 message ScanLabelRequest {
   uint32 pid = 1;
   uint32 label = 2;
+  // read_ts is the timestamp this read is served at, on a managed store.
+  //
+  // It is what makes a traversal spanning partitions see ONE moment: every
+  // partition is read at the same timestamp, so the traversal cannot
+  // observe a write that landed on one partition while it was reading
+  // another. Zero means "latest", which is what an unmanaged store has
+  // and is the only thing it can offer.
+  uint64 read_ts = 3;
+
 }
 
 message ScanLabelResponse {
@@ -184,6 +193,14 @@ message ExpandBatchRequest {
   // has any neighbour does not drag a hub's whole adjacency across the
   // network.
   uint32 limit_per_vertex = 5;
+  // read_ts is the timestamp this read is served at, on a managed store.
+  //
+  // It is what makes a traversal spanning partitions see ONE moment: every
+  // partition is read at the same timestamp, so the traversal cannot
+  // observe a write that landed on one partition while it was reading
+  // another. Zero means "latest", which is what an unmanaged store has
+  // and is the only thing it can offer.
+  uint64 read_ts = 6;
 }
 
 message ExpandBatchResponse {
