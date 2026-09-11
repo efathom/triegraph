@@ -37,7 +37,11 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 		return fmt.Errorf("%w: cut at %d is outside partition %d's range [%d,%d)",
 			ErrBadSplit, splitAt, pid, r.Lo, r.Hi)
 	}
-	b, err := encodeSplit(newPID, splitAt)
+	ts, err := n.commitTS(ctx, pid)
+	if err != nil {
+		return err
+	}
+	b, err := encodeSplit(newPID, splitAt, ts)
 	if err != nil {
 		return err
 	}
@@ -64,7 +68,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// Already applied, or not valid against this state. Idempotent
 		// rather than fatal: a replayed entry must not kill the replica
 		// applying it.
-		return n.recordApplied(pid, index, 0)
+		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
 
 	moved, err := n.data.ExtractRange(pid, splitAt, r.Hi, newPID)
@@ -91,11 +95,16 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	// A crash between the batches leaves both claiming the range: readable,
 	// no data lost, and the applied index has not advanced, so the entry
 	// replays and applySplit — which is idempotent — finishes the job.
-	first := make([]kv.Op, 0, len(moved)+1)
-	first = append(first, moved...)
-	first = append(first, rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}))
-	if err := n.data.ApplyOps(first); err != nil {
+	// The moved rows keep their own versions (ApplyVersionedOps); the new
+	// range record is a fresh write at the command's timestamp. On an
+	// unmanaged store both are ApplyOps.
+	if err := n.data.ApplyVersionedOps(moved); err != nil {
 		return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
+	}
+	if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}),
+	}); err != nil {
+		return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 	}
 
 	// Same voters: the data is already on all of them. This is a DIFFERENT
@@ -109,15 +118,17 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		return fmt.Errorf("cluster: split %d: start partition %d: %w", pid, newPID, err)
 	}
 
-	if err := n.data.ApplyOps([]kv.Op{
+	if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
 		rangeOp(pid, kv.VIDRange{Lo: r.Lo, Hi: splitAt}),
 		appliedOp(pid, index),
 	}); err != nil {
 		return fmt.Errorf("cluster: split %d: narrow range: %w", pid, err)
 	}
 	// Deleted last. The rows are already in the new partition, which is
-	// already serving them.
-	if err := n.data.DeleteRange(pid, splitAt, r.Hi); err != nil {
+	// already serving them. On a managed store this tombstones them at the
+	// command's timestamp rather than removing them, so a reader routed by
+	// an older directory still finds them at an older timestamp.
+	if err := n.data.DeleteRange(pid, splitAt, r.Hi, c.GetStoreTs()); err != nil {
 		return fmt.Errorf("cluster: split %d: drop moved range: %w", pid, err)
 	}
 	return nil

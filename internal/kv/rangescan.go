@@ -49,6 +49,12 @@ var vidTags = []Tag{
 // are read whole and classified row by row. That is the expensive half of a
 // split, and it is bounded by the size of the two indexes rather than by the
 // size of the range being moved.
+//
+// On a managed store every VERSION of every row comes out, tombstones
+// included, each carrying its version -- so the rows keep their history
+// where they land. A row moved at latest only would let the new partition
+// answer a read at an old timestamp differently from where the row came
+// from.
 func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, error) {
 	if newPID == 0 {
 		return nil, fmt.Errorf("kv: partition 0 is reserved")
@@ -59,6 +65,7 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 			prefix := PartitionTagPrefix(pid, tg)
 			opts := badger.DefaultIteratorOptions
 			opts.Prefix = prefix
+			opts.AllVersions = s.managed
 			it := txn.NewIterator(opts)
 
 			// Range-scannable tags start at the range's low bound; the
@@ -80,12 +87,21 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 					}
 					continue
 				}
-				val, err := item.ValueCopy(nil)
-				if err != nil {
-					it.Close()
-					return err
+				op := Op{Key: RewritePID(item.KeyCopy(nil), newPID)}
+				if s.managed {
+					op.Version = item.Version()
 				}
-				ops = append(ops, Op{Key: RewritePID(item.KeyCopy(nil), newPID), Val: val})
+				if item.IsDeletedOrExpired() {
+					op.Delete = true
+				} else {
+					val, err := item.ValueCopy(nil)
+					if err != nil {
+						it.Close()
+						return err
+					}
+					op.Val = val
+				}
+				ops = append(ops, op)
 			}
 			it.Close()
 		}
@@ -98,7 +114,14 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 }
 
 // DeleteRange removes every row in [lo, hi) from a partition.
-func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
+//
+// On an unmanaged store the rows are physically deleted. On a managed
+// store, when ts is non-zero, they are TOMBSTONED at ts: a reader at an
+// older timestamp -- one routed by a directory from before the split --
+// still finds them, and a reader at or after ts does not. That is the
+// version of "gone" a snapshot read can live with. One tombstone per key,
+// not per version; the old versions stay until GC reclaims them.
+func (s *Store) DeleteRange(pid uint32, lo, hi uint64, ts uint64) error {
 	var keys [][]byte
 	err := s.db.View(func(txn *badger.Txn) error {
 		for _, tg := range vidTags {
@@ -123,6 +146,16 @@ func (s *Store) DeleteRange(pid uint32, lo, hi uint64) error {
 	}
 	if len(keys) == 0 {
 		return nil
+	}
+	if s.managed {
+		if ts == 0 {
+			return fmt.Errorf("kv: managed DeleteRange needs a timestamp for its tombstones")
+		}
+		ops := make([]Op, 0, len(keys))
+		for _, k := range keys {
+			ops = append(ops, Op{Key: k, Delete: true})
+		}
+		return s.ApplyOpsAt(ts, ops)
 	}
 	wb := s.db.NewWriteBatch()
 	defer wb.Cancel()
@@ -156,4 +189,45 @@ func (s *Store) PartitionSize(pid uint32) (uint64, error) {
 	// sake (a future estimator can fail) and is always nil today.
 	onDisk, _ := s.db.EstimateSize(PartitionPrefix(pid))
 	return onDisk, nil
+}
+
+// ScanVersions walks every version of every key under prefix on a managed
+// store, newest version first per key, including tombstones.
+//
+// This is the read half of moving or copying rows between partitions or
+// replicas without losing their history. On an unmanaged store there is
+// one version per key and no tombstones, and it degrades to a plain
+// prefix scan with Version left zero.
+//
+// The whole point is the tombstones. A key deleted at version 30 and
+// written at 10 must arrive at its destination as both, or a read there
+// at 40 finds the value a read at the source would not.
+func (s *Store) ScanVersions(prefix []byte, fn func(op Op) error) error {
+	return s.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		opts.AllVersions = s.managed
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			item := it.Item()
+			op := Op{Key: item.KeyCopy(nil)}
+			if s.managed {
+				op.Version = item.Version()
+			}
+			if item.IsDeletedOrExpired() {
+				op.Delete = true
+			} else {
+				v, err := item.ValueCopy(nil)
+				if err != nil {
+					return err
+				}
+				op.Val = v
+			}
+			if err := fn(op); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

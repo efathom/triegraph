@@ -42,7 +42,11 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 		return fmt.Errorf("%w: %d holds [%d,%d), %d holds [%d,%d)",
 			ErrNotAdjacent, into, a.Lo, a.Hi, from, b.Lo, b.Hi)
 	}
-	cmd, err := encodeMerge(from)
+	ts, err := n.commitTS(ctx, into)
+	if err != nil {
+		return err
+	}
+	cmd, err := encodeMerge(from, ts)
 	if err != nil {
 		return err
 	}
@@ -67,7 +71,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	if from == pid || !a.Adjacent(b) || b.Empty() {
 		// Already applied, or not valid against this state. Idempotent
 		// rather than fatal: a replayed entry must not kill the replica.
-		return n.recordApplied(pid, index, 0)
+		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
 
 	n.stopGroup(from)
@@ -77,15 +81,17 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
 	}
 	widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
-	ops := make([]kv.Op, 0, len(moved)+3)
-	ops = append(ops, moved...)
-	ops = append(ops,
-		rangeOp(pid, widened),
-		kv.Op{Key: kv.PartitionRangeKey(from), Delete: true},
-		appliedOp(pid, index),
-	)
-	if err := n.data.ApplyOps(ops); err != nil {
+	// The moved rows keep their own versions; the bookkeeping is a fresh
+	// write at the command's timestamp.
+	if err := n.data.ApplyVersionedOps(moved); err != nil {
 		return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
+	}
+	if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		rangeOp(pid, widened),
+		{Key: kv.PartitionRangeKey(from), Delete: true},
+		appliedOp(pid, index),
+	}); err != nil {
+		return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 	}
 	// The donor's keyspace goes only after the acceptor's copy commits.
 	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {

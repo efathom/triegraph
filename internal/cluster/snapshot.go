@@ -26,11 +26,13 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 		ops   []kv.Op
 		index uint64
 	)
-	err := n.data.ViewAt(0, func(x *kv.Txn) error {
-		return x.ScanPrefix(kv.PartitionPrefix(pid), func(k, v []byte) error {
-			ops = append(ops, kv.Op{Key: k, Val: v})
-			return nil
-		})
+	// Every VERSION of every key, tombstones included. On a managed store
+	// a snapshot of latest values would install a replica that answers a
+	// read at an old timestamp differently from the peers it was copied
+	// from. On an unmanaged store this is the plain scan it always was.
+	err := n.data.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+		ops = append(ops, op)
+		return nil
 	})
 	if err != nil {
 		return 0, nil, err
@@ -38,10 +40,12 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	// Read the index from the dump itself rather than separately: a
 	// concurrently advancing applied index would otherwise label the payload
 	// with a position it does not hold.
+	// Newest version first per key, so the first live hit is current.
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range ops {
-		if bytes.Equal(op.Key, want) && len(op.Val) == 8 {
+		if bytes.Equal(op.Key, want) && !op.Delete && len(op.Val) == 8 {
 			index = binary.BigEndian.Uint64(op.Val)
+			break
 		}
 	}
 	if index == 0 {
@@ -79,13 +83,30 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {
-		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel()})
+		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: op.GetVersion()})
 	}
 	// The index is written explicitly as well as riding in the dump: a
 	// snapshot generated before the applied-index key existed would
 	// otherwise install with no position at all.
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], index)
-	ops = append(ops, kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]})
-	return n.data.ApplyOps(ops)
+	idx := kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
+	if !n.data.Managed() {
+		return n.data.ApplyOps(append(ops, idx))
+	}
+	// Each row at the version it had on the sender, so this replica's
+	// history matches its peers'. The explicit index goes at the newest
+	// version any row in the dump carries: above everything installed, so
+	// a read at latest finds it, and no newer than the sender's own state.
+	var top uint64
+	for _, op := range ops {
+		if op.Version > top {
+			top = op.Version
+		}
+	}
+	if top == 0 {
+		return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
+	}
+	idx.Version = top
+	return n.data.ApplyVersionedOps(append(ops, idx))
 }

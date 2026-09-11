@@ -35,6 +35,12 @@ message Op {
   // operations and an empty val is a legitimate value in this keyspace —
   // vertex stubs and in-edge rows are both written with nil values.
   bool del = 3;
+  // version is the Badger version this row is written at, on a managed
+  // store. Carried by a snapshot -- every version of every key, tombstones
+  // included -- so the replica installing it ends up with the history its
+  // peers have, not just their latest values. Zero on an unmanaged store,
+  // and on a live WriteBatch, whose rows take the batch's commit_ts.
+  uint64 version = 4;
 }
 
 // ClusterCommand is one entry in a partition's Raft log.
@@ -76,6 +82,10 @@ message GCCommand {
 // OWN copy of the data — no transfer. That is safe because every replica of
 // a partition holds identical bytes at a given applied index.
 message SplitCommand {
+  // As on WriteBatch.commit_ts: the Badger version the split's fresh rows
+  // (range records, applied index, the moved rows' tombstones) land at on
+  // a managed store. The MOVED rows themselves keep the versions they had.
+  uint64 store_ts = 3;
   // new_pid is allocated by PD and never reused.
   uint32 new_pid = 1;
   // split_at is the first vertex id that moves. The old partition keeps
@@ -85,6 +95,8 @@ message SplitCommand {
 
 // MergeCommand absorbs an adjacent partition.
 message MergeCommand {
+  // As on SplitCommand.store_ts.
+  uint64 store_ts = 2;
   uint32 from_pid = 1;
 }
 

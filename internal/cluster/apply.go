@@ -30,24 +30,24 @@ func encodeBatch(pid uint32, ops []kv.Op, commitTS uint64) ([]byte, error) {
 func encodeSnapshotBatch(pid uint32, ops []kv.Op) ([]byte, error) {
 	wb := &rpc.WriteBatch{Pid: pid, Ops: make([]*rpc.Op, 0, len(ops))}
 	for _, op := range ops {
-		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete})
+		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete, Version: op.Version})
 	}
 	return proto.Marshal(wb)
 }
 
 // encodeSplit marshals a split command.
-func encodeSplit(newPID uint32, splitAt uint64) ([]byte, error) {
+func encodeSplit(newPID uint32, splitAt, storeTS uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
 		Cmd: &rpc.ClusterCommand_Split{
-			Split: &rpc.SplitCommand{NewPid: newPID, SplitAt: splitAt},
+			Split: &rpc.SplitCommand{NewPid: newPID, SplitAt: splitAt, StoreTs: storeTS},
 		},
 	})
 }
 
 // encodeMerge marshals a merge command.
-func encodeMerge(from uint32) ([]byte, error) {
+func encodeMerge(from uint32, storeTS uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
-		Cmd: &rpc.ClusterCommand_Merge{Merge: &rpc.MergeCommand{FromPid: from}},
+		Cmd: &rpc.ClusterCommand_Merge{Merge: &rpc.MergeCommand{FromPid: from, StoreTs: storeTS}},
 	})
 }
 
@@ -69,12 +69,10 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // carried in the command; refusing zero rather than writing at it is what
 // keeps a batch from being accepted and then invisible to every reader.
 //
-// Split and merge pass zero and so are refused on a managed store. That
-// is deliberate and loud: they move rows with DropPrefix and
-// ExtractRange, bulk operations Badger runs outside any transaction and
-// refuses in managed mode, so a managed partition cannot split today no
-// matter what timestamp it carried. Supporting it needs a different
-// mechanism for the bulk move, not a field on the command.
+// A split or merge replaying idempotently -- already applied, or invalid
+// against this state -- records only the index and passes zero here on a
+// managed store, which this refuses. That path must not be reached on a
+// managed store; applySplit and applyMerge use the command's store_ts.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	if !n.data.Managed() {
 		return n.data.ApplyOps(ops)
