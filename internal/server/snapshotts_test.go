@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -65,5 +66,62 @@ func TestTheRingAtLatestSeesEveryEdge(t *testing.T) {
 	}
 	if got := n.SnapshotEdges(); got != 2 {
 		t.Errorf("a snapshot at latest holds %d edges, want 2", got)
+	}
+}
+
+// A SECOND rebuild's counters must replace the first's.
+//
+// They are derived state the cost model reads at latest, and on a managed
+// store every write carries an explicit version. Written at or below the
+// version the previous rebuild used, the new counter is shadowed by the
+// old one: the planner silently goes on using the last rebuild's numbers
+// while the graph moves under it. A bad plan is still a correct answer,
+// so nothing would ever complain.
+func TestASecondRebuildsCountersReplaceTheFirsts(t *testing.T) {
+	n, err := Open(Options{Dir: t.TempDir(), PID: 1, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+
+	// Existing data at a high version, as PD timestamps would produce.
+	const high = 1 << 40
+	if err := n.Store().ApplyOpsAt(high, []kv.Op{
+		{Key: kv.AdjOutKey(1, 1, 7, 2, 0), Val: nil},
+		{Key: kv.AdjOutKey(1, 1, 7, 3, 0), Val: nil},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second source appears, and a second rebuild must say so.
+	if err := n.Store().ApplyOpsAt(high+10, []kv.Op{
+		{Key: kv.AdjOutKey(1, 5, 7, 9, 0), Val: nil},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var got uint64
+	if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		v, err := x.Get(kv.OutSourceCountKey(1, 7))
+		if err != nil {
+			return err
+		}
+		if len(v) != 8 {
+			t.Fatalf("counter value is %d bytes, want 8", len(v))
+		}
+		got = binary.BigEndian.Uint64(v)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got != 2 {
+		t.Errorf("the out-source counter reads %d after a second rebuild, want 2: "+
+			"the new counter was written at a version the old one shadows", got)
 	}
 }

@@ -26,12 +26,20 @@ import (
 // degree counters -- which is derived from the graph rather than part of
 // it.
 //
-// On a managed store it needs a commit timestamp, and it must be ABOVE
-// everything already stored: these counters are read by the planner at
-// latest, so one written below an existing version would be invisible and
-// the cost model would go on using the previous rebuild's numbers. The
-// store's max version is consulted once per rebuild, which is free next
-// to the full scan that just ran.
+// On a managed store it needs a commit timestamp. MaxVersion+1 is the
+// conservative choice rather than a demonstrated requirement, and the
+// distinction is worth recording: writing at a low fixed version still
+// reads back correctly today, because the planner reads these at latest
+// (localStats uses ViewAt(0), which on a managed store is MaxUint64) and
+// Badger lets a later write at the same version win.
+//
+// What it protects against is reclamation. A derived value written at a
+// low version becomes eligible for collection as soon as the safe point
+// passes it, and the planner would then find no counter at all rather
+// than a stale one. That failure needs compaction to actually run, so it
+// is argued rather than tested -- but a counter above every live read is
+// free to produce (one MaxVersion call per rebuild, next to a full scan)
+// and cannot be collected out from under a reader.
 func (n *Node) writeDerived(fn func(*kv.Txn) error) error {
 	if !n.store.Managed() {
 		return n.store.Update(fn)
