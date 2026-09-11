@@ -59,8 +59,27 @@ const (
 	// holds scalar counters that scanCounters iterates as fixed-width values,
 	// and a walk table is a variable-length run per start vertex -- a
 	// different shape that would have to fight that iterator.
-	TagWalkTable Tag = 0x0C
+	//
+	// 0x0F, not 0x0C: 0x0C was allocated twice -- here and as TagTxnData in
+	// mvcc.go -- and only stayed harmless because nothing wrote a walk
+	// table. The first write would have landed in the transactional data
+	// family. Reserved tags get real numbers for exactly this reason.
+	TagWalkTable Tag = 0x0F
+
+	// TagTxnGC holds the partition's MVCC safe point (tag 0x10): the
+	// timestamp below which txn.GC has reclaimed versions, and therefore
+	// below which a snapshot read must be REFUSED rather than answered
+	// from whatever survived. Written by GC, monotonic, read by txn.Get.
+	TagTxnGC Tag = 0x10
 )
+
+// TxnGCSafePointKey is where a partition records how far its MVCC garbage
+// collection has advanced.
+func TxnGCSafePointKey(pid uint32) []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, pid, TagTxnGC)
+	return k
+}
 
 const (
 	PIDLen     = 4

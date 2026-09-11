@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -173,6 +174,11 @@ func Open(cfg Config) (*Node, error) {
 		// replays from the data store's. See GCConfig.AppliedFloor.
 		AppliedFloor: n.appliedFloor,
 	})
+	horizon := cfg.MVCCGCHorizon
+	if horizon == 0 {
+		horizon = 10 * time.Minute
+	}
+	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
 	return n, nil
 }
 
@@ -389,6 +395,12 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
 	g, err := n.group(pid)
 	if err != nil {
+		return err
+	}
+	// The store version, chosen here so every replica lands the rows at
+	// the same one. Distinct from the Percolator commit_ts the command may
+	// also carry.
+	if c.StoreTs, err = n.commitTS(ctx, pid); err != nil {
 		return err
 	}
 	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
