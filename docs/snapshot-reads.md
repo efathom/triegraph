@@ -134,9 +134,35 @@ above their p50s — and none of it should be read as an improvement.
   a write landing atomically on two partitions, or "saw one and not the
   other" is a legitimate observation of a real intermediate state rather
   than an inconsistency, and the engine does not write through 2PC.
-- **Managed mode is not exercised at scale.** Every measurement in
-  `docs/m1-6-snb-baseline.md` is from an unmanaged store. Turning it on
-  changes the write path (a PD round trip per write, mitigated by the
-  TSO's leased ranges) and the storage profile (versions retained until
-  the safe point advances), and neither has been measured on a real
-  dataset.
+- **Managed mode is measured at SF1 only, single node.** See below. A
+  cluster adds a PD round trip per write that a single node does not pay;
+  that is not measured here.
+
+## Managed mode at scale 1
+
+Same synthetic dataset, same machine, both loads and every read warm.
+`triegraph-bench load --managed` marks the directory so the read-only
+subcommands open it the way it was loaded.
+
+| | unmanaged | managed | delta |
+|---|---|---|---|
+| Load wall time | 2 m 30 s | 2 m 39 s | +6% |
+| Directory on disk | 923 MiB | 982 MiB | +6% |
+| NFR-1 point read p50 / p99 | 19 µs / 64 µs | 22 µs / 33 µs | noise |
+| NFR-4 2-hop p50 / p99 | 324 µs / 1.14 ms | 419 µs / 1.71 ms | +29% / +50% |
+| IC2 p50 | 33.8 ms | 39.0 ms | +15% |
+| IC7 p50 | 1.22 ms | 829 µs | noise |
+| IC11 p50 | 356 µs | 405 µs | noise |
+| *global* triangle p50 | 1.13 s | 1.33 s | +18% |
+
+Vertices reached by the 2-hop expansion are identical (1,398,654), so
+the managed read returns the same neighbours.
+
+The pattern is the one to expect: point reads and seeded queries are in
+the noise, and the two adjacency-heavy shapes — NFR-4 and the triangle —
+pay a modest premium for seeking past a version suffix on every key. No
+verdict changes; both NFRs still pass by more than an order of magnitude.
+
+What this does not measure: a cluster's PD round trip per write, which a
+single node does not pay, and the storage profile once writes accumulate
+versions between safe-point advances — this load wrote every key once.
