@@ -42,6 +42,8 @@ type Store struct {
 	// autoTS is the commit counter UpdateAuto uses on a managed store.
 	// Seeded from MaxVersion at open; see UpdateAuto for why.
 	autoTS atomic.Uint64
+	// autoMu serialises UpdateAuto on a managed store; see there.
+	autoMu sync.Mutex
 
 	// dropMu serialises bulk prefix drops against writes.
 	//
@@ -159,8 +161,6 @@ func (s *Store) Close() error { return s.db.Close() }
 // Managed reports whether the store was opened in managed mode.
 func (s *Store) Managed() bool { return s.managed }
 
-// Update runs fn in a read-write transaction, letting Badger assign the
-// commit timestamp. Unmanaged stores only — a managed store must use
 // UpdateAuto runs one write transaction on either kind of store.
 //
 // Unmanaged, it is Update. Managed, it stamps the write with a local
@@ -174,10 +174,21 @@ func (s *Store) Managed() bool { return s.managed }
 // open. Starting from zero over data written at higher timestamps would
 // stamp new writes underneath it, where no read at a current timestamp
 // can see them: accepted, acknowledged and gone.
+//
+// Managed writes are serialised. Simulate reads at "latest" and the
+// apply is a blind write, so nothing detects that two callers read the
+// same counter and both wrote n+1 -- unmanaged, Badger's own conflict
+// check would fail the second. The bulk loader commits from several
+// goroutines at once, and two of them minting a vertex for two never-seen
+// endpoints would hand both endpoints the same vid. The lock costs the
+// concurrent commits, not the overlap between parsing and committing,
+// which is where most of the loader's speed-up comes from.
 func (s *Store) UpdateAuto(fn func(*Txn) error) error {
 	if !s.managed {
 		return s.Update(fn)
 	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
 	ops, err := s.Simulate(fn)
 	if err != nil {
 		return err
