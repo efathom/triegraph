@@ -1,6 +1,8 @@
 package pd
 
 import (
+	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -32,10 +34,20 @@ type SchedulerConfig struct {
 	// heartbeats.
 	MaxOperatorAge time.Duration
 	// SplitSize and MergeSize are the partition sizing thresholds
-	// (spec §13: 16 GiB / 4 GiB). 0 disables the policy.
+	// (spec §13: 16 GiB / 4 GiB). 0 takes the default; the policies are
+	// switched off with NoSplit and NoMerge, not with a zero -- the two
+	// used to mean the same thing in the comment and different things in
+	// the code, and the code won.
 	SplitSize uint64
 	MergeSize uint64
-	Timeouts  Timeouts
+	// NoSplit and NoMerge switch the sizing policies off. Requested
+	// operators (Request) are still honoured: they are an instruction, not
+	// a policy. A test cluster wants this, because its partitions are all
+	// under any merge threshold and adjacent, and with the policy on PD
+	// would fold them into one before the first transaction.
+	NoSplit  bool
+	NoMerge  bool
+	Timeouts Timeouts
 }
 
 func (c SchedulerConfig) withDefaults() SchedulerConfig {
@@ -73,6 +85,10 @@ type Scheduler struct {
 	// operator per partition at a time: two concurrent membership changes
 	// on one Raft group is exactly what single-step ConfChange forbids.
 	inflight map[uint32]inflightOp
+	// requested is the manual queue: splits and merges asked for by
+	// RequestOperator, issued ahead of policy and regardless of size. See
+	// Request.
+	requested []request
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -86,10 +102,133 @@ type Scheduler struct {
 type inflightOp struct {
 	op     *rpc.Operator
 	issued time.Time
+	// delivered is set once the executor's heartbeat has carried the
+	// operator. Plan runs on EVERY store's heartbeat, and an operator it
+	// issues while some other store is heartbeating used to be recorded
+	// in flight and handed to nobody: OperatorsFor filtered the plan's
+	// output by executor and the rest was dropped on the floor, to sit in
+	// this map until MaxOperatorAge retired it two minutes later -- and
+	// be re-planned into the same hole. No operator PD issued ever reached
+	// a store unless that store's own heartbeat happened to trigger it.
+	delivered bool
 }
 
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{}}
+}
+
+// request is one manual operator, waiting for its partition to be free.
+type request struct {
+	kind rpc.Operator_Kind
+	pid  uint32
+}
+
+// ErrBadRequest means RequestOperator asked for something the scheduler
+// does not take orders for.
+var ErrBadRequest = errors.New("pd: operator cannot be requested")
+
+// Request queues a SPLIT or MERGE for a partition, to be issued on the next
+// Plan that finds the partition free -- before any policy, and whatever
+// the partition's size.
+//
+// The policy chain sizes partitions from the bytes their leaders report,
+// which is what a production cluster needs and what a test cluster never
+// reaches: its partitions are kilobytes, and the split threshold is
+// gigabytes. A request is how an operator, or a chaos harness, puts a
+// split under load without pretending about sizes. The request survives
+// until it is issued or its partition disappears; it does not survive a
+// PD failover, which is acceptable for a manual action -- the operator
+// asks again.
+func (s *Scheduler) Request(kind rpc.Operator_Kind, pid uint32) error {
+	if kind != rpc.Operator_SPLIT && kind != rpc.Operator_MERGE {
+		return fmt.Errorf("%w: %v", ErrBadRequest, kind)
+	}
+	if pid == 0 {
+		return fmt.Errorf("%w: partition id 0", ErrBadRequest)
+	}
+	s.mu.Lock()
+	s.requested = append(s.requested, request{kind: kind, pid: pid})
+	s.mu.Unlock()
+	return nil
+}
+
+// planRequestedLocked issues the queued requests whose partition is free.
+//
+// A request for a partition the directory no longer has is dropped: it
+// was merged away, and there is nothing to act on. One that cannot be
+// carried out right now -- the partition is busy, or has no neighbour to
+// merge with yet -- stays queued.
+func (s *Scheduler) planRequestedLocked(d *Directory) []*rpc.Operator {
+	var ops []*rpc.Operator
+	keep := s.requested[:0]
+	for _, r := range s.requested {
+		p, ok := d.Partitions[r.pid]
+		if !ok {
+			continue
+		}
+		if _, busy := s.inflight[r.pid]; busy {
+			keep = append(keep, r)
+			continue
+		}
+		var op *rpc.Operator
+		switch r.kind {
+		case rpc.Operator_SPLIT:
+			op = s.splitOpLocked(d, p)
+		case rpc.Operator_MERGE:
+			op = s.mergeOpLocked(d, p)
+		}
+		if op == nil {
+			keep = append(keep, r)
+			continue
+		}
+		ops = append(ops, op)
+		// Issued below by Plan, but the slot must be taken HERE so a second
+		// request for the same partition in this queue waits its turn.
+		s.inflight[op.GetPartitionId()] = inflightOp{op: op}
+	}
+	s.requested = keep
+	return ops
+}
+
+// mergeOpLocked builds a MERGE that keeps p: it absorbs its right-hand
+// neighbour, or when it is the last partition, is absorbed by its
+// left-hand one -- in which case the request still names the partition
+// the caller pointed at, and what survives is the neighbour.
+func (s *Scheduler) mergeOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
+	if p.Range.Empty() {
+		return nil
+	}
+	var right, left *PartitionMeta
+	for _, pid := range sortedPartitions(d) {
+		q := d.Partitions[pid]
+		if q.ID == p.ID || q.Range.Empty() || !q.Range.Adjacent(p.Range) {
+			continue
+		}
+		if q.Range.Lo == p.Range.Hi {
+			q := q
+			right = &q
+		} else {
+			q := q
+			left = &q
+		}
+	}
+	into, from := p, right
+	if from == nil {
+		if left == nil {
+			return nil
+		}
+		into, from = *left, &p
+	}
+	if _, busy := s.inflight[into.ID]; busy {
+		return nil
+	}
+	if _, busy := s.inflight[from.ID]; busy {
+		return nil
+	}
+	return &rpc.Operator{
+		Kind: rpc.Operator_MERGE, PartitionId: into.ID,
+		Source: uint64(from.ID), ConfVer: into.ConfVer, Target: into.Leader,
+	}
 }
 
 // Ack marks a partition's operator complete, freeing its slot.
@@ -112,10 +251,33 @@ func (s *Scheduler) Ack(pid uint32) {
 // leave unwired.
 func (s *Scheduler) retireLocked(d *Directory, now time.Time) {
 	for pid, f := range s.inflight {
-		if now.Sub(f.issued) >= s.cfg.MaxOperatorAge || operatorDone(f.op, d) {
+		switch {
+		case operatorDone(f.op, d):
+			delete(s.inflight, pid)
+		case superseded(f.op, d):
+			// The epoch moved under a SPLIT or MERGE -- most often the
+			// leader's first heartbeat replacing PD's bootstrap count --
+			// so the store will refuse this one. Re-plan it against the
+			// epoch the directory has now rather than wait out its age;
+			// nothing was done, so the request is simply still open.
+			delete(s.inflight, pid)
+			s.requested = append(s.requested, request{kind: f.op.GetKind(), pid: pid})
+		case now.Sub(f.issued) >= s.cfg.MaxOperatorAge:
 			delete(s.inflight, pid)
 		}
 	}
+}
+
+// superseded reports whether a topology operator carries an epoch the
+// directory has moved past. Replica operators handle this inside
+// operatorDone; SPLIT and MERGE are only ever "done" by their effect, so
+// a doomed one would otherwise sit until it aged out.
+func superseded(op *rpc.Operator, d *Directory) bool {
+	if k := op.GetKind(); k != rpc.Operator_SPLIT && k != rpc.Operator_MERGE {
+		return false
+	}
+	p, ok := d.Partitions[op.GetPartitionId()]
+	return ok && p.ConfVer != op.GetConfVer()
 }
 
 // operatorDone reports whether the directory already shows an operator's
@@ -170,13 +332,25 @@ func operatorDone(op *rpc.Operator, d *Directory) bool {
 // An operator addressed to nobody — a partition with no voters, or none this
 // directory can name — is not delivered and ages out of the in-flight map
 // rather than pinning the partition.
+//
+// Everything in flight for this store that has not been handed over yet,
+// whichever heartbeat planned it. Each operator is delivered once; a
+// store that loses it (restarts before running it) gets it again only
+// after MaxOperatorAge retires the slot and the policy re-plans.
 func (s *Scheduler) OperatorsFor(store uint64, d *Directory, now time.Time) []*rpc.Operator {
+	s.Plan(d, now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []*rpc.Operator
-	for _, op := range s.Plan(d, now) {
-		if executorFor(op, d) == store {
-			out = append(out, op)
+	for pid, f := range s.inflight {
+		if f.delivered || executorFor(f.op, d) != store {
+			continue
 		}
+		f.delivered = true
+		s.inflight[pid] = f
+		out = append(out, f.op)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].GetPartitionId() < out[j].GetPartitionId() })
 	return out
 }
 
@@ -226,8 +400,14 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 	// which is only tidiness. Each step runs only if nothing more urgent
 	// was found — mixing them lets a cheap transfer consume the budget an
 	// urgent repair needed.
+	// Requests come first: they are an operator's explicit instruction,
+	// and they are not size-gated, so nothing in the chain below would
+	// ever issue them.
 	var ops []*rpc.Operator
-	ops = append(ops, s.planReplicaCountLocked(d, now, budget)...)
+	ops = append(ops, s.planRequestedLocked(d)...)
+	if len(ops) == 0 {
+		ops = append(ops, s.planReplicaCountLocked(d, now, budget)...)
+	}
 	if len(ops) == 0 {
 		ops = append(ops, s.planSplitLocked(d)...)
 	}

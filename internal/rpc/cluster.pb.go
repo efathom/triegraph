@@ -307,6 +307,7 @@ type ClusterCommand struct {
 	//	*ClusterCommand_Merge
 	//	*ClusterCommand_Txn
 	//	*ClusterCommand_Gc
+	//	*ClusterCommand_Seal
 	Cmd           isClusterCommand_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -394,6 +395,15 @@ func (x *ClusterCommand) GetGc() *GCCommand {
 	return nil
 }
 
+func (x *ClusterCommand) GetSeal() *SealCommand {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Seal); ok {
+			return x.Seal
+		}
+	}
+	return nil
+}
+
 type isClusterCommand_Cmd interface {
 	isClusterCommand_Cmd()
 }
@@ -418,6 +428,10 @@ type ClusterCommand_Gc struct {
 	Gc *GCCommand `protobuf:"bytes,5,opt,name=gc,proto3,oneof"`
 }
 
+type ClusterCommand_Seal struct {
+	Seal *SealCommand `protobuf:"bytes,6,opt,name=seal,proto3,oneof"`
+}
+
 func (*ClusterCommand_Write) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Split) isClusterCommand_Cmd() {}
@@ -427,6 +441,8 @@ func (*ClusterCommand_Merge) isClusterCommand_Cmd() {}
 func (*ClusterCommand_Txn) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Gc) isClusterCommand_Cmd() {}
+
+func (*ClusterCommand_Seal) isClusterCommand_Cmd() {}
 
 // GCCommand reclaims MVCC versions in the transactional keyspace that no
 // reader at or above safe_point can observe.
@@ -574,8 +590,16 @@ func (x *SplitCommand) GetSplitAt() uint64 {
 type MergeCommand struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// As on SplitCommand.store_ts.
-	StoreTs       uint64 `protobuf:"varint,2,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
-	FromPid       uint32 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
+	StoreTs uint64 `protobuf:"varint,2,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	FromPid uint32 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
+	// seal_index is the donor's log index at which it was sealed (see
+	// SealCommand). Every acceptor replica waits for its OWN copy of the
+	// donor to apply through it before copying the donor's rows. Without
+	// that, each replica copied whatever its donor copy had applied at the
+	// moment the merge entry reached it -- different on each, and missing
+	// whatever the donor's leader had committed since. Measured as both
+	// divergence and lost transfers under the nemesis.
+	SealIndex     uint64 `protobuf:"varint,3,opt,name=seal_index,json=sealIndex,proto3" json:"seal_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -620,6 +644,66 @@ func (x *MergeCommand) GetStoreTs() uint64 {
 func (x *MergeCommand) GetFromPid() uint32 {
 	if x != nil {
 		return x.FromPid
+	}
+	return 0
+}
+
+func (x *MergeCommand) GetSealIndex() uint64 {
+	if x != nil {
+		return x.SealIndex
+	}
+	return 0
+}
+
+// SealCommand closes a partition to writes, ahead of a merge.
+//
+// Replicated in the DONOR's log, so it is a point in that log: every write
+// before it is in the donor, and no write after it is accepted. The merge
+// that follows carries the seal's index, and the acceptor's replicas copy
+// the donor only once their local copy has applied it. Writes arriving at
+// a sealed partition are rejected with a stale-route error, which sends
+// the client back to PD for the merged partition.
+type SealCommand struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As on WriteBatch.commit_ts.
+	StoreTs       uint64 `protobuf:"varint,1,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SealCommand) Reset() {
+	*x = SealCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SealCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SealCommand) ProtoMessage() {}
+
+func (x *SealCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SealCommand.ProtoReflect.Descriptor instead.
+func (*SealCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *SealCommand) GetStoreTs() uint64 {
+	if x != nil {
+		return x.StoreTs
 	}
 	return 0
 }
@@ -677,7 +761,7 @@ type TxnCommand struct {
 
 func (x *TxnCommand) Reset() {
 	*x = TxnCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -689,7 +773,7 @@ func (x *TxnCommand) String() string {
 func (*TxnCommand) ProtoMessage() {}
 
 func (x *TxnCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -702,7 +786,7 @@ func (x *TxnCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnCommand.ProtoReflect.Descriptor instead.
 func (*TxnCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{6}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *TxnCommand) GetOp() TxnOp {
@@ -796,7 +880,7 @@ type TxnMutation struct {
 
 func (x *TxnMutation) Reset() {
 	*x = TxnMutation{}
-	mi := &file_proto_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -808,7 +892,7 @@ func (x *TxnMutation) String() string {
 func (*TxnMutation) ProtoMessage() {}
 
 func (x *TxnMutation) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -821,7 +905,7 @@ func (x *TxnMutation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnMutation.ProtoReflect.Descriptor instead.
 func (*TxnMutation) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{7}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TxnMutation) GetKey() []byte {
@@ -859,13 +943,14 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
 	"\x03del\x18\x03 \x01(\bR\x03del\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\x04R\aversion\"\xb2\x02\n" +
+	"\aversion\x18\x04 \x01(\x04R\aversion\"\xeb\x02\n" +
 	"\x0eClusterCommand\x128\n" +
 	"\x05write\x18\x01 \x01(\v2 .triegraph.cluster.v1.WriteBatchH\x00R\x05write\x12:\n" +
 	"\x05split\x18\x02 \x01(\v2\".triegraph.cluster.v1.SplitCommandH\x00R\x05split\x12:\n" +
 	"\x05merge\x18\x03 \x01(\v2\".triegraph.cluster.v1.MergeCommandH\x00R\x05merge\x124\n" +
 	"\x03txn\x18\x04 \x01(\v2 .triegraph.cluster.v1.TxnCommandH\x00R\x03txn\x121\n" +
-	"\x02gc\x18\x05 \x01(\v2\x1f.triegraph.cluster.v1.GCCommandH\x00R\x02gcB\x05\n" +
+	"\x02gc\x18\x05 \x01(\v2\x1f.triegraph.cluster.v1.GCCommandH\x00R\x02gc\x127\n" +
+	"\x04seal\x18\x06 \x01(\v2!.triegraph.cluster.v1.SealCommandH\x00R\x04sealB\x05\n" +
 	"\x03cmd\"Y\n" +
 	"\tGCCommand\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x1d\n" +
@@ -875,10 +960,14 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\fSplitCommand\x12\x19\n" +
 	"\bstore_ts\x18\x03 \x01(\x04R\astoreTs\x12\x17\n" +
 	"\anew_pid\x18\x01 \x01(\rR\x06newPid\x12\x19\n" +
-	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\"D\n" +
+	"\bsplit_at\x18\x02 \x01(\x04R\asplitAt\"c\n" +
 	"\fMergeCommand\x12\x19\n" +
 	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\x12\x19\n" +
-	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\"\xea\x02\n" +
+	"\bfrom_pid\x18\x01 \x01(\rR\afromPid\x12\x1d\n" +
+	"\n" +
+	"seal_index\x18\x03 \x01(\x04R\tsealIndex\"(\n" +
+	"\vSealCommand\x12\x19\n" +
+	"\bstore_ts\x18\x01 \x01(\x04R\astoreTs\"\xea\x02\n" +
 	"\n" +
 	"TxnCommand\x12+\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x1b.triegraph.cluster.v1.TxnOpR\x02op\x12\x10\n" +
@@ -922,7 +1011,7 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_proto_cluster_proto_goTypes = []any{
 	(TxnOp)(0),             // 0: triegraph.cluster.v1.TxnOp
 	(TxnStatus)(0),         // 1: triegraph.cluster.v1.TxnStatus
@@ -932,24 +1021,26 @@ var file_proto_cluster_proto_goTypes = []any{
 	(*GCCommand)(nil),      // 5: triegraph.cluster.v1.GCCommand
 	(*SplitCommand)(nil),   // 6: triegraph.cluster.v1.SplitCommand
 	(*MergeCommand)(nil),   // 7: triegraph.cluster.v1.MergeCommand
-	(*TxnCommand)(nil),     // 8: triegraph.cluster.v1.TxnCommand
-	(*TxnMutation)(nil),    // 9: triegraph.cluster.v1.TxnMutation
+	(*SealCommand)(nil),    // 8: triegraph.cluster.v1.SealCommand
+	(*TxnCommand)(nil),     // 9: triegraph.cluster.v1.TxnCommand
+	(*TxnMutation)(nil),    // 10: triegraph.cluster.v1.TxnMutation
 }
 var file_proto_cluster_proto_depIdxs = []int32{
-	3, // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
-	2, // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
-	6, // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
-	7, // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
-	8, // 4: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
-	5, // 5: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
-	0, // 6: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
-	9, // 7: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
-	1, // 8: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
-	9, // [9:9] is the sub-list for method output_type
-	9, // [9:9] is the sub-list for method input_type
-	9, // [9:9] is the sub-list for extension type_name
-	9, // [9:9] is the sub-list for extension extendee
-	0, // [0:9] is the sub-list for field type_name
+	3,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
+	2,  // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
+	6,  // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
+	7,  // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
+	9,  // 4: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
+	5,  // 5: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
+	8,  // 6: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
+	0,  // 7: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
+	10, // 8: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	1,  // 9: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
+	10, // [10:10] is the sub-list for method output_type
+	10, // [10:10] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -963,6 +1054,7 @@ func file_proto_cluster_proto_init() {
 		(*ClusterCommand_Merge)(nil),
 		(*ClusterCommand_Txn)(nil),
 		(*ClusterCommand_Gc)(nil),
+		(*ClusterCommand_Seal)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -970,7 +1062,7 @@ func file_proto_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

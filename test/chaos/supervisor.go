@@ -101,6 +101,9 @@ type Supervisor struct {
 	extraArgs func(id uint64) []string
 	// parts is how many partitions every node hosts.
 	parts int
+	// storeCount, on a PD supervisor, is how many storage nodes the
+	// cluster it serves has: the voter count its replica policy keeps.
+	storeCount int
 }
 
 // Exit is a process that ended without the harness killing it.
@@ -211,6 +214,9 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 		"partitions": parts,
 		"raft_dir":   filepath.Join(s.specs[id].Dir, "raft"),
 		"data_dir":   filepath.Join(s.specs[id].Dir, "data"),
+		// Fast heartbeats, so a requested split reaches the leader
+		// within the nemesis's period rather than several periods later.
+		"heartbeat_interval": int64(time.Second), // nanoseconds: the field is a time.Duration
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -637,17 +643,22 @@ func reservePort(t *testing.T) (string, net.Listener) {
 // nemesis breaks the storage cluster, and a PD that failed over at the same
 // time would make every result ambiguous. PD failover has its own gate in
 // test/cluster.
-func StartPD(t *testing.T, n int) *Supervisor {
+func StartPD(t *testing.T, n int) *Supervisor { return StartPDFor(t, n, 3) }
+
+// StartPDFor is StartPD for a PD that will serve a storage cluster of
+// stores nodes, which is the voter count its replica policy keeps.
+func StartPDFor(t *testing.T, n, stores int) *Supervisor {
 	t.Helper()
 	s := &Supervisor{
-		bin:      BuildDaemon(t),
-		specs:    map[uint64]NodeSpec{},
-		procs:    map[uint64]*exec.Cmd{},
-		expected: map[*exec.Cmd]bool{},
-		done:     map[*exec.Cmd]chan struct{}{},
-		dir:      t.TempDir(),
-		role:     "pd",
-		cfgFlag:  "--pd-config",
+		storeCount: stores,
+		bin:        BuildDaemon(t),
+		specs:      map[uint64]NodeSpec{},
+		procs:      map[uint64]*exec.Cmd{},
+		expected:   map[*exec.Cmd]bool{},
+		done:       map[*exec.Cmd]chan struct{}{},
+		dir:        t.TempDir(),
+		role:       "pd",
+		cfgFlag:    "--pd-config",
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)
@@ -676,6 +687,18 @@ func (s *Supervisor) writePDConfig(t *testing.T, id uint64) {
 		"peers":    peers,
 		"raft_dir": filepath.Join(s.specs[id].Dir, "raft"),
 		"tick_ms":  20,
+		// Sizing policies OFF. Every partition here is kilobytes and
+		// adjacent to its neighbour; with the merge policy on, PD folds
+		// the two bootstrap partitions into one before the first
+		// transfer, and the run exercises 1PC only. Splits and merges
+		// under load come from the nemesis, by request.
+		"split_size": 0,
+		"merge_size": 0,
+		// Every node a voter of every partition, as bootstrapped. With
+		// the spec's 3 the replica policy trims the six down as soon as
+		// its operators reach the leaders, and the seeding write races
+		// three membership changes per partition.
+		"replicas": s.storeCount,
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

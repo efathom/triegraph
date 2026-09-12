@@ -9,6 +9,7 @@ import (
 
 	"go.etcd.io/raft/v3/raftpb"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 )
@@ -87,10 +88,16 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 			return fmt.Errorf("cluster: SPLIT for partition %d names no %s",
 				pid, splitMissing(op))
 		}
+		if err := n.requireRangeRecord(pid); err != nil {
+			return err
+		}
 		return n.Split(ctx, pid, op.GetNewPartitionId(), op.GetSplitAt())
 	case rpc.Operator_MERGE:
 		if op.GetSource() == 0 {
 			return fmt.Errorf("cluster: MERGE into partition %d names no donor", pid)
+		}
+		if err := n.requireRangeRecord(pid); err != nil {
+			return err
 		}
 		return n.Merge(ctx, pid, uint32(op.GetSource()))
 	case rpc.Operator_MOVE_REPLICA:
@@ -126,9 +133,17 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if lead == n.cfg.NodeID {
 			leaders++
 		}
-		r, err := n.Range(pid)
-		if err != nil {
-			continue
+		// The range is reported only when this store HAS one. With no
+		// record, Range answers "everything" so a pre-split store keeps
+		// working, but that is a default, not knowledge -- and reported
+		// as knowledge it reads at PD as this partition having absorbed
+		// every neighbour. PD treats an empty range as "unknown", and
+		// adoptRanges below fills the record in from PD's directory.
+		var r kv.VIDRange
+		if has, err := n.hasRangeRecord(pid); err == nil && has {
+			if r, err = n.Range(pid); err != nil {
+				continue
+			}
 		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:     pid,
@@ -179,19 +194,89 @@ func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
 				log.Printf("cluster: node %d: PD heartbeat: %v", n.cfg.NodeID, err)
 				continue
 			}
+			// Ranges first, operators second: a SPLIT in this response
+			// was computed against PD's range, which the store may be
+			// about to learn for the first time.
+			n.adoptRanges(ctx, c)
 			for _, op := range ops {
 				if err := n.ApplyOperator(ctx, op); err != nil {
-					// A stale operator is expected during reconfiguration
-					// and is not worth alarming about; anything else is.
-					if !errors.Is(err, ErrStaleOperator) {
-						log.Printf("cluster: node %d: operator %v on partition %d: %v",
-							n.cfg.NodeID, op.GetKind(), op.GetPartitionId(), err)
-					}
+					// A stale operator included. It is expected during
+					// reconfiguration, but silently dropping it is how
+					// every operator PD ever issued went unrun for months:
+					// PD's epoch and the group's were different numbers.
+					log.Printf("cluster: node %d: operator %v on partition %d: %v",
+						n.cfg.NodeID, op.GetKind(), op.GetPartitionId(), err)
 				}
 			}
 			cancel()
 		}
 	}()
+}
+
+// ErrNoRange means a partition has not adopted its range from PD yet.
+var ErrNoRange = errors.New("cluster: partition has no range record yet")
+
+// requireRangeRecord refuses a topology operator for a partition that has
+// not adopted its range. PD computed the cut against the range it holds;
+// a store with no record would cut "everything" instead, and the two
+// would then disagree about what the halves are -- measured as the
+// directory recording a merge that never happened. The operator is
+// retried after adoptRanges, which runs before operators on every tick,
+// so this fires only when adoption itself failed.
+func (n *Node) requireRangeRecord(pid uint32) error {
+	has, err := n.hasRangeRecord(pid)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return fmt.Errorf("%w: partition %d", ErrNoRange, pid)
+	}
+	return nil
+}
+
+// adoptRanges gives every partition this node LEADS and holds no range
+// record for the range PD's directory says it owns.
+//
+// A node's config says which partitions it hosts, not which slice of the
+// keyspace each holds; that is PD's to decide (see SetRange). Until this
+// ran, nothing carried the decision back to the store: a cluster
+// bootstrapped into PD with two halves had every store believing both
+// partitions owned everything, so the ownership check never fired, and a
+// split cut a range PD did not think the partition had. Done from the
+// heartbeat loop because that is where leadership is known and PD is
+// reachable, and once per partition -- a record, once written, is
+// maintained by splits and merges from then on.
+func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
+	var todo []uint32
+	for _, pid := range n.Partitions() {
+		g, err := n.group(pid)
+		if err != nil || g.LeaderID() != n.cfg.NodeID {
+			continue
+		}
+		if has, err := n.hasRangeRecord(pid); err != nil || has {
+			continue
+		}
+		todo = append(todo, pid)
+	}
+	if len(todo) == 0 {
+		return
+	}
+	d, err := c.Directory(ctx)
+	if err != nil {
+		return
+	}
+	for _, pid := range todo {
+		p, ok := d.Partitions[pid]
+		if !ok || p.Range.Empty() {
+			continue
+		}
+		if err := n.SetRange(ctx, pid, p.Range); err != nil {
+			log.Printf("cluster: node %d: adopt PD's range for partition %d: %v", n.cfg.NodeID, pid, err)
+			continue
+		}
+		log.Printf("cluster: node %d: partition %d adopted range [%d,%d) from PD",
+			n.cfg.NodeID, pid, p.Range.Lo, p.Range.Hi)
+	}
 }
 
 // splitMissing names which half of a SPLIT operator the caller left out.

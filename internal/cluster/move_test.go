@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -16,7 +17,23 @@ func TestSplitOperatorIsExecuted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// An operator is refused until the partition has a range record:
+	// PD computed the cut against the range it holds, and a store with
+	// no record would cut "everything".
 	cv, err := n.confVer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = n.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_SPLIT, PartitionId: 1, NewPartitionId: 2, SplitAt: 50, ConfVer: cv,
+	})
+	if !errors.Is(err, ErrNoRange) {
+		t.Fatalf("SPLIT on a partition with no range record = %v, want ErrNoRange", err)
+	}
+	if err := n.SetRange(ctx, 1, kv.FullRange()); err != nil {
+		t.Fatal(err)
+	}
+	cv, err = n.confVer(1)
 	if err != nil {
 		t.Fatal(err)
 	}

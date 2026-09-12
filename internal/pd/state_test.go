@@ -39,8 +39,11 @@ func TestApplyPutStoreAndPartition(t *testing.T) {
 	}
 }
 
-// The epoch is maintained BY the state machine.
-func TestConfVerIsOwnedByTheStateMachine(t *testing.T) {
+// The epoch is the GROUP's when a report carries one, and counted by the
+// state machine only until then. It used to be owned outright by the state
+// machine, and was then a different number from the one the store checks
+// operators against.
+func TestConfVerFollowsTheGroupWhenReported(t *testing.T) {
 	s := NewState()
 	put := func(voters []uint64, claimed uint64) {
 		t.Helper()
@@ -53,20 +56,25 @@ func TestConfVerIsOwnedByTheStateMachine(t *testing.T) {
 		}
 	}
 
+	// A bootstrap carries no epoch: PD counts for itself.
 	put([]uint64{1, 2, 3}, 0)
 	if got := s.Directory().Partitions[1].ConfVer; got != 1 {
 		t.Fatalf("first membership landed at conf_ver %d, want 1", got)
 	}
-	put([]uint64{1, 2, 3, 4}, 999)
+	put([]uint64{1, 2, 3, 4}, 0)
 	if got := s.Directory().Partitions[1].ConfVer; got != 2 {
-		t.Errorf("conf_ver after a change = %d, want 2 (the caller's 999 must be ignored)", got)
+		t.Errorf("conf_ver after a change = %d, want 2", got)
 	}
 	// Re-applying the SAME membership must not bump it: heartbeats replay
-	// current state constantly, and an epoch that moves on every heartbeat
-	// invalidates every cached directory in the cluster.
+	// current state constantly.
 	put([]uint64{1, 2, 3, 4}, 0)
 	if got := s.Directory().Partitions[1].ConfVer; got != 2 {
 		t.Errorf("conf_ver after a no-op put = %d, want it unchanged at 2", got)
+	}
+	// The leader reports the group's own count: that is the number.
+	put([]uint64{1, 2, 3, 4}, 7)
+	if got := s.Directory().Partitions[1].ConfVer; got != 7 {
+		t.Errorf("conf_ver after the group reported 7 = %d, want 7", got)
 	}
 }
 

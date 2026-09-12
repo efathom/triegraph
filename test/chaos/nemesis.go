@@ -6,8 +6,14 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	"triegraph/internal/pd"
+	"triegraph/internal/rpc"
 )
 
 // Event is one fault, recorded so a failing run can be read and replayed.
@@ -28,6 +34,13 @@ type NemesisConfig struct {
 	Seed int64
 	// Period is how often a fault is introduced or healed.
 	Period time.Duration
+	// PD, when set, adds topology faults to the schedule: a split of a
+	// random partition, and a merge of one into its neighbour. They go
+	// through PD's RequestOperator, so the partition leader carries them
+	// out on its next heartbeat while the workload is writing to it.
+	// Nothing to heal: a split partition is a legitimate topology, and a
+	// later merge draw folds it back.
+	PD *pd.Client
 }
 
 // Nemesis breaks a cluster on a schedule.
@@ -42,7 +55,17 @@ type Nemesis struct {
 	s   *Supervisor
 	cfg NemesisConfig
 	t   *testing.T
+	// lastPIDs is the partition set the last directory read showed, and
+	// topologyChanges how many reads found it changed: the evidence that
+	// a requested split or merge actually happened, which the request's
+	// success alone does not give.
+	lastPIDs        []uint32
+	topologyChanges int
 }
+
+// TopologyChanges reports how many times a directory read found the
+// partition set changed since the previous one.
+func (n *Nemesis) TopologyChanges() int { return n.topologyChanges }
 
 func NewNemesis(t *testing.T, s *Supervisor, cfg NemesisConfig) *Nemesis {
 	if cfg.Period <= 0 {
@@ -90,7 +113,17 @@ func (n *Nemesis) Run(ctx context.Context) []Event {
 		}
 
 		victim := all[r.Intn(len(all))]
-		switch r.Intn(3) {
+		kinds := 3
+		if n.cfg.PD != nil {
+			kinds = 5
+		}
+		switch r.Intn(kinds) {
+		case 3:
+			n.requestTopology(record, rpc.Operator_SPLIT, r)
+			continue
+		case 4:
+			n.requestTopology(record, rpc.Operator_MERGE, r)
+			continue
 		case 0:
 			record("kill", fmt.Sprintf("node %d", victim))
 			n.s.Kill(victim)
@@ -108,6 +141,62 @@ func (n *Nemesis) Run(ctx context.Context) []Event {
 			n.s.Proxy().Isolate([]uint64{victim}, other)
 		}
 	}
+}
+
+// requestTopology asks PD for a split or merge of a random partition.
+//
+// A split needs a range wide enough to cut; a merge needs a neighbour, so
+// it is only drawn once a split has produced one. The request is best
+// effort: PD unreachable, or nothing eligible, is recorded and the draw is
+// spent -- the nemesis must not block on the control plane.
+func (n *Nemesis) requestTopology(record func(kind, target string), kind rpc.Operator_Kind, r *rand.Rand) {
+	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.Period/2)
+	defer cancel()
+	n.cfg.PD.InvalidateDirectory()
+	d, err := n.cfg.PD.Directory(ctx)
+	if err != nil {
+		record("topology", fmt.Sprintf("%v: no directory: %v", kind, err))
+		return
+	}
+	pids := make([]uint32, 0, len(d.Partitions))
+	for pid := range d.Partitions {
+		pids = append(pids, pid)
+	}
+	sortPIDs(pids)
+	if n.lastPIDs != nil && !slices.Equal(pids, n.lastPIDs) {
+		n.topologyChanges++
+		record("topology", fmt.Sprintf("partitions %v -> %v", n.lastPIDs, pids))
+	}
+	n.lastPIDs = pids
+
+	var eligible []uint32
+	for pid, p := range d.Partitions {
+		switch kind {
+		case rpc.Operator_SPLIT:
+			if _, ok := pd.SplitPoint(p); ok {
+				eligible = append(eligible, pid)
+			}
+		case rpc.Operator_MERGE:
+			if len(d.Partitions) > 1 && !p.Range.Empty() {
+				eligible = append(eligible, pid)
+			}
+		}
+	}
+	if len(eligible) == 0 {
+		record("topology", fmt.Sprintf("%v: nothing eligible among %d partitions", kind, len(d.Partitions)))
+		return
+	}
+	sortPIDs(eligible) // the draw must be a function of the seed, not of map order
+	pid := eligible[r.Intn(len(eligible))]
+	if err := n.cfg.PD.RequestOperator(ctx, kind, pid); err != nil {
+		record("topology", fmt.Sprintf("%v of partition %d: request failed: %v", kind, pid, err))
+		return
+	}
+	record(strings.ToLower(kind.String()), fmt.Sprintf("partition %d (of %d)", pid, len(d.Partitions)))
+}
+
+func sortPIDs(xs []uint32) {
+	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
 }
 
 // healAll undoes every fault: links restored, paused nodes resumed, killed

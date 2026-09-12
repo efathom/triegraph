@@ -45,8 +45,9 @@ func TestApplySplitUpdatesBothRangesAtOnce(t *testing.T) {
 	if len(d.Partitions[2].Voters) != 3 {
 		t.Errorf("new partition has %d voters, want the old one's 3", len(d.Partitions[2].Voters))
 	}
-	if d.Partitions[1].ConfVer <= 1 {
-		t.Error("the split did not bump the old partition's epoch")
+	if d.Partitions[1].ConfVer != 1 {
+		t.Errorf("the split moved the old partition's epoch to %d; the epoch is the "+
+			"group's membership count and a split is not a membership change", d.Partitions[1].ConfVer)
 	}
 }
 

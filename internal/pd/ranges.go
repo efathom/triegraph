@@ -71,6 +71,26 @@ func (d *Directory) Coverage() error {
 //
 // A split narrows the parent's high bound to the child's low bound and
 // leaves the high bound alone, so that shape is the signature.
+// mergeDonorOf finds the partition whose range, joined to cur's, is exactly
+// reported -- the neighbour cur absorbed. Both sides are tried, because a
+// merge can take the right-hand neighbour or the left-hand one.
+func (d *Directory) mergeDonorOf(cur PartitionMeta, reported kv.VIDRange) (uint32, bool) {
+	for _, pid := range sortedPartitions(d) {
+		q := d.Partitions[pid]
+		if q.ID == cur.ID || q.Range.Empty() || !q.Range.Adjacent(cur.Range) {
+			continue
+		}
+		union := kv.VIDRange{
+			Lo: min(cur.Range.Lo, q.Range.Lo),
+			Hi: max(cur.Range.Hi, q.Range.Hi),
+		}
+		if union == reported {
+			return q.ID, true
+		}
+	}
+	return 0, false
+}
+
 func (d *Directory) splitParentOf(r kv.VIDRange) (uint32, uint64, bool) {
 	for _, pid := range sortedPartitions(d) {
 		p := d.Partitions[pid]

@@ -35,7 +35,7 @@ func SplitPoint(p PartitionMeta) (uint64, bool) {
 // does not consume the per-store move allowance the replica planner rations.
 // What limits it is `inflight` — one operator per partition at a time.
 func (s *Scheduler) planSplitLocked(d *Directory) []*rpc.Operator {
-	if s.cfg.SplitSize == 0 {
+	if s.cfg.NoSplit {
 		return nil
 	}
 	for _, pid := range sortedPartitions(d) {
@@ -46,24 +46,32 @@ func (s *Scheduler) planSplitLocked(d *Directory) []*rpc.Operator {
 		if sizeOf(d, p) < s.cfg.SplitSize {
 			continue
 		}
-		at, ok := SplitPoint(p)
-		if !ok {
-			continue
+		if op := s.splitOpLocked(d, p); op != nil {
+			return []*rpc.Operator{op}
 		}
-		// PD allocates the id: a store inventing one would collide with
-		// another store's split, and ids must never be reused.
-		newPID := d.NextPID
-		if newPID == 0 {
-			continue
-		}
-		d.NextPID++
-		return []*rpc.Operator{{
-			Kind: rpc.Operator_SPLIT, PartitionId: pid,
-			NewPartitionId: newPID, SplitAt: at, ConfVer: p.ConfVer,
-			Target: p.Leader,
-		}}
 	}
 	return nil
+}
+
+// splitOpLocked builds the SPLIT for one partition, or nil when it cannot
+// be cut or PD has no id to give the new half.
+func (s *Scheduler) splitOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
+	at, ok := SplitPoint(p)
+	if !ok {
+		return nil
+	}
+	// PD allocates the id: a store inventing one would collide with
+	// another store's split, and ids must never be reused.
+	newPID := d.NextPID
+	if newPID == 0 {
+		return nil
+	}
+	d.NextPID++
+	return &rpc.Operator{
+		Kind: rpc.Operator_SPLIT, PartitionId: p.ID,
+		NewPartitionId: newPID, SplitAt: at, ConfVer: p.ConfVer,
+		Target: p.Leader,
+	}
 }
 
 // planMergeLocked folds two small adjacent partitions together.
@@ -72,7 +80,7 @@ func (s *Scheduler) planSplitLocked(d *Directory) []*rpc.Operator {
 // Without that check a partition at the boundary splits, its halves fall
 // under the merge threshold, they merge, and the cluster oscillates forever.
 func (s *Scheduler) planMergeLocked(d *Directory) []*rpc.Operator {
-	if s.cfg.MergeSize == 0 || s.cfg.SplitSize == 0 {
+	if s.cfg.NoMerge {
 		return nil
 	}
 	ps := make([]PartitionMeta, 0, len(d.Partitions))

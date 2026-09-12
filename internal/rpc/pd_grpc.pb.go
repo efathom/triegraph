@@ -19,10 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Pd_Bootstrap_FullMethodName      = "/triegraph.pd.v1.Pd/Bootstrap"
-	Pd_Tso_FullMethodName            = "/triegraph.pd.v1.Pd/Tso"
-	Pd_StoreHeartbeat_FullMethodName = "/triegraph.pd.v1.Pd/StoreHeartbeat"
-	Pd_GetDirectory_FullMethodName   = "/triegraph.pd.v1.Pd/GetDirectory"
+	Pd_Bootstrap_FullMethodName       = "/triegraph.pd.v1.Pd/Bootstrap"
+	Pd_Tso_FullMethodName             = "/triegraph.pd.v1.Pd/Tso"
+	Pd_StoreHeartbeat_FullMethodName  = "/triegraph.pd.v1.Pd/StoreHeartbeat"
+	Pd_GetDirectory_FullMethodName    = "/triegraph.pd.v1.Pd/GetDirectory"
+	Pd_RequestOperator_FullMethodName = "/triegraph.pd.v1.Pd/RequestOperator"
 )
 
 // PdClient is the client API for Pd service.
@@ -42,6 +43,13 @@ type PdClient interface {
 	StoreHeartbeat(ctx context.Context, in *StoreHeartbeatRequest, opts ...grpc.CallOption) (*StoreHeartbeatResponse, error)
 	// GetDirectory returns the current placement.
 	GetDirectory(ctx context.Context, in *GetDirectoryRequest, opts ...grpc.CallOption) (*GetDirectoryResponse, error)
+	// RequestOperator asks the scheduler to issue a SPLIT or MERGE for a
+	// partition regardless of its size: an operator's manual override, and
+	// what a chaos harness uses to put a split under load. The request is
+	// queued; the operator itself still travels in a heartbeat response to
+	// the partition's leader, and is subject to the one-operator-per-
+	// partition rule. Leader-only, like every other write.
+	RequestOperator(ctx context.Context, in *RequestOperatorRequest, opts ...grpc.CallOption) (*RequestOperatorResponse, error)
 }
 
 type pdClient struct {
@@ -92,6 +100,16 @@ func (c *pdClient) GetDirectory(ctx context.Context, in *GetDirectoryRequest, op
 	return out, nil
 }
 
+func (c *pdClient) RequestOperator(ctx context.Context, in *RequestOperatorRequest, opts ...grpc.CallOption) (*RequestOperatorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RequestOperatorResponse)
+	err := c.cc.Invoke(ctx, Pd_RequestOperator_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PdServer is the server API for Pd service.
 // All implementations must embed UnimplementedPdServer
 // for forward compatibility.
@@ -109,6 +127,13 @@ type PdServer interface {
 	StoreHeartbeat(context.Context, *StoreHeartbeatRequest) (*StoreHeartbeatResponse, error)
 	// GetDirectory returns the current placement.
 	GetDirectory(context.Context, *GetDirectoryRequest) (*GetDirectoryResponse, error)
+	// RequestOperator asks the scheduler to issue a SPLIT or MERGE for a
+	// partition regardless of its size: an operator's manual override, and
+	// what a chaos harness uses to put a split under load. The request is
+	// queued; the operator itself still travels in a heartbeat response to
+	// the partition's leader, and is subject to the one-operator-per-
+	// partition rule. Leader-only, like every other write.
+	RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error)
 	mustEmbedUnimplementedPdServer()
 }
 
@@ -130,6 +155,9 @@ func (UnimplementedPdServer) StoreHeartbeat(context.Context, *StoreHeartbeatRequ
 }
 func (UnimplementedPdServer) GetDirectory(context.Context, *GetDirectoryRequest) (*GetDirectoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDirectory not implemented")
+}
+func (UnimplementedPdServer) RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RequestOperator not implemented")
 }
 func (UnimplementedPdServer) mustEmbedUnimplementedPdServer() {}
 func (UnimplementedPdServer) testEmbeddedByValue()            {}
@@ -224,6 +252,24 @@ func _Pd_GetDirectory_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Pd_RequestOperator_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestOperatorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PdServer).RequestOperator(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pd_RequestOperator_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PdServer).RequestOperator(ctx, req.(*RequestOperatorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Pd_ServiceDesc is the grpc.ServiceDesc for Pd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -246,6 +292,10 @@ var Pd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDirectory",
 			Handler:    _Pd_GetDirectory_Handler,
+		},
+		{
+			MethodName: "RequestOperator",
+			Handler:    _Pd_RequestOperator_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

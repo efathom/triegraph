@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -164,12 +165,38 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	}
 	for _, pp := range req.GetPartitions() {
 		cur, ok := s.n.State().Directory().Partitions[pp.GetId()]
-		if !ok || cur.Leader == pp.GetLeader() {
+		if !ok {
 			continue
 		}
-		b, err := EncodePutPartition(PartitionMeta{
-			ID: cur.ID, Voters: cur.Voters, Leader: pp.GetLeader(),
-		})
+		// The range is carried over, always: it is PD's to decide and the
+		// topology loop below is where a store's report of it is judged.
+		// This used to write ID, voters and leader only, and
+		// putPartitionLocked takes what it is given: the first heartbeat
+		// that named a leader left the partition with the empty range
+		// [0,0), which no vertex routes to. Every write in the cluster
+		// then failed with "no partition holds that vertex". Unnoticed
+		// because no harness both heartbeated and routed until the chaos
+		// gate's worker started doing both.
+		next := cur.clone()
+		if pp.GetLeader() == sp.GetId() {
+			// The leader's own report is the authority on membership and
+			// epoch: its ConfState is what an operator will be checked
+			// against.
+			next.Leader = pp.GetLeader()
+			next.Voters = append([]uint64(nil), pp.GetVoters()...)
+			next.Learners = append([]uint64(nil), pp.GetLearners()...)
+			next.ConfVer = pp.GetConfVer()
+		} else if pp.GetLeader() != 0 && cur.Leader != pp.GetLeader() {
+			// A follower knows who leads; that much is worth taking
+			// before the leader's own heartbeat arrives.
+			next.Leader = pp.GetLeader()
+		}
+		if next.Leader == cur.Leader && next.ConfVer == cur.ConfVer &&
+			slices.Equal(sortedCopy(next.Voters), sortedCopy(cur.Voters)) &&
+			slices.Equal(sortedCopy(next.Learners), sortedCopy(cur.Learners)) {
+			continue
+		}
+		b, err := EncodePutPartition(next)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -177,20 +204,47 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
-	// A partition the store reports that PD does not know about is a split
-	// that has already happened on disk. PD records it rather than
-	// second-guessing: the data has already moved, and a directory that
-	// disagrees is the thing that is wrong.
+	// Topology the store reports and PD does not have. Only from the
+	// partition's LEADER: a lagging follower reports the range it had
+	// before a split or merge it has not applied yet, and taking that as
+	// news would undo in the directory what the leader just did, until the
+	// leader's next heartbeat did it again -- a directory that flaps
+	// between two topologies as fast as replicas heartbeat.
 	for _, pp := range req.GetPartitions() {
-		if _, known := s.n.State().Directory().Partitions[pp.GetId()]; known {
+		if pp.GetLeader() != sp.GetId() {
 			continue
 		}
-		parent, at, ok := s.n.State().Directory().splitParentOf(
-			kv.VIDRange{Lo: pp.GetRangeLo(), Hi: pp.GetRangeHi()})
-		if !ok {
+		reported := kv.VIDRange{Lo: pp.GetRangeLo(), Hi: pp.GetRangeHi()}
+		if reported.Empty() {
+			continue // the store has no range record yet: no knowledge, no news
+		}
+		d := s.n.State().Directory()
+		cur, known := d.Partitions[pp.GetId()]
+		var b []byte
+		var err error
+		switch {
+		case !known:
+			// A partition PD does not know about is a split that has
+			// already happened on disk. PD records it rather than
+			// second-guessing: the data has already moved, and a
+			// directory that disagrees is the thing that is wrong.
+			parent, at, ok := d.splitParentOf(reported)
+			if !ok {
+				continue
+			}
+			b, err = EncodeApplySplit(parent, pp.GetId(), at)
+		case cur.Range != reported:
+			// A known partition reporting a wider range than PD has is a
+			// merge that has already happened: it absorbed the neighbour
+			// whose range makes up the difference. Same reasoning.
+			donor, ok := d.mergeDonorOf(cur, reported)
+			if !ok {
+				continue
+			}
+			b, err = EncodeApplyMerge(cur.ID, donor)
+		default:
 			continue
 		}
-		b, err := EncodeApplySplit(parent, pp.GetId(), at)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -218,11 +272,31 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	return &rpc.StoreHeartbeatResponse{Operators: ops}, nil
 }
 
+// RequestOperator queues a manual SPLIT or MERGE. See Scheduler.Request.
+func (s *Server) RequestOperator(_ context.Context, req *rpc.RequestOperatorRequest) (*rpc.RequestOperatorResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	if _, ok := s.n.State().Directory().Partitions[req.GetPartitionId()]; !ok {
+		return nil, status.Errorf(codes.NotFound, "pd: no partition %d", req.GetPartitionId())
+	}
+	if err := s.n.sched.Request(req.GetKind(), req.GetPartitionId()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return &rpc.RequestOperatorResponse{}, nil
+}
+
 func (s *Server) GetDirectory(_ context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
 	}
 	return directoryToResponse(s.n.State().Directory()), nil
+}
+
+func sortedCopy(xs []uint64) []uint64 {
+	out := append([]uint64(nil), xs...)
+	slices.Sort(out)
+	return out
 }
 
 func directoryToResponse(d *Directory) *rpc.GetDirectoryResponse {

@@ -56,6 +56,7 @@ message ClusterCommand {
     MergeCommand merge = 3;
     TxnCommand txn = 4;
     GCCommand gc = 5;
+    SealCommand seal = 6;
   }
 }
 
@@ -98,6 +99,27 @@ message MergeCommand {
   // As on SplitCommand.store_ts.
   uint64 store_ts = 2;
   uint32 from_pid = 1;
+  // seal_index is the donor's log index at which it was sealed (see
+  // SealCommand). Every acceptor replica waits for its OWN copy of the
+  // donor to apply through it before copying the donor's rows. Without
+  // that, each replica copied whatever its donor copy had applied at the
+  // moment the merge entry reached it -- different on each, and missing
+  // whatever the donor's leader had committed since. Measured as both
+  // divergence and lost transfers under the nemesis.
+  uint64 seal_index = 3;
+}
+
+// SealCommand closes a partition to writes, ahead of a merge.
+//
+// Replicated in the DONOR's log, so it is a point in that log: every write
+// before it is in the donor, and no write after it is accepted. The merge
+// that follows carries the seal's index, and the acceptor's replicas copy
+// the donor only once their local copy has applied it. Writes arriving at
+// a sealed partition are rejected with a stale-route error, which sends
+// the client back to PD for the merged partition.
+message SealCommand {
+  // As on WriteBatch.commit_ts.
+  uint64 store_ts = 1;
 }
 
 // TxnCommand is a transactional step replicated as the COMMAND, not as its

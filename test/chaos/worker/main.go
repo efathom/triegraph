@@ -117,6 +117,12 @@ func run(c cfg) error {
 		return err
 	}
 	defer func() { _ = pc.Close() }()
+	// Heartbeat, so PD knows this store and its leaders, and so the
+	// operators PD issues -- the nemesis's splits and merges among them --
+	// reach the partition leader. Without this the gate's PD was a pure
+	// timestamp oracle: nothing was ever split or merged under load, and
+	// the directory never learned who led what.
+	node.StartPDLink(pc, ccfg.HeartbeatInterval)
 
 	l, resumeSeq, err := chaos.NewOpLog(c.oplog)
 	if err != nil {

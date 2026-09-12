@@ -45,7 +45,7 @@ func BuildWorker(t *testing.T) string {
 // which is a worker driving the bank workload.
 func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	t.Helper()
-	pdc := StartPD(t, 3)
+	pdc := StartPDFor(t, 3, n)
 	pdc.WaitReady(t)
 
 	s := &Supervisor{
@@ -103,6 +103,21 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	return c
 }
 
+// PDClient returns a client on the run's PD cluster, closed with the test.
+func (c *Cluster) PDClient(t *testing.T) *pd.Client {
+	t.Helper()
+	addrs := map[uint64]string{}
+	for _, id := range c.pd.AllIDs() {
+		addrs[id] = c.pd.specs[id].BindAddr
+	}
+	cli, err := pd.NewClient(addrs, pd.ClientOptions{Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("pd client: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
+}
+
 // MarkerPath is the file the seeding worker creates when the ledger is
 // final. Shared across workers, so it lives in the cluster's base
 // directory rather than any one node's.
@@ -146,6 +161,7 @@ func (c *Cluster) WaitSeeded(t *testing.T, d time.Duration) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	c.DumpLogs(t, 30)
 	t.Fatal("seeding never completed; the workload never started")
 }
 

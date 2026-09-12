@@ -90,11 +90,18 @@ func (s *State) putStoreLocked(p *rpc.StorePb) {
 	s.dir.Stores[p.GetId()] = pbToStore(p)
 }
 
-// putPartitionLocked writes a partition's placement, owning ConfVer itself.
+// putPartitionLocked writes a partition's placement.
 //
-// The epoch moves on MEMBERSHIP changes only. Heartbeats replay the current
-// state constantly; an epoch that moved on every heartbeat would invalidate
-// every cached directory in the cluster several times a second.
+// The epoch is the GROUP's: the count of membership changes its Raft log
+// has applied, which the leader reports in every heartbeat and which
+// cluster.ApplyOperator checks an operator's conf_ver against. A report
+// that carries one is taken as is. PD counts for itself only when nothing
+// has reported yet -- a bootstrap -- and then moves its own count on
+// membership changes only, never on a heartbeat that merely replays the
+// current state. PD used to own the epoch outright, starting at 1 and
+// counting voter-set changes it saw; a group that bootstrapped three
+// voters through three ConfChanges was at 3, and every operator PD ever
+// issued was refused as stale, silently.
 func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	next := PartitionMeta{
 		ID:       p.GetId(),
@@ -108,6 +115,8 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 
 	cur, existed := s.dir.Partitions[next.ID]
 	switch {
+	case p.GetConfVer() != 0:
+		next.ConfVer = p.GetConfVer()
 	case !existed:
 		next.ConfVer = 1
 	case slices.Equal(cur.Voters, next.Voters):

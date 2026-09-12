@@ -57,13 +57,29 @@ func TestNemesisLosesNothing(t *testing.T) {
 	}
 	t.Logf("nemesis seed %d, duration %s — replay with CHAOS_SEED=%d", seed, dur, seed)
 
-	n := NewNemesis(t, c.Supervisor, NemesisConfig{Seed: seed, Period: 3 * time.Second})
+	pdc := c.PDClient(t)
+	n := NewNemesis(t, c.Supervisor, NemesisConfig{Seed: seed, Period: 3 * time.Second, PD: pdc})
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
 	events := n.Run(ctx)
 	cancel()
 	t.Logf("nemesis applied %d faults", len(events))
 	if len(events) == 0 {
 		t.Fatal("the nemesis applied no faults; the run proves nothing")
+	}
+	// Topology faults are requests; whether PD carried them out is what
+	// the directory says. A run in which nothing split has not tested
+	// split under load, and must say so rather than pass quietly.
+	requested := 0
+	for _, e := range events {
+		if e.Kind == "split" || e.Kind == "merge" {
+			requested++
+		}
+	}
+	t.Logf("topology: %d splits/merges requested, directory changed %d times",
+		requested, n.TopologyChanges())
+	if requested > 0 && n.TopologyChanges() == 0 {
+		t.Error("the nemesis requested splits and merges but the directory never changed; " +
+			"split under load was NOT exercised")
 	}
 
 	// Everything healed; let the cluster settle before it is judged.
@@ -131,16 +147,25 @@ func TestNemesisLosesNothing(t *testing.T) {
 	// bytes. This also proves every store reopened after being SIGKILLed.
 	c.StopAll()
 	time.Sleep(2 * time.Second)
-	digests := map[uint64]Digest{}
+	// Every partition, not a fixed one: after splits and merges the set
+	// differs from what the test configured, and partition 2 was never
+	// compared even before -- only 1 was.
+	all := map[uint64]map[uint32]Digest{}
+	digests := map[uint64]Digest{} // partition 1's, for dumpAccounts
 	for _, id := range c.AllIDs() {
-		d, err := StoreDigest(c.DataDir(id), 1)
+		ds, err := StoreDigests(c.DataDir(id))
 		if err != nil {
 			t.Fatalf("node %d's store did not reopen after the run: %v", id, err)
 		}
-		digests[id] = d
-		t.Logf("node %d: applied %d, %d rows, %s", id, d.Applied, d.Rows, d.Sum[:12])
+		all[id] = ds
+		if d, ok := ds[1]; ok {
+			digests[id] = d
+		}
+		for pid, d := range ds {
+			t.Logf("node %d partition %d: applied %d, %d rows, %s", id, pid, d.Applied, d.Rows, d.Sum[:12])
+		}
 	}
-	if err := CompareReplicas(digests); err != nil {
+	if err := CompareReplicasByPartition(all); err != nil {
 		t.Errorf("%v", err)
 		dumpEvents(t, events)
 		c.DumpLogs(t, 20)
@@ -184,7 +209,7 @@ func dumpAccounts(t *testing.T, c *Cluster, ids []uint64, digests map[uint64]Dig
 			t.Logf("  ... and %d more accounts not shown", len(ids)-maxAccounts)
 			break
 		}
-		for _, pid := range []uint32{1, 2} {
+		for _, pid := range partitionsOf(c.DataDir(best)) {
 			st, err := DumpKey(c.DataDir(best), pid, AccountKey(id), 24)
 			if err != nil {
 				t.Logf("  account %d, partition %d: %v", id, pid, err)
@@ -365,4 +390,18 @@ func canExplain(delta int64, credits, debits []int64) bool {
 		}
 	}
 	return sums[delta]
+}
+
+// partitionsOf lists the partitions a closed store holds, ascending.
+func partitionsOf(dir string) []uint32 {
+	ds, err := StoreDigests(dir)
+	if err != nil {
+		return nil
+	}
+	pids := make([]uint32, 0, len(ds))
+	for pid := range ds {
+		pids = append(pids, pid)
+	}
+	sortPIDs(pids)
+	return pids
 }

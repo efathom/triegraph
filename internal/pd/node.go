@@ -38,6 +38,9 @@ type Config struct {
 	// timestamps resume. 0 means 3s (spec §7.2).
 	SaveInterval time.Duration
 	Timeouts     Timeouts
+	// Sizing is the split/merge policy. Zero values take the spec's
+	// thresholds with both policies on.
+	Sizing SizingConfig
 	// Clock is PD's clock, injectable for tests.
 	Clock Clock
 	// Listener, when set, is used instead of dialling Addr — the node
@@ -46,6 +49,17 @@ type Config struct {
 	// every other consumer of the ephemeral range, this process's own
 	// loopback dials included.
 	Listener net.Listener
+}
+
+// SizingConfig is the part of the scheduler an operator sets in the
+// config file: the split and merge thresholds, and whether each policy
+// runs at all.
+type SizingConfig struct {
+	SplitSize, MergeSize uint64
+	NoSplit, NoMerge     bool
+	// Replicas is the voter count the replica policy keeps every
+	// partition at. 0 takes the spec's 3.
+	Replicas int
 }
 
 func (c Config) validate() error {
@@ -100,7 +114,12 @@ func Open(cfg Config) (*Node, error) {
 		cfg.Clock = SystemClock{}
 	}
 	n := &Node{cfg: cfg, st: NewState()}
-	n.sched = NewScheduler(SchedulerConfig{Timeouts: cfg.Timeouts})
+	n.sched = NewScheduler(SchedulerConfig{
+		Timeouts:  cfg.Timeouts,
+		Replicas:  cfg.Sizing.Replicas,
+		SplitSize: cfg.Sizing.SplitSize, MergeSize: cfg.Sizing.MergeSize,
+		NoSplit: cfg.Sizing.NoSplit, NoMerge: cfg.Sizing.NoMerge,
+	})
 
 	var err error
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
