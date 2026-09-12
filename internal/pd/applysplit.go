@@ -46,15 +46,19 @@ func (s *State) applySplitLocked(c *rpc.ApplySplit) error {
 
 	narrowed := old.clone()
 	narrowed.Range = kv.VIDRange{Lo: old.Range.Lo, Hi: at}
-	// Both epochs move. Every cached directory in the cluster is now stale
-	// for both partitions, and the epoch is how a holder finds out.
-	narrowed.ConfVer = old.ConfVer + 1
+	// The epoch does NOT move: it is the group's count of membership
+	// changes, and a split is not one. Bumped here it would disagree with
+	// the group until its next heartbeat, and an operator issued in
+	// between would be refused as stale.
 
 	created := PartitionMeta{
-		ID:      c.GetNewPid(),
-		Voters:  append([]uint64(nil), old.Voters...), // split keeps the voters
-		Leader:  old.Leader,
-		ConfVer: 1,
+		ID:     c.GetNewPid(),
+		Voters: append([]uint64(nil), old.Voters...), // split keeps the voters
+		Leader: old.Leader,
+		// Unknown until the new group's leader reports it; 0 is what
+		// putPartitionLocked treats as "count for yourself", and its
+		// first heartbeat overwrites it.
+		ConfVer: 0,
 		Range:   kv.VIDRange{Lo: at, Hi: old.Range.Hi},
 	}
 	s.dir.Partitions[narrowed.ID] = narrowed
@@ -85,7 +89,8 @@ func (s *State) applyMergeLocked(c *rpc.ApplyMerge) error {
 		Lo: min(into.Range.Lo, from.Range.Lo),
 		Hi: max(into.Range.Hi, from.Range.Hi),
 	}
-	widened.ConfVer = into.ConfVer + 1
+	// Epoch untouched, as for a split: the acceptor's membership did not
+	// change.
 	s.dir.Partitions[widened.ID] = widened
 	// The donor's ID is deleted but nextPID is NOT rewound: a recycled id
 	// would turn a stale route into a write to a live unrelated partition.

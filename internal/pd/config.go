@@ -26,6 +26,15 @@ func LoadConfig(path string) (Config, error) {
 		RaftDir      string            `json:"raft_dir"`
 		TickMS       int               `json:"tick_ms"`
 		SaveInterval string            `json:"save_interval"`
+		// Bytes. Absent takes the spec's threshold; 0 switches that
+		// policy OFF, which is what a test cluster whose partitions are
+		// all tiny and adjacent needs, or PD merges them into one.
+		SplitSize *uint64 `json:"split_size"`
+		MergeSize *uint64 `json:"merge_size"`
+		// Voters per partition the replica policy maintains; absent
+		// takes the spec's 3. A cluster bootstrapped with more voters
+		// than this is trimmed to it.
+		Replicas int `json:"replicas"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("pd: parse %s: %w", path, err)
@@ -33,6 +42,13 @@ func LoadConfig(path string) (Config, error) {
 	cfg := Config{
 		NodeID: raw.NodeID, Addr: raw.Addr, Peers: raw.Peers,
 		RaftDir: raw.RaftDir, TickMS: raw.TickMS,
+	}
+	cfg.Sizing.Replicas = raw.Replicas
+	if raw.SplitSize != nil {
+		cfg.Sizing.SplitSize, cfg.Sizing.NoSplit = *raw.SplitSize, *raw.SplitSize == 0
+	}
+	if raw.MergeSize != nil {
+		cfg.Sizing.MergeSize, cfg.Sizing.NoMerge = *raw.MergeSize, *raw.MergeSize == 0
 	}
 	if raw.SaveInterval != "" {
 		d, err := time.ParseDuration(raw.SaveInterval)

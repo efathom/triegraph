@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 
 	"triegraph/internal/kv"
@@ -56,82 +57,112 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 // a deterministic function of those bytes, so every replica computes the
 // same result.
 //
-// The move, both range records and the applied index land in ONE batch, so a
-// crash is either before the split or after it, never inside.
+// It is a SEQUENCE of steps, each keyed on the state the previous ones
+// leave behind, and the applied index is recorded LAST. That is what makes
+// a SIGKILL anywhere in the middle safe: the entry replays, every step
+// already done finds its effect in place and skips, and the rest run.
+//
+// It was not always so. The index used to land in the second batch with
+// the moved rows deleted from the old partition AFTER it, so a replica
+// killed between the two kept every moved row, and its applied index said
+// the split was complete. The nemesis found it as replicas at the same
+// index with different row counts, on partitions born of splits.
+//
+// The order of the steps is what keeps every row continuously READABLE.
+// The obvious single batch — move the rows, narrow the old range and claim
+// the new one all at once — opens a gap: the moved vertices are no longer
+// in the old partition's range, and the new partition has no Raft group
+// yet, so for the time it takes to start one they are in no SERVABLE
+// partition at all. Measured at 1 miss in ~108k reads. So the new
+// partition is published and started first, while the old one still
+// claims and still holds the rows; both answer for that range briefly,
+// which is harmless — the bytes are identical, and no write can reach the
+// new one until its group is up. Only then is the old range narrowed and
+// the moved rows dropped.
 func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	newPID, splitAt := c.GetNewPid(), c.GetSplitAt()
 	r, err := n.Range(pid)
 	if err != nil {
 		return err
 	}
-	if splitAt <= r.Lo || splitAt >= r.Hi {
-		// Already applied, or not valid against this state. Idempotent
+	claimed, err := n.hasRangeRecord(newPID)
+	if err != nil {
+		return err
+	}
+	if !claimed && (splitAt <= r.Lo || splitAt >= r.Hi) {
+		// Nothing of this split is in place and the cut is not valid
+		// against this state: a replay of something superseded. Idempotent
 		// rather than fatal: a replayed entry must not kill the replica
 		// applying it.
 		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
 
-	moved, err := n.data.ExtractRange(pid, splitAt, r.Hi, newPID)
-	if err != nil {
-		return fmt.Errorf("cluster: split %d at %d: extract: %w", pid, splitAt, err)
+	// STEP 1: the new partition's rows and its range record, in one batch.
+	// Skipped when the record exists: the rows went in with it, and
+	// copying them again would overwrite whatever the new partition's own
+	// group has applied since — on an unmanaged store, lost writes.
+	oldHi := r.Hi
+	if claimed {
+		nr, err := n.Range(newPID)
+		if err != nil {
+			return err
+		}
+		oldHi = nr.Hi
+	} else {
+		moved, err := n.data.ExtractRange(pid, splitAt, r.Hi, newPID)
+		if err != nil {
+			return fmt.Errorf("cluster: split %d at %d: extract: %w", pid, splitAt, err)
+		}
+		// The moved rows keep their own versions (ApplyVersionedOps); the
+		// range record is a fresh write at the command's timestamp. On an
+		// unmanaged store both are ApplyOps.
+		if err := n.data.ApplyVersionedOps(moved); err != nil {
+			return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
+		}
+		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}),
+		}); err != nil {
+			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
+		}
 	}
 
-	// TWO batches, and the order is what keeps every row continuously
-	// READABLE.
-	//
-	// The obvious single batch — move the rows, narrow the old range and
-	// claim the new one all at once — opens a gap: the moved vertices are
-	// no longer in the old partition's range, and the new partition has no
-	// Raft group yet, so for the time it takes to start one they are in no
-	// SERVABLE partition at all. Measured at 1 miss in ~108k reads.
-	//
-	// So: publish the new partition and start it first, while the old one
-	// still claims and still holds the rows. Both partitions answer for
-	// that range briefly, which is harmless — the bytes are identical, and
-	// no write can reach the new one until its group is up. Only then does
-	// the second batch narrow the old range and drop the moved rows, at
-	// which point the new partition is already serving.
-	//
-	// A crash between the batches leaves both claiming the range: readable,
-	// no data lost, and the applied index has not advanced, so the entry
-	// replays and applySplit — which is idempotent — finishes the job.
-	// The moved rows keep their own versions (ApplyVersionedOps); the new
-	// range record is a fresh write at the command's timestamp. On an
-	// unmanaged store both are ApplyOps.
-	if err := n.data.ApplyVersionedOps(moved); err != nil {
-		return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
-	}
-	if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
-		rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}),
-	}); err != nil {
-		return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
+	// STEP 2: the new group. Same voters: the data is already on all of
+	// them. This is a DIFFERENT group, so starting it from this group's
+	// loop goroutine is not re-entrant. Already running after a restart
+	// (discoverPartitions found the record) or a replay: skip.
+	if _, err := n.group(newPID); err != nil {
+		voters, err := n.Voters(pid)
+		if err != nil {
+			return err
+		}
+		if err := n.startGroup(newPID, Partition{Voters: voters}); err != nil {
+			return fmt.Errorf("cluster: split %d: start partition %d: %w", pid, newPID, err)
+		}
 	}
 
-	// Same voters: the data is already on all of them. This is a DIFFERENT
-	// group, so starting it from this group's loop goroutine is not
-	// re-entrant.
-	voters, err := n.Voters(pid)
-	if err != nil {
-		return err
-	}
-	if err := n.startGroup(newPID, Partition{Voters: voters}); err != nil {
-		return fmt.Errorf("cluster: split %d: start partition %d: %w", pid, newPID, err)
+	// STEP 3: narrow the old range.
+	if r.Hi != splitAt {
+		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+			rangeOp(pid, kv.VIDRange{Lo: r.Lo, Hi: splitAt}),
+		}); err != nil {
+			return fmt.Errorf("cluster: split %d: narrow range: %w", pid, err)
+		}
 	}
 
-	if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
-		rangeOp(pid, kv.VIDRange{Lo: r.Lo, Hi: splitAt}),
-		appliedOp(pid, index),
-	}); err != nil {
-		return fmt.Errorf("cluster: split %d: narrow range: %w", pid, err)
-	}
-	// Deleted last. The rows are already in the new partition, which is
-	// already serving them. On a managed store this tombstones them at the
-	// command's timestamp rather than removing them, so a reader routed by
-	// an older directory still finds them at an older timestamp.
-	if err := n.data.DeleteRange(pid, splitAt, r.Hi, c.GetStoreTs()); err != nil {
+	// STEP 4: drop the moved rows from the old partition. Always run: it
+	// is idempotent, and it is the step a crash after the old code's
+	// applied-index write used to lose. On a managed store this
+	// tombstones them at the command's timestamp rather than removing
+	// them, so a reader routed by an older directory still finds them at
+	// an older timestamp.
+	if err := n.data.DeleteRange(pid, splitAt, oldHi, c.GetStoreTs()); err != nil {
 		return fmt.Errorf("cluster: split %d: drop moved range: %w", pid, err)
 	}
-	return nil
+	log.Printf("cluster: node %d: partition %d split at %d; partition %d holds [%d,%d)",
+		n.cfg.NodeID, pid, splitAt, newPID, splitAt, oldHi)
+
+	// STEP 5: done, and only now.
+	return n.recordApplied(pid, index, c.GetStoreTs())
 }
 
 // Partitions lists the partitions this node currently hosts, ascending.

@@ -87,6 +87,68 @@ func StoreDigest(dir string, pid uint32) (Digest, error) {
 	return d, nil
 }
 
+// StoreDigests summarises EVERY partition a node's store holds, found by
+// their range records. A run with the nemesis splitting and merging ends
+// with partitions the test did not configure, and one it did configure
+// possibly gone; digesting a fixed id would compare the wrong thing or
+// nothing.
+func StoreDigests(dir string) (map[uint32]Digest, error) {
+	s, err := kv.Open(kv.Options{Dir: dir})
+	if err != nil {
+		return nil, fmt.Errorf("chaos: reopen %s: %w", dir, err)
+	}
+	var pids []uint32
+	err = s.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(nil, func(k, _ []byte) error {
+			if len(k) == kv.HdrLen && kv.Tag(k[kv.PIDLen]) == kv.TagPartitionRange {
+				pids = append(pids, kv.PartitionOf(k))
+			}
+			return nil
+		})
+	})
+	_ = s.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint32]Digest{}
+	for _, pid := range pids {
+		d, err := StoreDigest(dir, pid)
+		if err != nil {
+			return nil, err
+		}
+		out[pid] = d
+	}
+	return out, nil
+}
+
+// CompareReplicasByPartition runs CompareReplicas for every partition any
+// replica holds, over the replicas that hold it. A partition only one
+// replica holds -- a merge's donor that a lagging replica has not dropped
+// yet -- is reported, not compared.
+func CompareReplicasByPartition(all map[uint64]map[uint32]Digest) error {
+	byPID := map[uint32]map[uint64]Digest{}
+	for node, ds := range all {
+		for pid, d := range ds {
+			if byPID[pid] == nil {
+				byPID[pid] = map[uint64]Digest{}
+			}
+			byPID[pid][node] = d
+		}
+	}
+	pids := make([]uint32, 0, len(byPID))
+	for pid := range byPID {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	var errs []error
+	for _, pid := range pids {
+		if err := CompareReplicas(byPID[pid]); err != nil {
+			errs = append(errs, fmt.Errorf("partition %d: %w", pid, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func isApplyState(k []byte) bool {
 	return len(k) > kv.PIDLen && kv.Tag(k[kv.PIDLen]) == kv.TagApplyState
 }

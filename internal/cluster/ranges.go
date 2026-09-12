@@ -120,6 +120,21 @@ func (n *Node) Range(pid uint32) (kv.VIDRange, error) {
 	return r, err
 }
 
+// hasRangeRecord reports whether the partition's range has ever been
+// written, as opposed to Range's "everything" default for an absent one.
+func (n *Node) hasRangeRecord(pid uint32) (bool, error) {
+	var has bool
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		_, err := x.Get(kv.PartitionRangeKey(pid))
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		has = err == nil
+		return err
+	})
+	return has, err
+}
+
 // rangeOp is the op that records a partition's range, so a caller can put it
 // in the SAME batch as the data whose ownership it describes.
 func rangeOp(pid uint32, r kv.VIDRange) kv.Op {

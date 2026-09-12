@@ -335,6 +335,16 @@ func (c *Client) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc
 	return out, err
 }
 
+// RequestOperator asks PD to issue a SPLIT or MERGE for a partition,
+// whatever its size. See Server.RequestOperator.
+func (c *Client) RequestOperator(ctx context.Context, kind rpc.Operator_Kind, pid uint32) error {
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		_, err := cl.RequestOperator(ctx, &rpc.RequestOperatorRequest{Kind: kind, PartitionId: pid})
+		return err
+	})
+	return err
+}
+
 // callLeader runs fn against the PD that can answer.
 //
 // It tries the remembered leader, follows a redirect hint if one comes back,

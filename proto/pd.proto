@@ -99,7 +99,26 @@ service Pd {
 
   // GetDirectory returns the current placement.
   rpc GetDirectory(GetDirectoryRequest) returns (GetDirectoryResponse);
+
+  // RequestOperator asks the scheduler to issue a SPLIT or MERGE for a
+  // partition regardless of its size: an operator's manual override, and
+  // what a chaos harness uses to put a split under load. The request is
+  // queued; the operator itself still travels in a heartbeat response to
+  // the partition's leader, and is subject to the one-operator-per-
+  // partition rule. Leader-only, like every other write.
+  rpc RequestOperator(RequestOperatorRequest) returns (RequestOperatorResponse);
 }
+
+message RequestOperatorRequest {
+  // kind is SPLIT or MERGE. For SPLIT the scheduler picks the cut and
+  // allocates the new id; for MERGE it picks the adjacent neighbour --
+  // the one to the right when there is one, so the request names the
+  // partition that survives.
+  Operator.Kind kind = 1;
+  uint32 partition_id = 2;
+}
+
+message RequestOperatorResponse {}
 
 message BootstrapRequest {
   repeated StorePb stores = 1;
