@@ -54,6 +54,10 @@ message ReadCheck {
   bytes prefix = 4;
   bytes seek = 5;
   bytes upto = 6;
+  // range says this is a scan, whatever prefix holds: a scan of the empty
+  // prefix has no bytes to tell it apart from a point read of the empty
+  // key.
+  bool range = 7;
 }
 
 message Op {

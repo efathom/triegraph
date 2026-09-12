@@ -559,12 +559,27 @@ parse:
 		}
 		cur = append(cur, edgeRow{from: fromExt, to: toExt})
 		if len(cur) == perBatch {
-			batches <- cur
+			// The send can block on a full buffer; if every worker has
+			// already failed nothing will ever drain it, so the send
+			// listens for the failure too. Polling errs once per row
+			// above does not cover a parser parked here.
+			select {
+			case batches <- cur:
+			case err := <-errs:
+				parseErr = err
+			}
+			if parseErr != nil {
+				break
+			}
 			cur = make([]edgeRow, 0, perBatch)
 		}
 	}
 	if parseErr == nil && len(cur) > 0 {
-		batches <- cur
+		select {
+		case batches <- cur:
+		case err := <-errs:
+			parseErr = err
+		}
 	}
 	close(batches)
 	wg.Wait()

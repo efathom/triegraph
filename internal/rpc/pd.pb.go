@@ -525,7 +525,14 @@ type PartitionMetaPb struct {
 	// log, never votes and never leads, and is NEVER counted toward quorum
 	// or replica health -- counting one would let an under-replicated
 	// partition look healthy.
-	Learners      []uint64 `protobuf:"varint,7,rep,packed,name=learners,proto3" json:"learners,omitempty"`
+	Learners []uint64 `protobuf:"varint,7,rep,packed,name=learners,proto3" json:"learners,omitempty"`
+	// range_index is the log index of the split or merge that last wrote
+	// this partition's range on the reporting store; 0 for a range that was
+	// adopted from PD rather than changed. PD acts on a reported range only
+	// when this is beyond the index it last acted on for the partition, so a
+	// leader whose apply lags its log cannot report a range PD has moved
+	// past and have it taken as a merge or a split.
+	RangeIndex    uint64 `protobuf:"varint,8,opt,name=range_index,json=rangeIndex,proto3" json:"range_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -607,6 +614,13 @@ func (x *PartitionMetaPb) GetLearners() []uint64 {
 		return x.Learners
 	}
 	return nil
+}
+
+func (x *PartitionMetaPb) GetRangeIndex() uint64 {
+	if x != nil {
+		return x.RangeIndex
+	}
+	return 0
 }
 
 type RequestOperatorRequest struct {
@@ -1139,7 +1153,11 @@ type PdSnapshot struct {
 	Applied   uint64                 `protobuf:"varint,3,opt,name=applied,proto3" json:"applied,omitempty"`
 	// next_pid is the id allocator's high-water mark, so a restored PD cannot
 	// hand out an id it already used.
-	NextPid       uint32 `protobuf:"varint,4,opt,name=next_pid,json=nextPid,proto3" json:"next_pid,omitempty"`
+	NextPid uint32 `protobuf:"varint,4,opt,name=next_pid,json=nextPid,proto3" json:"next_pid,omitempty"`
+	// retired is every partition id merged away. Ids are never reused, so a
+	// heartbeat reporting one is a replica that has not applied the merge --
+	// never a new partition -- and PD ignores it rather than resurrect it.
+	Retired       []uint32 `protobuf:"varint,5,rep,packed,name=retired,proto3" json:"retired,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1200,6 +1218,13 @@ func (x *PdSnapshot) GetNextPid() uint32 {
 		return x.NextPid
 	}
 	return 0
+}
+
+func (x *PdSnapshot) GetRetired() []uint32 {
+	if x != nil {
+		return x.Retired
+	}
+	return nil
 }
 
 type GetDirectoryRequest struct {
@@ -1333,7 +1358,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xbe\x01\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xdf\x01\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -1341,7 +1366,9 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
 	"\brange_lo\x18\x05 \x01(\x04R\arangeLo\x12\x19\n" +
 	"\brange_hi\x18\x06 \x01(\x04R\arangeHi\x12\x1a\n" +
-	"\blearners\x18\a \x03(\x04R\blearners\"o\n" +
+	"\blearners\x18\a \x03(\x04R\blearners\x12\x1f\n" +
+	"\vrange_index\x18\b \x01(\x04R\n" +
+	"rangeIndex\"o\n" +
 	"\x16RequestOperatorRequest\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\"\x19\n" +
@@ -1391,13 +1418,14 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05MERGE\x10\x05\x12\x10\n" +
 	"\fMOVE_REPLICA\x10\x06\x12\x0f\n" +
 	"\vADD_LEARNER\x10\a\x12\x12\n" +
-	"\x0eREMOVE_LEARNER\x10\b\"\xa4\x01\n" +
+	"\x0eREMOVE_LEARNER\x10\b\"\xbe\x01\n" +
 	"\n" +
 	"PdSnapshot\x12C\n" +
 	"\tdirectory\x18\x01 \x01(\v2%.triegraph.pd.v1.GetDirectoryResponseR\tdirectory\x12\x1c\n" +
 	"\twatermark\x18\x02 \x01(\x03R\twatermark\x12\x18\n" +
 	"\aapplied\x18\x03 \x01(\x04R\aapplied\x12\x19\n" +
-	"\bnext_pid\x18\x04 \x01(\rR\anextPid\"\x15\n" +
+	"\bnext_pid\x18\x04 \x01(\rR\anextPid\x12\x18\n" +
+	"\aretired\x18\x05 \x03(\rR\aretired\"\x15\n" +
 	"\x13GetDirectoryRequest\"\x8a\x01\n" +
 	"\x14GetDirectoryResponse\x120\n" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +

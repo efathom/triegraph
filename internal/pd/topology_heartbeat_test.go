@@ -145,7 +145,10 @@ func TestRequestedOperatorsAreIssuedWithThePolicyOff(t *testing.T) {
 // A requested split is delivered to the partition's leader in its next
 // heartbeat, carrying the epoch the leader reported.
 func TestARequestedSplitIsDeliveredToTheLeader(t *testing.T) {
-	n := singlePD(t)
+	// Sizing policies off: with them on, the two tiny adjacent partitions
+	// get a policy MERGE on the first heartbeat, and a merge now holds its
+	// donor's slot, so the requested split of 2 would rightly wait.
+	n := singlePDWith(t, func(c *Config) { c.Sizing = SizingConfig{NoSplit: true, NoMerge: true} })
 	srv := NewServer(n)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -192,5 +195,132 @@ func TestARequestedSplitIsDeliveredToTheLeader(t *testing.T) {
 	}
 	if ops[0].GetConfVer() != 2 {
 		t.Errorf("operator conf_ver = %d, want the group's reported 2", ops[0].GetConfVer())
+	}
+}
+
+// Two splits planned before either is reported must not share a new id.
+// The directory handed to Plan is a clone whose NextPID only moves when a
+// split is REPORTED, so two Plan calls in a row saw the same id -- and two
+// stores created the same partition.
+func TestTwoInflightSplitsGetDistinctIDs(t *testing.T) {
+	s := NewScheduler(SchedulerConfig{NoSplit: true, NoMerge: true})
+	full := kv.FullRange()
+	mid := full.Lo + (full.Hi-full.Lo)/2
+	d := &Directory{
+		Stores: map[uint64]*Store{1: {ID: 1}},
+		Partitions: map[uint32]PartitionMeta{
+			1: {ID: 1, Voters: []uint64{1}, Leader: 1, ConfVer: 1, Range: kv.VIDRange{Lo: full.Lo, Hi: mid}},
+			2: {ID: 2, Voters: []uint64{1}, Leader: 1, ConfVer: 1, Range: kv.VIDRange{Lo: mid, Hi: full.Hi}},
+		},
+		NextPID: 3,
+	}
+	now := time.Now()
+	_ = s.Request(rpc.Operator_SPLIT, 1)
+	first := s.Plan(d.Clone(), now)
+	_ = s.Request(rpc.Operator_SPLIT, 2)
+	second := s.Plan(d.Clone(), now)
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("plans issued %d and %d operators, want 1 each", len(first), len(second))
+	}
+	if first[0].GetNewPartitionId() == second[0].GetNewPartitionId() {
+		t.Fatalf("both splits were given partition id %d", first[0].GetNewPartitionId())
+	}
+}
+
+// A merge holds BOTH partitions: the donor is being sealed and copied,
+// and a split of it in the meantime would change it under the copy.
+func TestAMergeHoldsItsDonorAgainstOtherOperators(t *testing.T) {
+	s := NewScheduler(SchedulerConfig{NoSplit: true, NoMerge: true})
+	full := kv.FullRange()
+	mid := full.Lo + (full.Hi-full.Lo)/2
+	d := &Directory{
+		Stores: map[uint64]*Store{1: {ID: 1}},
+		Partitions: map[uint32]PartitionMeta{
+			1: {ID: 1, Voters: []uint64{1}, Leader: 1, ConfVer: 1, Range: kv.VIDRange{Lo: full.Lo, Hi: mid}},
+			2: {ID: 2, Voters: []uint64{1}, Leader: 1, ConfVer: 1, Range: kv.VIDRange{Lo: mid, Hi: full.Hi}},
+		},
+		NextPID: 3,
+	}
+	now := time.Now()
+	_ = s.Request(rpc.Operator_MERGE, 1) // 1 absorbs 2
+	ops := s.Plan(d.Clone(), now)
+	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_MERGE || ops[0].GetSource() != 2 {
+		t.Fatalf("Plan issued %v", ops)
+	}
+	_ = s.Request(rpc.Operator_SPLIT, 2)
+	if ops := s.Plan(d.Clone(), now); len(ops) != 0 {
+		t.Fatalf("a split of the donor was issued while the merge was in flight: %v", ops)
+	}
+	// The merge lands: 2 is gone. The split request for 2 is dropped (no
+	// partition), and nothing is left in flight.
+	delete(d.Partitions, 2)
+	if ops := s.Plan(d.Clone(), now); len(ops) != 0 {
+		t.Fatalf("after the merge landed Plan issued %v", ops)
+	}
+	if n := len(s.inflight); n != 0 {
+		t.Fatalf("%d operators still in flight after the merge landed", n)
+	}
+}
+
+// A leader whose apply is behind its own log reports a range PD has moved
+// past. Two shapes: a merged-away donor reported as if alive, and a split
+// parent reported with its pre-split range. Neither is news.
+func TestStaleLeaderReportsDoNotRewriteTopology(t *testing.T) {
+	n := singlePDWith(t, func(c *Config) { c.Sizing = SizingConfig{NoSplit: true, NoMerge: true} })
+	srv := NewServer(n)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	full := kv.FullRange()
+	mid := full.Lo + (full.Hi-full.Lo)/2
+	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores: []*rpc.StorePb{{Id: 1, Addr: "s1"}},
+		Partitions: []*rpc.PartitionMetaPb{
+			{Id: 1, Voters: []uint64{1}, RangeLo: full.Lo, RangeHi: mid},
+			{Id: 2, Voters: []uint64{1}, RangeLo: mid, RangeHi: full.Hi},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(pid uint32, lo, hi, rangeIndex uint64) {
+		t.Helper()
+		if _, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
+			Store: &rpc.StorePb{Id: 1, Addr: "s1"},
+			Partitions: []*rpc.PartitionMetaPb{{
+				Id: pid, Voters: []uint64{1}, Leader: 1, ConfVer: 1,
+				RangeLo: lo, RangeHi: hi, RangeIndex: rangeIndex,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1 absorbed 2 at log index 50.
+	report(1, full.Lo, full.Hi, 50)
+	if _, ok := n.State().Directory().Partitions[2]; ok {
+		t.Fatal("the merge was not recorded")
+	}
+	// ZOMBIE: a replica of 2 that never applied the merge reports 2 alive.
+	report(2, mid, full.Hi, 0)
+	if _, ok := n.State().Directory().Partitions[2]; ok {
+		t.Fatal("a merged-away partition was resurrected by a stale report")
+	}
+	// 1 splits at index 80: the child 3 reports first (its record carries
+	// the parent's split index), narrowing 1.
+	report(3, mid, full.Hi, 80)
+	d := n.State().Directory()
+	if _, ok := d.Partitions[3]; !ok || d.Partitions[1].Range.Hi != mid {
+		t.Fatalf("the split was not recorded: %+v", d.Partitions)
+	}
+	// LAGGING PARENT: 1's leader, parked before index 80, still reports the
+	// whole keyspace with the merge's index 50. Not news.
+	report(1, full.Lo, full.Hi, 50)
+	d = n.State().Directory()
+	if _, ok := d.Partitions[3]; !ok {
+		t.Fatal("a lagging parent report merged the live child back")
+	}
+	// The same claim from a report BEYOND the split's index is a real
+	// merge, and is taken.
+	report(1, full.Lo, full.Hi, 120)
+	if _, ok := n.State().Directory().Partitions[3]; ok {
+		t.Fatal("a genuine later merge was ignored")
 	}
 }

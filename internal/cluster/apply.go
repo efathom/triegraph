@@ -28,7 +28,7 @@ func encodeCheckedBatch(pid uint32, ops []kv.Op, reads []kv.Read, commitTS uint6
 	for _, r := range reads {
 		wb.Reads = append(wb.Reads, &rpc.ReadCheck{
 			Key: r.Key, Hash: r.Hash, Absent: r.Absent,
-			Prefix: r.Prefix, Seek: r.Seek, Upto: r.Upto,
+			Range: r.Range, Prefix: r.Prefix, Seek: r.Seek, Upto: r.Upto,
 		})
 	}
 	return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Write{Write: wb}})
@@ -160,7 +160,7 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 		for i, r := range rs {
 			reads[i] = kv.Read{
 				Key: r.GetKey(), Hash: r.GetHash(), Absent: r.GetAbsent(),
-				Prefix: r.GetPrefix(), Seek: r.GetSeek(), Upto: r.GetUpto(),
+				Range: r.GetRange(), Prefix: r.GetPrefix(), Seek: r.GetSeek(), Upto: r.GetUpto(),
 			}
 		}
 		ok, err := n.data.CheckReads(reads)

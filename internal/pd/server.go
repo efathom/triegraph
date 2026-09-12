@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,9 +44,30 @@ func LeaderHint(err error) (string, bool) {
 type Server struct {
 	rpc.UnimplementedPdServer
 	n *Node
+
+	// topoMu guards topoIndex: per partition, the range_index of the last
+	// heartbeat report PD acted on as a topology change (see
+	// PartitionMetaPb.range_index). In memory only: after a PD failover the
+	// first claim is taken, which is the state before this existed.
+	topoMu    sync.Mutex
+	topoIndex map[uint32]uint64
 }
 
-func NewServer(n *Node) *Server { return &Server{n: n} }
+func NewServer(n *Node) *Server { return &Server{n: n, topoIndex: map[uint32]uint64{}} }
+
+// topologyNews reports whether a leader's range report for pid carries a
+// topology index beyond the last one PD acted on, and records it if so.
+// A report with index 0 (an adopted range, or a store predating the
+// index) is news only if PD has acted on nothing for pid yet.
+func (s *Server) topologyNews(pid uint32, index uint64) bool {
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+	if last, ok := s.topoIndex[pid]; ok && index <= last {
+		return false
+	}
+	s.topoIndex[pid] = index
+	return true
+}
 
 // requireLeader refuses on a follower and names the leader.
 func (s *Server) requireLeader() error {
@@ -218,6 +240,13 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		if reported.Empty() {
 			continue // the store has no range record yet: no knowledge, no news
 		}
+		if s.n.State().Retired(pp.GetId()) {
+			// Merged away. Ids are never reused, so this is a replica that
+			// has not applied the merge -- or a leader parked before it --
+			// and taking its report would resurrect the donor as a "split
+			// child" of the partition that absorbed it.
+			continue
+		}
 		d := s.n.State().Directory()
 		cur, known := d.Partitions[pp.GetId()]
 		var b []byte
@@ -232,13 +261,24 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			if !ok {
 				continue
 			}
+			// The child's range record carries the PARENT's log index of
+			// the split, so the parent's own topology floor moves too: a
+			// parent leader still reporting the pre-split range is behind
+			// this, not ahead of it.
+			if !s.topologyNews(parent, pp.GetRangeIndex()) {
+				continue
+			}
 			b, err = EncodeApplySplit(parent, pp.GetId(), at)
 		case cur.Range != reported:
 			// A known partition reporting a wider range than PD has is a
 			// merge that has already happened: it absorbed the neighbour
-			// whose range makes up the difference. Same reasoning.
+			// whose range makes up the difference. Same reasoning -- and
+			// only from a report beyond the last topology PD acted on.
 			donor, ok := d.mergeDonorOf(cur, reported)
 			if !ok {
+				continue
+			}
+			if !s.topologyNews(cur.ID, pp.GetRangeIndex()) {
 				continue
 			}
 			b, err = EncodeApplyMerge(cur.ID, donor)

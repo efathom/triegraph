@@ -98,7 +98,20 @@ func (n *Node) ReadBarrier(ctx context.Context, pid uint32) error {
 // starts in, and defaulting to "all" rather than "none" is what lets a
 // pre-split store keep working with no migration.
 func (n *Node) Range(pid uint32) (kv.VIDRange, error) {
+	r, _, err := n.rangeRecord(pid)
+	return r, err
+}
+
+// rangeRecord is Range with the log index at which the record was last
+// written by a split or merge: the partition's TOPOLOGY index. Zero for an
+// absent record and for one written by SetRange (adoption), which is not
+// a topology change. PD compares it against the last one it acted on, so
+// a leader whose apply is behind its own log -- parked in a merge's wait,
+// or deposed and not yet told -- cannot report a range PD has already
+// moved past and have it taken as news.
+func (n *Node) rangeRecord(pid uint32) (kv.VIDRange, uint64, error) {
 	var r kv.VIDRange
+	var idx uint64
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		v, err := x.Get(kv.PartitionRangeKey(pid))
 		if errors.Is(err, kv.ErrNotFound) {
@@ -108,16 +121,19 @@ func (n *Node) Range(pid uint32) (kv.VIDRange, error) {
 		if err != nil {
 			return err
 		}
-		if len(v) != 16 {
-			return fmt.Errorf("cluster: partition %d range record is %d bytes, want 16", pid, len(v))
+		if len(v) != 16 && len(v) != 24 {
+			return fmt.Errorf("cluster: partition %d range record is %d bytes, want 16 or 24", pid, len(v))
 		}
 		r = kv.VIDRange{
 			Lo: binary.BigEndian.Uint64(v[0:8]),
 			Hi: binary.BigEndian.Uint64(v[8:16]),
 		}
+		if len(v) == 24 {
+			idx = binary.BigEndian.Uint64(v[16:24])
+		}
 		return nil
 	})
-	return r, err
+	return r, idx, err
 }
 
 // hasRangeRecord reports whether the partition's range has ever been
@@ -136,11 +152,14 @@ func (n *Node) hasRangeRecord(pid uint32) (bool, error) {
 }
 
 // rangeOp is the op that records a partition's range, so a caller can put it
-// in the SAME batch as the data whose ownership it describes.
-func rangeOp(pid uint32, r kv.VIDRange) kv.Op {
-	var b [16]byte
+// in the SAME batch as the data whose ownership it describes. index is the
+// log index of the split or merge writing it (see rangeRecord); 0 for a
+// range set by adoption.
+func rangeOp(pid uint32, r kv.VIDRange, index uint64) kv.Op {
+	var b [24]byte
 	binary.BigEndian.PutUint64(b[0:8], r.Lo)
 	binary.BigEndian.PutUint64(b[8:16], r.Hi)
+	binary.BigEndian.PutUint64(b[16:24], index)
 	return kv.Op{Key: kv.PartitionRangeKey(pid), Val: b[:]}
 }
 
@@ -184,7 +203,7 @@ func (n *Node) SetRange(ctx context.Context, pid uint32, r kv.VIDRange) error {
 	if err != nil {
 		return err
 	}
-	b, err := encodeBatch(pid, []kv.Op{rangeOp(pid, r)}, ts)
+	b, err := encodeBatch(pid, []kv.Op{rangeOp(pid, r, 0)}, ts)
 	if err != nil {
 		return err
 	}

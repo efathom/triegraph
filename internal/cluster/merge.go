@@ -47,6 +47,11 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 		return fmt.Errorf("%w: %d holds [%d,%d), %d holds [%d,%d)",
 			ErrNotAdjacent, into, a.Lo, a.Hi, from, b.Lo, b.Hi)
 	}
+	// An acceptor that is itself sealed is someone else's donor: rows
+	// absorbed into it now would be lost when it is retired.
+	if err := n.requireUnsealed(into); err != nil {
+		return err
+	}
 	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
 	// then copies the donor as of that point and not as of whatever its
 	// local donor copy happened to have applied -- see MergeCommand.
@@ -200,6 +205,11 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		return err
 	}
 	if donorHasRecord {
+		// A sealed acceptor is a donor elsewhere; absorbing into it is
+		// rejected as a verdict, on every replica alike.
+		if err := n.requireUnsealed(pid); err != nil {
+			return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+		}
 		a, err := n.Range(pid)
 		if err != nil {
 			return err
@@ -242,7 +252,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
-			rangeOp(pid, widened),
+			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
 		}); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)

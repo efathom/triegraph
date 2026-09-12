@@ -61,12 +61,22 @@ func (s *Scheduler) splitOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
 		return nil
 	}
 	// PD allocates the id: a store inventing one would collide with
-	// another store's split, and ids must never be reused.
+	// another store's split, and ids must never be reused. The directory
+	// here is a clone whose NextPID moves only when a split is REPORTED,
+	// so an id handed to an operator still in flight is not yet taken in
+	// it: two Plan calls in a row saw the same id and two stores created
+	// the same partition. Ids already given to in-flight splits are
+	// skipped past.
 	newPID := d.NextPID
+	for _, f := range s.inflight {
+		if f.op.GetKind() == rpc.Operator_SPLIT && f.op.GetNewPartitionId() >= newPID {
+			newPID = f.op.GetNewPartitionId() + 1
+		}
+	}
 	if newPID == 0 {
 		return nil
 	}
-	d.NextPID++
+	d.NextPID = newPID + 1
 	return &rpc.Operator{
 		Kind: rpc.Operator_SPLIT, PartitionId: p.ID,
 		NewPartitionId: newPID, SplitAt: at, ConfVer: p.ConfVer,

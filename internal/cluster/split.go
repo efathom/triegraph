@@ -38,6 +38,11 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 		return fmt.Errorf("%w: cut at %d is outside partition %d's range [%d,%d)",
 			ErrBadSplit, splitAt, pid, r.Lo, r.Hi)
 	}
+	// A sealed partition is being copied by a merge; a split would move
+	// rows out from under copies taken at different moments past the seal.
+	if err := n.requireUnsealed(pid); err != nil {
+		return err
+	}
 	ts, err := n.commitTS(ctx, pid)
 	if err != nil {
 		return err
@@ -89,6 +94,15 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	if err != nil {
 		return err
 	}
+	// Same rule at apply, as a verdict: an entry that was proposed before
+	// the seal landed and committed after it changes a partition the
+	// merge is copying. Every replica rejects it alike. (Once claimed, the
+	// split predates the seal and must finish.)
+	if !claimed {
+		if err := n.requireUnsealed(pid); err != nil {
+			return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+		}
+	}
 	if !claimed && (splitAt <= r.Lo || splitAt >= r.Hi) {
 		// Nothing of this split is in place and the cut is not valid
 		// against this state: a replay of something superseded. Idempotent
@@ -120,7 +134,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 			return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
 		}
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
-			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}),
+			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 		}); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
@@ -143,7 +157,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	// STEP 3: narrow the old range.
 	if r.Hi != splitAt {
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
-			rangeOp(pid, kv.VIDRange{Lo: r.Lo, Hi: splitAt}),
+			rangeOp(pid, kv.VIDRange{Lo: r.Lo, Hi: splitAt}, index),
 		}); err != nil {
 			return fmt.Errorf("cluster: split %d: narrow range: %w", pid, err)
 		}

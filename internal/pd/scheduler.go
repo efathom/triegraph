@@ -184,10 +184,22 @@ func (s *Scheduler) planRequestedLocked(d *Directory) []*rpc.Operator {
 		ops = append(ops, op)
 		// Issued below by Plan, but the slot must be taken HERE so a second
 		// request for the same partition in this queue waits its turn.
-		s.inflight[op.GetPartitionId()] = inflightOp{op: op}
+		s.holdLocked(op, inflightOp{op: op})
 	}
 	s.requested = keep
 	return ops
+}
+
+// holdLocked takes the in-flight slot of every partition an operator
+// touches: its own, and for a MERGE the donor as well. The donor is being
+// sealed and copied; a split or merge issued for it meanwhile would change
+// it underneath the acceptor replicas' copies, which each copy at a
+// different moment past the seal. Caller holds mu.
+func (s *Scheduler) holdLocked(op *rpc.Operator, f inflightOp) {
+	s.inflight[op.GetPartitionId()] = f
+	if op.GetKind() == rpc.Operator_MERGE && op.GetSource() != 0 {
+		s.inflight[uint32(op.GetSource())] = f
+	}
 }
 
 // mergeOpLocked builds a MERGE that keeps p: it absorbs its right-hand
@@ -260,8 +272,11 @@ func (s *Scheduler) retireLocked(d *Directory, now time.Time) {
 			// so the store will refuse this one. Re-plan it against the
 			// epoch the directory has now rather than wait out its age;
 			// nothing was done, so the request is simply still open.
+			// A merge holds two slots; only the acceptor's re-queues it.
 			delete(s.inflight, pid)
-			s.requested = append(s.requested, request{kind: f.op.GetKind(), pid: pid})
+			if pid == f.op.GetPartitionId() {
+				s.requested = append(s.requested, request{kind: f.op.GetKind(), pid: pid})
+			}
 		case now.Sub(f.issued) >= s.cfg.MaxOperatorAge:
 			delete(s.inflight, pid)
 		}
@@ -418,7 +433,7 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 		ops = append(ops, s.planLeaderBalanceLocked(d, now, budget)...)
 	}
 	for _, op := range ops {
-		s.inflight[op.GetPartitionId()] = inflightOp{op: op, issued: now}
+		s.holdLocked(op, inflightOp{op: op, issued: now})
 	}
 	return ops
 }

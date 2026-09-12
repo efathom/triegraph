@@ -19,16 +19,23 @@ func freeAddr(t *testing.T) string {
 }
 
 // singlePD is a one-voter PD, enough to exercise everything but failover.
-func singlePD(t *testing.T) *Node {
+func singlePD(t *testing.T) *Node { return singlePDWith(t, nil) }
+
+// singlePDWith is singlePD with a tweak to the config before Open.
+func singlePDWith(t *testing.T, tweak func(*Config)) *Node {
 	t.Helper()
 	addr := freeAddr(t)
-	n, err := Open(Config{
+	cfg := Config{
 		NodeID:  1,
 		Addr:    addr,
 		Peers:   map[uint64]string{1: addr},
 		RaftDir: t.TempDir(),
 		TickMS:  20,
-	})
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	n, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
