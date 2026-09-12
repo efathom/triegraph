@@ -331,8 +331,12 @@ func (g *Group) Step(m *raftpb.Message) error {
 // ReadIndex issues a linearizable read barrier (spec §7.4 follower reads);
 // completion arrives as a ReadState in a subsequent Ready, after which the
 // local applied index is >= the leader's commit index.
-func (g *Group) ReadIndex(rctx []byte) {
-	_ = g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil })
+//
+// The error is the loop submission, not the barrier result: a stopped group
+// cannot even issue the request, and the caller must not mistake "never
+// sent" for "barrier pending". See ReadIndexWait for the wait side.
+func (g *Group) ReadIndex(rctx []byte) error {
+	return g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil })
 }
 
 // ReadIndexWait issues a linearizable read barrier and returns the index the
@@ -808,16 +812,19 @@ func (g *Group) ConfVer() uint64 {
 // leadership CHANGE, as opposed to merely being leader — PD's timestamp
 // oracle must re-read its persisted watermark on every transition, and
 // "LeaderID is still me" cannot distinguish one term from the next.
-func (g *Group) Status() (lead, term uint64) {
+func (g *Group) Status() (lead, term uint64, err error) {
 	var l, t uint64
-	_ = g.do(func(rn *raft.RawNode) error {
+	err = g.do(func(rn *raft.RawNode) error {
 		st := rn.BasicStatus()
 		// BasicStatus embeds *pb.HardState, whose scalars are proto2
 		// pointers; GetTerm handles the nil case a fresh node has.
 		l, t = st.Lead, st.GetTerm()
 		return nil
 	})
-	return l, t
+	if err != nil {
+		return 0, 0, err
+	}
+	return l, t, nil
 }
 
 // LeaderID returns the current known leader (0 = unknown).

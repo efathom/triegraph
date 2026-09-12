@@ -122,7 +122,7 @@ func TestConcurrentReadIndexAndStatus(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				g.ReadIndex([]byte("ctx"))
+				_ = g.ReadIndex([]byte("ctx"))
 				_ = g.LeaderID()
 			}
 		}()

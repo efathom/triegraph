@@ -95,6 +95,12 @@ func (c *conn) serve() error {
 	}
 }
 
+// explicitTxWarning is sent in the SUCCESS metadata of BEGIN and COMMIT.
+// Explicit transactions are accepted so driver managed-transaction APIs
+// work, but statements inside them auto-commit one at a time: reads are
+// per-statement snapshots and COMMIT acknowledges without atomicity.
+const explicitTxWarning = "accepted but not atomic: statements auto-commit one at a time; see server docs"
+
 // begin opens an explicit transaction.
 //
 // It is a NO-OP, and that is a known false promise rather than an oversight.
@@ -120,13 +126,19 @@ func (c *conn) serve() error {
 // scope only the base partition. Both are recorded in
 // IMPLEMENTATION-STATUS.md as unclaimed. Closing either one alone does not
 // make an honest transaction here; closing both does.
+//
+// Until then the wire is explicit: BEGIN and COMMIT carry a
+// triegraph_explicit_tx warning in their SUCCESS metadata, so a client that
+// inspects what it was told never mistakes this for atomicity. Drivers
+// ignore unknown metadata keys, which is what makes the warning safe to
+// send; the code comment above is what makes it honest to keep.
 func (c *conn) begin() error {
 	if c.inTx {
 		return c.fail("Neo.ClientError.Request.Invalid", "already in a transaction")
 	}
 	c.closeResult()
 	c.inTx = true
-	return c.send(sigSUCCESS, map[string]any{})
+	return c.send(sigSUCCESS, map[string]any{"triegraph_explicit_tx": explicitTxWarning})
 }
 
 func (c *conn) commit() error {
@@ -135,7 +147,7 @@ func (c *conn) commit() error {
 	}
 	c.closeResult()
 	c.inTx = false
-	return c.send(sigSUCCESS, map[string]any{})
+	return c.send(sigSUCCESS, map[string]any{"triegraph_explicit_tx": explicitTxWarning})
 }
 
 func (c *conn) rollback() error {

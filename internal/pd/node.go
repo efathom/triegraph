@@ -186,7 +186,9 @@ func (n *Node) LeaderID() uint64 {
 	if o := n.leaderOverride.Load(); o != 0 {
 		return o
 	}
-	lead, _ := n.g.Status()
+	// A stopped group has no leader to report; 0 is "unknown", which every
+	// caller already treats as not-leader-here.
+	lead, _, _ := n.g.Status()
 	return lead
 }
 
@@ -227,7 +229,10 @@ func (n *Node) Tso(ctx context.Context, count uint32) (uint64, error) {
 	if lead := n.LeaderID(); lead != n.cfg.NodeID {
 		return 0, fmt.Errorf("%w (leader is %d)", ErrNotLeader, lead)
 	}
-	_, term := n.g.Status()
+	_, term, err := n.g.Status()
+	if err != nil {
+		return 0, err
+	}
 	if err := n.ensureOracleForTerm(term); err != nil {
 		return 0, err
 	}
@@ -267,7 +272,9 @@ func (n *Node) operatorsFor(store uint64) []*rpc.Operator {
 // It sets an override rather than stopping the group: a stopped group has
 // NO leader, which is a different condition (Unavailable) from being a
 // follower (FailedPrecondition with a redirect), and the redirect path is
-// what the tests need to exercise.
+// what the tests need to exercise. Only in-package _test files use it;
+// production code reads leadership through LeaderID, which honours the
+// override transparently.
 func (n *Node) stepDownForTest() {
 	n.leaderOverride.Store(^uint64(0))
 }

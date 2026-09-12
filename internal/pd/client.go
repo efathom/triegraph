@@ -247,6 +247,15 @@ func (c *Client) refreshAsync() {
 	}
 	go func() {
 		defer c.dirRefresh.Unlock()
+		// Re-check under lock: Close may have run between the check above
+		// and this goroutine's start, and a refresh launched after Close
+		// would dial from closed state and waste a full sweep timeout.
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return
+		}
 		// Bounded on its own account: callLeader puts opts.Timeout on each
 		// PD it tries, and this caps the whole sweep.
 		ctx, cancel := context.WithTimeout(context.Background(),

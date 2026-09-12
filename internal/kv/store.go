@@ -65,6 +65,12 @@ type Store struct {
 	// writes store-wide for the length of a DropPrefix, which is what
 	// MaxBlockedWriteWait exists to wait out.
 	dropMu sync.RWMutex
+
+	// lastGCErr records the most recent value-log GC failure as a string
+	// (atomic.Value needs one concrete type; errors vary). A failed pass
+	// is retried on the next tick, so this is diagnostics for LastGCError,
+	// not state the janitor acts on.
+	lastGCErr atomic.Value // string
 }
 
 // write runs a Badger write under the drop guard. Every path that commits
@@ -726,7 +732,22 @@ func (s *Store) Janitor(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-tick.C:
-			_ = s.RunValueLogGC()
+			if err := s.RunValueLogGC(); err != nil {
+				// Best-effort by design: the next tick retries, and
+				// ErrNoRewrite (nothing to collect) is the common case,
+				// not a failure. Recorded for LastGCError instead of
+				// dropped, so a permanently failing GC leaves evidence.
+				s.lastGCErr.Store(err.Error())
+			}
 		}
 	}
+}
+
+// LastGCError reports the most recent value-log GC failure, or nil if the
+// last pass succeeded (or none has run yet).
+func (s *Store) LastGCError() error {
+	if v := s.lastGCErr.Load(); v != nil {
+		return errors.New(v.(string))
+	}
+	return nil
 }
