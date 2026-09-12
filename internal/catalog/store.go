@@ -111,9 +111,11 @@ func (c *KV) ensure(n ns, name string) (uint16, error) {
 	c.toName[n][id] = name
 	c.mu.Unlock()
 
-	if err := c.store.UpdateAuto(func(x *kv.Txn) error {
-		return x.Set(nameKey(c.pid, n, id), []byte(name))
-	}); err != nil {
+	// SetAuto, not UpdateAuto: this runs from inside write closures (a
+	// CREATE with a new label), and UpdateAuto's lock is not re-entrant.
+	// Nothing here reads the store -- the id was decided under c.mu --
+	// so a blind write is the right one anyway.
+	if err := c.store.SetAuto(nameKey(c.pid, n, id), []byte(name)); err != nil {
 		// Roll the in-memory mapping back; the id itself is burned, which
 		// is fine — the space is append-only and ids are never reused.
 		c.mu.Lock()

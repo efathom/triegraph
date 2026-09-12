@@ -183,6 +183,11 @@ func (s *Store) Managed() bool { return s.managed }
 // endpoints would hand both endpoints the same vid. The lock costs the
 // concurrent commits, not the overlap between parsing and committing,
 // which is where most of the loader's speed-up comes from.
+//
+// The lock is not re-entrant, so fn must not call UpdateAuto. The one
+// caller that writes from inside a write closure -- the catalog, minting
+// a name from CREATE -- reads nothing from the store in doing so and
+// uses SetAuto, which takes no lock.
 func (s *Store) UpdateAuto(fn func(*Txn) error) error {
 	if !s.managed {
 		return s.Update(fn)
@@ -194,6 +199,21 @@ func (s *Store) UpdateAuto(fn func(*Txn) error) error {
 		return err
 	}
 	return s.ApplyOpsAt(s.autoTS.Add(1), ops)
+}
+
+// SetAuto writes one key at the next auto timestamp, blind: no read, so
+// nothing to serialise against, and safe to call from inside an
+// UpdateAuto closure. On an unmanaged store it is a one-op batch.
+//
+// Blind is the contract. A caller that decided the value by reading the
+// store must use UpdateAuto, or two callers can decide from the same
+// stale read and the second write silently wins.
+func (s *Store) SetAuto(key, val []byte) error {
+	op := Op{Key: append([]byte(nil), key...), Val: append([]byte(nil), val...)}
+	if !s.managed {
+		return s.ApplyOps([]Op{op})
+	}
+	return s.ApplyOpsAt(s.autoTS.Add(1), []Op{op})
 }
 
 // UpdateAt (single-partition txns commit through the Raft apply path in
