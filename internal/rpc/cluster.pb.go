@@ -160,7 +160,18 @@ type WriteBatch struct {
 	// assert, failing in a way that is very hard to read after the fact.
 	//
 	// Zero on an unmanaged store, where it is ignored.
-	CommitTs      uint64 `protobuf:"varint,3,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	CommitTs uint64 `protobuf:"varint,3,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	// reads is what the closure READ to decide these effects: each key
+	// once, with a fingerprint of the value it saw. Every replica checks
+	// them against its own state at apply time, in log order, and rejects
+	// the batch if any has moved -- the same verdict on every replica, so
+	// the proposer re-runs its closure against the new state.
+	//
+	// Without this the effects path was sound only against writers on the
+	// proposing node, which its per-partition latch excludes. A closure on
+	// another node reading the same counter proposed the same n+1, and
+	// both landed: two vertices with one id.
+	Reads         []*ReadCheck `protobuf:"bytes,4,rep,name=reads,proto3" json:"reads,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -216,6 +227,105 @@ func (x *WriteBatch) GetCommitTs() uint64 {
 	return 0
 }
 
+func (x *WriteBatch) GetReads() []*ReadCheck {
+	if x != nil {
+		return x.Reads
+	}
+	return nil
+}
+
+// ReadCheck is one recorded read: see WriteBatch.reads.
+type ReadCheck struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A point read: key, and the FNV-1a fingerprint of the value read, or
+	// absent.
+	Key    []byte `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Hash   uint64 `protobuf:"varint,2,opt,name=hash,proto3" json:"hash,omitempty"`
+	Absent bool   `protobuf:"varint,3,opt,name=absent,proto3" json:"absent,omitempty"`
+	// A range read (a scan), when prefix is set: the window it visited,
+	// from seek (or the prefix's start) up to and including upto (or the
+	// prefix's end), and hash is over every key and value in it. This is
+	// what catches a phantom: a MERGE that scanned, matched nothing and
+	// created must lose to another node's MERGE that created first.
+	Prefix        []byte `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Seek          []byte `protobuf:"bytes,5,opt,name=seek,proto3" json:"seek,omitempty"`
+	Upto          []byte `protobuf:"bytes,6,opt,name=upto,proto3" json:"upto,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadCheck) Reset() {
+	*x = ReadCheck{}
+	mi := &file_proto_cluster_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadCheck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadCheck) ProtoMessage() {}
+
+func (x *ReadCheck) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadCheck.ProtoReflect.Descriptor instead.
+func (*ReadCheck) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ReadCheck) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *ReadCheck) GetHash() uint64 {
+	if x != nil {
+		return x.Hash
+	}
+	return 0
+}
+
+func (x *ReadCheck) GetAbsent() bool {
+	if x != nil {
+		return x.Absent
+	}
+	return false
+}
+
+func (x *ReadCheck) GetPrefix() []byte {
+	if x != nil {
+		return x.Prefix
+	}
+	return nil
+}
+
+func (x *ReadCheck) GetSeek() []byte {
+	if x != nil {
+		return x.Seek
+	}
+	return nil
+}
+
+func (x *ReadCheck) GetUpto() []byte {
+	if x != nil {
+		return x.Upto
+	}
+	return nil
+}
+
 type Op struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Key   []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
@@ -236,7 +346,7 @@ type Op struct {
 
 func (x *Op) Reset() {
 	*x = Op{}
-	mi := &file_proto_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -248,7 +358,7 @@ func (x *Op) String() string {
 func (*Op) ProtoMessage() {}
 
 func (x *Op) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -261,7 +371,7 @@ func (x *Op) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Op.ProtoReflect.Descriptor instead.
 func (*Op) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{1}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Op) GetKey() []byte {
@@ -315,7 +425,7 @@ type ClusterCommand struct {
 
 func (x *ClusterCommand) Reset() {
 	*x = ClusterCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[2]
+	mi := &file_proto_cluster_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -327,7 +437,7 @@ func (x *ClusterCommand) String() string {
 func (*ClusterCommand) ProtoMessage() {}
 
 func (x *ClusterCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[2]
+	mi := &file_proto_cluster_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -340,7 +450,7 @@ func (x *ClusterCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClusterCommand.ProtoReflect.Descriptor instead.
 func (*ClusterCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{2}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ClusterCommand) GetCmd() isClusterCommand_Cmd {
@@ -466,7 +576,7 @@ type GCCommand struct {
 
 func (x *GCCommand) Reset() {
 	*x = GCCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[3]
+	mi := &file_proto_cluster_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -478,7 +588,7 @@ func (x *GCCommand) String() string {
 func (*GCCommand) ProtoMessage() {}
 
 func (x *GCCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[3]
+	mi := &file_proto_cluster_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -491,7 +601,7 @@ func (x *GCCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GCCommand.ProtoReflect.Descriptor instead.
 func (*GCCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{3}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GCCommand) GetPid() uint32 {
@@ -537,7 +647,7 @@ type SplitCommand struct {
 
 func (x *SplitCommand) Reset() {
 	*x = SplitCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[4]
+	mi := &file_proto_cluster_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -549,7 +659,7 @@ func (x *SplitCommand) String() string {
 func (*SplitCommand) ProtoMessage() {}
 
 func (x *SplitCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[4]
+	mi := &file_proto_cluster_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -562,7 +672,7 @@ func (x *SplitCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SplitCommand.ProtoReflect.Descriptor instead.
 func (*SplitCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{4}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *SplitCommand) GetStoreTs() uint64 {
@@ -606,7 +716,7 @@ type MergeCommand struct {
 
 func (x *MergeCommand) Reset() {
 	*x = MergeCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[5]
+	mi := &file_proto_cluster_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -618,7 +728,7 @@ func (x *MergeCommand) String() string {
 func (*MergeCommand) ProtoMessage() {}
 
 func (x *MergeCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[5]
+	mi := &file_proto_cluster_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -631,7 +741,7 @@ func (x *MergeCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeCommand.ProtoReflect.Descriptor instead.
 func (*MergeCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{5}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *MergeCommand) GetStoreTs() uint64 {
@@ -673,7 +783,7 @@ type SealCommand struct {
 
 func (x *SealCommand) Reset() {
 	*x = SealCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -685,7 +795,7 @@ func (x *SealCommand) String() string {
 func (*SealCommand) ProtoMessage() {}
 
 func (x *SealCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -698,7 +808,7 @@ func (x *SealCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SealCommand.ProtoReflect.Descriptor instead.
 func (*SealCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{6}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *SealCommand) GetStoreTs() uint64 {
@@ -761,7 +871,7 @@ type TxnCommand struct {
 
 func (x *TxnCommand) Reset() {
 	*x = TxnCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -773,7 +883,7 @@ func (x *TxnCommand) String() string {
 func (*TxnCommand) ProtoMessage() {}
 
 func (x *TxnCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -786,7 +896,7 @@ func (x *TxnCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnCommand.ProtoReflect.Descriptor instead.
 func (*TxnCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{7}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TxnCommand) GetOp() TxnOp {
@@ -880,7 +990,7 @@ type TxnMutation struct {
 
 func (x *TxnMutation) Reset() {
 	*x = TxnMutation{}
-	mi := &file_proto_cluster_proto_msgTypes[8]
+	mi := &file_proto_cluster_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -892,7 +1002,7 @@ func (x *TxnMutation) String() string {
 func (*TxnMutation) ProtoMessage() {}
 
 func (x *TxnMutation) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[8]
+	mi := &file_proto_cluster_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -905,7 +1015,7 @@ func (x *TxnMutation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnMutation.ProtoReflect.Descriptor instead.
 func (*TxnMutation) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{8}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *TxnMutation) GetKey() []byte {
@@ -933,12 +1043,20 @@ var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\x13proto/cluster.proto\x12\x14triegraph.cluster.v1\"g\n" +
+	"\x13proto/cluster.proto\x12\x14triegraph.cluster.v1\"\x9e\x01\n" +
 	"\n" +
 	"WriteBatch\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12*\n" +
 	"\x03ops\x18\x02 \x03(\v2\x18.triegraph.cluster.v1.OpR\x03ops\x12\x1b\n" +
-	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\"T\n" +
+	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\x125\n" +
+	"\x05reads\x18\x04 \x03(\v2\x1f.triegraph.cluster.v1.ReadCheckR\x05reads\"\x89\x01\n" +
+	"\tReadCheck\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x12\n" +
+	"\x04hash\x18\x02 \x01(\x04R\x04hash\x12\x16\n" +
+	"\x06absent\x18\x03 \x01(\bR\x06absent\x12\x16\n" +
+	"\x06prefix\x18\x04 \x01(\fR\x06prefix\x12\x12\n" +
+	"\x04seek\x18\x05 \x01(\fR\x04seek\x12\x12\n" +
+	"\x04upto\x18\x06 \x01(\fR\x04upto\"T\n" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
@@ -1011,36 +1129,38 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_proto_cluster_proto_goTypes = []any{
 	(TxnOp)(0),             // 0: triegraph.cluster.v1.TxnOp
 	(TxnStatus)(0),         // 1: triegraph.cluster.v1.TxnStatus
 	(*WriteBatch)(nil),     // 2: triegraph.cluster.v1.WriteBatch
-	(*Op)(nil),             // 3: triegraph.cluster.v1.Op
-	(*ClusterCommand)(nil), // 4: triegraph.cluster.v1.ClusterCommand
-	(*GCCommand)(nil),      // 5: triegraph.cluster.v1.GCCommand
-	(*SplitCommand)(nil),   // 6: triegraph.cluster.v1.SplitCommand
-	(*MergeCommand)(nil),   // 7: triegraph.cluster.v1.MergeCommand
-	(*SealCommand)(nil),    // 8: triegraph.cluster.v1.SealCommand
-	(*TxnCommand)(nil),     // 9: triegraph.cluster.v1.TxnCommand
-	(*TxnMutation)(nil),    // 10: triegraph.cluster.v1.TxnMutation
+	(*ReadCheck)(nil),      // 3: triegraph.cluster.v1.ReadCheck
+	(*Op)(nil),             // 4: triegraph.cluster.v1.Op
+	(*ClusterCommand)(nil), // 5: triegraph.cluster.v1.ClusterCommand
+	(*GCCommand)(nil),      // 6: triegraph.cluster.v1.GCCommand
+	(*SplitCommand)(nil),   // 7: triegraph.cluster.v1.SplitCommand
+	(*MergeCommand)(nil),   // 8: triegraph.cluster.v1.MergeCommand
+	(*SealCommand)(nil),    // 9: triegraph.cluster.v1.SealCommand
+	(*TxnCommand)(nil),     // 10: triegraph.cluster.v1.TxnCommand
+	(*TxnMutation)(nil),    // 11: triegraph.cluster.v1.TxnMutation
 }
 var file_proto_cluster_proto_depIdxs = []int32{
-	3,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
-	2,  // 1: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
-	6,  // 2: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
-	7,  // 3: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
-	9,  // 4: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
-	5,  // 5: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
-	8,  // 6: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
-	0,  // 7: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
-	10, // 8: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
-	1,  // 9: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
-	10, // [10:10] is the sub-list for method output_type
-	10, // [10:10] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	4,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
+	3,  // 1: triegraph.cluster.v1.WriteBatch.reads:type_name -> triegraph.cluster.v1.ReadCheck
+	2,  // 2: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
+	7,  // 3: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
+	8,  // 4: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
+	10, // 5: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
+	6,  // 6: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
+	9,  // 7: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
+	0,  // 8: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
+	11, // 9: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	1,  // 10: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -1048,7 +1168,7 @@ func file_proto_cluster_proto_init() {
 	if File_proto_cluster_proto != nil {
 		return
 	}
-	file_proto_cluster_proto_msgTypes[2].OneofWrappers = []any{
+	file_proto_cluster_proto_msgTypes[3].OneofWrappers = []any{
 		(*ClusterCommand_Write)(nil),
 		(*ClusterCommand_Split)(nil),
 		(*ClusterCommand_Merge)(nil),
@@ -1062,7 +1182,7 @@ func file_proto_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   9,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

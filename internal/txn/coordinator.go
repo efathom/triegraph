@@ -96,10 +96,20 @@ func (t *Txn) Get(ctx context.Context, key []byte) ([]byte, bool, error) {
 //
 // A lock is not an error to the caller: it means some other transaction is
 // in doubt, and the answer is knowable from its primary. Only a lock whose
-// transaction is still live and unexpired makes us wait.
+// transaction is still live and unexpired makes us wait -- and then we wait
+// for as long as the caller's context allows, because the wait is bounded
+// by something real: the lock's TTL. A holder that never decides is
+// rolled back by the first Resolve after its TTL, so a reader that keeps
+// asking gets an answer within TTL of the holder's start. This used to
+// give up after eight attempts, about 360 ms of backoff against a 10 s
+// TTL, and reported the key "still locked" -- true, and the caller's
+// problem to retry, which the chaos worker did by hand. An aborted 2PC
+// leaves its primary lock behind on purpose (Percolator cleans up
+// lazily), so meeting one is the ordinary case after contention, not a
+// fault.
 func (c *Coordinator) getResolving(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {
-	const attempts = 8
-	for i := 0; i < attempts; i++ {
+	backoff := 10 * time.Millisecond
+	for {
 		val, found, err := c.router.Get(ctx, key, readTS)
 		if err == nil {
 			return val, found, nil
@@ -112,18 +122,28 @@ func (c *Coordinator) getResolving(ctx context.Context, key []byte, readTS uint6
 		if rerr != nil {
 			return nil, false, rerr
 		}
-		if st == StatusPending {
-			// The holder is alive and within its TTL. Back off; killing it
-			// would abort a transaction for being slow.
-			select {
-			case <-ctx.Done():
-				return nil, false, ctx.Err()
-			case <-time.After(time.Duration(10*(i+1)) * time.Millisecond):
+		if st != StatusPending {
+			continue // decided; the next Get sees the record, not the lock
+		}
+		// The holder is alive and within its TTL. Back off; killing it
+		// would abort a transaction for being slow. Never past the moment
+		// its TTL runs out, though: that is when Resolve can decide it.
+		wait := backoff
+		if l.TTLMillis != 0 {
+			if left := l.remaining(c.now()); left < wait {
+				wait = left
 			}
 		}
+		select {
+		case <-ctx.Done():
+			return nil, false, fmt.Errorf("txn: key %x locked by txn %d for the whole wait: %w",
+				key, l.StartTS, ctx.Err())
+		case <-time.After(wait):
+		}
+		if backoff < 250*time.Millisecond {
+			backoff *= 2
+		}
 	}
-	return nil, false, fmt.Errorf("txn: key %x is still locked after %d resolution attempts",
-		key, attempts)
 }
 
 // Commit makes the transaction's writes visible.

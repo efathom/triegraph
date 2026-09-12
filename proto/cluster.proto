@@ -26,6 +26,34 @@ message WriteBatch {
   //
   // Zero on an unmanaged store, where it is ignored.
   uint64 commit_ts = 3;
+  // reads is what the closure READ to decide these effects: each key
+  // once, with a fingerprint of the value it saw. Every replica checks
+  // them against its own state at apply time, in log order, and rejects
+  // the batch if any has moved -- the same verdict on every replica, so
+  // the proposer re-runs its closure against the new state.
+  //
+  // Without this the effects path was sound only against writers on the
+  // proposing node, which its per-partition latch excludes. A closure on
+  // another node reading the same counter proposed the same n+1, and
+  // both landed: two vertices with one id.
+  repeated ReadCheck reads = 4;
+}
+
+// ReadCheck is one recorded read: see WriteBatch.reads.
+message ReadCheck {
+  // A point read: key, and the FNV-1a fingerprint of the value read, or
+  // absent.
+  bytes key = 1;
+  uint64 hash = 2;
+  bool absent = 3;
+  // A range read (a scan), when prefix is set: the window it visited,
+  // from seek (or the prefix's start) up to and including upto (or the
+  // prefix's end), and hash is over every key and value in it. This is
+  // what catches a phantom: a MERGE that scanned, matched nothing and
+  // created must lose to another node's MERGE that created first.
+  bytes prefix = 4;
+  bytes seek = 5;
+  bytes upto = 6;
 }
 
 message Op {
