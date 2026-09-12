@@ -2,6 +2,8 @@ package clustertest
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,20 +49,39 @@ func TestSharedRouterNeverServesAStaleRead(t *testing.T) {
 	writer := txn.NewCoordinator(p.Client(),
 		&cluster.TxnRouter{Node: c.Node(leader), PD: p.Client()}, 10_000)
 
+	// The test's budget is one context. When it runs out, the failure
+	// surfaces wherever the next call happens to be -- a Begin, usually --
+	// which says nothing about where the time went. So each phase is
+	// timed and every refused read counted, and any deadline failure
+	// reports them. Refusals matter: the barrier's refusal is silently
+	// retried below, and forty refusals that each wait out a barrier
+	// timeout are a whole budget spent looking like nothing.
+	start := time.Now()
+	var refused int
+	var phases []string
+	phase := func(name string) {
+		phases = append(phases, fmt.Sprintf("%s at %s", name, time.Since(start).Round(time.Millisecond)))
+	}
+	fatal := func(err error) {
+		t.Fatalf("%v\n  refused reads: %d\n  phases: %s", err, refused, strings.Join(phases, "; "))
+	}
+
 	const keys = 40
 	set := func(k int, v int64) {
 		tx, err := writer.Begin(ctx)
 		if err != nil {
-			t.Fatal(err)
+			fatal(err)
 		}
 		tx.Set(balKey(uint64(k)), encBalance(v))
 		if _, err := tx.Commit(ctx); err != nil {
-			t.Fatal(err)
+			fatal(err)
 		}
 	}
 	for k := 0; k < keys; k++ {
 		set(k, 100)
 	}
+
+	phase("seeded")
 
 	// Make the follower lag, then bring it back behind.
 	c.Kill(follower)
@@ -68,6 +89,7 @@ func TestSharedRouterNeverServesAStaleRead(t *testing.T) {
 		set(k, 600) // every key climbs well past its seed while it is down
 	}
 	c.Restart(t, follower)
+	phase("follower restarted")
 
 	reader := txn.NewCoordinator(p.Client(),
 		&cluster.TxnRouter{Node: c.Node(follower), PD: p.Client()}, 10_000)
@@ -80,15 +102,17 @@ func TestSharedRouterNeverServesAStaleRead(t *testing.T) {
 		for k := 0; k < keys; k++ {
 			set(k, floor)
 		}
+		phase(fmt.Sprintf("round %d written", round))
 		for k := 0; k < keys; k++ {
 			rd, err := reader.Begin(ctx)
 			if err != nil {
-				t.Fatal(err)
+				fatal(err)
 			}
 			b, ok, err := rd.Get(ctx, balKey(uint64(k)))
 			if err != nil {
 				// A refusal is the barrier doing its job under churn; retry
 				// is the caller's business, not a stale answer.
+				refused++
 				continue
 			}
 			if !ok {
@@ -102,5 +126,6 @@ func TestSharedRouterNeverServesAStaleRead(t *testing.T) {
 					round, k, rd.StartTS(), got, floor)
 			}
 		}
+		phase(fmt.Sprintf("round %d read", round))
 	}
 }
