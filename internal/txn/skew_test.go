@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 )
 
 // onCall reads both doctors and reports how many are on call.
@@ -132,7 +133,12 @@ func TestNoDirtyRead(t *testing.T) {
 	}
 
 	reader, _ := c.Begin(ctx)
-	v, found, err := reader.Get(ctx, []byte("alice"))
+	// The reader waits on a live lock for as long as its context allows
+	// -- up to the holder's 60 s TTL here, which is the point of the
+	// wait and not the point of this test. Bound it.
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	v, found, err := reader.Get(rctx, []byte("alice"))
 	if err != nil {
 		// Blocking on the pending lock is acceptable — returning the
 		// uncommitted VALUE is not.
@@ -295,5 +301,39 @@ func TestCrossPartitionCommitIsAtomicToReaders(t *testing.T) {
 	}
 	if torn > 0 {
 		t.Errorf("%d of %d reads saw half a cross-partition transaction", torn, reads)
+	}
+}
+
+// A reader that meets a live lock waits it out rather than giving up: the
+// holder's TTL bounds the wait, and the first Resolve past it decides the
+// holder. It used to stop after eight attempts -- about 360 ms -- and
+// report the key still locked, against a 10 s TTL.
+func TestAReaderWaitsOutALockRatherThanGivingUp(t *testing.T) {
+	c, r := newCoord(t, oneShard)
+	ctx := context.Background()
+	seedBothOnCall(ctx, t, c)
+
+	writer, _ := c.Begin(ctx)
+	// A holder that will never decide, with a 1 s TTL: longer than the
+	// old eight attempts, well inside a test's patience.
+	if err := r.Prewrite(ctx, 1,
+		[]Mutation{{Key: []byte("alice"), Value: []byte("DIRTY"), Kind: KindPut}},
+		[]byte("alice"), writer.StartTS(), 1_000); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, _ := c.Begin(ctx)
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	v, found, err := reader.Get(rctx, []byte("alice"))
+	if err != nil {
+		t.Fatalf("the reader gave up on a lock that expires in 1 s: %v", err)
+	}
+	if !found || string(v) == "DIRTY" {
+		t.Fatalf("after the holder's TTL the reader got %q (found=%v), want the committed value", v, found)
+	}
+	if took := time.Since(start); took < 500*time.Millisecond {
+		t.Errorf("the reader answered in %s, before the holder's TTL could have elapsed", took)
 	}
 }

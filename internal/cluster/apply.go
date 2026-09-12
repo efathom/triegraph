@@ -15,9 +15,21 @@ import (
 
 // encodeBatch marshals a write's effects as the replicated command.
 func encodeBatch(pid uint32, ops []kv.Op, commitTS uint64) ([]byte, error) {
+	return encodeCheckedBatch(pid, ops, nil, commitTS)
+}
+
+// encodeCheckedBatch is encodeBatch carrying the reads the closure made;
+// see WriteBatch.reads.
+func encodeCheckedBatch(pid uint32, ops []kv.Op, reads []kv.Read, commitTS uint64) ([]byte, error) {
 	wb := &rpc.WriteBatch{Pid: pid, CommitTs: commitTS, Ops: make([]*rpc.Op, 0, len(ops))}
 	for _, op := range ops {
 		wb.Ops = append(wb.Ops, &rpc.Op{Key: op.Key, Val: op.Val, Del: op.Delete})
+	}
+	for _, r := range reads {
+		wb.Reads = append(wb.Reads, &rpc.ReadCheck{
+			Key: r.Key, Hash: r.Hash, Absent: r.Absent,
+			Prefix: r.Prefix, Seek: r.Seek, Upto: r.Upto,
+		})
 	}
 	return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Write{Write: wb}})
 }
@@ -58,6 +70,11 @@ func encodeSeal(storeTS uint64) ([]byte, error) {
 		Cmd: &rpc.ClusterCommand_Seal{Seal: &rpc.SealCommand{StoreTs: storeTS}},
 	})
 }
+
+// ErrWriteConflict means a Write's closure decided from state that had
+// moved by the time its effects were applied. Write re-runs the closure;
+// a caller that sees it has exhausted the retries.
+var ErrWriteConflict = errors.New("cluster: write conflict: the state the closure read has changed")
 
 // appliedOp is the op that records how far a partition's data has been
 // applied. It rides in the same batch as the data it describes.
@@ -133,6 +150,26 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	}
 	if err := n.requireUnsealed(pid); err != nil {
 		return n.rejectTxn(pid, index, wb.GetCommitTs(), err)
+	}
+	// The closure's reads, checked against THIS replica's state as of this
+	// entry. Every replica holds the same bytes here, so every replica
+	// reaches the same verdict; a mismatch is a write conflict, reported
+	// to the proposer, which re-runs its closure.
+	if rs := wb.GetReads(); len(rs) > 0 {
+		reads := make([]kv.Read, len(rs))
+		for i, r := range rs {
+			reads[i] = kv.Read{
+				Key: r.GetKey(), Hash: r.GetHash(), Absent: r.GetAbsent(),
+				Prefix: r.GetPrefix(), Seek: r.GetSeek(), Upto: r.GetUpto(),
+			}
+		}
+		ok, err := n.data.CheckReads(reads)
+		if err != nil {
+			return fmt.Errorf("cluster: partition %d: checking reads at %d: %w", pid, index, err)
+		}
+		if !ok {
+			return n.rejectTxn(pid, index, wb.GetCommitTs(), ErrWriteConflict)
+		}
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {

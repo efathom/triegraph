@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -284,17 +285,21 @@ func (n *Node) group(pid uint32) (*raftx.Group, error) {
 // — see kv.Simulate. Running fn on every replica instead would have each of
 // them allocate their own vertex ids and diverge on the first CREATE.
 //
-// THE CONSTRAINT THIS IMPOSES: fn reads whatever THIS node has applied, and
-// writeLock only excludes writers on this node. A closure that reads before
-// it writes is therefore sound against local contention and NOT against a
-// coordinator on another node, which sees its own state, passes its own
-// check, and proposes ops that land on top. Use WriteTxn for a step whose
-// correctness depends on what it read.
+// fn reads whatever THIS node has applied, and writeLock only excludes
+// writers on this node. What makes a read-then-write closure sound against
+// a writer on ANOTHER node is that the batch carries what fn read -- every
+// point read's value fingerprint, every scan's window and hash -- and
+// every replica checks those against its own state, in log order, before
+// applying the effects (applyWrite). A closure that decided from state
+// that has since moved is rejected on every replica alike, and Write
+// re-runs it. Until this was so, two nodes allocating vertex ids at once
+// handed out the same id every time (TestVertexIDsAreDistinctAcrossNodes),
+// and three MERGEs of one pattern made three vertices.
 //
-// internal/ingest and NextVertexID are still on this path and still read
-// before they write: two nodes ingesting at once can allocate the same
-// vertex id. Nothing in the tree does that today, and it is recorded in
-// IMPLEMENTATION-STATUS.md rather than fixed here.
+// Not covered: reads made through a LabelCursor or an AdjCursor inside a
+// write closure. The graph-aware helpers a write closure uses -- Get,
+// ScanPrefix, ScanFrom, FirstLabelVertex -- are.
+
 // commitTS is the timestamp a write's versions are stamped with.
 //
 // Zero on an unmanaged store, which ignores it.
@@ -333,17 +338,49 @@ func (n *Node) partitionCount() int {
 }
 
 func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
+	// A conflict means the closure decided from state that had moved by
+	// the time the log reached its entry -- a writer on another node got
+	// there first. The closure is re-run against the new state, as
+	// Badger's own Update would, for as long as the caller's context
+	// allows. Before re-running, a read barrier: a follower that lost
+	// re-simulated on its own applied state, which may not yet include
+	// the entry that beat it, and would lose again the same way until it
+	// did. Three nodes allocating from one counter starved two of them
+	// past sixteen blind retries; with the barrier they share it.
+	backoff := time.Millisecond
+	for attempt := 0; ; attempt++ {
+		err := n.writeOnce(ctx, pid, fn)
+		if !errors.Is(err, ErrWriteConflict) {
+			return err
+		}
+		if berr := n.ReadBarrier(ctx, pid); berr != nil {
+			return fmt.Errorf("%w (retry %d: barrier: %v)", err, attempt+1, berr)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: after %d attempts: %v", err, attempt+1, ctx.Err())
+		case <-time.After(backoff + time.Duration(rand.Int64N(int64(backoff)))):
+		}
+		if backoff < 32*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
+func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err
 	}
-	// Held across Simulate AND the propose. A closure that reads before it
-	// writes is only sound if nothing applies in between — see writeMu.
+	// Held across Simulate AND the propose. That excludes writers on THIS
+	// node; the reads carried in the batch are what exclude the others --
+	// see WriteBatch.reads. The latch stays because it turns a local
+	// contention into a wait rather than a conflict-and-retry.
 	lk := n.writeLock(pid)
 	lk.Lock()
 	defer lk.Unlock()
 
-	ops, err := n.data.Simulate(fn)
+	ops, reads, err := n.data.SimulateReads(fn)
 	if err != nil {
 		return err // the closure failed; nothing is proposed
 	}
@@ -368,7 +405,7 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 	if err != nil {
 		return err
 	}
-	b, err := encodeBatch(pid, ops, ts)
+	b, err := encodeCheckedBatch(pid, ops, reads, ts)
 	if err != nil {
 		return err
 	}

@@ -72,6 +72,20 @@ type Op struct {
 // read at until the TSO lands, and Badger's unmanaged transaction constructor
 // panics there rather than returning an error.
 func (s *Store) Simulate(fn func(*Txn) error) ([]Op, error) {
+	ops, _, err := s.simulate(fn, false)
+	return ops, err
+}
+
+// SimulateReads is Simulate, returning also what the closure READ, so the
+// caller can replicate the reads alongside the effects and have every
+// replica check them at apply time. That check is what makes a
+// read-then-write closure sound against writers on OTHER nodes: the
+// per-partition latch only excludes this node's.
+func (s *Store) SimulateReads(fn func(*Txn) error) ([]Op, []Read, error) {
+	return s.simulate(fn, true)
+}
+
+func (s *Store) simulate(fn func(*Txn) error, reads bool) ([]Op, []Read, error) {
 	if s.managed {
 		// A managed read needs an explicit timestamp, and the one this
 		// wants is "everything committed so far": Simulate exists to run
@@ -81,27 +95,29 @@ func (s *Store) Simulate(fn func(*Txn) error) ([]Op, error) {
 		//
 		// MaxUint64 is how Badger spells latest in managed mode. It is a
 		// READ timestamp only; nothing is written at it.
-		return s.simulateAt(math.MaxUint64, fn)
+		return s.simulateAt(math.MaxUint64, fn, reads)
 	}
 	t := s.db.NewTransaction(true)
 	defer t.Discard()
-	x := &Txn{t: t}
-	x.Record()
-	if err := fn(x); err != nil {
-		return nil, err
-	}
-	return x.Ops(), nil
+	return runRecorded(&Txn{t: t}, fn, reads)
 }
 
-func (s *Store) simulateAt(readTs uint64, fn func(*Txn) error) ([]Op, error) {
+func (s *Store) simulateAt(readTs uint64, fn func(*Txn) error, reads bool) ([]Op, []Read, error) {
 	t := s.db.NewTransactionAt(readTs, true)
 	defer t.Discard()
-	x := &Txn{t: t}
-	x.Record()
-	if err := fn(x); err != nil {
-		return nil, err
+	return runRecorded(&Txn{t: t}, fn, reads)
+}
+
+func runRecorded(x *Txn, fn func(*Txn) error, reads bool) ([]Op, []Read, error) {
+	if reads {
+		x.RecordReads()
+	} else {
+		x.Record()
 	}
-	return x.Ops(), nil
+	if err := fn(x); err != nil {
+		return nil, nil, err
+	}
+	return x.Ops(), x.Reads(), nil
 }
 
 // ApplyOps writes a recorded batch. It is the follower half: every replica,

@@ -1,8 +1,11 @@
 package kv
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"io"
 	"math"
 	"sync"
@@ -283,6 +286,206 @@ type Txn struct {
 	// allocates a vertex id would allocate a different one on every replica.
 	ops       []Op
 	recording bool
+	// reads records what a recording transaction READ, keyed so each key
+	// is recorded once, as of its first read, and never after this
+	// transaction itself wrote it. Replication carries the record so
+	// every replica can check, in log order, that the state the closure
+	// decided from is the state it is being applied to. See Read.
+	reads       []Read
+	recordReads bool
+	seen        map[string]struct{}
+	written     map[string]struct{}
+}
+
+// Read is one thing a recording transaction read, and a fingerprint of
+// what it found. Two replicas holding the same bytes fingerprint the same
+// way, which is what lets a check made independently on each replica
+// reach the same verdict.
+//
+// A POINT read is Key with the FNV-1a hash of the value, or Absent. A
+// RANGE read -- a scan -- is Prefix, Seek and Upto with a hash over every
+// key and value the scan visited: Seek is where it started (nil: the
+// prefix's start), Upto the last key it visited before its caller stopped
+// it (nil: it ran to the end of the prefix). A key inserted, removed or
+// changed inside that window changes the hash; one past Upto does not
+// matter, because the closure never saw that far.
+type Read struct {
+	Key    []byte
+	Hash   uint64
+	Absent bool
+
+	Prefix []byte
+	Seek   []byte
+	Upto   []byte
+}
+
+// IsRange reports whether the read was a scan.
+func (r Read) IsRange() bool { return r.Prefix != nil }
+
+// rescan replays a range read's window and hashes what is there now.
+func (x *Txn) rescan(r Read) (uint64, error) {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = r.Prefix
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	h := fnv.New64a()
+	if r.Seek != nil {
+		it.Seek(r.Seek)
+	} else {
+		it.Rewind()
+	}
+	for ; it.ValidForPrefix(r.Prefix); it.Next() {
+		item := it.Item()
+		v, err := item.ValueCopy(nil)
+		if err != nil {
+			return 0, err
+		}
+		k := item.Key()
+		_, _ = h.Write(k)
+		_, _ = h.Write(v)
+		if r.Upto != nil && bytes.Compare(k, r.Upto) >= 0 {
+			break
+		}
+	}
+	return h.Sum64(), nil
+}
+
+// fingerprint hashes a value for Read.
+func fingerprint(v []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(v)
+	return h.Sum64()
+}
+
+// Reads returns the recorded reads. Each is a fresh slice, as Ops.
+func (x *Txn) Reads() []Read {
+	out := make([]Read, len(x.reads))
+	for i, r := range x.reads {
+		out[i] = Read{
+			Key: append([]byte(nil), r.Key...), Hash: r.Hash, Absent: r.Absent,
+			Prefix: append([]byte(nil), r.Prefix...), Seek: append([]byte(nil), r.Seek...),
+			Upto: append([]byte(nil), r.Upto...),
+		}
+	}
+	return out
+}
+
+// RecordReads turns on read recording as well as effect recording.
+func (x *Txn) RecordReads() { x.recording, x.recordReads = true, true }
+
+func (x *Txn) recordRead(key, val []byte, absent bool) {
+	if !x.recordReads {
+		return
+	}
+	if x.seen == nil {
+		x.seen, x.written = map[string]struct{}{}, map[string]struct{}{}
+	}
+	k := string(key)
+	if _, ok := x.written[k]; ok {
+		return // its own write, not the store's state
+	}
+	if _, ok := x.seen[k]; ok {
+		return
+	}
+	x.seen[k] = struct{}{}
+	r := Read{Key: append([]byte(nil), key...), Absent: absent}
+	if !absent {
+		r.Hash = fingerprint(val)
+	}
+	x.reads = append(x.reads, r)
+}
+
+// scanRecorder hashes what a scan visits, for a range Read. Nil when the
+// transaction is not recording reads, and every method is then a no-op.
+type scanRecorder struct {
+	h    hash.Hash64
+	last []byte
+	n    int
+}
+
+func (x *Txn) newScanRecorder() *scanRecorder {
+	if !x.recordReads {
+		return nil
+	}
+	return &scanRecorder{h: fnv.New64a()}
+}
+
+func (r *scanRecorder) visit(k, v []byte) {
+	if r == nil {
+		return
+	}
+	_, _ = r.h.Write(k)
+	_, _ = r.h.Write(v)
+	r.last = append(r.last[:0], k...)
+	r.n++
+}
+
+// done records the scan. exhausted says the scan ran to the end of its
+// prefix; otherwise the caller stopped it at the last visited key.
+func (x *Txn) recordScan(r *scanRecorder, prefix, seek []byte, exhausted bool) {
+	if r == nil {
+		return
+	}
+	rd := Read{
+		Prefix: append([]byte{}, prefix...),
+		Hash:   r.h.Sum64(),
+	}
+	if seek != nil {
+		rd.Seek = append([]byte(nil), seek...)
+	}
+	if !exhausted && r.n > 0 {
+		rd.Upto = append([]byte(nil), r.last...)
+	}
+	x.reads = append(x.reads, rd)
+}
+
+func (x *Txn) recordWrite(key []byte) {
+	if !x.recordReads {
+		return
+	}
+	if x.written == nil {
+		x.seen, x.written = map[string]struct{}{}, map[string]struct{}{}
+	}
+	x.written[string(key)] = struct{}{}
+}
+
+// CheckReads reports whether every recorded read still describes the
+// store: the same value, or still absent. A mismatch means the state a
+// closure decided from has moved.
+func (s *Store) CheckReads(reads []Read) (bool, error) {
+	ok := true
+	err := s.ViewAt(0, func(x *Txn) error {
+		for _, r := range reads {
+			if r.IsRange() {
+				h, err := x.rescan(r)
+				if err != nil {
+					return err
+				}
+				if h != r.Hash {
+					ok = false
+					return nil
+				}
+				continue
+			}
+			v, err := x.Get(r.Key)
+			switch {
+			case errors.Is(err, ErrNotFound):
+				if !r.Absent {
+					ok = false
+					return nil
+				}
+			case err != nil:
+				return err
+			default:
+				if r.Absent || fingerprint(v) != r.Hash {
+					ok = false
+					return nil
+				}
+			}
+		}
+		return nil
+	})
+	return ok, err
 }
 
 // Touched reports the vertices whose adjacency this transaction wrote, in
@@ -348,12 +551,17 @@ var ErrNotFound = errors.New("kv: not found")
 func (x *Txn) Get(key []byte) ([]byte, error) {
 	it, err := x.t.Get(key)
 	if errors.Is(err, badger.ErrKeyNotFound) {
+		x.recordRead(key, nil, true)
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return it.ValueCopy(nil)
+	v, err := it.ValueCopy(nil)
+	if err == nil {
+		x.recordRead(key, v, false)
+	}
+	return v, err
 }
 
 // Set and Delete are the only two mutators in the package — every graph-aware
@@ -368,6 +576,7 @@ func (x *Txn) Set(key, val []byte) error {
 			Key: append([]byte(nil), key...),
 			Val: append([]byte(nil), val...),
 		})
+		x.recordWrite(key)
 	}
 	return x.t.Set(key, val)
 }
@@ -375,6 +584,7 @@ func (x *Txn) Set(key, val []byte) error {
 func (x *Txn) Delete(key []byte) error {
 	if x.recording {
 		x.ops = append(x.ops, Op{Key: append([]byte(nil), key...), Delete: true})
+		x.recordWrite(key)
 	}
 	return x.t.Delete(key)
 }

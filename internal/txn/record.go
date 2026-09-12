@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	"triegraph/internal/hlc"
 )
@@ -122,6 +123,21 @@ func (l Lock) IsPrimary(userKey []byte) bool {
 // wrap to a small sum and read as expired, which is the one direction that
 // loses data: a resolver would roll back a transaction that is very much
 // alive.
+// remaining is how long until the lock's TTL elapses at nowMillis, and
+// zero once it has. A lock with no TTL never expires; a very long wait
+// stands in for "never" so a caller sleeping on it is bounded by its
+// context, not by this.
+func (l Lock) remaining(nowMillis uint64) time.Duration {
+	if l.TTLMillis == 0 {
+		return time.Hour
+	}
+	if l.Expired(nowMillis) {
+		return 0
+	}
+	deadline := uint64(hlc.Physical(l.StartTS)) + l.TTLMillis
+	return time.Duration(deadline-nowMillis) * time.Millisecond
+}
+
 func (l Lock) Expired(nowMillis uint64) bool {
 	if l.TTLMillis == 0 {
 		return false

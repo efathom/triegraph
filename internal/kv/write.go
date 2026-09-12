@@ -141,8 +141,16 @@ func (x *Txn) FirstLabelVertex(pid uint32, labels []uint16) (uint64, bool, error
 	// The driving scan is ascending, so the first vid that carries every
 	// label is already the lowest one — the loop returns on the first hit
 	// and there is nothing to track across iterations.
+	//
+	// Recorded as a range read up to the hit (or the whole label when
+	// there is none): a MERGE that matched nothing and created, replicated
+	// as effects, must fail at apply if another node's MERGE created the
+	// same thing first -- which only a check on the SCAN can see.
+	rec := x.newScanRecorder()
 	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
-		vid := binary.BigEndian.Uint64(it.Item().Key()[HdrLen+2:])
+		k := it.Item().Key()
+		rec.visit(k, nil)
+		vid := binary.BigEndian.Uint64(k[HdrLen+2:])
 		ok := true
 		for _, l := range rest {
 			if _, err := x.Get(LabelIndexKey(pid, l, vid)); errors.Is(err, ErrNotFound) {
@@ -153,9 +161,11 @@ func (x *Txn) FirstLabelVertex(pid uint32, labels []uint16) (uint64, bool, error
 			}
 		}
 		if ok {
+			x.recordScan(rec, prefix, nil, false)
 			return vid, true, nil
 		}
 	}
+	x.recordScan(rec, prefix, nil, true)
 	return 0, false, nil
 }
 
@@ -393,16 +403,20 @@ func (x *Txn) ScanFrom(prefix, seek []byte, fn func(k, v []byte) error) error {
 	opts.Prefix = prefix
 	it := x.t.NewIterator(opts)
 	defer it.Close()
+	rec := x.newScanRecorder()
 	for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
 		item := it.Item()
 		v, err := item.ValueCopy(nil)
 		if err != nil {
 			return err
 		}
+		rec.visit(item.Key(), v)
 		if err := fn(item.KeyCopy(nil), v); err != nil {
+			x.recordScan(rec, prefix, seek, false)
 			return err
 		}
 	}
+	x.recordScan(rec, prefix, seek, true)
 	return nil
 }
 
@@ -413,16 +427,20 @@ func (x *Txn) ScanPrefix(prefix []byte, fn func(k, v []byte) error) error {
 	opts.Prefix = prefix
 	it := x.t.NewIterator(opts)
 	defer it.Close()
+	rec := x.newScanRecorder()
 	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
 		item := it.Item()
 		v, err := item.ValueCopy(nil)
 		if err != nil {
 			return err
 		}
+		rec.visit(item.Key(), v)
 		if err := fn(item.KeyCopy(nil), v); err != nil {
+			x.recordScan(rec, prefix, nil, false)
 			return err
 		}
 	}
+	x.recordScan(rec, prefix, nil, true)
 	return nil
 }
 
