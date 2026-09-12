@@ -47,23 +47,12 @@ const (
 	TagApplyState     Tag = 0x09
 	TagExtID          Tag = 0x0A
 	TagPartitionRange Tag = 0x0B
-	// TagWalkTable is RESERVED and unwritten. index.WalkTable lives in an
-	// arena and is rebuilt from the Ring after every compaction, so nothing
-	// persists it today -- and that is not a compromise, it is what the miss
-	// path buys: an absent table and a stale one are indistinguishable to a
-	// caller, and both resolve to a live walk. Persisting one would add a
-	// durable format, a version, and a staleness question at load time in
-	// exchange for avoiding one rebuild after a restart.
-	//
-	// It gets its own tag rather than a TagStats sub-key because TagStats
-	// holds scalar counters that scanCounters iterates as fixed-width values,
-	// and a walk table is a variable-length run per start vertex -- a
-	// different shape that would have to fight that iterator.
-	//
-	// 0x0F, not 0x0C: 0x0C was allocated twice -- here and as TagTxnData in
-	// mvcc.go -- and only stayed harmless because nothing wrote a walk
-	// table. The first write would have landed in the transactional data
-	// family. Reserved tags get real numbers for exactly this reason.
+	// TagWalkTable is RESERVED and unwritten: index.WalkTable is arena-resident
+	// and rebuilt from the Ring after every compaction, so nothing persists
+	// it. It holds 0x0F (not 0x0C, which collided with TagTxnData in mvcc.go)
+	// so a future writer cannot land in the transactional data family.
+	// Persisting a walk table is a spec-level decision, not a tag-level one;
+	// see the Ring encoding discussion (spec §4.3).
 	TagWalkTable Tag = 0x0F
 
 	// TagTxnGC holds the partition's MVCC safe point (tag 0x10): the

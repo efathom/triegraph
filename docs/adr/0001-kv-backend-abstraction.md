@@ -106,3 +106,20 @@ backup/restore coupling; no sync/durability flags (Raft owns durability).
 
 `cd core && go test ./kv/...` — key roundtrip ×10k, lexicographic-ordering
 property, orderable encodings, Badger cursor e2e, LTJ over Badger.
+
+## Amendment (2026-09-12)
+
+The frozen surface above no longer matches the disk: `Store`/`Txn` now
+export ~60 methods (`UpdateAuto`, `UpdateAt`, `Simulate`/`SimulateReads`,
+`ApplyOps`/`ApplyOpsAt`/`ApplyVersionedOps`, `DropPrefix`, `CheckReads`,
+`NewReadTxn`, `SetDiscardBelow`/`DiscardBelow`, `ExtractRange`,
+`DeleteRange`, `PartitionSize`, `ScanVersions`, the `SetEdgeOut`/`SetEdgeIn`
+split, cursor constructors, counter/ext-id/scan helpers, `Janitor`'s new
+`LastGCError`). The growth is all in three families — managed-mode entry
+points, replication apply paths, and observability — not in engine-specific
+tuning knobs, so the swap-risk reasoning still holds.
+
+Two options, still open: (a) amend the frozen set to the current exports
+(minus `Janitor`, which is lifecycle, not storage); (b) narrow the exports
+back toward the frozen set. Until one is chosen, a Pebble swap must
+implement the current disk surface, not the table above.

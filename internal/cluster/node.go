@@ -39,6 +39,12 @@ type Node struct {
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
 
+	// serveErr records how the gRPC server exited. Serve returns non-nil on
+	// Stop (called by Close) as well as on real failures, so this is
+	// diagnostics, not a health signal: non-nil after Close is expected.
+	serveMu  sync.Mutex
+	serveErr error
+
 	// pd is the timestamp source for a managed store, set by StartPDLink.
 	// nil means no PD, which is legal for a single-partition cluster and
 	// refused for a larger one — see commitTS.
@@ -91,12 +97,16 @@ func Open(cfg Config) (*Node, error) {
 	}
 
 	var err error
+	// fail closes the half-open node and reports the cause together with
+	// any cleanup error, so an Open failure never swallows the Close.
+	fail := func(err error) (*Node, error) {
+		return nil, errors.Join(err, n.Close())
+	}
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
 		return nil, err
 	}
 	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: cfg.ManagedStore}); err != nil {
-		_ = n.raft.Close()
-		return nil, err
+		return nil, errors.Join(err, n.raft.Close())
 	}
 	// Seed the fallback timestamp counter above whatever the store already
 	// holds. See the localTS field comment: starting from zero over
@@ -104,8 +114,7 @@ func Open(cfg Config) (*Node, error) {
 	// can see them.
 	n.localTS.Store(n.data.MaxVersion())
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
-		_ = n.Close()
-		return nil, err
+		return fail(err)
 	}
 	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{})
 
@@ -114,8 +123,7 @@ func Open(cfg Config) (*Node, error) {
 	if cfg.Listener != nil {
 		n.lis = cfg.Listener
 	} else if n.lis, err = net.Listen("tcp", cfg.Addr); err != nil {
-		_ = n.Close()
-		return nil, fmt.Errorf("cluster: listen on %s: %w", cfg.Addr, err)
+		return fail(fmt.Errorf("cluster: listen on %s: %w", cfg.Addr, err))
 	}
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
@@ -126,15 +134,20 @@ func Open(cfg Config) (*Node, error) {
 	for _, reg := range cfg.RegisterServices {
 		reg(n.gsrv, n)
 	}
-	go func() { _ = n.gsrv.Serve(n.lis) }()
+	go func() {
+		if err := n.gsrv.Serve(n.lis); err != nil {
+			n.serveMu.Lock()
+			n.serveErr = err
+			n.serveMu.Unlock()
+		}
+	}()
 
 	for pid, p := range cfg.Partitions {
 		if !cfg.Hosts(pid) {
 			continue
 		}
 		if err := n.startGroup(pid, p); err != nil {
-			_ = n.Close()
-			return nil, err
+			return fail(err)
 		}
 	}
 
@@ -148,8 +161,7 @@ func Open(cfg Config) (*Node, error) {
 			continue
 		}
 		if err := n.startGroup(pid, Partition{}); err != nil {
-			_ = n.Close()
-			return nil, err
+			return fail(err)
 		}
 	}
 
@@ -157,24 +169,21 @@ func Open(cfg Config) (*Node, error) {
 	// range record is the evidence they exist.
 	discovered, err := n.discoverPartitions()
 	if err != nil {
-		_ = n.Close()
-		return nil, err
+		return fail(err)
 	}
 	// A donor this replica merged away but had not yet retired when it
 	// last stopped: its group is not restarted (no range record), so it
 	// can serve no laggard from here, and its rows and log are dead
 	// weight. Drop them now.
 	if err := n.dropLeftoverDonors(); err != nil {
-		_ = n.Close()
-		return nil, err
+		return fail(err)
 	}
 	for pid, voters := range discovered {
 		if _, ok := cfg.Partitions[pid]; ok {
 			continue
 		}
 		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
-			_ = n.Close()
-			return nil, err
+			return fail(err)
 		}
 	}
 
@@ -191,6 +200,10 @@ func Open(cfg Config) (*Node, error) {
 		horizon = 10 * time.Minute
 	}
 	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
+	// The value-log janitor was written but never started: nothing called
+	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
+	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.
+	go n.data.Janitor(n.gcOff)
 	return n, nil
 }
 
@@ -266,7 +279,22 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	return nil
 }
 
+// ServeErr reports how the gRPC server last exited, or nil if it is still
+// running or never failed. Non-nil after Close is expected (Stop ends Serve
+// with an error); it is recorded so a crash loop leaves evidence instead of
+// a goroutine that vanished silently.
+func (n *Node) ServeErr() error {
+	n.serveMu.Lock()
+	defer n.serveMu.Unlock()
+	return n.serveErr
+}
+
 // writeLock returns the per-partition write latch.
+//
+// Lock ordering is n.mu -> per-partition latch, never the reverse: writeLock
+// takes n.mu to look the latch up, so holding a latch across anything that
+// acquires n.mu (startGroup, group, Close) deadlocks. The latch serialises
+// Simulate+propose per partition; see writeMu.
 func (n *Node) writeLock(pid uint32) *sync.Mutex {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -505,6 +533,11 @@ func (n *Node) ReadAt(ts uint64, pid uint32, fn func(*kv.Txn) error) error {
 
 // CommitTSForTest exposes commitTS to the cluster test package, which
 // needs a timestamp between two writes to assert what a read at it sees.
+//
+// TEST-ONLY: it lives on the production type (rather than in a _test file)
+// because the callers are in the external test/cluster package, which cannot
+// use package-cluster test files. Production code must never call it: a
+// timestamp minted outside a transaction orders nothing.
 func (n *Node) CommitTSForTest(ctx context.Context, pid uint32) (uint64, error) {
 	return n.commitTS(ctx, pid)
 }

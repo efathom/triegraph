@@ -97,6 +97,13 @@ func NewRuns(opts RunsOptions) *Runs {
 // — a GRPCExchange reads its own inbox from the local server — and it does
 // not exist until Start creates it. Its error is returned and nothing is
 // registered, so a failed Start leaves no half-built run behind.
+//
+// The fragment loops run under a context Start roots at Background, not at
+// any caller's context, and that is deliberate: a run outlives the RPC that
+// starts it (supersteps arrive over later RPCs), so deriving from the Start
+// call's context would cancel the fragments when the starting RPC returns.
+// Ownership is explicit instead — End retires a run, and the idle-timeout
+// reaper bounds what a coordinator that never calls End can leak.
 func (r *Runs) Start(runID string, participants []pie.PartitionID,
 	build func(*PieServer) (map[pie.PartitionID]Runner, error)) error {
 
@@ -198,40 +205,39 @@ func (r *Runs) Wait(ctx context.Context, runID string) error {
 // answer to give — and a partial top-k is worse than a partial result,
 // because it looks like a complete ranking.
 func (r *Runs) TopKValues(runID string, pid pie.PartitionID, k int, desc bool) ([]uint64, [][]byte, error) {
-	run, runner, err := r.finishedRunner(runID, pid)
+	runner, err := r.finishedRunner(runID, pid)
 	if err != nil {
 		return nil, nil, err
 	}
-	_ = run
 	verts, vals := runner.TopK(k, desc)
 	return verts, vals, nil
 }
 
 // finishedRunner returns a run's runner for a partition, once the run has
 // finished successfully.
-func (r *Runs) finishedRunner(runID string, pid pie.PartitionID) (*liveRun, Runner, error) {
+func (r *Runs) finishedRunner(runID string, pid pie.PartitionID) (Runner, error) {
 	r.mu.Lock()
 	run, ok := r.runs[runID]
 	r.mu.Unlock()
 	if !ok {
-		return nil, nil, fmt.Errorf("pie: no run %q on this node", runID)
+		return nil, fmt.Errorf("pie: no run %q on this node", runID)
 	}
 	select {
 	case <-run.done:
 	default:
-		return nil, nil, fmt.Errorf("pie: run %q partition %d: the fragment loop is still running", runID, pid)
+		return nil, fmt.Errorf("pie: run %q partition %d: the fragment loop is still running", runID, pid)
 	}
 	r.mu.Lock()
 	err := run.err
 	r.mu.Unlock()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	runner, ok := run.runners[pid]
 	if !ok {
-		return nil, nil, fmt.Errorf("pie: run %q does not host partition %d on this node", runID, pid)
+		return nil, fmt.Errorf("pie: run %q does not host partition %d on this node", runID, pid)
 	}
-	return run, runner, nil
+	return runner, nil
 }
 
 // Values returns one partition's final values, encoded.
@@ -241,7 +247,7 @@ func (r *Runs) finishedRunner(runID string, pid pie.PartitionID) (*liveRun, Runn
 // receives it — it is a complete-looking answer over a graph that was never
 // fully processed — so the only safe thing to hand back is an error.
 func (r *Runs) Values(runID string, pid pie.PartitionID) ([]uint64, [][]byte, error) {
-	_, runner, err := r.finishedRunner(runID, pid)
+	runner, err := r.finishedRunner(runID, pid)
 	if err != nil {
 		return nil, nil, err
 	}

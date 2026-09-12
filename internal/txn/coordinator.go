@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +27,12 @@ type Coordinator struct {
 	// now is the resolver's wall clock. It is used ONLY for lock-expiry
 	// decisions, never to order anything.
 	now func() uint64
+	// secondaryCommitFailures counts async secondary roll-forwards that
+	// returned an error. A failure here is a delay, not a loss — a later
+	// reader resolves the leftover lock from the committed primary — but
+	// an ever-growing count means resolvers are doing the coordinator's
+	// work on the read path, which is a latency problem worth graphing.
+	secondaryCommitFailures atomic.Uint64
 }
 
 func NewCoordinator(tso TSO, r Router, ttlMillis uint64) *Coordinator {
@@ -54,6 +61,12 @@ func (c *Coordinator) Begin(ctx context.Context) (*Txn, error) {
 		return nil, fmt.Errorf("txn: begin: %w", err)
 	}
 	return &Txn{c: c, startTS: ts, muts: map[string]Mutation{}}, nil
+}
+
+// SecondaryCommitFailures counts async secondary roll-forwards that failed.
+// See the field comment for why a nonzero count is latency, not loss.
+func (c *Coordinator) SecondaryCommitFailures() uint64 {
+	return c.secondaryCommitFailures.Load()
 }
 
 func (t *Txn) StartTS() uint64 { return t.startTS }
@@ -356,7 +369,9 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 		go func() {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			_ = t.c.router.Commit(cctx, pid, keysOf(byPID[pid]), t.startTS, commitTS)
+			if err := t.c.router.Commit(cctx, pid, keysOf(byPID[pid]), t.startTS, commitTS); err != nil {
+				t.c.secondaryCommitFailures.Add(1)
+			}
 		}()
 	}
 	return commitTS, nil
