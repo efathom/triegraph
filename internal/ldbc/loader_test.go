@@ -388,3 +388,47 @@ func TestPipelinedLoadMatchesSerialExactly(t *testing.T) {
 		}
 	}
 }
+
+// Loading the same files twice must resolve every id to the vertex it
+// already has. The pipelined vertex phase assigns vids before it looks,
+// so a repeated id is the one case where the vid it chose goes unused --
+// and where forgetting to look would double every vertex.
+func TestReloadResolvesToExistingVertices(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	snapshot := func() map[string][]byte {
+		rows := map[string][]byte{}
+		err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+			return x.ScanPrefix(kv.PartitionPrefix(1), func(k, v []byte) error {
+				if string(k) == string(kv.NextVertexIDKey(1)) {
+					return nil // the only row a reload may move
+				}
+				rows[string(k)] = append([]byte(nil), v...)
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	if _, err := Load("testdata", n, Options{BatchSize: 3}); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot()
+	if _, err := Load("testdata", n, Options{BatchSize: 3}); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshot()
+	if len(before) != len(after) {
+		t.Fatalf("reload changed the row count: %d -> %d", len(before), len(after))
+	}
+	for k, v := range before {
+		if got, ok := after[k]; !ok || string(got) != string(v) {
+			t.Errorf("row %x changed on reload: %x -> %x", k, v, got)
+		}
+	}
+}

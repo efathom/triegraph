@@ -102,6 +102,7 @@ func load(args []string) int {
 	data := fs.String("data", "", "storage directory (required: an in-memory load is discarded)")
 	input := fs.String("input", "", "LDBC CSV directory")
 	batch := fs.Int("batch", 10_000, "rows per write transaction")
+	workers := fs.Int("workers", 0, "edge batches committing concurrently (0: the loader's default)")
 	managed := fs.Bool("managed", false, "open the store in Badger's managed mode (versioned; snapshot reads)")
 	cpuprofile := fs.String("cpuprofile", "", "write a CPU profile of the load here")
 	_ = fs.Parse(args)
@@ -142,6 +143,7 @@ func load(args []string) int {
 	last := time.Now()
 	rep, err := ldbc.Load(*input, n, ldbc.Options{
 		BatchSize: *batch,
+		Workers:   *workers,
 		Progress: func(r ldbc.Report) {
 			if time.Since(last) < 5*time.Second {
 				return
@@ -154,7 +156,8 @@ func load(args []string) int {
 		log.Printf("load: %v", err)
 		return 1
 	}
-	fmt.Printf("loaded %d vertices, %d edges in %s\n", rep.Vertices, rep.Edges, rep.Elapsed)
+	fmt.Printf("loaded %d vertices, %d edges in %s (vertices %s, edges %s)\n",
+		rep.Vertices, rep.Edges, rep.Elapsed, rep.VertexTime.Round(time.Second), rep.EdgeTime.Round(time.Second))
 	if *managed {
 		if err := os.WriteFile(filepath.Join(*data, managedMarker), nil, 0o644); err != nil {
 			log.Printf("marking the store managed: %v", err)

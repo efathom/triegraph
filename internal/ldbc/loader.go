@@ -1,6 +1,7 @@
 package ldbc
 
 import (
+	"bufio"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -24,7 +25,8 @@ type Options struct {
 	BatchSize int
 	Progress  func(Report)
 	// Workers is how many edge batches commit concurrently. 0 means
-	// defaultWorkers. Vertices are always serial: they share a vid counter.
+	// defaultWorkers. Vertices are always serial: they share a vid
+	// counter, and it would not help -- see streamVertices.
 	Workers int
 }
 
@@ -39,6 +41,11 @@ type Report struct {
 	Vertices int64
 	Edges    int64
 	Elapsed  time.Duration
+	// VertexTime and EdgeTime split Elapsed by phase. The two phases are
+	// loaded differently -- see streamEdges -- and a total hides which
+	// one a change moved.
+	VertexTime time.Duration
+	EdgeTime   time.Duration
 }
 
 // Load streams the LDBC CSV dataset in dir into n.
@@ -64,10 +71,12 @@ func Load(dir string, n *server.Node, opts Options) (Report, error) {
 	if err := l.loadVertices(dir, opts, &rep); err != nil {
 		return rep, err
 	}
+	rep.VertexTime = time.Since(start)
 	if err := l.loadEdges(dir, opts, &rep); err != nil {
 		return rep, err
 	}
 	rep.Elapsed = time.Since(start)
+	rep.EdgeTime = rep.Elapsed - rep.VertexTime
 	return rep, nil
 }
 
@@ -162,7 +171,9 @@ func openCSV(path string) (*os.File, *csv.Reader, []string, map[string]int, erro
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	r := csv.NewReader(f)
+	// A megabyte of buffer, not bufio's 4 KiB default: at SF1 the CSVs
+	// run to a gigabyte, and read(2) per 4 KiB was 12 s of CPU.
+	r := csv.NewReader(bufio.NewReaderSize(f, 1<<20))
 	r.Comma = '|'
 	r.FieldsPerRecord = -1
 	r.ReuseRecord = true // the loader copies what it keeps
@@ -200,6 +211,21 @@ type boundProp struct {
 	id   uint16
 }
 
+// streamVertices is SERIAL, and measured to be so for a reason.
+//
+// Pipelined the way streamEdges is -- vids reserved ahead in file order,
+// batches committed by workers with the counter kept out of every
+// transaction -- the phase took 37 s at SF1 against 33 s serial. Two
+// things were learned. First, a read-write transaction with tens of
+// thousands of reads is expensive to COMMIT under concurrency: Badger
+// checks every recorded read against every transaction committed since
+// it began, under one lock, and that check alone was 39 s. Second, with
+// the reads removed the phase was still no faster, because it is bound
+// by Badger's single writer goroutine: the vertex rows carry the values
+// (a Post body is a kilobyte), and writing them to the memtable and its
+// mmap'd WAL is ~40 s of that goroutine's time whatever feeds it. Edges
+// carry no values, which is why overlapping their parse with their
+// commit paid and this would not.
 func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *Report) error {
 	f, r, _, col, err := openCSV(path)
 	if err != nil {
@@ -449,8 +475,8 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 	// conflict is both minting a stub for the same never-seen endpoint;
 	// that surfaces as Badger's ErrConflict and the batch simply retries.
 	//
-	// Vertices stay serial: every one allocates a vid from one counter,
-	// and concurrent batches would conflict on every commit.
+	// Vertices stay serial; see streamVertices for why pipelining them
+	// the same way was tried and gained nothing.
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = defaultWorkers

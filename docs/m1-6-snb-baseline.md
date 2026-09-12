@@ -77,9 +77,36 @@ The load is the slow half by two orders of magnitude, and it is not I/O
 bound at 3.9 MiB/s. Every row goes through `server.Node.Write`, which
 serialises writes per partition to keep read-then-write closures sound
 (see the M2-5 notes in `internal_docs/IMPLEMENTATION-STATUS.md`), and
-every property is an individual `Set`. A bulk ingest path that bypasses
-the latch is not in scope here, but this is the number that says one is
-worth building.
+every property is an individual `Set`.
+
+**Revisited (bulk-ingest).** Profiled, the loader's own work was 26 s of
+the 148 s: the rest was the one goroutine parsing a batch, handing it to
+Badger's writer, and waiting -- nothing parsed batch k+1 while batch k
+committed. The edge phase now parses on one goroutine and commits on
+four, with the per-edge-type counters deferred and applied once (inline,
+every batch bumps the same key and every commit conflicts). Scale 1 is
+**1 m 31 s**: vertices 33 s, edges 58 s, output byte-identical to the
+serial load.
+
+What did not help, and why, so it is not tried again:
+
+- *Pipelining vertices the same way* (vids reserved ahead in file order,
+  workers committing) measured 37 s against 33 s serial. The phase is
+  bound by Badger's single writer goroutine, not by the loader: vertex
+  rows carry the values, and putting ~1.3 GB of them through the
+  memtable and its mmap'd WAL is ~40 s of that goroutine's time however
+  it is fed. Edge rows carry no values, which is why overlap paid there.
+- *More edge workers.* 8 is the same as 4; 2 is 86 s. Four saturates the
+  writer.
+- *A read-write transaction with tens of thousands of reads is expensive
+  to commit under concurrency*: Badger checks every recorded read against
+  every transaction committed since it began, under one lock. In the
+  pipelined-vertex experiment that check alone was 39 s.
+
+The remaining cost is Badger's write path. Going under it means the
+StreamWriter (sorted SSTables, no memtable, no WAL), which needs the
+whole keyspace sorted up front and cannot run beside ordinary writes --
+a different loader, not a faster one.
 
 ## NFR-1 — point vertex/property read
 
