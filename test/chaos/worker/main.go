@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -96,8 +97,16 @@ func run(c cfg) error {
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	}
-	srv := &http.Server{Addr: c.httpAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = srv.ListenAndServe() }()
+	// Bound synchronously and fatal if it cannot be, for the same reason
+	// as the daemon's: a worker that lost the port to its own not-yet-dead
+	// predecessor used to run on with no /livez, and the supervisor could
+	// only report that it "never became ready".
+	ln, err := net.Listen("tcp", c.httpAddr)
+	if err != nil {
+		return fmt.Errorf("readiness listener: %w", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
 
 	addrs := map[uint64]string{}
 	for i, a := range strings.Split(c.pdList, ",") {
@@ -281,9 +290,25 @@ func writeSnapshot(ctx context.Context, coord *txn.Coordinator, c cfg) error {
 	if c.snapshot == "" {
 		return nil
 	}
-	bal, readTS, err := chaos.ReadBalances(ctx, coord, c.accounts)
-	if err != nil {
-		return err
+	// Retried until the deadline. The read can fail for reasons that
+	// resolve themselves in a moment -- a barrier refusing while the
+	// replica catches up, a lock a coordinator has not cleaned up yet --
+	// and giving up on the first one cost the whole run its verdict:
+	// no snapshot, no balances, nothing judged. Roughly one run in twelve.
+	var bal map[uint64]int64
+	var readTS uint64
+	for attempt := 0; ; attempt++ {
+		var err error
+		bal, readTS, err = chaos.ReadBalances(ctx, coord, c.accounts)
+		if err == nil {
+			break
+		}
+		log.Printf("worker: snapshot read attempt %d: %v", attempt+1, err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("reading balances (%d attempts): %w", attempt+1, err)
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	b, err := json.Marshal(chaos.Snapshot{ReadTS: readTS, Balances: bal})
 	if err != nil {
