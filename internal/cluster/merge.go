@@ -2,9 +2,13 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
+	"time"
+
+	"go.etcd.io/raft/v3"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -43,15 +47,115 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 		return fmt.Errorf("%w: %d holds [%d,%d), %d holds [%d,%d)",
 			ErrNotAdjacent, into, a.Lo, a.Hi, from, b.Lo, b.Hi)
 	}
+	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
+	// then copies the donor as of that point and not as of whatever its
+	// local donor copy happened to have applied -- see MergeCommand.
+	sealIndex, err := n.seal(ctx, from)
+	if err != nil {
+		return err
+	}
 	ts, err := n.commitTS(ctx, into)
 	if err != nil {
 		return err
 	}
-	cmd, err := encodeMerge(from, ts)
+	cmd, err := encodeMerge(from, sealIndex, ts)
 	if err != nil {
 		return err
 	}
 	return g.ProposeWait(ctx, cmd)
+}
+
+// ErrSealed means the partition is closed to writes: it is being merged
+// away. The text is what pd.IsStaleRoute keys on, so a client re-routes.
+var ErrSealed = errors.New("cluster: partition is sealed for a merge; " +
+	"the write is outside this partition's range now")
+
+// seal closes a partition to writes and returns the log index of the seal.
+// Idempotent: a partition already sealed returns the index it has.
+func (n *Node) seal(ctx context.Context, pid uint32) (uint64, error) {
+	if idx, sealed, err := n.sealIndex(pid); err != nil || sealed {
+		return idx, err
+	}
+	g, err := n.group(pid)
+	if err != nil {
+		return 0, err
+	}
+	ts, err := n.commitTS(ctx, pid)
+	if err != nil {
+		return 0, err
+	}
+	b, err := encodeSeal(ts)
+	if err != nil {
+		return 0, err
+	}
+	// The donor may have no leader yet -- it was born by a split moments
+	// ago, and this node is the acceptor's leader, not necessarily the
+	// donor's. raft drops a proposal made with no leader to forward it
+	// to; that is transient, and the merge is worth waiting for.
+	for {
+		err := g.ProposeWait(ctx, b)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, raft.ErrProposalDropped) {
+			return 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, fmt.Errorf("cluster: seal partition %d: %w", pid, err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	idx, sealed, err := n.sealIndex(pid)
+	if err != nil {
+		return 0, err
+	}
+	if !sealed {
+		return 0, fmt.Errorf("cluster: partition %d: seal applied but not recorded", pid)
+	}
+	return idx, nil
+}
+
+// applySeal records the seal and its index. From here every write and
+// transactional step on this partition is rejected -- replicated state, so
+// every replica rejects the same entries.
+func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], index)
+	return n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		{Key: kv.PartitionSealedKey(pid), Val: b[:]},
+		appliedOp(pid, index),
+	})
+}
+
+// sealIndex reports whether the partition is sealed and at which index.
+func (n *Node) sealIndex(pid uint32) (uint64, bool, error) {
+	var idx uint64
+	var sealed bool
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		v, err := x.Get(kv.PartitionSealedKey(pid))
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(v) != 8 {
+			return fmt.Errorf("cluster: partition %d seal record is %d bytes, want 8", pid, len(v))
+		}
+		idx, sealed = binary.BigEndian.Uint64(v), true
+		return nil
+	})
+	return idx, sealed, err
+}
+
+func (n *Node) requireUnsealed(pid uint32) error {
+	if _, sealed, err := n.sealIndex(pid); err != nil {
+		return err
+	} else if sealed {
+		return fmt.Errorf("%w: partition %d", ErrSealed, pid)
+	}
+	return nil
 }
 
 // applyMerge runs on every replica of the ACCEPTOR.
@@ -86,6 +190,19 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return n.recordApplied(pid, index, c.GetStoreTs())
 		}
 
+		// The local donor copy must have applied through the seal. Its
+		// group is still running here (the record exists), and applies
+		// from its own loop, so waiting on it from this one is safe. No
+		// deadline: the donor's leader has already applied the seal (it
+		// was proposed and acked), and this replica's copy is only ever
+		// catching up. A donor group that never catches up is a replica
+		// that has already failed in a way this cannot mend.
+		if dg, err := n.group(from); err == nil && c.GetSealIndex() > 0 {
+			if err := dg.WaitApplied(context.Background(), c.GetSealIndex()); err != nil {
+				return fmt.Errorf("cluster: merge %d into %d: waiting for the donor to apply its seal at %d: %w",
+					from, pid, c.GetSealIndex(), err)
+			}
+		}
 		n.stopGroup(from)
 
 		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)

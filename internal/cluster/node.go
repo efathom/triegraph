@@ -361,6 +361,9 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 	if err := checkRange(pid, r, ops); err != nil {
 		return err
 	}
+	if err := n.requireUnsealed(pid); err != nil {
+		return err
+	}
 	ts, err := n.commitTS(ctx, pid)
 	if err != nil {
 		return err

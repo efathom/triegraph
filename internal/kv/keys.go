@@ -71,7 +71,18 @@ const (
 	// below which a snapshot read must be REFUSED rather than answered
 	// from whatever survived. Written by GC, monotonic, read by txn.Get.
 	TagTxnGC Tag = 0x10
+
+	// TagSealed marks a partition closed to writes ahead of a merge; the
+	// value is the donor's log index of the seal. See cluster.SealCommand.
+	TagSealed Tag = 0x11
 )
+
+// PartitionSealedKey is where a sealed partition records its seal.
+func PartitionSealedKey(pid uint32) []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, pid, TagSealed)
+	return k
+}
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage
 // collection has advanced.

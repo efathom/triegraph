@@ -45,9 +45,17 @@ func encodeSplit(newPID uint32, splitAt, storeTS uint64) ([]byte, error) {
 }
 
 // encodeMerge marshals a merge command.
-func encodeMerge(from uint32, storeTS uint64) ([]byte, error) {
+func encodeMerge(from uint32, sealIndex, storeTS uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
-		Cmd: &rpc.ClusterCommand_Merge{Merge: &rpc.MergeCommand{FromPid: from, StoreTs: storeTS}},
+		Cmd: &rpc.ClusterCommand_Merge{Merge: &rpc.MergeCommand{
+			FromPid: from, SealIndex: sealIndex, StoreTs: storeTS,
+		}},
+	})
+}
+
+func encodeSeal(storeTS uint64) ([]byte, error) {
+	return proto.Marshal(&rpc.ClusterCommand{
+		Cmd: &rpc.ClusterCommand_Seal{Seal: &rpc.SealCommand{StoreTs: storeTS}},
 	})
 }
 
@@ -109,6 +117,8 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 		return n.applyTxn(pid, index, c.Txn)
 	case *rpc.ClusterCommand_Gc:
 		return n.applyGC(pid, index, c.Gc)
+	case *rpc.ClusterCommand_Seal:
+		return n.applySeal(pid, index, c.Seal)
 	}
 	return raftx.Reject(fmt.Errorf(
 		"cluster: partition %d: unrecognised command at index %d", pid, index))
@@ -120,6 +130,9 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	if wb.GetPid() != pid {
 		return raftx.Reject(fmt.Errorf(
 			"cluster: batch for partition %d applied to partition %d", wb.GetPid(), pid))
+	}
+	if err := n.requireUnsealed(pid); err != nil {
+		return n.rejectTxn(pid, index, wb.GetCommitTs(), err)
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {
@@ -147,6 +160,9 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 // rejection is identical on every replica, which is exactly why it is safe
 // to report it to the proposer instead of treating it as a fault.
 func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
+	if err := n.requireUnsealed(pid); err != nil {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+	}
 	var verdict error
 	ops, err := n.data.Simulate(func(x *kv.Txn) error {
 		verdict = txn.ApplyCommand(x, pid, c)
