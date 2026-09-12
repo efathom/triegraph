@@ -158,17 +158,41 @@ func (n *Node) requireUnsealed(pid uint32) error {
 	return nil
 }
 
+// DefaultDonorRetention is Config.DonorRetention's default.
+const DefaultDonorRetention = 5 * time.Minute
+
+func (n *Node) donorRetention() time.Duration {
+	if n.cfg.DonorRetention > 0 {
+		return n.cfg.DonorRetention
+	}
+	return DefaultDonorRetention
+}
+
 // applyMerge runs on every replica of the ACCEPTOR.
 //
-// The donor's group is stopped BEFORE its rows are absorbed. Split has no
-// equivalent step because the new partition does not exist yet; here the
-// donor is live, and a write landing in it after the copy would be lost.
+// The donor is sealed before the merge is proposed, and every acceptor
+// replica waits for its OWN copy of the donor to apply through the seal
+// before copying it (see MergeCommand.seal_index). That copy catches up
+// from the donor's peers -- which is why the donor's group is NOT stopped
+// here. A replica that applied this merge keeps its donor group, log and
+// rows for DonorRetention, sealed and serving nothing but replication, so
+// a replica that is behind still has peers to catch up from. Stopped and
+// dropped at apply time, as it first was, the donor vanished the moment
+// the fastest replicas applied the merge; a replica that reached the
+// merge entry later found its donor copy with no peers left, waited for a
+// seal that could never arrive, and stopped applying for good -- twenty-
+// five minutes of a thirty-minute run, one replica of one partition.
+//
+// The wait is bounded by the same retention. A replica that cannot bring
+// its donor up in that time has lost the donor's log -- its peers have
+// retired it -- and cannot apply this merge from local state at all. It
+// stops its group rather than copy a stale donor, and recovers when the
+// leader's next snapshot of the acceptor carries the merged rows.
 //
 // As applySplit: a sequence of steps keyed on state, applied index last,
 // so a SIGKILL anywhere replays to the same end. The donor's range record
 // is the pivot: while it exists nothing has been absorbed; once it is gone
-// the acceptor holds the rows and what remains is to drop the donor's
-// keyspace and log, which a crash used to skip for good.
+// the acceptor holds the rows.
 func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	from := c.GetFromPid()
 	donorHasRecord, err := n.hasRangeRecord(from)
@@ -192,18 +216,18 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 
 		// The local donor copy must have applied through the seal. Its
 		// group is still running here (the record exists), and applies
-		// from its own loop, so waiting on it from this one is safe. No
-		// deadline: the donor's leader has already applied the seal (it
-		// was proposed and acked), and this replica's copy is only ever
-		// catching up. A donor group that never catches up is a replica
-		// that has already failed in a way this cannot mend.
+		// from its own loop, so waiting on it from this one is safe.
 		if dg, err := n.group(from); err == nil && c.GetSealIndex() > 0 {
-			if err := dg.WaitApplied(context.Background(), c.GetSealIndex()); err != nil {
-				return fmt.Errorf("cluster: merge %d into %d: waiting for the donor to apply its seal at %d: %w",
-					from, pid, c.GetSealIndex(), err)
+			wctx, cancel := context.WithTimeout(context.Background(), n.donorRetention())
+			err := dg.WaitApplied(wctx, c.GetSealIndex())
+			cancel()
+			if err != nil {
+				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
+					"its seal at %d within %s (at %d); its peers have retired it, so this replica "+
+					"cannot apply the merge from local state and needs a snapshot: %w",
+					from, pid, c.GetSealIndex(), n.donorRetention(), dg.AppliedIndex(), err)
 			}
 		}
-		n.stopGroup(from)
 
 		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
 		if err != nil {
@@ -229,17 +253,74 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
 
-	// The donor's keyspace goes only after the acceptor's copy commits,
-	// and its group with it. Both idempotent; both re-run on a replay.
+	// The donor's group, rows and log outlive the merge by the retention
+	// window, for laggards. Then they go.
+	n.scheduleRetire(from)
+	return n.recordApplied(pid, index, c.GetStoreTs())
+}
+
+// scheduleRetire arranges for a merged-away donor to be dropped after the
+// retention window. Idempotent: a replay of the merge does not reset the
+// clock.
+func (n *Node) scheduleRetire(from uint32) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.retiring == nil {
+		n.retiring = map[uint32]*time.Timer{}
+	}
+	if _, pending := n.retiring[from]; pending {
+		return
+	}
+	n.retiring[from] = time.AfterFunc(n.donorRetention(), func() {
+		n.mu.Lock()
+		delete(n.retiring, from)
+		n.mu.Unlock()
+		if err := n.retireDonor(from); err != nil {
+			log.Printf("cluster: node %d: retire merged-away partition %d: %v", n.cfg.NodeID, from, err)
+		}
+	})
+}
+
+// retireDonor stops a merged-away partition's group and drops its rows
+// and log. Idempotent. Refused while the partition still has a range
+// record: that is a live partition, whatever else is true of it.
+func (n *Node) retireDonor(from uint32) error {
+	if has, err := n.hasRangeRecord(from); err != nil || has {
+		return err
+	}
 	n.stopGroup(from)
 	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {
-		return fmt.Errorf("cluster: merge: drop partition %d: %w", from, err)
+		return fmt.Errorf("drop rows: %w", err)
 	}
-	// And its Raft log, which is dead weight in raftdb from here.
 	if err := n.raft.DropGroup(uint64(from)); err != nil {
-		return fmt.Errorf("cluster: merge: drop raft group %d: %w", from, err)
+		return fmt.Errorf("drop raft log: %w", err)
 	}
-	return n.recordApplied(pid, index, c.GetStoreTs())
+	log.Printf("cluster: node %d: retired merged-away partition %d", n.cfg.NodeID, from)
+	return nil
+}
+
+// dropLeftoverDonors retires every merged-away donor this replica still
+// holds: a sealed partition with no range record. Run at open, where no
+// group of theirs is started.
+func (n *Node) dropLeftoverDonors() error {
+	var sealed []uint32
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(nil, func(k, _ []byte) error {
+			if len(k) == kv.HdrLen && kv.Tag(k[kv.PIDLen]) == kv.TagSealed {
+				sealed = append(sealed, kv.PartitionOf(k))
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	for _, pid := range sealed {
+		if err := n.retireDonor(pid); err != nil {
+			return fmt.Errorf("cluster: leftover donor %d: %w", pid, err)
+		}
+	}
+	return nil
 }
 
 // stopGroup halts and forgets a partition's Raft group.
