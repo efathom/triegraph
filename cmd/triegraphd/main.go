@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -384,15 +385,26 @@ func serveUntilSignal(httpAddr string, pprof bool, bsrv *bolt.Server) int {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	// Bound here, synchronously, and fatal if it cannot be. This used to
+	// be ListenAndServe on a goroutine with the error logged and ignored,
+	// which left a node that lost the bind race -- its own previous
+	// incarnation not yet torn down after a SIGKILL -- serving Raft and
+	// Bolt with no /livez, no metrics and no pprof, indistinguishable
+	// from the outside from one that hung. A node whose health surface
+	// cannot come up is not up.
+	ln, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		log.Printf("triegraphd: obs HTTP: %v", err)
+		return 1
+	}
 	srv := &http.Server{
-		Addr:              httpAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("triegraphd: obs HTTP: %v", err)
 		}
 	}()

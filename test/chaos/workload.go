@@ -49,13 +49,15 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	pdc.WaitReady(t)
 
 	s := &Supervisor{
-		bin:     BuildWorker(t),
-		specs:   map[uint64]NodeSpec{},
-		procs:   map[uint64]*exec.Cmd{},
-		dir:     t.TempDir(),
-		role:    "",
-		cfgFlag: "--cluster-config",
-		parts:   2,
+		bin:      BuildWorker(t),
+		specs:    map[uint64]NodeSpec{},
+		procs:    map[uint64]*exec.Cmd{},
+		expected: map[*exec.Cmd]bool{},
+		done:     map[*exec.Cmd]chan struct{}{},
+		dir:      t.TempDir(),
+		role:     "",
+		cfgFlag:  "--cluster-config",
+		parts:    2,
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)
@@ -199,7 +201,7 @@ func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64
 	for _, id := range c.Alive() {
 		path := c.SnapshotPath(id)
 		_ = os.Remove(path)
-		c.signal(id, syscall.SIGTERM)
+		c.Terminate(id)
 
 		deadline := time.Now().Add(d)
 		for time.Now().Before(deadline) {
@@ -210,15 +212,26 @@ func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64
 					lastErr = err
 					break
 				}
-				delete(c.procs, id)
 				return snap.Balances, snap.ReadTS, nil
 			}
+			// The worker exits once it has written or given up, and the
+			// reaper drops it from the live set when it does. A worker
+			// that gave up used to be waited on for the full d anyway --
+			// six of them in turn made a 687-second run -- because
+			// nothing noticed the exit.
 			if !c.Running(id) {
+				// One more look: the rename may have landed between the
+				// read above and the exit.
+				if b, err := os.ReadFile(path); err == nil {
+					var snap Snapshot
+					if err := json.Unmarshal(b, &snap); err == nil {
+						return snap.Balances, snap.ReadTS, nil
+					}
+				}
 				break
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		delete(c.procs, id)
 		t.Logf("node %d did not produce a balance snapshot; trying another", id)
 	}
 	if lastErr != nil {

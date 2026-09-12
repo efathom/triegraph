@@ -53,6 +53,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -73,7 +74,22 @@ type NodeSpec struct {
 type Supervisor struct {
 	bin   string
 	specs map[uint64]NodeSpec
+	// mu guards procs, expected and exits: the reaper goroutine behind
+	// every spawn writes them when its process ends.
+	mu    sync.Mutex
 	procs map[uint64]*exec.Cmd
+	// expected marks processes the harness itself killed, so the reaper
+	// can tell a SIGKILL it sent from a daemon that died on its own.
+	expected map[*exec.Cmd]bool
+	// done is closed by the reaper once a process has been waited for.
+	done map[*exec.Cmd]chan struct{}
+	// exits is every process that ended WITHOUT being killed by the
+	// harness. Under a nemesis that only kills, pauses and cuts links, a
+	// daemon exiting on its own is a defect, and one that used to be
+	// invisible: procs still listed it, so nothing restarted it and nothing
+	// reported it, until WaitReady timed out on it 90 s after the run and
+	// said "never became ready" -- which was true, and said nothing.
+	exits []Exit
 	ids   []uint64
 	dir   string
 	proxy *LinkProxy
@@ -85,6 +101,17 @@ type Supervisor struct {
 	extraArgs func(id uint64) []string
 	// parts is how many partitions every node hosts.
 	parts int
+}
+
+// Exit is a process that ended without the harness killing it.
+type Exit struct {
+	ID  uint64
+	At  time.Time
+	Err error // cmd.Wait's error: the exit status, or nil for a clean exit 0
+}
+
+func (e Exit) String() string {
+	return fmt.Sprintf("node %d exited on its own at %s: %v", e.ID, e.At.Format("15:04:05.000"), e.Err)
 }
 
 // errNoSnapshot means no worker produced a final balance reading.
@@ -105,12 +132,14 @@ func BuildDaemon(t *testing.T) string {
 func Start(t *testing.T, n int) *Supervisor {
 	t.Helper()
 	s := &Supervisor{
-		bin:     BuildDaemon(t),
-		specs:   map[uint64]NodeSpec{},
-		procs:   map[uint64]*exec.Cmd{},
-		dir:     t.TempDir(),
-		role:    "storage",
-		cfgFlag: "--cluster-config",
+		bin:      BuildDaemon(t),
+		specs:    map[uint64]NodeSpec{},
+		procs:    map[uint64]*exec.Cmd{},
+		expected: map[*exec.Cmd]bool{},
+		done:     map[*exec.Cmd]chan struct{}{},
+		dir:      t.TempDir(),
+		role:     "storage",
+		cfgFlag:  "--cluster-config",
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)
@@ -227,18 +256,84 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("spawn node %d: %v", id, err)
 	}
+	done := make(chan struct{})
+	s.mu.Lock()
 	s.procs[id] = cmd
+	s.done[cmd] = done
+	s.mu.Unlock()
 	// Reaped in the background: without a Wait the process stays a zombie
-	// after a kill.
-	go func() { _ = cmd.Wait() }()
+	// after a kill. An exit the harness did not ask for is recorded and
+	// the node dropped from procs, so the nemesis restarts it as it would
+	// a killed one and the run's verdict can name it.
+	go func() {
+		err := cmd.Wait()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		close(done)
+		delete(s.done, cmd)
+		if s.procs[id] == cmd {
+			delete(s.procs, id)
+		}
+		if s.expected[cmd] {
+			delete(s.expected, cmd)
+			return
+		}
+		s.exits = append(s.exits, Exit{ID: id, At: time.Now(), Err: err})
+	}()
+}
+
+// Terminate sends SIGTERM: the one graceful stop, which a worker answers
+// by writing its balance snapshot and exiting. Expected, so the exit is
+// not a crash; the node leaves the live set when the process ends.
+func (s *Supervisor) Terminate(id uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.procs[id]; ok && c.Process != nil {
+		s.expected[c] = true
+		_ = c.Process.Signal(syscall.SIGTERM)
+	}
+}
+
+// Exits lists every process that ended without the harness killing it,
+// in the order they did.
+func (s *Supervisor) Exits() []Exit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Exit(nil), s.exits...)
 }
 
 // Kill sends SIGKILL. Not SIGTERM: the point is to destroy process memory
 // without giving Badger a chance to flush.
+//
+// It returns only once the process is GONE, not merely signalled. SIGKILL
+// is delivered asynchronously, and a Restart that spawned the successor
+// on the heels of the signal could find the old incarnation still holding
+// the Raft and HTTP ports for a few more milliseconds. The successor then
+// lost the bind: for the Raft port a fatal error, for the HTTP port -- as
+// the daemon was written -- a logged one, leaving a node that ran but
+// never answered /livez. That is the shape of "node N never became ready"
+// in two of about twenty-six nemesis runs, at one restart in thousands.
 func (s *Supervisor) Kill(id uint64) {
-	if c, ok := s.procs[id]; ok && c.Process != nil {
-		_ = c.Process.Signal(syscall.SIGKILL)
-		delete(s.procs, id)
+	s.mu.Lock()
+	c, ok := s.procs[id]
+	if !ok || c.Process == nil {
+		s.mu.Unlock()
+		return
+	}
+	// Marked before the signal: the reaper may run before this returns,
+	// and must not report the kill as a crash.
+	s.expected[c] = true
+	done := s.done[c]
+	_ = c.Process.Signal(syscall.SIGKILL)
+	delete(s.procs, id)
+	s.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		// SIGKILL cannot be refused; only a process stuck in the kernel
+		// (uninterruptible I/O) outlives it this long. Carry on rather
+		// than hang the nemesis, and let the port collision, if it comes,
+		// be reported as the exit it now is.
 	}
 }
 
@@ -251,6 +346,8 @@ func (s *Supervisor) Pause(id uint64) { s.signal(id, syscall.SIGSTOP) }
 func (s *Supervisor) Resume(id uint64) { s.signal(id, syscall.SIGCONT) }
 
 func (s *Supervisor) signal(id uint64, sig syscall.Signal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if c, ok := s.procs[id]; ok && c.Process != nil {
 		_ = c.Process.Signal(sig)
 	}
@@ -265,6 +362,8 @@ func (s *Supervisor) Restart(t *testing.T, id uint64) {
 
 // Alive lists the nodes currently running, ascending.
 func (s *Supervisor) Alive() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := make([]uint64, 0, len(s.procs))
 	for id := range s.procs {
 		out = append(out, id)
@@ -283,6 +382,8 @@ func (s *Supervisor) AllIDs() []uint64 {
 
 // Running reports whether one node is up.
 func (s *Supervisor) Running(id uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, ok := s.procs[id]
 	return ok
 }
@@ -291,7 +392,7 @@ func (s *Supervisor) Running(id uint64) bool {
 func (s *Supervisor) Proxy() *LinkProxy { return s.proxy }
 
 func (s *Supervisor) StopAll() {
-	for id := range s.procs {
+	for _, id := range s.Alive() {
 		// Resume first: SIGKILL is not delivered to a SIGSTOPped process
 		// until it is continued, so a paused node would leak.
 		s.signal(id, syscall.SIGCONT)
@@ -311,16 +412,52 @@ func (s *Supervisor) Responsive(id uint64, d time.Duration) bool {
 }
 
 // WaitReady blocks until every live node answers /livez.
+//
+// A node that does not is explained before the test dies: whether its
+// process is still there, and the end of its log. t.TempDir takes the log
+// with it on the way out, so this is the one chance to read it.
 func (s *Supervisor) WaitReady(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(90 * time.Second)
 	for _, id := range s.Alive() {
 		for !s.Responsive(id, time.Second) {
 			if time.Now().After(deadline) {
+				s.explainUnready(t, id)
 				t.Fatalf("node %d never became ready", id)
+			}
+			if !s.Running(id) {
+				// Ended while we waited. Explained by the same path;
+				// the exit itself is on record for the verdict.
+				s.explainUnready(t, id)
+				t.Fatalf("node %d exited while becoming ready", id)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+}
+
+func (s *Supervisor) explainUnready(t *testing.T, id uint64) {
+	t.Helper()
+	for _, e := range s.Exits() {
+		if e.ID == id {
+			t.Log(e.String())
+		}
+	}
+	if s.Running(id) {
+		t.Logf("node %d: process is still running and not answering /livez at %s",
+			id, s.specs[id].HTTPAddr)
+	}
+	b, err := os.ReadFile(s.logPath(id))
+	if err != nil {
+		t.Logf("node %d: no log (%v)", id, err)
+		return
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	const tail = 40
+	from := max(len(lines)-tail, 0)
+	t.Logf("node %d: last %d of %d log lines:", id, len(lines)-from, len(lines))
+	for _, ln := range lines[from:] {
+		t.Log("    " + ln)
 	}
 }
 
@@ -503,12 +640,14 @@ func reservePort(t *testing.T) (string, net.Listener) {
 func StartPD(t *testing.T, n int) *Supervisor {
 	t.Helper()
 	s := &Supervisor{
-		bin:     BuildDaemon(t),
-		specs:   map[uint64]NodeSpec{},
-		procs:   map[uint64]*exec.Cmd{},
-		dir:     t.TempDir(),
-		role:    "pd",
-		cfgFlag: "--pd-config",
+		bin:      BuildDaemon(t),
+		specs:    map[uint64]NodeSpec{},
+		procs:    map[uint64]*exec.Cmd{},
+		expected: map[*exec.Cmd]bool{},
+		done:     map[*exec.Cmd]chan struct{}{},
+		dir:      t.TempDir(),
+		role:     "pd",
+		cfgFlag:  "--pd-config",
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)

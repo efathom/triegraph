@@ -70,6 +70,17 @@ func TestNemesisLosesNothing(t *testing.T) {
 	c.WaitReady(t)
 	time.Sleep(10 * time.Second)
 
+	// The nemesis kills, pauses and cuts links. A daemon that ended any
+	// other way crashed, and that is a defect whether or not the bank
+	// balances -- reported here rather than fatal, so the invariants below
+	// are still judged and the log survives long enough to be dumped.
+	if exits := c.Exits(); len(exits) > 0 {
+		for _, e := range exits {
+			t.Error(e.String())
+		}
+		c.DumpLogs(t, 40)
+	}
+
 	// The workload must have made progress, or nothing was tested.
 	ops := c.ReadAllOps(t)
 	var committed int
