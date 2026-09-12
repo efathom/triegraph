@@ -129,3 +129,74 @@ func TestASealedPartitionRefusesSplitAndMerge(t *testing.T) {
 		t.Error("the split claimed a new partition despite the seal")
 	}
 }
+
+// A partition merged away and retired must NOT be resurrected from the
+// static config at the next Open. It was: a base config partition the
+// nemesis merged left surviving replicas leading its group id at a high
+// index, while a restarted node re-bootstrapped it fresh (empty raftdb,
+// 6-voter bootstrap, lastIndex ~6) -- and the live leader's heartbeat,
+// carrying a commit that fresh log did not have, panicked etcd/raft with
+// "tocommit out of range". A durable tombstone makes the retirement
+// survive the restart.
+func TestARetiredConfigPartitionIsNotResurrected(t *testing.T) {
+	raftDir, dataDir := t.TempDir(), t.TempDir()
+	cfg := Config{
+		NodeID: 1, Addr: "127.0.0.1:0", Peers: map[uint64]string{1: "127.0.0.1:0"},
+		RaftDir: raftDir, DataDir: dataDir, TickMS: 5,
+		// Partition 2 is a base config partition, as the chaos gate has.
+		Partitions: map[uint32]Partition{
+			1: {Voters: []uint64{1}},
+			2: {Voters: []uint64{1}},
+		},
+	}
+	n, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, pid := range []uint32{1, 2} {
+		if err := n.Campaign(pid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "both partitions to lead", func() bool { return n.LeaderID(1) == 1 && n.LeaderID(2) == 1 })
+	// Give partition 2 a range record and a row, then simulate the merge
+	// having deleted its range record (what applyMerge does on the
+	// acceptor) so retireDonor will act.
+	if err := n.SetRange(ctx, 2, kv.VIDRange{Lo: 100, Hi: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Write(ctx, 2, func(x *kv.Txn) error { return x.CreateVertex(2, 150, []uint16{7}) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Write(ctx, 2, func(x *kv.Txn) error {
+		return x.Delete(kv.PartitionRangeKey(2))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.retireDonor(2); err != nil {
+		t.Fatal(err)
+	}
+	if retired, _ := n.isRetired(2); !retired {
+		t.Fatal("retireDonor left no tombstone")
+	}
+	_ = n.Close()
+
+	// Reopen against the same dirs and config. Partition 2 is still in the
+	// config, but the tombstone must keep it from starting.
+	cfg.Listener = nil
+	n2, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = n2.Close() }()
+	for _, pid := range n2.Partitions() {
+		if pid == 2 {
+			t.Fatal("partition 2 was resurrected from the config after retirement")
+		}
+	}
+	if retired, _ := n2.isRetired(2); !retired {
+		t.Error("the tombstone did not survive the restart")
+	}
+}
