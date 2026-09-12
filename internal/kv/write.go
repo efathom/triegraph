@@ -225,11 +225,41 @@ func (x *Txn) counter(key []byte) (uint64, error) {
 
 // bumpCounter adds one to a statistics counter.
 func (x *Txn) bumpCounter(key []byte) error {
+	if x.deferred != nil {
+		x.deferred[string(key)]++
+		return nil
+	}
 	n, err := x.counter(key)
 	if err != nil {
 		return err
 	}
 	return x.Set(key, binary.BigEndian.AppendUint64(nil, n+1))
+}
+
+// DeferCounters makes this transaction COLLECT its counter bumps rather
+// than apply them, so the caller can add them up across many transactions
+// and apply the totals once.
+//
+// A counter bump is a read-modify-write on one shared key. Under
+// concurrent commits every transaction that bumps the same counter
+// conflicts with every other, and a bulk load bumps one per edge type on
+// every edge -- so with the bumps applied inline, concurrent edge batches
+// conflict on every commit and serialise. Deferred, the batches touch only
+// their own adjacency keys and commit in parallel; the counters are
+// stale for the duration of the load, which nothing on that path reads.
+func (x *Txn) DeferCounters() { x.deferred = map[string]uint64{} }
+
+// DeferredCounters returns the bumps this transaction collected, keyed by
+// the counter key's bytes. Empty if DeferCounters was not called.
+func (x *Txn) DeferredCounters() map[string]uint64 { return x.deferred }
+
+// AddCounter adds delta to a counter. It is how deferred bumps are applied.
+func (x *Txn) AddCounter(key []byte, delta uint64) error {
+	n, err := x.counter(key)
+	if err != nil {
+		return err
+	}
+	return x.Set(key, binary.BigEndian.AppendUint64(nil, n+delta))
 }
 
 // ForEachLabelCount calls fn for every recorded label cardinality.

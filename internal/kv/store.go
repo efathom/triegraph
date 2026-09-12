@@ -237,6 +237,10 @@ func (s *Store) ViewAt(ts uint64, fn func(*Txn) error) error {
 type Txn struct {
 	t *badger.Txn
 
+	// deferred, when non-nil, collects counter bumps instead of applying
+	// them. See DeferCounters.
+	deferred map[string]uint64
+
 	// touched records every vertex whose adjacency this transaction wrote.
 	// A Tier-1 snapshot is only complete for vertices nobody has written
 	// since it was built, so the node reads this after commit to know which
@@ -410,6 +414,12 @@ func (x *Txn) SetEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) e
 	x.touched = append(x.touched, dst)
 	return nil
 }
+
+// ErrConflict is Badger's write-write conflict: a transaction read a key
+// that another committed after it started. It is the ordinary outcome of
+// two concurrent commits touching one counter, and a caller that can
+// re-run its closure against the new state should simply retry.
+var ErrConflict = badger.ErrConflict
 
 // ErrSnapshotTooOld is returned by a read below the discard timestamp:
 // the versions it would need may already have been reclaimed, so the

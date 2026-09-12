@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"triegraph/internal/catalog"
@@ -21,7 +23,16 @@ import (
 type Options struct {
 	BatchSize int
 	Progress  func(Report)
+	// Workers is how many edge batches commit concurrently. 0 means
+	// defaultWorkers. Vertices are always serial: they share a vid counter.
+	Workers int
 }
+
+// defaultWorkers is the edge-phase concurrency. Badger merges concurrent
+// commits into one write, so the gain is in overlapping parsing with
+// committing rather than in parallel I/O; past a handful of workers there
+// is nothing left to overlap.
+const defaultWorkers = 4
 
 // Report summarises a load.
 type Report struct {
@@ -395,6 +406,12 @@ func (l *Loader) loadEdges(dir string, opts Options, rep *Report) error {
 	return nil
 }
 
+// edgeRow is one parsed relationship, decoupled from the transaction that
+// will write it so that parsing and committing can overlap.
+type edgeRow struct {
+	from, to uint64
+}
+
 func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report) error {
 	f, r, header, _, err := openCSV(path)
 	if err != nil {
@@ -419,35 +436,158 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 		return err
 	}
 
+	// PIPELINED. Profiled, a serial load spent 26 s of a 148 s wall clock
+	// doing its own work and the rest blocked in db.Update waiting for
+	// Badger's single writer goroutine -- then being woken by it, then
+	// blocking again. Nothing parsed batch k+1 while batch k committed.
+	//
+	// So parsing runs on this goroutine and hands full batches to workers
+	// that commit them. Edges have no shared counter -- every row is a
+	// Set on its own adjacency keys -- so several batches can commit at
+	// once and Badger merges concurrent commits into one write, which is
+	// what its write path is built for. The one way two edge batches can
+	// conflict is both minting a stub for the same never-seen endpoint;
+	// that surfaces as Badger's ErrConflict and the batch simply retries.
+	//
+	// Vertices stay serial: every one allocates a vid from one counter,
+	// and concurrent batches would conflict on every commit.
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = defaultWorkers
+	}
+	batches := make(chan []edgeRow, workers*2)
+	errs := make(chan error, workers)
+	var edges atomic.Int64
+	// Per-edge-type counts, tallied across workers and applied ONCE at the
+	// end. Applied inline they are a read-modify-write on one key per
+	// edge, on which every concurrent batch conflicts with every other.
+	var countMu sync.Mutex
+	counts := map[string]uint64{}
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for b := range batches {
+				bumps, err := l.commitEdges(b, eid, fromLid, toLid)
+				if err != nil {
+					errs <- err
+					return
+				}
+				countMu.Lock()
+				for k, n := range bumps {
+					counts[k] += n
+				}
+				countMu.Unlock()
+				edges.Add(int64(len(b)))
+				if opts.Progress != nil {
+					opts.Progress(Report{Vertices: rep.Vertices, Edges: rep.Edges + edges.Load()})
+				}
+			}
+		}()
+	}
+
 	base := filepath.Base(path)
 	line := 1
+	// budget is per batch, not per file: the per-commit ceiling is what
+	// Badger enforces, and a stream of edges with no values is a
+	// predictable two entries per row.
+	perBatch := opts.BatchSize
+	if perBatch*2*entryOverhead > batchBudgetBytes {
+		perBatch = batchBudgetBytes / (2 * entryOverhead)
+	}
+	if perBatch*2 > batchBudgetEntries {
+		perBatch = batchBudgetEntries / 2
+	}
+
+	var parseErr error
+	cur := make([]edgeRow, 0, perBatch)
+parse:
 	for {
-		done, err := l.batch(func(x *kv.Txn) error {
-			var spent budget
-			for i := 0; i < opts.BatchSize; i++ {
-				rec, err := r.Read()
-				if err == io.EOF {
-					return errEOF
-				}
-				line++
-				if err != nil {
-					return fmt.Errorf("ldbc: %s line %d: %w", base, line, err)
-				}
-				fromExt, err := strconv.ParseUint(rec[fromCol], 10, 64)
-				if err != nil {
-					return fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
-						base, line, ef.FromLbl, rec[fromCol], err)
-				}
-				toExt, err := strconv.ParseUint(rec[toCol], 10, 64)
-				if err != nil {
-					return fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
-						base, line, ef.ToLbl, rec[toCol], err)
-				}
-				from, err := l.resolveEndpoint(x, fromLid, fromExt)
+		select {
+		case err := <-errs:
+			parseErr = err
+			break parse
+		default:
+		}
+		rec, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		line++
+		if err != nil {
+			parseErr = fmt.Errorf("ldbc: %s line %d: %w", base, line, err)
+			break
+		}
+		fromExt, err := strconv.ParseUint(rec[fromCol], 10, 64)
+		if err != nil {
+			parseErr = fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
+				base, line, ef.FromLbl, rec[fromCol], err)
+			break
+		}
+		toExt, err := strconv.ParseUint(rec[toCol], 10, 64)
+		if err != nil {
+			parseErr = fmt.Errorf("ldbc: %s line %d: bad %s id %q: %w",
+				base, line, ef.ToLbl, rec[toCol], err)
+			break
+		}
+		cur = append(cur, edgeRow{from: fromExt, to: toExt})
+		if len(cur) == perBatch {
+			batches <- cur
+			cur = make([]edgeRow, 0, perBatch)
+		}
+	}
+	if parseErr == nil && len(cur) > 0 {
+		batches <- cur
+	}
+	close(batches)
+	wg.Wait()
+	close(errs)
+	if parseErr != nil {
+		return parseErr
+	}
+	for err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	// The deferred counters, once, serially.
+	if err := l.n.Write(func(x *kv.Txn) error {
+		for k, n := range counts {
+			if err := x.AddCounter([]byte(k), n); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("ldbc: %s: apply edge counters: %w", base, err)
+	}
+	rep.Edges += edges.Load()
+	if opts.Progress != nil {
+		opts.Progress(*rep)
+	}
+	return nil
+}
+
+// commitEdges writes one parsed batch and returns the counter bumps it
+// deferred, retrying a write conflict.
+//
+// With counters deferred the conflict is real but rare: two batches
+// minting a stub for the same never-seen endpoint both bump the vid
+// counter, and Badger rejects the second. Retrying re-resolves, finds the
+// stub the first one made, and commits with no counter touch.
+func (l *Loader) commitEdges(rows []edgeRow, eid, fromLid, toLid uint16) (map[string]uint64, error) {
+	for attempt := 0; ; attempt++ {
+		var bumps map[string]uint64
+		err := l.n.Write(func(x *kv.Txn) error {
+			x.DeferCounters()
+			bumps = x.DeferredCounters()
+			for _, row := range rows {
+				from, err := l.resolveEndpoint(x, fromLid, row.from)
 				if err != nil {
 					return err
 				}
-				to, err := l.resolveEndpoint(x, toLid, toExt)
+				to, err := l.resolveEndpoint(x, toLid, row.to)
 				if err != nil {
 					return err
 				}
@@ -457,22 +597,14 @@ func (l *Loader) streamEdges(path string, ef edgeFile, opts Options, rep *Report
 				if err := x.SetEdgeIn(l.pid, to, eid, from, 0); err != nil {
 					return err
 				}
-				spent.spend(2, 0)
-				rep.Edges++
-				if spent.full() {
-					return nil // commit here; the outer loop opens another
-				}
 			}
 			return nil
 		})
-		if err != nil {
-			return err
+		if err == nil {
+			return bumps, nil
 		}
-		if opts.Progress != nil {
-			opts.Progress(*rep)
-		}
-		if done {
-			return nil
+		if !errors.Is(err, kv.ErrConflict) || attempt >= 8 {
+			return nil, err
 		}
 	}
 }

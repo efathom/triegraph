@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"time"
 
@@ -102,7 +103,21 @@ func load(args []string) int {
 	input := fs.String("input", "", "LDBC CSV directory")
 	batch := fs.Int("batch", 10_000, "rows per write transaction")
 	managed := fs.Bool("managed", false, "open the store in Badger's managed mode (versioned; snapshot reads)")
+	cpuprofile := fs.String("cpuprofile", "", "write a CPU profile of the load here")
 	_ = fs.Parse(args)
+	if *cpuprofile != "" {
+		f, err := os.Create(*cpuprofile)
+		if err != nil {
+			log.Printf("create profile: %v", err)
+			return 1
+		}
+		defer func() { _ = f.Close() }()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			log.Printf("start profile: %v", err)
+			return 1
+		}
+		defer pprof.StopCPUProfile()
+	}
 	if *input == "" {
 		log.Print("--input is required")
 		return 2
