@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/server"
 )
 
@@ -330,5 +331,104 @@ func TestAMissingInputDirectoryIsAnError(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist"), n, Options{}); err == nil {
 		t.Fatal("loading from a directory that does not exist reported success")
+	}
+}
+
+// The pipelined edge phase must produce EXACTLY what the serial one did:
+// the same rows, and the same per-edge-type counters. The counters are
+// the part that can go wrong -- they are tallied across workers and
+// applied once at the end, and an off-by-a-batch there is invisible to
+// every query and visible only to the cost model, which would then pick
+// anchors from wrong numbers without ever complaining.
+func TestPipelinedLoadMatchesSerialExactly(t *testing.T) {
+	load := func(workers int) (map[string][]byte, map[uint16]uint64) {
+		n, err := server.Open(server.Options{InMemory: true, PID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if _, err := Load("testdata", n, Options{BatchSize: 3, Workers: workers}); err != nil {
+			t.Fatal(err)
+		}
+		rows := map[string][]byte{}
+		counts := map[uint16]uint64{}
+		if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+			if err := x.ScanPrefix(kv.PartitionPrefix(1), func(k, v []byte) error {
+				rows[string(k)] = append([]byte(nil), v...)
+				return nil
+			}); err != nil {
+				return err
+			}
+			return x.ForEachEdgeTypeCount(1, func(et uint16, c uint64) error {
+				counts[et] = c
+				return nil
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return rows, counts
+	}
+	serialRows, serialCounts := load(1)
+	pipeRows, pipeCounts := load(4)
+
+	if len(serialRows) != len(pipeRows) {
+		t.Fatalf("serial wrote %d rows, pipelined %d", len(serialRows), len(pipeRows))
+	}
+	for k, v := range serialRows {
+		if got, ok := pipeRows[k]; !ok || string(got) != string(v) {
+			t.Errorf("row %x differs: serial %x, pipelined %x", k, v, got)
+		}
+	}
+	if len(serialCounts) == 0 {
+		t.Fatal("no edge-type counters were written")
+	}
+	for et, c := range serialCounts {
+		if pipeCounts[et] != c {
+			t.Errorf("edge type %d counter: serial %d, pipelined %d", et, c, pipeCounts[et])
+		}
+	}
+}
+
+// Loading the same files twice must resolve every id to the vertex it
+// already has. The pipelined vertex phase assigns vids before it looks,
+// so a repeated id is the one case where the vid it chose goes unused --
+// and where forgetting to look would double every vertex.
+func TestReloadResolvesToExistingVertices(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	snapshot := func() map[string][]byte {
+		rows := map[string][]byte{}
+		err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+			return x.ScanPrefix(kv.PartitionPrefix(1), func(k, v []byte) error {
+				if string(k) == string(kv.NextVertexIDKey(1)) {
+					return nil // the only row a reload may move
+				}
+				rows[string(k)] = append([]byte(nil), v...)
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	if _, err := Load("testdata", n, Options{BatchSize: 3}); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot()
+	if _, err := Load("testdata", n, Options{BatchSize: 3}); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshot()
+	if len(before) != len(after) {
+		t.Fatalf("reload changed the row count: %d -> %d", len(before), len(after))
+	}
+	for k, v := range before {
+		if got, ok := after[k]; !ok || string(got) != string(v) {
+			t.Errorf("row %x changed on reload: %x -> %x", k, v, got)
+		}
 	}
 }

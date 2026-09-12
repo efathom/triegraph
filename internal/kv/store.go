@@ -42,6 +42,8 @@ type Store struct {
 	// autoTS is the commit counter UpdateAuto uses on a managed store.
 	// Seeded from MaxVersion at open; see UpdateAuto for why.
 	autoTS atomic.Uint64
+	// autoMu serialises UpdateAuto on a managed store; see there.
+	autoMu sync.Mutex
 
 	// dropMu serialises bulk prefix drops against writes.
 	//
@@ -159,8 +161,6 @@ func (s *Store) Close() error { return s.db.Close() }
 // Managed reports whether the store was opened in managed mode.
 func (s *Store) Managed() bool { return s.managed }
 
-// Update runs fn in a read-write transaction, letting Badger assign the
-// commit timestamp. Unmanaged stores only — a managed store must use
 // UpdateAuto runs one write transaction on either kind of store.
 //
 // Unmanaged, it is Update. Managed, it stamps the write with a local
@@ -174,15 +174,46 @@ func (s *Store) Managed() bool { return s.managed }
 // open. Starting from zero over data written at higher timestamps would
 // stamp new writes underneath it, where no read at a current timestamp
 // can see them: accepted, acknowledged and gone.
+//
+// Managed writes are serialised. Simulate reads at "latest" and the
+// apply is a blind write, so nothing detects that two callers read the
+// same counter and both wrote n+1 -- unmanaged, Badger's own conflict
+// check would fail the second. The bulk loader commits from several
+// goroutines at once, and two of them minting a vertex for two never-seen
+// endpoints would hand both endpoints the same vid. The lock costs the
+// concurrent commits, not the overlap between parsing and committing,
+// which is where most of the loader's speed-up comes from.
+//
+// The lock is not re-entrant, so fn must not call UpdateAuto. The one
+// caller that writes from inside a write closure -- the catalog, minting
+// a name from CREATE -- reads nothing from the store in doing so and
+// uses SetAuto, which takes no lock.
 func (s *Store) UpdateAuto(fn func(*Txn) error) error {
 	if !s.managed {
 		return s.Update(fn)
 	}
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
 	ops, err := s.Simulate(fn)
 	if err != nil {
 		return err
 	}
 	return s.ApplyOpsAt(s.autoTS.Add(1), ops)
+}
+
+// SetAuto writes one key at the next auto timestamp, blind: no read, so
+// nothing to serialise against, and safe to call from inside an
+// UpdateAuto closure. On an unmanaged store it is a one-op batch.
+//
+// Blind is the contract. A caller that decided the value by reading the
+// store must use UpdateAuto, or two callers can decide from the same
+// stale read and the second write silently wins.
+func (s *Store) SetAuto(key, val []byte) error {
+	op := Op{Key: append([]byte(nil), key...), Val: append([]byte(nil), val...)}
+	if !s.managed {
+		return s.ApplyOps([]Op{op})
+	}
+	return s.ApplyOpsAt(s.autoTS.Add(1), []Op{op})
 }
 
 // UpdateAt (single-partition txns commit through the Raft apply path in
@@ -236,6 +267,10 @@ func (s *Store) ViewAt(ts uint64, fn func(*Txn) error) error {
 // Txn wraps a Badger transaction with graph-aware helpers.
 type Txn struct {
 	t *badger.Txn
+
+	// deferred, when non-nil, collects counter bumps instead of applying
+	// them. See DeferCounters.
+	deferred map[string]uint64
 
 	// touched records every vertex whose adjacency this transaction wrote.
 	// A Tier-1 snapshot is only complete for vertices nobody has written
@@ -410,6 +445,12 @@ func (x *Txn) SetEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) e
 	x.touched = append(x.touched, dst)
 	return nil
 }
+
+// ErrConflict is Badger's write-write conflict: a transaction read a key
+// that another committed after it started. It is the ordinary outcome of
+// two concurrent commits touching one counter, and a caller that can
+// re-run its closure against the new state should simply retry.
+var ErrConflict = badger.ErrConflict
 
 // ErrSnapshotTooOld is returned by a read below the discard timestamp:
 // the versions it would need may already have been reclaimed, so the
