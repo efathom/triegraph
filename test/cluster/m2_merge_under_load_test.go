@@ -118,3 +118,82 @@ func TestAMergeUnderLoadLosesNoAcknowledgedWrite(t *testing.T) {
 		}
 	}
 }
+
+// GATE: a replica that was DOWN during a merge catches up afterwards.
+//
+// Its copy of the donor must reach the seal before it can apply the merge,
+// and it can only do that from the donor's peers. Dropped at merge time,
+// as the donor first was, those peers were gone by the time the laggard
+// asked: it waited forever, and one replica of one partition stopped
+// applying for the last twenty-five minutes of a thirty-minute run. The
+// donor is now retained for a window after the merge, sealed, for exactly
+// this replica.
+func TestAReplicaDownDuringAMergeCatchesUp(t *testing.T) {
+	c := Start(t, 3, 1)
+	const cut = 1 << 62
+	writeN(t, c, 1, 10)
+	c.SplitPartition(t, 1, 2, cut)
+	c.WaitForLeader(t, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	// Rows in the donor, so the merge moves something.
+	for i := uint64(1); i <= 20; i++ {
+		vid := uint64(cut) + i
+		if err := c.Leader(2).Write(ctx, 2, func(x *kv.Txn) error {
+			return x.CreateVertex(2, vid, []uint16{7})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// One replica misses the merge entirely.
+	var laggard uint64 = 3
+	if c.LeaderID(1) == laggard || c.LeaderID(2) == laggard {
+		laggard = 2
+	}
+	if c.LeaderID(1) == laggard || c.LeaderID(2) == laggard {
+		laggard = 1
+	}
+	c.Kill(laggard)
+	c.WaitForLeader(t, 1)
+	c.WaitForLeader(t, 2)
+	if err := c.Leader(1).Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	// And more traffic after it, which the laggard must also apply.
+	for i := uint64(21); i <= 30; i++ {
+		vid := uint64(cut) + i
+		if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+			return x.CreateVertex(1, vid, []uint16{7})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c.Restart(t, laggard)
+	Eventually(t, "the laggard to apply the merge and converge", func() bool {
+		r, err := c.Node(laggard).Range(1)
+		if err != nil || r != kv.FullRange() {
+			return false
+		}
+		return converged(t, c, 1)
+	})
+	var got int
+	if err := c.Node(laggard).Read(1, func(x *kv.Txn) error {
+		for i := uint64(1); i <= 30; i++ {
+			ok, err := x.VertexExists(1, uint64(cut)+i)
+			if err != nil {
+				return err
+			}
+			if ok {
+				got++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got != 30 {
+		t.Fatalf("the laggard holds %d of the 30 vertices written into and after the donor", got)
+	}
+}

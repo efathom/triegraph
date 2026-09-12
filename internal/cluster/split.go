@@ -170,11 +170,20 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 // Sorted because the query engine picks one of them to open the catalog on,
 // and a map's iteration order varies run to run — an unstable pick is an
 // unstable engine.
+//
+// A merged-away donor whose group is being retained for laggards (see
+// applyMerge) is NOT listed: it is hosted in the sense that its group
+// runs, but it owns no range, PD has forgotten it, and its rows are a
+// stale copy a query must not read. Only n.group finds it, for the merge
+// that needs to wait on it.
 func (n *Node) Partitions() []uint32 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	out := make([]uint32, 0, len(n.groups))
 	for pid := range n.groups {
+		if _, retiring := n.retiring[pid]; retiring {
+			continue
+		}
 		out = append(out, pid)
 	}
 	slices.Sort(out)

@@ -35,6 +35,9 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+	// retiring holds the timers that retire merged-away donors; see
+	// applyMerge. Cancelled on Close.
+	retiring map[uint32]*time.Timer
 
 	// pd is the timestamp source for a managed store, set by StartPDLink.
 	// nil means no PD, which is legal for a single-partition cluster and
@@ -154,6 +157,14 @@ func Open(cfg Config) (*Node, error) {
 	// range record is the evidence they exist.
 	discovered, err := n.discoverPartitions()
 	if err != nil {
+		_ = n.Close()
+		return nil, err
+	}
+	// A donor this replica merged away but had not yet retired when it
+	// last stopped: its group is not restarted (no range record), so it
+	// can serve no laggard from here, and its rows and log are dead
+	// weight. Drop them now.
+	if err := n.dropLeftoverDonors(); err != nil {
 		_ = n.Close()
 		return nil, err
 	}
@@ -568,6 +579,10 @@ func (n *Node) Close() error {
 			groups = append(groups, g)
 		}
 		n.groups = map[uint32]*raftx.Group{}
+		for pid, t := range n.retiring {
+			t.Stop()
+			delete(n.retiring, pid)
+		}
 		n.mu.Unlock()
 		for _, g := range groups {
 			g.Stop()

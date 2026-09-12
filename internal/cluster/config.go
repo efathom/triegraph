@@ -87,6 +87,11 @@ type Config struct {
 	// SnapshotEntries is how many applied entries to accumulate before
 	// taking a snapshot; 0 means raftx's default.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
+	// DonorRetention is how long a merged-away partition's group, log and
+	// rows are kept on a replica after it applied the merge, so a replica
+	// that is behind can still bring its own copy of the donor up to the
+	// seal from peers. 0 means five minutes. See applyMerge.
+	DonorRetention time.Duration `json:"donor_retention,omitempty"`
 
 	// PD maps PD node ids to addresses. Empty means no control plane: the
 	// static Partitions map above is the whole topology, which is plan 1's

@@ -111,10 +111,37 @@ type Exit struct {
 	ID  uint64
 	At  time.Time
 	Err error // cmd.Wait's error: the exit status, or nil for a clean exit 0
+	// Tail is the end of the node's log as it stood when the process
+	// ended, captured by the reaper. A restarted node appends to the same
+	// file, so by the time the run is judged the reason is thousands of
+	// lines up and the dump's tail shows the successor's election chatter
+	// -- which is how a 30-minute run reported "exit status 1" and nothing
+	// else.
+	Tail []string
 }
 
 func (e Exit) String() string {
-	return fmt.Sprintf("node %d exited on its own at %s: %v", e.ID, e.At.Format("15:04:05.000"), e.Err)
+	s := fmt.Sprintf("node %d exited on its own at %s: %v", e.ID, e.At.Format("15:04:05.000"), e.Err)
+	if len(e.Tail) > 0 {
+		s += fmt.Sprintf("\n  log at exit (last %d lines):", len(e.Tail))
+		for _, ln := range e.Tail {
+			s += "\n    " + ln
+		}
+	}
+	return s
+}
+
+// logTail returns the last n lines of a node's log.
+func (s *Supervisor) logTail(id uint64, n int) []string {
+	b, err := os.ReadFile(s.logPath(id))
+	if err != nil {
+		return []string{fmt.Sprintf("(no log: %v)", err)}
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines
 }
 
 // errNoSnapshot means no worker produced a final balance reading.
@@ -284,7 +311,7 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 			delete(s.expected, cmd)
 			return
 		}
-		s.exits = append(s.exits, Exit{ID: id, At: time.Now(), Err: err})
+		s.exits = append(s.exits, Exit{ID: id, At: time.Now(), Err: err, Tail: s.logTail(id, 40)})
 	}()
 }
 
@@ -789,12 +816,15 @@ func (s *Supervisor) DumpLogs(t *testing.T, tail int) {
 			}
 		}
 		t.Logf("node %d: %d log lines, %d matching a fault marker", id, len(lines), len(marked))
+		// The LAST few, not the first: a run's opening minute is stale-route
+		// noise on every node, and a crash at minute nineteen was hidden
+		// behind twelve lines of it.
 		const maxMarked = 12
-		for i, ln := range marked {
-			if i >= maxMarked {
-				t.Logf("    ... and %d more", len(marked)-maxMarked)
-				break
-			}
+		if len(marked) > maxMarked {
+			t.Logf("    ... %d earlier", len(marked)-maxMarked)
+			marked = marked[len(marked)-maxMarked:]
+		}
+		for _, ln := range marked {
 			t.Log(ln)
 		}
 		if tail > 0 && len(lines) > 0 {
