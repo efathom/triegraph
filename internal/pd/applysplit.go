@@ -95,5 +95,6 @@ func (s *State) applyMergeLocked(c *rpc.ApplyMerge) error {
 	// The donor's ID is deleted but nextPID is NOT rewound: a recycled id
 	// would turn a stale route into a write to a live unrelated partition.
 	delete(s.dir.Partitions, from.ID)
+	s.retired[from.ID] = struct{}{}
 	return nil
 }

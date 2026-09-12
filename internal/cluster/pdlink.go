@@ -140,8 +140,9 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		// every neighbour. PD treats an empty range as "unknown", and
 		// adoptRanges below fills the record in from PD's directory.
 		var r kv.VIDRange
+		var rangeIndex uint64
 		if has, err := n.hasRangeRecord(pid); err == nil && has {
-			if r, err = n.Range(pid); err != nil {
+			if r, rangeIndex, err = n.rangeRecord(pid); err != nil {
 				continue
 			}
 		}
@@ -155,6 +156,8 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			ConfVer:  g.ConfVer(),
 			RangeLo:  r.Lo,
 			RangeHi:  r.Hi,
+			// The topology index: see rangeRecord.
+			RangeIndex: rangeIndex,
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz

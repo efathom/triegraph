@@ -320,13 +320,20 @@ type Read struct {
 	Hash   uint64
 	Absent bool
 
+	// Range marks a scan. An explicit flag, not "Prefix != nil": a scan
+	// over the empty prefix (the whole store) has no bytes to be non-nil,
+	// and the wire and the copy in Reads both turn an empty slice into
+	// nil. Without the flag such a read came back as a point read of the
+	// empty key, which Badger refuses -- and that refusal, not being a
+	// verdict, stopped the group on every replica.
+	Range  bool
 	Prefix []byte
 	Seek   []byte
 	Upto   []byte
 }
 
 // IsRange reports whether the read was a scan.
-func (r Read) IsRange() bool { return r.Prefix != nil }
+func (r Read) IsRange() bool { return r.Range }
 
 // rescan replays a range read's window and hashes what is there now.
 func (x *Txn) rescan(r Read) (uint64, error) {
@@ -369,6 +376,7 @@ func (x *Txn) Reads() []Read {
 	for i, r := range x.reads {
 		out[i] = Read{
 			Key: append([]byte(nil), r.Key...), Hash: r.Hash, Absent: r.Absent,
+			Range:  r.Range,
 			Prefix: append([]byte(nil), r.Prefix...), Seek: append([]byte(nil), r.Seek...),
 			Upto: append([]byte(nil), r.Upto...),
 		}
@@ -433,7 +441,8 @@ func (x *Txn) recordScan(r *scanRecorder, prefix, seek []byte, exhausted bool) {
 		return
 	}
 	rd := Read{
-		Prefix: append([]byte{}, prefix...),
+		Range:  true,
+		Prefix: append([]byte(nil), prefix...),
 		Hash:   r.h.Sum64(),
 	}
 	if seek != nil {

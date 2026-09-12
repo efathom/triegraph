@@ -76,6 +76,13 @@ message PartitionMetaPb {
   // or replica health -- counting one would let an under-replicated
   // partition look healthy.
   repeated uint64 learners = 7;
+  // range_index is the log index of the split or merge that last wrote
+  // this partition's range on the reporting store; 0 for a range that was
+  // adopted from PD rather than changed. PD acts on a reported range only
+  // when this is beyond the index it last acted on for the partition, so a
+  // leader whose apply lags its log cannot report a range PD has moved
+  // past and have it taken as a merge or a split.
+  uint64 range_index = 8;
 }
 
 // ---------------------------------------------------------------------
@@ -213,6 +220,10 @@ message PdSnapshot {
   // next_pid is the id allocator's high-water mark, so a restored PD cannot
   // hand out an id it already used.
   uint32 next_pid = 4;
+  // retired is every partition id merged away. Ids are never reused, so a
+  // heartbeat reporting one is a replica that has not applied the merge --
+  // never a new partition -- and PD ignores it rather than resurrect it.
+  repeated uint32 retired = 5;
 }
 
 message GetDirectoryRequest {}

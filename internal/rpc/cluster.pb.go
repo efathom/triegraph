@@ -247,9 +247,13 @@ type ReadCheck struct {
 	// prefix's end), and hash is over every key and value in it. This is
 	// what catches a phantom: a MERGE that scanned, matched nothing and
 	// created must lose to another node's MERGE that created first.
-	Prefix        []byte `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`
-	Seek          []byte `protobuf:"bytes,5,opt,name=seek,proto3" json:"seek,omitempty"`
-	Upto          []byte `protobuf:"bytes,6,opt,name=upto,proto3" json:"upto,omitempty"`
+	Prefix []byte `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Seek   []byte `protobuf:"bytes,5,opt,name=seek,proto3" json:"seek,omitempty"`
+	Upto   []byte `protobuf:"bytes,6,opt,name=upto,proto3" json:"upto,omitempty"`
+	// range says this is a scan, whatever prefix holds: a scan of the empty
+	// prefix has no bytes to tell it apart from a point read of the empty
+	// key.
+	Range         bool `protobuf:"varint,7,opt,name=range,proto3" json:"range,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -324,6 +328,13 @@ func (x *ReadCheck) GetUpto() []byte {
 		return x.Upto
 	}
 	return nil
+}
+
+func (x *ReadCheck) GetRange() bool {
+	if x != nil {
+		return x.Range
+	}
+	return false
 }
 
 type Op struct {
@@ -1049,14 +1060,15 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12*\n" +
 	"\x03ops\x18\x02 \x03(\v2\x18.triegraph.cluster.v1.OpR\x03ops\x12\x1b\n" +
 	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\x125\n" +
-	"\x05reads\x18\x04 \x03(\v2\x1f.triegraph.cluster.v1.ReadCheckR\x05reads\"\x89\x01\n" +
+	"\x05reads\x18\x04 \x03(\v2\x1f.triegraph.cluster.v1.ReadCheckR\x05reads\"\x9f\x01\n" +
 	"\tReadCheck\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x12\n" +
 	"\x04hash\x18\x02 \x01(\x04R\x04hash\x12\x16\n" +
 	"\x06absent\x18\x03 \x01(\bR\x06absent\x12\x16\n" +
 	"\x06prefix\x18\x04 \x01(\fR\x06prefix\x12\x12\n" +
 	"\x04seek\x18\x05 \x01(\fR\x04seek\x12\x12\n" +
-	"\x04upto\x18\x06 \x01(\fR\x04upto\"T\n" +
+	"\x04upto\x18\x06 \x01(\fR\x04upto\x12\x14\n" +
+	"\x05range\x18\a \x01(\bR\x05range\"T\n" +
 	"\x02Op\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +

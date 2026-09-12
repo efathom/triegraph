@@ -95,3 +95,35 @@ var errStop = &stopError{}
 type stopError struct{}
 
 func (*stopError) Error() string { return "stop" }
+
+// A scan over the EMPTY prefix -- the whole store -- must survive the
+// copy in Reads and the wire as a range read. Prefix has no bytes to be
+// non-nil, so the flag is what carries it; checked as a point read of
+// the empty key, Badger refuses and the refusal stops the group.
+func TestAScanOverTheEmptyPrefixIsStillARangeRead(t *testing.T) {
+	s, err := Open(Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.ApplyOps([]Op{{Key: VertexStubKey(1, 1), Val: []byte("a")}}); err != nil {
+		t.Fatal(err)
+	}
+	_, reads, err := s.SimulateReads(func(x *Txn) error {
+		return x.ScanPrefix(nil, func(_, _ []byte) error { return nil })
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) != 1 || !reads[0].IsRange() {
+		t.Fatalf("reads = %+v, want one range read", reads)
+	}
+	ok, err := s.CheckReads(reads)
+	if err != nil || !ok {
+		t.Fatalf("CheckReads = %v, %v; want true, nil", ok, err)
+	}
+	_ = s.ApplyOps([]Op{{Key: VertexStubKey(1, 2), Val: []byte("b")}})
+	if ok, err := s.CheckReads(reads); err != nil || ok {
+		t.Fatalf("after an insert anywhere CheckReads = %v, %v; want false, nil", ok, err)
+	}
+}

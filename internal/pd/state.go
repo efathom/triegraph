@@ -27,9 +27,19 @@ type State struct {
 	// nextPID is the id high-water mark. Ids are NEVER reused: a stale route
 	// to a dead partition must fail rather than reach a live unrelated one.
 	nextPID uint32
+	// retired is every partition merged away. See PdSnapshot.retired.
+	retired map[uint32]struct{}
 }
 
-func NewState() *State { return &State{dir: NewDirectory()} }
+func NewState() *State { return &State{dir: NewDirectory(), retired: map[uint32]struct{}{}} }
+
+// Retired reports whether pid was merged away.
+func (s *State) Retired(pid uint32) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.retired[pid]
+	return ok
+}
 
 // Apply folds one committed command in. It runs on the group's loop
 // goroutine and MUST NOT call back into the Group.
@@ -180,11 +190,16 @@ func (s *State) SnapshotAt() (uint64, []byte, error) {
 	for _, p := range s.dir.Partitions {
 		snap.Partitions = append(snap.Partitions, partitionToPb(p))
 	}
+	retired := make([]uint32, 0, len(s.retired))
+	for pid := range s.retired {
+		retired = append(retired, pid)
+	}
 	b, err := proto.Marshal(&rpc.PdSnapshot{
 		Directory: snap,
 		Watermark: s.watermark,
 		Applied:   s.applied,
 		NextPid:   s.nextPID,
+		Retired:   retired,
 	})
 	return s.applied, b, err
 }
@@ -210,9 +225,14 @@ func (s *State) Restore(data []byte) error {
 		}
 	}
 	dir.NextPID = snap.GetNextPid() + 1
+	retired := map[uint32]struct{}{}
+	for _, pid := range snap.GetRetired() {
+		retired[pid] = struct{}{}
+	}
 	s.mu.Lock()
 	s.dir, s.watermark, s.applied = dir, snap.GetWatermark(), snap.GetApplied()
 	s.nextPID = snap.GetNextPid()
+	s.retired = retired
 	s.mu.Unlock()
 	return nil
 }

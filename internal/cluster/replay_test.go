@@ -2,10 +2,12 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -47,7 +49,7 @@ func TestSplitReplaysToTheSameBytesFromAnyCrashPoint(t *testing.T) {
 	if err := n.data.ApplyVersionedOps(moved); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.data.ApplyOps([]kv.Op{rangeOp(2, kv.VIDRange{Lo: 40, Hi: r.Hi})}); err != nil {
+	if err := n.data.ApplyOps([]kv.Op{rangeOp(2, kv.VIDRange{Lo: 40, Hi: r.Hi}, 0)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.applySplit(1, 99, cmd); err != nil {
@@ -71,8 +73,8 @@ func TestSplitReplaysToTheSameBytesFromAnyCrashPoint(t *testing.T) {
 	moved, _ = n.data.ExtractRange(1, 40, r.Hi, 2)
 	_ = n.data.ApplyVersionedOps(moved)
 	_ = n.data.ApplyOps([]kv.Op{
-		rangeOp(2, kv.VIDRange{Lo: 40, Hi: r.Hi}),
-		rangeOp(1, kv.VIDRange{Lo: r.Lo, Hi: 40}),
+		rangeOp(2, kv.VIDRange{Lo: 40, Hi: r.Hi}, 0),
+		rangeOp(1, kv.VIDRange{Lo: r.Lo, Hi: 40}, 0),
 	})
 	if got := countVertices(t, n, 1); got != 6 {
 		t.Fatalf("crash point B should leave all 6 vertices in the old partition, has %d", got)
@@ -94,5 +96,36 @@ func TestSplitReplaysToTheSameBytesFromAnyCrashPoint(t *testing.T) {
 	}
 	if got := countVertices(t, n, 2); got != wantNew {
 		t.Errorf("a second replay changed the new partition to %d vertices", got)
+	}
+}
+
+// A sealed partition is being copied by a merge; nothing may change it.
+// Split of a sealed partition and merge INTO a sealed partition are both
+// refused at proposal, and rejected at apply on every replica.
+func TestASealedPartitionRefusesSplitAndMerge(t *testing.T) {
+	n := splitThen(t, 10, 20, 60, 70) // 1 = [0,50), 2 = [50,inf)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := n.seal(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Split(ctx, 2, 3, 100); !errors.Is(err, ErrSealed) {
+		t.Fatalf("Split of a sealed partition = %v, want ErrSealed", err)
+	}
+	if err := n.Merge(ctx, 2, 1); !errors.Is(err, ErrSealed) {
+		t.Fatalf("Merge into a sealed partition = %v, want ErrSealed", err)
+	}
+	// And at apply, for an entry that got in anyway: the verdict is a
+	// rejection, the index advances, nothing moves.
+	before := countVertices(t, n, 2)
+	err := n.applySplit(2, 999, &rpc.SplitCommand{NewPid: 3, SplitAt: 100})
+	if err == nil || !raftx.IsRejection(err) {
+		t.Fatalf("applySplit on a sealed partition = %v, want a rejection", err)
+	}
+	if got := countVertices(t, n, 2); got != before {
+		t.Errorf("the sealed partition changed: %d -> %d vertices", before, got)
+	}
+	if has, _ := n.hasRangeRecord(3); has {
+		t.Error("the split claimed a new partition despite the seal")
 	}
 }
