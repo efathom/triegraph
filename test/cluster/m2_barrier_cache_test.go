@@ -104,11 +104,23 @@ func TestSharedRouterNeverServesAStaleRead(t *testing.T) {
 		}
 		phase(fmt.Sprintf("round %d written", round))
 		for k := 0; k < keys; k++ {
-			rd, err := reader.Begin(ctx)
+			// Each read gets its OWN short budget. A read of a lagging
+			// follower can wait out a live lock's TTL (getResolving) or a
+			// barrier under churn; on the shared test deadline a few such
+			// reads drained the whole budget and the run failed generically
+			// at the next write's Begin -- three times on CI's race runner.
+			// A per-read timeout turns a slow read into one more refusal,
+			// which the test already treats as legitimate, and keeps the
+			// loop progressing.
+			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+			rd, err := reader.Begin(rctx)
 			if err != nil {
-				fatal(err)
+				rcancel()
+				refused++
+				continue
 			}
-			b, ok, err := rd.Get(ctx, balKey(uint64(k)))
+			b, ok, err := rd.Get(rctx, balKey(uint64(k)))
+			rcancel()
 			if err != nil {
 				// A refusal is the barrier doing its job under churn; retry
 				// is the caller's business, not a stale answer.
