@@ -146,6 +146,15 @@ func Open(cfg Config) (*Node, error) {
 		if !cfg.Hosts(pid) {
 			continue
 		}
+		// A partition this node merged away is not resurrected from the
+		// static config: surviving replicas still lead that group id at a
+		// high index, and a fresh bootstrap here would collide and panic
+		// etcd/raft. See retireDonor.
+		if retired, err := n.isRetired(pid); err != nil {
+			return fail(err)
+		} else if retired {
+			continue
+		}
 		if err := n.startGroup(pid, p); err != nil {
 			return fail(err)
 		}
@@ -158,6 +167,11 @@ func Open(cfg Config) (*Node, error) {
 	// ConfChangeAddLearnerNode the leader replicates.
 	for pid := range cfg.Partitions {
 		if !cfg.HostsAsLearner(pid) || cfg.Hosts(pid) {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return fail(err)
+		} else if retired {
 			continue
 		}
 		if err := n.startGroup(pid, Partition{}); err != nil {
@@ -180,6 +194,11 @@ func Open(cfg Config) (*Node, error) {
 	}
 	for pid, voters := range discovered {
 		if _, ok := cfg.Partitions[pid]; ok {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return fail(err)
+		} else if retired {
 			continue
 		}
 		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {

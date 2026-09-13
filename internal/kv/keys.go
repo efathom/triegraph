@@ -64,7 +64,25 @@ const (
 	// TagSealed marks a partition closed to writes ahead of a merge; the
 	// value is the donor's log index of the seal. See cluster.SealCommand.
 	TagSealed Tag = 0x11
+
+	// TagRetired is a tombstone for a partition this node has merged away
+	// and dropped. It lives under the RESERVED meta partition 0, not under
+	// the retired partition's own prefix -- that prefix is DropPrefix'd
+	// when the partition is dropped, so a marker there would go with it.
+	// It stops a merged-away partition that is still in the static config
+	// from being re-bootstrapped fresh at the next Open, which resurrects
+	// a group id the cluster's surviving replicas still lead at a high
+	// index -- an etcd/raft "tocommit out of range" panic. Its key body is
+	// the retired partition id; the meta partition is never a real
+	// partition, so DropPrefix never touches it and discoverPartitions
+	// (which keys on TagPartitionRange under real pids) never mistakes it
+	// for one.
+	TagRetired Tag = 0x12
 )
+
+// MetaPID is the reserved partition id under which node-wide meta records
+// (retirement tombstones) live. Never a real partition on a storage node.
+const MetaPID = 0
 
 // PartitionSealedKey is where a sealed partition records its seal.
 func PartitionSealedKey(pid uint32) []byte {
@@ -72,6 +90,24 @@ func PartitionSealedKey(pid uint32) []byte {
 	putHdr(k, pid, TagSealed)
 	return k
 }
+
+// RetiredKey is the tombstone for a merged-away partition. See TagRetired.
+func RetiredKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagRetired)
+	binary.BigEndian.PutUint32(k[HdrLen:], pid)
+	return k
+}
+
+// RetiredPrefix is the scan prefix for every retirement tombstone.
+func RetiredPrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagRetired)
+	return k
+}
+
+// RetiredPIDOf reads the partition id from a RetiredKey.
+func RetiredPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage
 // collection has advanced.

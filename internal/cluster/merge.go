@@ -294,9 +294,22 @@ func (n *Node) scheduleRetire(from uint32) {
 // retireDonor stops a merged-away partition's group and drops its rows
 // and log. Idempotent. Refused while the partition still has a range
 // record: that is a live partition, whatever else is true of it.
+//
+// A durable tombstone is written FIRST, in its own batch, and it outlives
+// the drop: it lives under the reserved meta partition, not under the
+// partition's prefix. Without it a merged-away partition that is in the
+// static config (a base partition the nemesis merged) is started fresh at
+// the next Open -- empty raftdb, so a brand-new 6-voter bootstrap -- and
+// the cluster's surviving replicas, still leading that group id at a high
+// index, heartbeat a commit the fresh node's log does not have, which
+// panics etcd/raft. The tombstone makes the retirement survive a restart
+// so the group is never resurrected.
 func (n *Node) retireDonor(from uint32) error {
 	if has, err := n.hasRangeRecord(from); err != nil || has {
 		return err
+	}
+	if err := n.markRetired(from); err != nil {
+		return fmt.Errorf("mark retired: %w", err)
 	}
 	n.stopGroup(from)
 	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {
@@ -307,6 +320,27 @@ func (n *Node) retireDonor(from uint32) error {
 	}
 	log.Printf("cluster: node %d: retired merged-away partition %d", n.cfg.NodeID, from)
 	return nil
+}
+
+// markRetired writes the durable retirement tombstone for pid. Written
+// with SetAuto so it lands whether or not the store is managed; it is a
+// blind single-key write under the meta partition, not a graph mutation.
+func (n *Node) markRetired(pid uint32) error {
+	return n.data.SetAuto(kv.RetiredKey(pid), nil)
+}
+
+// isRetired reports whether this node has a retirement tombstone for pid.
+func (n *Node) isRetired(pid uint32) (bool, error) {
+	var found bool
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		_, err := x.Get(kv.RetiredKey(pid))
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	return found, err
 }
 
 // dropLeftoverDonors retires every merged-away donor this replica still
