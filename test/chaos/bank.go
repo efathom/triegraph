@@ -91,9 +91,12 @@ func Transfer(ctx context.Context, c *txn.Coordinator, from, to uint64, amount i
 // TransferObserved is Transfer with an optional observer for the balances it
 // read. The chaos worker uses it to log the base values a committed transfer
 // was computed from — the evidence that turns a lost update from a drifted
-// total into a named stale read.
+// total into a named stale read — and the snapshot the read was taken at, so
+// the analyzer can say whether the read missed a commit BELOW its snapshot
+// (a stale read) or missed a conflict ABOVE it (a lost update from a write
+// the prewrite check could not see).
 func TransferObserved(ctx context.Context, c *txn.Coordinator, from, to uint64, amount int64,
-	observe func(fromWas, toWas int64)) (string, uint64, error) {
+	observe func(fromWas, toWas int64, startTS uint64)) (string, uint64, error) {
 	tx, err := c.Begin(ctx)
 	if err != nil {
 		// Nothing was staged, so nothing can have committed.
@@ -133,7 +136,7 @@ func TransferObserved(ctx context.Context, c *txn.Coordinator, from, to uint64, 
 	// Only a COMMITTED transfer's bases are evidence. An aborted one moved
 	// nothing, so what it read is beside the point.
 	if observe != nil {
-		observe(fv, tv)
+		observe(fv, tv, tx.StartTS())
 	}
 	return StatusCommitted, commitTS, nil
 }

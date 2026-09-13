@@ -39,6 +39,16 @@ type Op struct {
 	// Zero for anything that did not commit.
 	CommitTS uint64 `json:"commit_ts,omitempty"`
 
+	// StartTS is the transaction's snapshot. The analyzer compares it with
+	// the commit timestamp of the first transfer the base chain missed: a
+	// snapshot ABOVE that commit means a correct read should have contained
+	// it, so the chain dump then decides between a lost/torn commit (the
+	// record is absent or rolled back) and a stale read (the record is
+	// present but was not seen). A snapshot BELOW it means the read was a
+	// valid snapshot and prewrite missed the earlier lock or commit — a
+	// lost update. Same total, different bugs.
+	StartTS uint64 `json:"start_ts,omitempty"`
+
 	// FromWas and ToWas are the balances this transfer READ before writing,
 	// recorded only on commit. They are what let a replay catch a lost
 	// update rather than merely measure it: a transfer that committed with a

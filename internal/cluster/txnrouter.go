@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"sync"
 
 	"triegraph/internal/kv"
@@ -11,6 +13,17 @@ import (
 	"triegraph/internal/rpc"
 	"triegraph/internal/txn"
 )
+
+// driftDebug gates the [DEBUG-drift] traces used to reconstruct a torn
+// transaction from a chaos run. They are off unless TRIEGRAPH_DEBUG_DRIFT
+// is set. See internal_docs/2026-09-13-conservation-drift-investigation.md.
+var driftDebug = os.Getenv("TRIEGRAPH_DEBUG_DRIFT") != ""
+
+func driftLog(format string, args ...any) {
+	if driftDebug {
+		log.Printf(format, args...)
+	}
+}
 
 // TxnRouter is the cluster's implementation of txn.Router: it routes through
 // PD's directory and replicates each step through Raft.
@@ -299,6 +312,9 @@ func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte,
 	pid, err := r.RouteKey(ctx, key)
 	if err != nil {
 		return nil, false, err
+	}
+	if vid, ok := kv.OwnerVID(key); ok {
+		driftLog("[DEBUG-drift] Get vid=%d readTS=%d routed_pid=%d", vid, readTS, pid)
 	}
 	var (
 		val   []byte

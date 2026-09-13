@@ -354,8 +354,12 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	// later resolver from doing the same; these secondaries stay locked
 	// until one is rolled back from it.
 	if err := t.c.router.Commit(ctx, primaryPID, keysOf(byPID[primaryPID]), t.startTS, commitTS); err != nil {
+		driftLog("[DEBUG-drift] txn %d: primary commit FAILED pid=%d key=%x commit_ts=%d: %v",
+			t.startTS, primaryPID, primary, commitTS, err)
 		return 0, err
 	}
+	driftLog("[DEBUG-drift] txn %d: primary committed pid=%d key=%x commit_ts=%d secondaries=%v",
+		t.startTS, primaryPID, primary, commitTS, secondaries)
 
 	// The secondaries are roll-forward. A reader that arrives before they
 	// land resolves them from the primary, so a failure here is a delay,
