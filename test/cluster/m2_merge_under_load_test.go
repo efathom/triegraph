@@ -30,18 +30,34 @@ func TestAMergeUnderLoadLosesNoAcknowledgedWrite(t *testing.T) {
 	c.SplitPartition(t, 1, 2, cut)
 	c.WaitForLeader(t, 2)
 
-	// Writes into the donor, as fast as they are acked, until the merge
-	// has landed. Each is a vertex above the cut; acked ones are recorded.
+	// A guaranteed batch of committed writes into the donor BEFORE the
+	// merge, so "acknowledged before the merge" is deterministic rather
+	// than a race between the writer goroutine and how fast Merge lands --
+	// on a loaded CI runner only a handful slipped in first and the test's
+	// own precondition failed. The concurrent writer below still adds
+	// in-flight load; the survival assertion covers both.
 	var (
 		mu    sync.Mutex
 		acked []uint64
 		stop  = make(chan struct{})
 		wg    sync.WaitGroup
 	)
+	sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	for i := uint64(1); i <= 15; i++ {
+		vid := cut + i
+		if err := c.Leader(2).Write(sctx, 2, func(x *kv.Txn) error {
+			return x.CreateVertex(2, vid, []uint16{7})
+		}); err != nil {
+			scancel()
+			t.Fatalf("seed donor write %d: %v", vid, err)
+		}
+		acked = append(acked, vid)
+	}
+	scancel()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		next := uint64(cut + 1)
+		next := uint64(cut + 16)
 		for {
 			select {
 			case <-stop:
