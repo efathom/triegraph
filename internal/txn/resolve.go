@@ -3,9 +3,23 @@ package txn
 import (
 	"errors"
 	"fmt"
+	"log"
+	"os"
 
 	"triegraph/internal/kv"
 )
+
+// driftDebug gates the [DEBUG-drift] traces used to reconstruct a torn
+// transaction from a chaos run. They are off unless TRIEGRAPH_DEBUG_DRIFT
+// is set, because they print on every read and decision. See
+// internal_docs/2026-09-13-conservation-drift-investigation.md.
+var driftDebug = os.Getenv("TRIEGRAPH_DEBUG_DRIFT") != ""
+
+func driftLog(format string, args ...any) {
+	if driftDebug {
+		log.Printf(format, args...)
+	}
+}
 
 // ErrStillPending means the transaction has not decided yet. The caller
 // retries rather than guessing.
@@ -61,6 +75,8 @@ func CheckPrimary(x *kv.Txn, pid uint32, primary []byte, startTS, nowMillis uint
 		if err := RollbackKeys(x, pid, [][]byte{primary}, startTS); err != nil {
 			return StatusPending, 0, err
 		}
+		driftLog("[DEBUG-drift] CheckPrimary ROLLBACK pid=%d key=%x start_ts=%d now=%d",
+			pid, primary, startTS, nowMillis)
 		return StatusRolledBack, 0, nil
 	}
 	return recordedDecision(x, pid, primary, startTS)
@@ -145,8 +161,12 @@ func ResolveOnPartition(x *kv.Txn, pid uint32, key []byte, startTS uint64, statu
 		// The SAME commit timestamp as the primary. A different one would
 		// place the two halves of one transaction at different points in
 		// the global order, which is a torn transaction with extra steps.
+		driftLog("[DEBUG-drift] ResolveOnPartition COMMIT pid=%d key=%x start_ts=%d commit_ts=%d",
+			pid, key, startTS, commitTS)
 		return CommitKeys(x, pid, [][]byte{key}, startTS, commitTS)
 	case StatusRolledBack:
+		driftLog("[DEBUG-drift] ResolveOnPartition ROLLBACK pid=%d key=%x start_ts=%d",
+			pid, key, startTS)
 		return RollbackKeys(x, pid, [][]byte{key}, startTS)
 	default:
 		return fmt.Errorf("%w: %x held by transaction %d", ErrStillPending, key, startTS)

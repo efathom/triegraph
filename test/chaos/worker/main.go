@@ -272,7 +272,9 @@ func run(c cfg) error {
 		// it knows how far the transaction got. A commit whose wait died
 		// with a killed node is UNKNOWN, not aborted.
 		status, commitTS, _ := chaos.TransferObserved(ctx, coord, from, to, amount,
-			func(fromWas, toWas int64) { op.FromWas, op.ToWas = fromWas, toWas })
+			func(fromWas, toWas int64, startTS uint64) {
+				op.FromWas, op.ToWas, op.StartTS = fromWas, toWas, startTS
+			})
 		cancel()
 		op.Status, op.CommitTS = status, commitTS
 		if err := l.Append(op); err != nil {

@@ -97,20 +97,6 @@ func TestNemesisLosesNothing(t *testing.T) {
 		c.DumpLogs(t, 40)
 	}
 
-	// The workload must have made progress, or nothing was tested.
-	ops := c.ReadAllOps(t)
-	var committed int
-	for _, op := range ops {
-		if op.Status == StatusCommitted {
-			committed++
-		}
-	}
-	t.Logf("workload: %d records logged, %d committed transfers", len(ops), committed)
-	if committed < 50 {
-		t.Fatalf("only %d transfers committed during the run; "+
-			"the workload was not exercising the cluster", committed)
-	}
-
 	// INVARIANT: conservation. A changed total means a transaction applied
 	// partially, applied twice, or was acknowledged and lost.
 	bal, readTS, err := c.FinalBalances(t, 90*time.Second)
@@ -129,6 +115,30 @@ func TestNemesisLosesNothing(t *testing.T) {
 			"neither the bank invariant nor replica divergence was checked", err)
 	}
 	t.Logf("final balances read at read_ts %d", readTS)
+
+	// Read the op log ONLY after FinalBalances has quiesced the workload.
+	// Read before it, the log is missing the transfers that land between
+	// the read and the quiesce, while the balance snapshot includes them —
+	// so every such transfer shows up as a per-account difference and the
+	// diagnostic then attributes real anomalies to the noise. Measured: a
+	// run with one genuine missing credit reported five differing accounts
+	// and explained them all away, because two later commits were absent
+	// from the log it replayed.
+	ops := c.ReadAllOps(t)
+
+	// The workload must have made progress, or nothing was tested.
+	var committed int
+	for _, op := range ops {
+		if op.Status == StatusCommitted {
+			committed++
+		}
+	}
+	t.Logf("workload: %d records logged, %d committed transfers", len(ops), committed)
+	if committed < 50 {
+		t.Fatalf("only %d transfers committed during the run; "+
+			"the workload was not exercising the cluster", committed)
+	}
+
 	var unexplained []uint64
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
@@ -295,6 +305,20 @@ func preserveOpLog(t *testing.T, c *Cluster, readTS uint64, bal map[uint64]int64
 	_ = f.Close()
 	b, _ := json.Marshal(map[string]any{"read_ts": readTS, "balances": bal})
 	_ = os.WriteFile(filepath.Join(dir, "balances.json"), b, 0o644)
+	// Full node and PD logs, so the topology timeline for a torn commit
+	// survives the temp directory. The fault event log says what was
+	// REQUESTED; only the logs say which partition a key moved through and
+	// when each replica extracted it.
+	for _, id := range c.AllIDs() {
+		if lb, rerr := os.ReadFile(c.logPath(id)); rerr == nil {
+			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("node-%d.log", id)), lb, 0o644)
+		}
+	}
+	for _, id := range c.pd.AllIDs() {
+		if lb, rerr := os.ReadFile(c.pd.logPath(id)); rerr == nil {
+			_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("pd-%d.log", id)), lb, 0o644)
+		}
+	}
 	t.Logf("evidence preserved at %s", dir)
 }
 

@@ -243,8 +243,11 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		// from its own loop, so waiting on it from this one is safe.
 		if dg, err := n.group(from); err == nil && c.GetSealIndex() > 0 {
 			wctx, cancel := context.WithTimeout(context.Background(), mergeDonorWait)
+			appliedBefore := dg.AppliedIndex()
 			err := dg.WaitApplied(wctx, c.GetSealIndex())
 			cancel()
+			driftLog("[DEBUG-drift] node %d: merge %d->%d: seal=%d donor applied before wait=%d after wait=%d",
+				n.cfg.NodeID, from, pid, c.GetSealIndex(), appliedBefore, dg.AppliedIndex())
 			if err != nil {
 				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
 					"its seal at %d within %s (at %d): %w",
@@ -255,6 +258,10 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
 		if err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
+		}
+		if dg, gerr := n.group(from); gerr == nil {
+			driftLog("[DEBUG-drift] node %d: merge %d->%d: extracted %d rows, donor applied now=%d",
+				n.cfg.NodeID, from, pid, len(moved), dg.AppliedIndex())
 		}
 		widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
 		// The moved rows keep their own versions; the bookkeeping is a

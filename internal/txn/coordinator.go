@@ -127,12 +127,28 @@ func (c *Coordinator) getResolving(ctx context.Context, key []byte, readTS uint6
 		if err == nil {
 			return val, found, nil
 		}
+		if errors.Is(err, ErrMoved) {
+			// The key's partition moved under this read, or the routed
+			// partition is a merged-away donor holding pre-merge rows.
+			// The router has invalidated the directory; wait for it to
+			// catch up, then re-route through the next Get.
+			if werr := waitMoved(ctx, &backoff); werr != nil {
+				return nil, false, fmt.Errorf("txn: read %x after a move: %w", key, werr)
+			}
+			continue
+		}
 		l, lockedKey, ok := IsLocked(err)
 		if !ok {
 			return nil, false, err
 		}
 		st, rerr := c.router.Resolve(ctx, lockedKey, l, c.now())
 		if rerr != nil {
+			if errors.Is(rerr, ErrMoved) {
+				if werr := waitMoved(ctx, &backoff); werr != nil {
+					return nil, false, fmt.Errorf("txn: resolve %x after a move: %w", lockedKey, werr)
+				}
+				continue // the lock's partition moved; re-route the read
+			}
 			return nil, false, rerr
 		}
 		if st != StatusPending {
@@ -201,16 +217,97 @@ func (t *Txn) Commit(ctx context.Context) (uint64, error) {
 	return t.commit2PC(ctx, pids, byPID)
 }
 
-// prewriteResolving stages a partition's mutations, resolving any lock that
-// blocks it and retrying.
-//
-// Without this, two transactions touching the same keys back to back
-// deadlock: the first one's secondary commit is asynchronous, so the second
-// one's prewrite meets a live lock — and the lock will not clear until that
-// commit lands, which it cannot, because the prewrite has by then taken the
-// key. Percolator's paper leaves resolution to readers; every production
-// implementation resolves on the write path too, for exactly this reason.
+// sameRoute reports the one partition every key routes to now. ok is false
+// when they have landed in different partitions: a split scattered the
+// step's keys, and there is no single command to retry. The caller aborts
+// the transaction; lazy resolution cleans it up, so value is conserved and
+// only the attempt is lost.
+func (c *Coordinator) sameRoute(ctx context.Context, keys [][]byte) (pid uint32, ok bool, err error) {
+	for i, k := range keys {
+		p, err := c.router.RouteKey(ctx, k)
+		if err != nil {
+			return 0, false, err
+		}
+		if i == 0 {
+			pid = p
+			continue
+		}
+		if p != pid {
+			return 0, false, nil
+		}
+	}
+	return pid, len(keys) > 0, nil
+}
+
+// retryMoved re-routes and retries a step whose partition has moved, until
+// it succeeds or ctx ends. err must be a refusal carrying ErrMoved — one
+// that GUARANTEES the step did not apply: a stale-routed or sealed
+// partition, never a network failure or a verdict, both of which may have
+// applied. The step is re-issued whole against the fresh owner, and its
+// idempotency is what makes that safe: CommitKeys and RollbackKeys both
+// tolerate a decision that is already recorded.
+func (c *Coordinator) retryMoved(ctx context.Context, err error, keys [][]byte, step func(pid uint32) error) error {
+	backoff := 10 * time.Millisecond
+	for errors.Is(err, ErrMoved) {
+		pid, ok, rerr := c.sameRoute(ctx, keys)
+		if rerr != nil {
+			return rerr
+		}
+		if !ok {
+			return fmt.Errorf("%w: the keys of one step now live in different partitions", err)
+		}
+		if werr := waitMoved(ctx, &backoff); werr != nil {
+			return fmt.Errorf("%w: %w", err, werr)
+		}
+		err = step(pid)
+	}
+	return err
+}
+
+// waitMoved backs off after a step was refused for a moved key, growing the
+// wait so the directory refresh the refusal triggered has time to land.
+// Bounded by ctx, never by an attempt count: the move is committed, and
+// either the directory catches up or the caller gives up. Giving up is
+// safe — a refused step did not apply, and an undecided 2PC is rolled back
+// lazily.
+func waitMoved(ctx context.Context, backoff *time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(*backoff):
+	}
+	if *backoff < 250*time.Millisecond {
+		*backoff *= 2
+	}
+	return nil
+}
+
+// prewriteResolving stages a partition's mutations, resolving any lock
+// that blocks it and re-routing when a split or merge has moved the key.
 func (c *Coordinator) prewriteResolving(ctx context.Context, pid uint32, muts []Mutation,
+	primary []byte, startTS uint64) error {
+	err := c.prewriteWithLocks(ctx, pid, muts, primary, startTS)
+	if !errors.Is(err, ErrMoved) {
+		return err
+	}
+	return c.retryMoved(ctx, err, keysOf(muts), func(pid uint32) error {
+		return c.prewriteWithLocks(ctx, pid, muts, primary, startTS)
+	})
+}
+
+// prewriteWithLocks is prewriteResolving without the move handling: it
+// resolves locks with the bounded retry that keeps two coordinators off
+// each other's first key. An ErrMoved from its own Resolve is returned
+// untouched for prewriteResolving to re-route.
+//
+// Without the lock resolution, two transactions touching the same keys back
+// to back deadlock: the first one's secondary commit is asynchronous, so the
+// second one's prewrite meets a live lock — and the lock will not clear
+// until that commit lands, which it cannot, because the prewrite has by then
+// taken the key. Percolator's paper leaves resolution to readers; every
+// production implementation resolves on the write path too, for exactly this
+// reason.
+func (c *Coordinator) prewriteWithLocks(ctx context.Context, pid uint32, muts []Mutation,
 	primary []byte, startTS uint64) error {
 	const attempts = 8
 	var last error
@@ -258,7 +355,14 @@ func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint6
 	if err := t.checkCommitTS(commitTS); err != nil {
 		return 0, err
 	}
-	if err := t.c.router.Commit(ctx, pid, keysOf(muts), t.startTS, commitTS); err != nil {
+	keys := keysOf(muts)
+	err = t.c.router.Commit(ctx, pid, keys, t.startTS, commitTS)
+	if err != nil {
+		err = t.c.retryMoved(ctx, err, keys, func(pid uint32) error {
+			return t.c.router.Commit(ctx, pid, keys, t.startTS, commitTS)
+		})
+	}
+	if err != nil {
 		return 0, err
 	}
 	return commitTS, nil
@@ -353,9 +457,20 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	// that aborted. The rollback record on the primary is what stops any
 	// later resolver from doing the same; these secondaries stay locked
 	// until one is rolled back from it.
-	if err := t.c.router.Commit(ctx, primaryPID, keysOf(byPID[primaryPID]), t.startTS, commitTS); err != nil {
+	primaryKeys := keysOf(byPID[primaryPID])
+	err = t.c.router.Commit(ctx, primaryPID, primaryKeys, t.startTS, commitTS)
+	if err != nil {
+		err = t.c.retryMoved(ctx, err, primaryKeys, func(pid uint32) error {
+			return t.c.router.Commit(ctx, pid, primaryKeys, t.startTS, commitTS)
+		})
+	}
+	if err != nil {
+		driftLog("[DEBUG-drift] txn %d: primary commit FAILED pid=%d key=%x commit_ts=%d: %v",
+			t.startTS, primaryPID, primary, commitTS, err)
 		return 0, err
 	}
+	driftLog("[DEBUG-drift] txn %d: primary committed pid=%d key=%x commit_ts=%d secondaries=%v",
+		t.startTS, primaryPID, primary, commitTS, secondaries)
 
 	// The secondaries are roll-forward. A reader that arrives before they
 	// land resolves them from the primary, so a failure here is a delay,
@@ -366,10 +481,17 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	// the secondary ahead of any reader seeing the rollback.
 	for _, pid := range pids[1:] {
 		pid := pid
+		keys := keysOf(byPID[pid])
 		go func() {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			if err := t.c.router.Commit(cctx, pid, keysOf(byPID[pid]), t.startTS, commitTS); err != nil {
+			err := t.c.router.Commit(cctx, pid, keys, t.startTS, commitTS)
+			if err != nil {
+				err = t.c.retryMoved(cctx, err, keys, func(pid uint32) error {
+					return t.c.router.Commit(cctx, pid, keys, t.startTS, commitTS)
+				})
+			}
+			if err != nil {
 				t.c.secondaryCommitFailures.Add(1)
 			}
 		}()
@@ -408,7 +530,13 @@ func (t *Txn) Rollback(ctx context.Context) error {
 	}
 	var first error
 	for pid, keys := range byPID {
-		if err := t.c.router.Rollback(ctx, pid, keys, t.startTS); err != nil && first == nil {
+		err := t.c.router.Rollback(ctx, pid, keys, t.startTS)
+		if err != nil {
+			err = t.c.retryMoved(ctx, err, keys, func(pid uint32) error {
+				return t.c.router.Rollback(ctx, pid, keys, t.startTS)
+			})
+		}
+		if err != nil && first == nil {
 			first = err
 		}
 	}
