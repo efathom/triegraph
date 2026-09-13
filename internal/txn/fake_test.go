@@ -13,6 +13,13 @@ import (
 
 var errFakeCrash = errors.New("txn: simulated coordinator crash")
 
+// errFakeClosed is returned once a test has ended and its store is about to
+// close. The coordinator's secondary commits are asynchronous, so one can
+// still be running (or sleeping in a re-route backoff) when the test's
+// cleanup runs; touching the closed store is a data race with Close and a
+// "DB Closed" panic, not a coordinator bug.
+var errFakeClosed = errors.New("txn: fake router closed")
+
 // fakeRouter is a single-process Router over one kv.Store, with a
 // configurable key -> partition mapping.
 //
@@ -40,6 +47,10 @@ type fakeRouter struct {
 	// primary is staged before its secondaries. Refusals are not recorded:
 	// they did not apply.
 	events []string
+
+	// closed is set by the test's cleanup, under mu so it waits for any
+	// in-flight step to finish before the store closes underneath it.
+	closed bool
 }
 
 // movedNow reports whether pid refuses a step, and runs the test's refusal
@@ -60,7 +71,18 @@ func (f *fakeRouter) movedNow(pid uint32) bool {
 
 func newFakeRouter(t *testing.T, route func([]byte) uint32) *fakeRouter {
 	t.Helper()
-	return &fakeRouter{s: testStore(t), route: route}
+	f := &fakeRouter{s: testStore(t), route: route}
+	// Registered after testStore's Close, so LIFO runs this first: taking
+	// mu waits for any in-flight step, and every step checks closed under
+	// the same lock before touching the store. A secondary-commit goroutine
+	// that outlives its test then gets errFakeClosed instead of panicking
+	// on a closed DB.
+	t.Cleanup(func() {
+		f.mu.Lock()
+		f.closed = true
+		f.mu.Unlock()
+	})
+	return f
 }
 
 func (f *fakeRouter) RouteKey(_ context.Context, key []byte) (uint32, error) {
@@ -74,6 +96,9 @@ func (f *fakeRouter) Prewrite(_ context.Context, pid uint32, muts []Mutation,
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return errFakeClosed
+	}
 	for _, m := range muts {
 		f.events = append(f.events, fmt.Sprintf("prewrite %s@%d", m.Key, pid))
 	}
@@ -88,6 +113,9 @@ func (f *fakeRouter) Commit(_ context.Context, pid uint32, keys [][]byte, startT
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return errFakeClosed
+	}
 	if f.failCommitAfter > 0 && f.commits >= f.failCommitAfter {
 		return errFakeCrash
 	}
@@ -103,6 +131,9 @@ func (f *fakeRouter) Rollback(_ context.Context, pid uint32, keys [][]byte, star
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return errFakeClosed
+	}
 	return f.s.Update(func(x *kv.Txn) error {
 		return RollbackKeys(x, pid, keys, startTS)
 	})
@@ -115,6 +146,9 @@ func (f *fakeRouter) Resolve(_ context.Context, key []byte, l Lock, nowMillis ui
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return StatusPending, errFakeClosed
+	}
 	var (
 		st       Status
 		commitTS uint64
@@ -142,6 +176,9 @@ func (f *fakeRouter) Get(_ context.Context, key []byte, readTS uint64) ([]byte, 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return nil, false, errFakeClosed
+	}
 	var (
 		val   []byte
 		found bool
@@ -161,6 +198,9 @@ func (f *fakeRouter) Get(_ context.Context, key []byte, readTS uint64) ([]byte, 
 func (f *fakeRouter) record(pid uint32, key []byte) (WriteRecord, uint64, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return WriteRecord{}, 0, false, errFakeClosed
+	}
 	var (
 		rec   WriteRecord
 		ts    uint64
@@ -182,6 +222,9 @@ func (f *fakeRouter) record(pid uint32, key []byte) (WriteRecord, uint64, bool, 
 func (f *fakeRouter) lock(pid uint32, key []byte) (Lock, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return Lock{}, false, errFakeClosed
+	}
 	var (
 		l    Lock
 		ok   bool
