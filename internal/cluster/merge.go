@@ -163,8 +163,22 @@ func (n *Node) requireUnsealed(pid uint32) error {
 	return nil
 }
 
-// DefaultDonorRetention is Config.DonorRetention's default.
+// DefaultDonorRetention is Config.DonorRetention's default: how long the
+// donor's group, log and rows are KEPT on every replica after the merge,
+// so a lagging acceptor replica can still catch its own donor copy up to
+// the seal from the donor's peers.
 const DefaultDonorRetention = 5 * time.Minute
+
+// mergeDonorWait is how long an acceptor replica's apply loop waits for its
+// LOCAL donor copy to reach the seal before giving up. It must be far
+// SHORTER than DonorRetention: the wait races nothing while the donor's
+// peers are still alive (retention), and blocking the apply loop for the
+// whole retention -- as it once did, using donorRetention here -- froze the
+// acceptor partition for minutes and, when the wait equalled retention,
+// lost the race against the very peers it needed. A few-entry catch-up from
+// a live donor leader is sub-second; 30s is generous slack for a loaded or
+// -race run.
+const mergeDonorWait = 30 * time.Second
 
 func (n *Node) donorRetention() time.Duration {
 	if n.cfg.DonorRetention > 0 {
@@ -228,14 +242,13 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		// group is still running here (the record exists), and applies
 		// from its own loop, so waiting on it from this one is safe.
 		if dg, err := n.group(from); err == nil && c.GetSealIndex() > 0 {
-			wctx, cancel := context.WithTimeout(context.Background(), n.donorRetention())
+			wctx, cancel := context.WithTimeout(context.Background(), mergeDonorWait)
 			err := dg.WaitApplied(wctx, c.GetSealIndex())
 			cancel()
 			if err != nil {
 				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
-					"its seal at %d within %s (at %d); its peers have retired it, so this replica "+
-					"cannot apply the merge from local state and needs a snapshot: %w",
-					from, pid, c.GetSealIndex(), n.donorRetention(), dg.AppliedIndex(), err)
+					"its seal at %d within %s (at %d): %w",
+					from, pid, c.GetSealIndex(), mergeDonorWait, dg.AppliedIndex(), err)
 			}
 		}
 
