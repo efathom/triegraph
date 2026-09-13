@@ -3,6 +3,7 @@ package txn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,11 @@ type fakeRouter struct {
 	// is how the crash-recovery tests produce an in-doubt transaction.
 	failCommitAfter int
 	commits         int
+
+	// events records applied prewrites in order, for tests that assert the
+	// primary is staged before its secondaries. Refusals are not recorded:
+	// they did not apply.
+	events []string
 }
 
 // movedNow reports whether pid refuses a step, and runs the test's refusal
@@ -68,6 +74,9 @@ func (f *fakeRouter) Prewrite(_ context.Context, pid uint32, muts []Mutation,
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, m := range muts {
+		f.events = append(f.events, fmt.Sprintf("prewrite %s@%d", m.Key, pid))
+	}
 	return f.s.Update(func(x *kv.Txn) error {
 		return Prewrite(x, pid, muts, primary, startTS, ttl)
 	})
@@ -186,6 +195,13 @@ func (f *fakeRouter) lock(pid uint32, key []byte) (Lock, bool, error) {
 		return Lock{}, false, verr
 	}
 	return l, ok, lerr
+}
+
+// applied returns the prewrite order, oldest first.
+func (f *fakeRouter) applied() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.events...)
 }
 
 func (f *fakeRouter) commitCount() int {

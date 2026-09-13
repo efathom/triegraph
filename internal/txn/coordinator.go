@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -217,51 +218,133 @@ func (t *Txn) Commit(ctx context.Context) (uint64, error) {
 	return t.commit2PC(ctx, pids, byPID)
 }
 
-// sameRoute reports the one partition every key routes to now. ok is false
-// when they have landed in different partitions: a split scattered the
-// step's keys, and there is no single command to retry. The caller aborts
-// the transaction; lazy resolution cleans it up, so value is conserved and
-// only the attempt is lost.
-func (c *Coordinator) sameRoute(ctx context.Context, keys [][]byte) (pid uint32, ok bool, err error) {
-	for i, k := range keys {
-		p, err := c.router.RouteKey(ctx, k)
-		if err != nil {
-			return 0, false, err
-		}
-		if i == 0 {
-			pid = p
-			continue
-		}
-		if p != pid {
-			return 0, false, nil
-		}
-	}
-	return pid, len(keys) > 0, nil
+// keyGroup is a set of routing keys that currently share one partition.
+type keyGroup struct {
+	pid  uint32
+	keys [][]byte
 }
 
-// retryMoved re-routes and retries a step whose partition has moved, until
-// it succeeds or ctx ends. err must be a refusal carrying ErrMoved — one
-// that GUARANTEES the step did not apply: a stale-routed or sealed
-// partition, never a network failure or a verdict, both of which may have
-// applied. The step is re-issued whole against the fresh owner, and its
-// idempotency is what makes that safe: CommitKeys and RollbackKeys both
-// tolerate a decision that is already recorded.
-func (c *Coordinator) retryMoved(ctx context.Context, err error, keys [][]byte, step func(pid uint32) error) error {
-	backoff := 10 * time.Millisecond
-	for errors.Is(err, ErrMoved) {
-		pid, ok, rerr := c.sameRoute(ctx, keys)
+// mutGroup is a set of mutations that currently share one partition.
+type mutGroup struct {
+	pid  uint32
+	muts []Mutation
+}
+
+// maxMovedRounds bounds how many topology moves one step survives before
+// the transaction gives up. Churn is finite, and aborting is safe: a
+// refused step did not apply, and lazy resolution cleans up its locks.
+const maxMovedRounds = 64
+
+// routeKeys groups keys by the partition they route to now, ascending by
+// pid so two runs over the same directory agree.
+func (c *Coordinator) routeKeys(ctx context.Context, keys [][]byte) ([]keyGroup, error) {
+	byPID := map[uint32][][]byte{}
+	for _, k := range keys {
+		pid, err := c.router.RouteKey(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		byPID[pid] = append(byPID[pid], k)
+	}
+	pids := make([]uint32, 0, len(byPID))
+	for pid := range byPID {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	out := make([]keyGroup, 0, len(pids))
+	for _, pid := range pids {
+		out = append(out, keyGroup{pid: pid, keys: byPID[pid]})
+	}
+	return out, nil
+}
+
+// routeMutations is routeKeys over mutations.
+func (c *Coordinator) routeMutations(ctx context.Context, muts []Mutation) ([]mutGroup, error) {
+	byPID := map[uint32][]Mutation{}
+	for _, m := range muts {
+		pid, err := c.router.RouteKey(ctx, m.Key)
+		if err != nil {
+			return nil, err
+		}
+		byPID[pid] = append(byPID[pid], m)
+	}
+	pids := make([]uint32, 0, len(byPID))
+	for pid := range byPID {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	out := make([]mutGroup, 0, len(pids))
+	for _, pid := range pids {
+		out = append(out, mutGroup{pid: pid, muts: byPID[pid]})
+	}
+	return out, nil
+}
+
+// primaryFirst moves the group containing the primary key to the front.
+//
+// The order is a correctness requirement, not a preference: a resolver that
+// meets a secondary lock and finds no primary lock concludes the
+// transaction was rolled back, so a secondary must never be staged or
+// committed before the primary's lock exists.
+func primaryFirst(groups []mutGroup, primary []byte) []mutGroup {
+	for i := range groups {
+		for _, m := range groups[i].muts {
+			if bytes.Equal(m.Key, primary) {
+				if i != 0 {
+					g := groups[i]
+					copy(groups[1:i+1], groups[0:i])
+					groups[0] = g
+				}
+				return groups
+			}
+		}
+	}
+	return groups
+}
+
+// retryKeyed applies step to every group a move scattered keys into. Each
+// refusal carries txn.ErrMoved, which GUARANTEES the step did not apply — a
+// stale-routed or sealed partition, never a network failure or a verdict.
+// Re-routing and re-issuing is therefore safe, and CommitKeys and
+// RollbackKeys are idempotent, so a retry that meets a decision already
+// recorded succeeds. A single key can never be scattered, so every step
+// degrades to per-key retries; ordering between groups is the caller's
+// business (a primary is committed before its secondaries, not here).
+func (c *Coordinator) retryKeyed(ctx context.Context, err error, keys [][]byte,
+	step func(pid uint32, keys [][]byte) error) error {
+	if !errors.Is(err, ErrMoved) {
+		return err
+	}
+	var backoff = 10 * time.Millisecond
+	pending := []keyGroup{{keys: keys}}
+	var first error
+	for round := 0; len(pending) > 0; round++ {
+		if round >= maxMovedRounds {
+			return fmt.Errorf("%w: still moving after %d re-routes", err, maxMovedRounds)
+		}
+		g := pending[0]
+		pending = pending[1:]
+		groups, rerr := c.routeKeys(ctx, g.keys)
 		if rerr != nil {
 			return rerr
 		}
-		if !ok {
-			return fmt.Errorf("%w: the keys of one step now live in different partitions", err)
+		for _, grp := range groups {
+			if werr := waitMoved(ctx, &backoff); werr != nil {
+				return fmt.Errorf("%w: %w", err, werr)
+			}
+			stepErr := step(grp.pid, grp.keys)
+			switch {
+			case stepErr == nil:
+			case errors.Is(stepErr, ErrMoved):
+				pending = append(pending, keyGroup{keys: grp.keys})
+			default:
+				if first == nil {
+					first = stepErr
+				}
+			}
 		}
-		if werr := waitMoved(ctx, &backoff); werr != nil {
-			return fmt.Errorf("%w: %w", err, werr)
-		}
-		err = step(pid)
 	}
-	return err
+	return first
 }
 
 // waitMoved backs off after a step was refused for a moved key, growing the
@@ -283,16 +366,38 @@ func waitMoved(ctx context.Context, backoff *time.Duration) error {
 }
 
 // prewriteResolving stages a partition's mutations, resolving any lock
-// that blocks it and re-routing when a split or merge has moved the key.
+// that blocks it and re-routing when a split or merge moved a key. A
+// scatter is applied primary-group first: a secondary lock must never
+// exist before the primary's.
 func (c *Coordinator) prewriteResolving(ctx context.Context, pid uint32, muts []Mutation,
 	primary []byte, startTS uint64) error {
-	err := c.prewriteWithLocks(ctx, pid, muts, primary, startTS)
-	if !errors.Is(err, ErrMoved) {
-		return err
+	var backoff = 10 * time.Millisecond
+	pending := []mutGroup{{pid: pid, muts: muts}}
+	for round := 0; len(pending) > 0; round++ {
+		if round >= maxMovedRounds {
+			return fmt.Errorf("txn: prewrite still moving after %d re-routes", maxMovedRounds)
+		}
+		g := pending[0]
+		pending = pending[1:]
+		err := c.prewriteWithLocks(ctx, g.pid, g.muts, primary, startTS)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, ErrMoved) {
+			return err
+		}
+		groups, rerr := c.routeMutations(ctx, g.muts)
+		if rerr != nil {
+			return rerr
+		}
+		if werr := waitMoved(ctx, &backoff); werr != nil {
+			return fmt.Errorf("%w: %w", err, werr)
+		}
+		// The primary's fresh group goes before everything already queued:
+		// those are secondaries and must not precede it.
+		pending = append(primaryFirst(groups, primary), pending...)
 	}
-	return c.retryMoved(ctx, err, keysOf(muts), func(pid uint32) error {
-		return c.prewriteWithLocks(ctx, pid, muts, primary, startTS)
-	})
+	return nil
 }
 
 // prewriteWithLocks is prewriteResolving without the move handling: it
@@ -355,17 +460,85 @@ func (t *Txn) commit1PC(ctx context.Context, pid uint32, muts []Mutation) (uint6
 	if err := t.checkCommitTS(commitTS); err != nil {
 		return 0, err
 	}
-	keys := keysOf(muts)
-	err = t.c.router.Commit(ctx, pid, keys, t.startTS, commitTS)
-	if err != nil {
-		err = t.c.retryMoved(ctx, err, keys, func(pid uint32) error {
-			return t.c.router.Commit(ctx, pid, keys, t.startTS, commitTS)
-		})
-	}
+	// A split during prewrite can scatter the group, and one Raft entry is
+	// then impossible. The common case stays a single atomic batch; a
+	// scattered one finishes in 2PC's order — the primary key decides, the
+	// rest roll forward.
+	groups, err := t.c.routeMutations(ctx, muts)
 	if err != nil {
 		return 0, err
 	}
+	if len(groups) == 1 {
+		if err := t.commitKeys(ctx, groups[0].pid, keysOf(muts), commitTS); err != nil {
+			return 0, err
+		}
+		return commitTS, nil
+	}
+	if err := t.commitDecision(ctx, primary, commitTS); err != nil {
+		return 0, err
+	}
+	t.commitSecondaries(ctx, primary, map[uint32][]Mutation{pid: muts}, commitTS)
 	return commitTS, nil
+}
+
+// commitKeys commits a partition's keys, re-routing pieces of it when a
+// move scattered them. A single-key call can never scatter, so it degrades
+// to a bounded re-route of that one key.
+func (t *Txn) commitKeys(ctx context.Context, pid uint32, keys [][]byte, commitTS uint64) error {
+	err := t.c.router.Commit(ctx, pid, keys, t.startTS, commitTS)
+	if !errors.Is(err, ErrMoved) {
+		return err
+	}
+	return t.c.retryKeyed(ctx, err, keys, func(pid uint32, ks [][]byte) error {
+		return t.c.router.Commit(ctx, pid, ks, t.startTS, commitTS)
+	})
+}
+
+// commitDecision commits the PRIMARY key alone — the transaction's atomic
+// decision point — re-routing it if the topology moved under it.
+//
+// Its failure is final in the other direction: the commit is refused with
+// ErrAlreadyRolledBack when a resolver has already found this primary's
+// lock expired and written the rollback record, and the transaction is
+// dead. Reporting that refusal as a commit is the tear: the caller would
+// believe the transfer landed, and the secondaries would be rolled forward
+// into a transaction that aborted. The rollback record on the primary is
+// what stops any later resolver from doing the same; the secondaries stay
+// locked until one is rolled back from it.
+func (t *Txn) commitDecision(ctx context.Context, primary []byte, commitTS uint64) error {
+	pid, err := t.c.router.RouteKey(ctx, primary)
+	if err != nil {
+		return err
+	}
+	return t.commitKeys(ctx, pid, [][]byte{primary}, commitTS)
+}
+
+// commitSecondaries schedules every key other than the primary, grouped as
+// the caller grouped it, each group retried across a move.
+//
+// A failure here is a delay, not a loss — a reader that meets a leftover
+// secondary lock resolves it from the committed primary — which is why the
+// groups are not waited on and the error is only counted.
+func (t *Txn) commitSecondaries(ctx context.Context, primary []byte, byPID map[uint32][]Mutation, commitTS uint64) {
+	for pid, muts := range byPID {
+		keys := make([][]byte, 0, len(muts))
+		for _, m := range muts {
+			if !bytes.Equal(m.Key, primary) {
+				keys = append(keys, m.Key)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		pid, keys := pid, keys
+		go func() {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := t.commitKeys(cctx, pid, keys, commitTS); err != nil {
+				t.c.secondaryCommitFailures.Add(1)
+			}
+		}()
+	}
 }
 
 // checkCommitTS refuses a commit timestamp that is not above our own start.
@@ -445,26 +618,13 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 		return 0, err
 	}
 
-	// The primary first. This is THE atomic decision point: once it
+	// The primary's own record is THE atomic decision point: once it
 	// SUCCEEDS, the transaction is committed no matter what happens next.
-	//
-	// Its failure is the other way final. The commit is refused with
-	// ErrAlreadyRolledBack when a resolver has already found this primary's
-	// lock expired and written the rollback record — the transaction is
-	// dead. Reporting that refusal as a commit is the tear: the caller
-	// would believe the transfer landed, and the secondaries would be
-	// rolled forward (here, or by the next resolver) into a transaction
-	// that aborted. The rollback record on the primary is what stops any
-	// later resolver from doing the same; these secondaries stay locked
-	// until one is rolled back from it.
-	primaryKeys := keysOf(byPID[primaryPID])
-	err = t.c.router.Commit(ctx, primaryPID, primaryKeys, t.startTS, commitTS)
-	if err != nil {
-		err = t.c.retryMoved(ctx, err, primaryKeys, func(pid uint32) error {
-			return t.c.router.Commit(ctx, pid, primaryKeys, t.startTS, commitTS)
-		})
-	}
-	if err != nil {
+	// Committing it alone (not the whole original primary group) is also
+	// what makes a scatter retryable — a single key cannot be split across
+	// partitions — and the rest of that group is roll-forward like any
+	// secondary.
+	if err := t.commitDecision(ctx, primary, commitTS); err != nil {
 		driftLog("[DEBUG-drift] txn %d: primary commit FAILED pid=%d key=%x commit_ts=%d: %v",
 			t.startTS, primaryPID, primary, commitTS, err)
 		return 0, err
@@ -472,30 +632,10 @@ func (t *Txn) commit2PC(ctx context.Context, pids []uint32, byPID map[uint32][]M
 	driftLog("[DEBUG-drift] txn %d: primary committed pid=%d key=%x commit_ts=%d secondaries=%v",
 		t.startTS, primaryPID, primary, commitTS, secondaries)
 
-	// The secondaries are roll-forward. A reader that arrives before they
-	// land resolves them from the primary, so a failure here is a delay,
-	// not a loss — which is why they are not waited on.
-	//
 	// They are only safe to send BECAUSE the primary committed above: had
 	// it been refused, these would be the one path that could still write
 	// the secondary ahead of any reader seeing the rollback.
-	for _, pid := range pids[1:] {
-		pid := pid
-		keys := keysOf(byPID[pid])
-		go func() {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			err := t.c.router.Commit(cctx, pid, keys, t.startTS, commitTS)
-			if err != nil {
-				err = t.c.retryMoved(cctx, err, keys, func(pid uint32) error {
-					return t.c.router.Commit(cctx, pid, keys, t.startTS, commitTS)
-				})
-			}
-			if err != nil {
-				t.c.secondaryCommitFailures.Add(1)
-			}
-		}()
-	}
+	t.commitSecondaries(ctx, primary, byPID, commitTS)
 	return commitTS, nil
 }
 
@@ -531,9 +671,9 @@ func (t *Txn) Rollback(ctx context.Context) error {
 	var first error
 	for pid, keys := range byPID {
 		err := t.c.router.Rollback(ctx, pid, keys, t.startTS)
-		if err != nil {
-			err = t.c.retryMoved(ctx, err, keys, func(pid uint32) error {
-				return t.c.router.Rollback(ctx, pid, keys, t.startTS)
+		if errors.Is(err, ErrMoved) {
+			err = t.c.retryKeyed(ctx, err, keys, func(pid uint32, ks [][]byte) error {
+				return t.c.router.Rollback(ctx, pid, ks, t.startTS)
 			})
 		}
 		if err != nil && first == nil {

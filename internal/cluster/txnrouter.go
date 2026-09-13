@@ -326,16 +326,20 @@ func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte,
 
 // getFrom reads one key from the partition a route chose.
 //
-// Two checks, and they prove different things. The barrier proves the local
-// replica has applied everything the partition had committed when the
-// barrier was issued — freshness. The seal check proves the partition still
-// OWNS the key: a merged-away donor keeps its rows for the retention window
-// and would otherwise answer for a vertex it no longer holds, with
-// pre-merge data, and a read-modify-write transfer then writes that stale
-// base back — a lost update no barrier can catch. The barrier also makes
-// the seal check race-free: the seal is committed in the donor's own log
-// before any merge can complete, so a barrier taken after the directory
-// moved guarantees this replica has applied it.
+// Two things have to hold, and they are different. The barrier proves the
+// local replica has applied everything the partition had committed when the
+// barrier was issued — freshness. Ownership is then checked two ways: the
+// seal catches a merge donor, whose range record is deleted at the merge and
+// which still holds pre-merge rows, and the range catches a split parent,
+// whose record narrowed while the key moved to the child. Without those
+// checks a read a few seconds stale returns pre-merge data, and a
+// read-modify-write transfer writes that stale base back — a lost update no
+// barrier can catch.
+//
+// The barrier also makes both checks race-free: the seal and the narrowed
+// range are committed in the partition's OWN log before any topology move
+// can complete, so a barrier taken after the directory moved guarantees this
+// replica has applied them.
 func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
 	if err := r.barrier(ctx, pid, readTS); err != nil {
 		return nil, false, err
@@ -343,9 +347,20 @@ func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS 
 	if _, sealed, err := r.Node.sealIndex(pid); err != nil {
 		return nil, false, err
 	} else if sealed {
-		r.PD.InvalidateDirectory()
-		r.invalidate(pid)
-		return nil, false, fmt.Errorf("%w: partition %d is sealed for a merge", txn.ErrMoved, pid)
+		return nil, false, r.refuseMoved(pid, "it is sealed for a merge")
+	}
+	if vid, ok := kv.OwnerVID(key); ok {
+		rng, err := r.Node.Range(pid)
+		if err != nil {
+			return nil, false, err
+		}
+		// An absent record defaults to the whole keyspace: a base
+		// partition that never split or merged still owns what PD
+		// routes to it, and only the seal can condemn a donor.
+		if !rng.Contains(vid) {
+			return nil, false, r.refuseMoved(pid,
+				fmt.Sprintf("vertex %d is outside its range [%d,%d)", vid, rng.Lo, rng.Hi))
+		}
 	}
 	var (
 		val   []byte
@@ -359,4 +374,13 @@ func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS 
 		return nil, false, err
 	}
 	return val, found, gerr
+}
+
+// refuseMoved reports that the routed partition no longer owns the key as
+// txn.ErrMoved, after invalidating the cached directory and any barrier
+// established under the old range. The coordinator re-routes on it.
+func (r *TxnRouter) refuseMoved(pid uint32, why string) error {
+	r.PD.InvalidateDirectory()
+	r.invalidate(pid)
+	return fmt.Errorf("%w: partition %d: %s", txn.ErrMoved, pid, why)
 }
