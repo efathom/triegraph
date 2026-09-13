@@ -202,18 +202,25 @@ func TestARetiredConfigPartitionIsNotResurrected(t *testing.T) {
 	}
 }
 
-// A seal must block a NEW prewrite but let a COMMIT of an already-prewritten
-// transaction through. Rejecting the commit was the conservation drift: a
-// cross-partition transfer whose secondary sat on a sealing donor never
-// committed there, losing half the transfer.
-func TestASealBlocksPrewriteButNotCommit(t *testing.T) {
+// A seal fences EVERY mutating transactional step.
+//
+// #52 let COMMIT/RESOLVE/CHECK_PRIMARY through the seal because rejecting
+// the commit of an in-flight 2PC lost half a transfer. That loss was real,
+// but its cause was the DROP, not the refusal: the refusal went to a
+// coordinator that did not retry. Now the refusal travels to the client as
+// txn.ErrMoved (TxnRouter.writeTxn) and the coordinator re-routes it to the
+// key's new owner, so the donor can be frozen at its seal entry — which is
+// what makes every acceptor replica copy the same bytes. See
+// internal_docs/adr/0002-topology-fence-and-reroute.md.
+func TestASealFencesEveryMutatingStep(t *testing.T) {
 	n := splitThen(t, 10, 20, 60, 70) // 1 = [0,50), 2 = [50,inf)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Prewrite a key on partition 2 BEFORE the seal, so a lock exists.
 	key := kv.VertexStubKey(2, 60)
-	pw := txn.PrewriteCommand(2, []txn.Mutation{{Key: key, Value: []byte("v"), Kind: txn.KindPut}}, key, 100, 60_000)
+	const startTS = 100
+	pw := txn.PrewriteCommand(2, []txn.Mutation{{Key: key, Value: []byte("v"), Kind: txn.KindPut}}, key, startTS, 60_000)
 	if err := n.WriteTxn(ctx, 2, pw); err != nil {
 		t.Fatalf("prewrite before seal: %v", err)
 	}
@@ -222,19 +229,24 @@ func TestASealBlocksPrewriteButNotCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A NEW prewrite is refused by the seal.
-	pw2 := txn.PrewriteCommand(2, []txn.Mutation{{Key: kv.VertexStubKey(2, 61), Value: []byte("w"), Kind: txn.KindPut}}, kv.VertexStubKey(2, 61), 200, 60_000)
+	// A NEW prewrite is refused.
+	pw2 := txn.PrewriteCommand(2, []txn.Mutation{{Key: kv.VertexStubKey(2, 61), Value: []byte("w"), Kind: txn.KindPut}},
+		kv.VertexStubKey(2, 61), 200, 60_000)
 	if err := n.WriteTxn(ctx, 2, pw2); !errors.Is(err, ErrSealed) {
 		t.Fatalf("prewrite after seal = %v, want ErrSealed", err)
 	}
-
-	// The COMMIT of the pre-seal transaction MUST go through -- not be
-	// rejected as sealed.
-	cm := txn.CommitCommand(2, [][]byte{key}, 100, 150)
-	if err := n.WriteTxn(ctx, 2, cm); err != nil {
-		if errors.Is(err, ErrSealed) {
-			t.Fatal("the seal rejected the commit of an in-flight transaction -- this is the drift")
-		}
-		t.Fatalf("commit through the seal: %v", err)
+	// And so is every other mutating step: the fence covers what the
+	// router will re-route, not only what it can abandon.
+	if err := n.WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{key}, startTS, 150)); !errors.Is(err, ErrSealed) {
+		t.Fatalf("commit after seal = %v, want ErrSealed", err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.RollbackCommand(2, [][]byte{key}, startTS)); !errors.Is(err, ErrSealed) {
+		t.Fatalf("rollback after seal = %v, want ErrSealed", err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.CheckPrimaryCommand(2, key, startTS, 60_000)); !errors.Is(err, ErrSealed) {
+		t.Fatalf("check primary after seal = %v, want ErrSealed", err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.ResolveCommand(2, key, startTS, txn.StatusRolledBack, 0)); !errors.Is(err, ErrSealed) {
+		t.Fatalf("resolve after seal = %v, want ErrSealed", err)
 	}
 }

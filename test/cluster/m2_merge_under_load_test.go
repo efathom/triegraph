@@ -10,6 +10,7 @@ import (
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/txn"
 )
 
 // GATE: a partition is merged away while writes are landing in it, and
@@ -132,6 +133,59 @@ func TestAMergeUnderLoadLosesNoAcknowledgedWrite(t *testing.T) {
 			t.Errorf("node %d: %d of %d acknowledged writes are missing from the merged partition (first: %d)",
 				n.ID(), len(missing), len(writes), missing[0])
 		}
+	}
+}
+
+// A transactional commit that lands before the seal is copied to EVERY
+// replica of the acceptor, and one that arrives after the seal is refused.
+// Those two facts are consistent only because the seal freezes the donor:
+// before the fence, a post-seal commit applied on the retained donor and
+// never reached the acceptor, so each replica copied a different state and
+// the bank total tore.
+func TestATransactionalCommitSurvivesAMergeOnEveryReplica(t *testing.T) {
+	c := Start(t, 3, 1)
+	const cut = 1 << 62
+	c.SplitPartition(t, 1, 2, cut)
+	c.WaitForLeader(t, 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	k := key(cut + 1)
+	const startTS, commitTS = 1000, 1500
+	if err := c.Leader(2).WriteTxn(ctx, 2, txn.PrewriteCommand(2,
+		[]txn.Mutation{{Key: k, Value: []byte("v"), Kind: txn.KindPut}}, k, startTS, 60_000)); err != nil {
+		t.Fatalf("prewrite on the donor: %v", err)
+	}
+	if err := c.Leader(2).WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{k}, startTS, commitTS)); err != nil {
+		t.Fatalf("commit on the donor: %v", err)
+	}
+
+	if err := c.Leader(1).Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	Eventually(t, "the merged partition to converge", func() bool { return converged(t, c, 1) })
+
+	// Every replica's acceptor holds the decision, not just the leader's.
+	for _, n := range c.Nodes() {
+		if err := n.Read(1, func(x *kv.Txn) error {
+			rec, ts, found, err := txn.LatestWrite(x, 1, k, ^uint64(0))
+			if err != nil {
+				return err
+			}
+			if !found || rec.StartTS != startTS || ts != commitTS {
+				t.Errorf("node %d: acceptor record = %+v,%d,%v; want start %d at %d",
+					n.ID(), rec, ts, found, startTS, commitTS)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A commit arriving after the seal is refused, rather than written to
+	// the retained donor where no reader will look for it.
+	if err := c.Node(1).WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{k}, startTS, commitTS+1)); !errors.Is(err, cluster.ErrSealed) {
+		t.Errorf("post-seal commit = %v, want ErrSealed", err)
 	}
 }
 

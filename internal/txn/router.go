@@ -1,6 +1,22 @@
 package txn
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrMoved means the partition that received a step no longer owns the
+// key: a split or merge moved it. It is RETRYABLE BY CONSTRUCTION — the
+// data is intact on the key's new owner and only the client's route is
+// stale. The cluster layer maps its stale-route and sealed refusals to
+// this sentinel; the coordinator re-routes by the key's fresh RouteKey and
+// retries until the step's context ends. See
+// internal_docs/adr/0002-topology-fence-and-reroute.md.
+//
+// A step that returns ErrMoved has NOT applied. A step may return any
+// other error having applied, or not (a network failure is unknown); only
+// ErrMoved carries the guarantee that a re-route is safe.
+var ErrMoved = errors.New("txn: key moved to another partition")
 
 // Router is how a coordinator reaches partitions.
 //

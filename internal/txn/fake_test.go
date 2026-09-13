@@ -23,10 +23,33 @@ type fakeRouter struct {
 	s     *kv.Store
 	route func(key []byte) uint32
 
+	// moved makes every step against a partition fail with ErrMoved, as a
+	// sealed merge donor does: the old pid refuses and the route function
+	// already points at the new owner. onRefuse is the test's cue to move
+	// the route, the way a directory refresh would.
+	moved    map[uint32]bool
+	onRefuse func(pid uint32)
+
 	// failCommitAfter aborts the coordinator partway through phase 2, which
 	// is how the crash-recovery tests produce an in-doubt transaction.
 	failCommitAfter int
 	commits         int
+}
+
+// movedNow reports whether pid refuses a step, and runs the test's refusal
+// hook. The hook is called with f.mu NOT held: it moves the route, and a
+// hook that took the lock the refusing step holds would deadlock.
+func (f *fakeRouter) movedNow(pid uint32) bool {
+	f.mu.Lock()
+	moved, hook := f.moved[pid], f.onRefuse
+	f.mu.Unlock()
+	if !moved {
+		return false
+	}
+	if hook != nil {
+		hook(pid)
+	}
+	return true
 }
 
 func newFakeRouter(t *testing.T, route func([]byte) uint32) *fakeRouter {
@@ -40,6 +63,9 @@ func (f *fakeRouter) RouteKey(_ context.Context, key []byte) (uint32, error) {
 
 func (f *fakeRouter) Prewrite(_ context.Context, pid uint32, muts []Mutation,
 	primary []byte, startTS, ttl uint64) error {
+	if f.movedNow(pid) {
+		return ErrMoved
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.s.Update(func(x *kv.Txn) error {
@@ -48,6 +74,9 @@ func (f *fakeRouter) Prewrite(_ context.Context, pid uint32, muts []Mutation,
 }
 
 func (f *fakeRouter) Commit(_ context.Context, pid uint32, keys [][]byte, startTS, commitTS uint64) error {
+	if f.movedNow(pid) {
+		return ErrMoved
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failCommitAfter > 0 && f.commits >= f.failCommitAfter {
@@ -60,6 +89,9 @@ func (f *fakeRouter) Commit(_ context.Context, pid uint32, keys [][]byte, startT
 }
 
 func (f *fakeRouter) Rollback(_ context.Context, pid uint32, keys [][]byte, startTS uint64) error {
+	if f.movedNow(pid) {
+		return ErrMoved
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.s.Update(func(x *kv.Txn) error {
@@ -68,9 +100,12 @@ func (f *fakeRouter) Rollback(_ context.Context, pid uint32, keys [][]byte, star
 }
 
 func (f *fakeRouter) Resolve(_ context.Context, key []byte, l Lock, nowMillis uint64) (Status, error) {
+	primaryPID := f.route(l.Primary)
+	if f.movedNow(primaryPID) {
+		return StatusPending, ErrMoved
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	primaryPID := f.route(l.Primary)
 	var (
 		st       Status
 		commitTS uint64
@@ -92,6 +127,10 @@ func (f *fakeRouter) Resolve(_ context.Context, key []byte, l Lock, nowMillis ui
 }
 
 func (f *fakeRouter) Get(_ context.Context, key []byte, readTS uint64) ([]byte, bool, error) {
+	pid := f.route(key)
+	if f.movedNow(pid) {
+		return nil, false, ErrMoved
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var (
@@ -99,7 +138,6 @@ func (f *fakeRouter) Get(_ context.Context, key []byte, readTS uint64) ([]byte, 
 		found bool
 		gerr  error
 	)
-	pid := f.route(key)
 	if err := f.s.ViewAt(0, func(x *kv.Txn) error {
 		val, found, gerr = Get(x, pid, key, readTS)
 		return nil
@@ -107,6 +145,47 @@ func (f *fakeRouter) Get(_ context.Context, key []byte, readTS uint64) ([]byte, 
 		return nil, false, err
 	}
 	return val, found, gerr
+}
+
+// record reads a key's newest decision out of a partition, for tests that
+// assert where a re-routed step landed.
+func (f *fakeRouter) record(pid uint32, key []byte) (WriteRecord, uint64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var (
+		rec   WriteRecord
+		ts    uint64
+		found bool
+		lerr  error
+	)
+	verr := f.s.ViewAt(0, func(x *kv.Txn) error {
+		rec, ts, found, lerr = LatestWrite(x, pid, key, ^uint64(0))
+		return lerr
+	})
+	if verr != nil {
+		return WriteRecord{}, 0, false, verr
+	}
+	return rec, ts, found, lerr
+}
+
+// lock reads a key's lock out of a partition, for tests that assert an old
+// owner was left clean.
+func (f *fakeRouter) lock(pid uint32, key []byte) (Lock, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var (
+		l    Lock
+		ok   bool
+		lerr error
+	)
+	verr := f.s.ViewAt(0, func(x *kv.Txn) error {
+		l, ok, lerr = ReadLock(x, pid, key)
+		return lerr
+	})
+	if verr != nil {
+		return Lock{}, false, verr
+	}
+	return l, ok, lerr
 }
 
 func (f *fakeRouter) commitCount() int {

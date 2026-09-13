@@ -197,20 +197,24 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 // rejection is identical on every replica, which is exactly why it is safe
 // to report it to the proposer instead of treating it as a fault.
 func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
-	// The seal blocks only NEW work. A prewrite adds a lock and a value the
-	// merge's copy (taken at the seal) would miss, so it is refused --
-	// stale-routed to wherever the partition lives now. But COMMIT,
-	// ROLLBACK, RESOLVE and CHECK_PRIMARY only RESOLVE a transaction that
-	// already prewrote before the seal: its lock and value are in the copy,
-	// and letting the resolution apply on the still-live donor writes the
-	// commit record, which ExtractRange (which copies TagTxnWrite from the
-	// donor's current state) then carries to the acceptor. Rejecting these
-	// was the drift: a cross-partition transfer whose secondary sat on a
-	// sealing donor never committed there, so half the transfer was lost.
-	if c.GetOp() == rpc.TxnOp_TXN_OP_PREWRITE {
-		if err := n.requireUnsealed(pid); err != nil {
-			return n.rejectTxn(pid, index, c.GetStoreTs(), err)
-		}
+	// A seal fences EVERY mutating step: prewrite, commit, rollback and
+	// resolve alike. The donor's state at the seal entry is then a cut that
+	// every acceptor replica extracts identically, so no post-seal record
+	// can miss a copy. That is what makes the merge copy deterministic --
+	// see internal_docs/adr/0002-topology-fence-and-reroute.md.
+	//
+	// #52 let COMMIT/RESOLVE/CHECK_PRIMARY through the seal because
+	// rejecting the commit of an in-flight 2PC lost half a transfer. That
+	// loss was real, but its cause was the DROP, not the refusal: the
+	// ceremony of the drift was a refusal nobody retried. The refusal
+	// returned here goes to the client, the router maps it to
+	// txn.ErrMoved and invalidates the directory, and the coordinator
+	// re-routes the step to the key's new owner and retries. A commit that
+	// applied before the seal is in the copy and the retry finds no lock
+	// (idempotent); a commit refused after the seal has not happened
+	// anywhere, and the acceptor holds the copied lock and value for it.
+	if err := n.requireUnsealed(pid); err != nil {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	var verdict error
 	ops, err := n.data.Simulate(func(x *kv.Txn) error {

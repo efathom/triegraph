@@ -7,8 +7,110 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/txn"
 )
+
+// unreachableClient is a PD client that answers nothing: these tests never
+// route, and only need the client's invalidation to be a no-op rather than
+// a nil dereference.
+func unreachableClient(t *testing.T) *pd.Client {
+	t.Helper()
+	cli, err := pd.NewClient(
+		map[uint64]string{1: "127.0.0.1:1"},
+		pd.ClientOptions{Timeout: 50 * time.Millisecond},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
+}
+
+// A step refused by a sealed donor is reported as txn.ErrMoved — the
+// contract that says "this did NOT apply; re-route me". Without the
+// sentinel the coordinator would have to infer from a message whether a
+// refusal was safe to retry, and guessing wrong is how half a transfer is
+// lost.
+func TestTxnRouterReportsASealedDonorAsMoved(t *testing.T) {
+	n := splitThen(t, 10, 60)
+	r := &TxnRouter{Node: n, PD: unreachableClient(t)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key := kv.VertexStubKey(2, 60)
+	if err := r.Prewrite(ctx, 2,
+		[]txn.Mutation{{Key: key, Value: []byte("v"), Kind: txn.KindPut}}, key, 100, 60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.seal(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Commit(ctx, 2, [][]byte{key}, 100, 150); !errors.Is(err, txn.ErrMoved) {
+		t.Fatalf("commit against a sealed donor = %v, want txn.ErrMoved", err)
+	}
+}
+
+// A read routed to a sealed donor — the window where the merge has
+// happened but the reader's directory has not caught up — is refused as
+// moved. The pre-merge value is still physically present in the donor, so
+// serving it was the lost update: a read-modify-write transfer writes the
+// stale base back, and prewrite has no reason to object.
+func TestReadFromASealedDonorIsRefused(t *testing.T) {
+	n := splitThen(t, 10, 60)
+	r := &TxnRouter{Node: n, PD: unreachableClient(t)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key := kv.VertexStubKey(2, 60)
+	const startTS, commitTS = 100, 150
+	if err := n.WriteTxn(ctx, 2, txn.PrewriteCommand(2,
+		[]txn.Mutation{{Key: key, Value: []byte("old"), Kind: txn.KindPut}}, key, startTS, 60_000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{key}, startTS, commitTS)); err != nil {
+		t.Fatal(err)
+	}
+	// Before the seal the donor is a legitimate owner and serves the read.
+	got, found, err := r.getFrom(ctx, 2, key, commitTS)
+	if err != nil || !found || string(got) != "old" {
+		t.Fatalf("read before the seal = %q,%v,%v; want old", got, found, err)
+	}
+
+	if _, err := n.seal(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.getFrom(ctx, 2, key, commitTS); !errors.Is(err, txn.ErrMoved) {
+		t.Fatalf("read from a sealed donor = %v, want txn.ErrMoved", err)
+	}
+}
+
+// The refusal must not overreach: once the merge has copied the rows, the
+// acceptor serves the value the reader should have been routed to.
+func TestReadFromTheAcceptorAfterAMergeServesTheCopiedValue(t *testing.T) {
+	n := splitThen(t, 10, 60)
+	r := &TxnRouter{Node: n, PD: unreachableClient(t)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key := kv.VertexStubKey(2, 60)
+	const startTS, commitTS = 100, 150
+	if err := n.WriteTxn(ctx, 2, txn.PrewriteCommand(2,
+		[]txn.Mutation{{Key: key, Value: []byte("old"), Kind: txn.KindPut}}, key, startTS, 60_000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{key}, startTS, commitTS)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := r.getFrom(ctx, 1, key, commitTS)
+	if err != nil || !found || string(got) != "old" {
+		t.Fatalf("read from the acceptor = %q,%v,%v; want the copied old", got, found, err)
+	}
+}
 
 // A step for a partition this node does not host cannot be forwarded — txn
 // steps replicate only on a hosting node's group — so it must fail LOUDLY,

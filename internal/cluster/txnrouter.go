@@ -211,6 +211,11 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 		// any barrier cached for this partition was established under
 		// the old range. Drop it: the retry re-establishes.
 		r.invalidate(pid)
+		// ErrMoved guarantees the step did NOT apply: the partition
+		// refused it as stale-routed or sealed. The coordinator re-routes
+		// by the key's fresh route and retries. See
+		// internal_docs/adr/0002-topology-fence-and-reroute.md.
+		return fmt.Errorf("%w: %w", txn.ErrMoved, err)
 	}
 	if errors.Is(err, ErrNotHosted) {
 		// Not a stale route but a wrong node: this router sent a step
@@ -316,21 +321,37 @@ func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte,
 	if vid, ok := kv.OwnerVID(key); ok {
 		driftLog("[DEBUG-drift] Get vid=%d readTS=%d routed_pid=%d", vid, readTS, pid)
 	}
+	return r.getFrom(ctx, pid, key, readTS)
+}
+
+// getFrom reads one key from the partition a route chose.
+//
+// Two checks, and they prove different things. The barrier proves the local
+// replica has applied everything the partition had committed when the
+// barrier was issued — freshness. The seal check proves the partition still
+// OWNS the key: a merged-away donor keeps its rows for the retention window
+// and would otherwise answer for a vertex it no longer holds, with
+// pre-merge data, and a read-modify-write transfer then writes that stale
+// base back — a lost update no barrier can catch. The barrier also makes
+// the seal check race-free: the seal is committed in the donor's own log
+// before any merge can complete, so a barrier taken after the directory
+// moved guarantees this replica has applied it.
+func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
+	if err := r.barrier(ctx, pid, readTS); err != nil {
+		return nil, false, err
+	}
+	if _, sealed, err := r.Node.sealIndex(pid); err != nil {
+		return nil, false, err
+	} else if sealed {
+		r.PD.InvalidateDirectory()
+		r.invalidate(pid)
+		return nil, false, fmt.Errorf("%w: partition %d is sealed for a merge", txn.ErrMoved, pid)
+	}
 	var (
 		val   []byte
 		found bool
 		gerr  error
 	)
-	// A read barrier first. Node.Read is LOCAL, and a replica that has not
-	// applied a commit at or below readTS would silently omit it — the read
-	// would return a snapshot that never existed. Worse, a transfer is
-	// read-modify-write: a stale base is written back, and prewrite does
-	// not object because its conflict check looks for commits AFTER
-	// start_ts while the missed one committed before. That is a lost
-	// update, and it is how value disappears from a bank workload.
-	if err := r.barrier(ctx, pid, readTS); err != nil {
-		return nil, false, err
-	}
 	if err := r.Node.Read(pid, func(x *kv.Txn) error {
 		val, found, gerr = txn.Get(x, pid, key, readTS)
 		return nil
