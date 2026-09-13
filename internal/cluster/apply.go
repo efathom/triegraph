@@ -197,8 +197,20 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 // rejection is identical on every replica, which is exactly why it is safe
 // to report it to the proposer instead of treating it as a fault.
 func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
-	if err := n.requireUnsealed(pid); err != nil {
-		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+	// The seal blocks only NEW work. A prewrite adds a lock and a value the
+	// merge's copy (taken at the seal) would miss, so it is refused --
+	// stale-routed to wherever the partition lives now. But COMMIT,
+	// ROLLBACK, RESOLVE and CHECK_PRIMARY only RESOLVE a transaction that
+	// already prewrote before the seal: its lock and value are in the copy,
+	// and letting the resolution apply on the still-live donor writes the
+	// commit record, which ExtractRange (which copies TagTxnWrite from the
+	// donor's current state) then carries to the acceptor. Rejecting these
+	// was the drift: a cross-partition transfer whose secondary sat on a
+	// sealing donor never committed there, so half the transfer was lost.
+	if c.GetOp() == rpc.TxnOp_TXN_OP_PREWRITE {
+		if err := n.requireUnsealed(pid); err != nil {
+			return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+		}
 	}
 	var verdict error
 	ops, err := n.data.Simulate(func(x *kv.Txn) error {

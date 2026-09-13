@@ -9,6 +9,7 @@ import (
 	"triegraph/internal/kv"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/txn"
 )
 
 // A split's entry can replay after a crash at any point in applySplit, and
@@ -198,5 +199,42 @@ func TestARetiredConfigPartitionIsNotResurrected(t *testing.T) {
 	}
 	if retired, _ := n2.isRetired(2); !retired {
 		t.Error("the tombstone did not survive the restart")
+	}
+}
+
+// A seal must block a NEW prewrite but let a COMMIT of an already-prewritten
+// transaction through. Rejecting the commit was the conservation drift: a
+// cross-partition transfer whose secondary sat on a sealing donor never
+// committed there, losing half the transfer.
+func TestASealBlocksPrewriteButNotCommit(t *testing.T) {
+	n := splitThen(t, 10, 20, 60, 70) // 1 = [0,50), 2 = [50,inf)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Prewrite a key on partition 2 BEFORE the seal, so a lock exists.
+	key := kv.VertexStubKey(2, 60)
+	pw := txn.PrewriteCommand(2, []txn.Mutation{{Key: key, Value: []byte("v"), Kind: txn.KindPut}}, key, 100, 60_000)
+	if err := n.WriteTxn(ctx, 2, pw); err != nil {
+		t.Fatalf("prewrite before seal: %v", err)
+	}
+
+	if _, err := n.seal(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	// A NEW prewrite is refused by the seal.
+	pw2 := txn.PrewriteCommand(2, []txn.Mutation{{Key: kv.VertexStubKey(2, 61), Value: []byte("w"), Kind: txn.KindPut}}, kv.VertexStubKey(2, 61), 200, 60_000)
+	if err := n.WriteTxn(ctx, 2, pw2); !errors.Is(err, ErrSealed) {
+		t.Fatalf("prewrite after seal = %v, want ErrSealed", err)
+	}
+
+	// The COMMIT of the pre-seal transaction MUST go through -- not be
+	// rejected as sealed.
+	cm := txn.CommitCommand(2, [][]byte{key}, 100, 150)
+	if err := n.WriteTxn(ctx, 2, cm); err != nil {
+		if errors.Is(err, ErrSealed) {
+			t.Fatal("the seal rejected the commit of an in-flight transaction -- this is the drift")
+		}
+		t.Fatalf("commit through the seal: %v", err)
 	}
 }
