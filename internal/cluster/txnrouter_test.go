@@ -112,6 +112,45 @@ func TestReadFromTheAcceptorAfterAMergeServesTheCopiedValue(t *testing.T) {
 	}
 }
 
+// A read routed to a partition that has since narrowed its range (a split
+// parent) is refused as moved, not answered from rows the child now owns —
+// on a managed store those rows can still be there at an older timestamp,
+// and a read-modify-write transfer would write them back. The key's new
+// partition serves the value.
+func TestReadRefusesAKeyOutsideTheRoutedRange(t *testing.T) {
+	n := splitThen(t, 10, 60, 160) // 1 = [0,50), 2 = [50,inf)
+	r := &TxnRouter{Node: n, PD: unreachableClient(t)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key60, key160 := kv.VertexStubKey(1, 60), kv.VertexStubKey(1, 160)
+	const startTS, commitTS = 100, 150
+	if err := n.WriteTxn(ctx, 2, txn.PrewriteCommand(2, []txn.Mutation{
+		{Key: key60, Value: []byte("v60"), Kind: txn.KindPut},
+		{Key: key160, Value: []byte("v160"), Kind: txn.KindPut},
+	}, key60, startTS, 60_000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.WriteTxn(ctx, 2, txn.CommitCommand(2, [][]byte{key60, key160}, startTS, commitTS)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Split partition 2 at 100: key160 moves to partition 3, key60 stays.
+	if err := n.Split(ctx, 2, 3, 100); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "partition 3 to elect", func() bool { return n.LeaderID(3) != 0 })
+	if got, found, err := r.getFrom(ctx, 3, key160, commitTS); err != nil || !found || string(got) != "v160" {
+		t.Fatalf("read from the child = %q,%v,%v; want v160", got, found, err)
+	}
+	if got, found, err := r.getFrom(ctx, 2, key60, commitTS); err != nil || !found || string(got) != "v60" {
+		t.Fatalf("read of a key still owned = %q,%v,%v; want v60", got, found, err)
+	}
+	if _, _, err := r.getFrom(ctx, 2, key160, commitTS); !errors.Is(err, txn.ErrMoved) {
+		t.Fatalf("read of a moved key from the parent = %v, want txn.ErrMoved", err)
+	}
+}
+
 // A step for a partition this node does not host cannot be forwarded — txn
 // steps replicate only on a hosting node's group — so it must fail LOUDLY,
 // naming the partition, this node, and the holder, rather than surfacing a

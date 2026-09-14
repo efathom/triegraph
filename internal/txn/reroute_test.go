@@ -105,6 +105,79 @@ func TestPrewriteReroutesAMovedOnePCPartition(t *testing.T) {
 	}
 }
 
+// A split that scatters one step's keys no longer aborts the transaction:
+// prewrite and commit are re-routed per key, and the primary is staged and
+// committed before any secondary even when the split sends the primary to a
+// HIGHER partition id (so pid order cannot be what provides the ordering).
+func TestCommitReroutesScatteredKeysKeepingPrimaryFirst(t *testing.T) {
+	a, b := []byte("a"), []byte("b") // a is the primary: keys are sorted first
+	var routeA, routeB atomic.Uint32
+	routeA.Store(2)
+	routeB.Store(2)
+	r := newFakeRouter(t, func(k []byte) uint32 {
+		if bytes.Equal(k, a) {
+			return routeA.Load()
+		}
+		return routeB.Load()
+	})
+	r.moved = map[uint32]bool{2: true}
+	r.onRefuse = func(pid uint32) {
+		if pid == 2 {
+			// The split scatters the group: the primary goes to the higher
+			// id, the secondary to the lower.
+			routeA.Store(3)
+			routeB.Store(1)
+		}
+	}
+	c := NewCoordinator(newFakeTSO(), r, 3000)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTS := tx.StartTS()
+	tx.Set(a, []byte("A"))
+	tx.Set(b, []byte("B"))
+	commitTS, err := tx.Commit(ctx)
+	if err != nil {
+		t.Fatalf("commit after the scatter: %v", err)
+	}
+
+	// The ORDER is the assertion: the primary's lock was staged before the
+	// secondary's, or a resolver meeting the secondary with no primary
+	// would wrongly conclude the transaction was rolled back.
+	order := r.applied()
+	if len(order) < 2 || order[0] != "prewrite a@3" {
+		t.Fatalf("prewrite order = %v; want the primary a@3 first", order)
+	}
+
+	// The decision is synchronous: the primary's record exists before
+	// Commit returns. The secondary may still be in flight.
+	if rec, ts, found, err := r.record(3, a); err != nil || !found || rec.StartTS != startTS || ts != commitTS {
+		t.Fatalf("primary record = %+v,%d,%v,%v; want start %d at %d", rec, ts, found, err, startTS, commitTS)
+	}
+	r.waitForQuiet(t)
+	if rec, ts, found, err := r.record(1, b); err != nil || !found || rec.StartTS != startTS || ts != commitTS {
+		t.Fatalf("secondary record = %+v,%d,%v,%v; want start %d at %d", rec, ts, found, err, startTS, commitTS)
+	}
+	if _, ok, err := r.lock(2, a); err != nil || ok {
+		t.Fatalf("old owner holds a lock: %v,%v", ok, err)
+	}
+
+	rd, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{"a": "A", "b": "B"} {
+		got, ok, err := rd.Get(ctx, []byte(k))
+		if err != nil || !ok || string(got) != want {
+			t.Errorf("%s = %q,%v,%v; want %q", k, got, ok, err, want)
+		}
+	}
+}
+
 // A read refused because the routed partition is a merged-away donor is
 // retried, not returned as an error — and it reads the new owner's value,
 // never the pre-merge donor's. A lost update arrives exactly here: the
