@@ -47,10 +47,17 @@ type Node struct {
 	lru   *list.List
 	cap   int
 
+	// ownsStore is set by Open and not by Attach: only a node that opened
+	// the store closes it. See Attach.
+	ownsStore bool
+
 	snapMu   sync.RWMutex
-	snapshot *index.Ring         // Tier-1 immutable snapshot
-	delta    *index.Ring         // Tier-0 delta run (reserved for M2)
-	dirty    map[uint64]struct{} // vertices written since the snapshot
+	snapshot *index.Ring // Tier-1 immutable snapshot
+	// snapshotTS is the read timestamp the current snapshot was built at;
+	// 0 means latest, which is all an unmanaged store has.
+	snapshotTS uint64
+	delta      *index.Ring         // Tier-0 delta run (reserved for M2)
+	dirty      map[uint64]struct{} // vertices written since the snapshot
 	// rebuilding is true between a rebuild clearing the dirty set and that
 	// rebuild publishing its Ring. See tracksDirt.
 	rebuilding bool
@@ -96,6 +103,7 @@ func Open(opts Options) (*Node, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	n.ownsStore = true
 	return n, nil
 }
 
@@ -103,9 +111,8 @@ func Open(opts Options) (*Node, error) {
 //
 // The distributed engine needs this: a cluster.Node already holds the data
 // store for every partition it serves, and opening a second Badger instance
-// on the same directory would fail outright. Note that Close on a node
-// built this way still closes the store — the distributed engine therefore
-// does not call it.
+// on the same directory would fail outright. Close on a node built this way
+// releases the snapshot and walk tables but leaves the store to its owner.
 func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
 	cat, err := catalog.Open(s, pid)
 	if err != nil {
@@ -151,6 +158,9 @@ func (n *Node) Close() error {
 		n.delta = nil
 	}
 	n.snapMu.Unlock()
+	if !n.ownsStore {
+		return nil
+	}
 	return n.store.Close()
 }
 

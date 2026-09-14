@@ -1,0 +1,173 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"triegraph/internal/cluster"
+	"triegraph/internal/pd"
+	"triegraph/internal/sampling"
+)
+
+// ServingOptions tunes the sampling side of a node.
+type ServingOptions struct {
+	// MinRebuildInterval bounds how often RefreshSnapshot may rebuild one
+	// partition's Ring. 0 means 30 s.
+	MinRebuildInterval time.Duration
+	// MaxPinnedRuns is passed to OpenSampler. 0 means 4096.
+	MaxPinnedRuns int
+}
+
+// Serving holds a per-partition server.Node for every partition this
+// cluster node hosts, each owning a Ring snapshot, for the sampling
+// service. The daemon has one Node (hosted[0]) for the query engine and
+// PIE reads Badger cursors; the Ring, which sampling needs, exists per
+// partition only here.
+type Serving struct {
+	cn   *cluster.Node
+	pc   *pd.Client
+	opts ServingOptions
+
+	mu    sync.Mutex
+	parts map[uint32]*servedPartition
+}
+
+type servedPartition struct {
+	node      *Node
+	building  sync.Mutex // one rebuild at a time per partition
+	lastBuild time.Time  // guarded by building
+}
+
+func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
+	if opts.MinRebuildInterval <= 0 {
+		opts.MinRebuildInterval = 30 * time.Second
+	}
+	if opts.MaxPinnedRuns <= 0 {
+		opts.MaxPinnedRuns = 4096
+	}
+	return &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{}}
+}
+
+var _ sampling.Local = (*Serving)(nil)
+
+// Hosts reports whether this node holds pid, as a voter or a learner.
+func (s *Serving) Hosts(pid uint32) bool {
+	for _, p := range s.cn.Partitions() {
+		if p == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// Partition returns the served node for pid, attaching it on first use.
+func (s *Serving) Partition(pid uint32) (*Node, error) {
+	p, err := s.partition(pid)
+	if err != nil {
+		return nil, err
+	}
+	return p.node, nil
+}
+
+func (s *Serving) partition(pid uint32) (*servedPartition, error) {
+	if !s.Hosts(pid) {
+		return nil, fmt.Errorf("server: partition %d is not hosted here", pid)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.parts[pid]; ok {
+		return p, nil
+	}
+	n, err := Attach(s.cn.Store(), pid, 0)
+	if err != nil {
+		return nil, err
+	}
+	p := &servedPartition{node: n}
+	s.parts[pid] = p
+	return p, nil
+}
+
+// readTS picks the timestamp a rebuild reads at: PD's on a managed store
+// with a control plane, 0 (latest) otherwise.
+func (s *Serving) readTS(ctx context.Context) (uint64, error) {
+	if s.pc == nil || !s.cn.Store().Managed() {
+		return 0, nil
+	}
+	return s.pc.Timestamp(ctx)
+}
+
+// rebuild builds pid's Ring at a fresh timestamp. Caller holds p.building.
+func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
+	ts, err := s.readTS(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.node.RebuildSnapshotAt(ctx, ts); err != nil {
+		return err
+	}
+	p.lastBuild = time.Now()
+	return nil
+}
+
+// ensureSnapshot builds pid's Ring if it has none.
+func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error) {
+	p, err := s.partition(pid)
+	if err != nil {
+		return nil, err
+	}
+	p.building.Lock()
+	defer p.building.Unlock()
+	if !p.lastBuild.IsZero() {
+		return p.node, nil
+	}
+	if err := s.rebuild(ctx, p); err != nil {
+		return nil, err
+	}
+	return p.node, nil
+}
+
+// Open implements sampling.Local: a sampler over pid's current snapshot.
+func (s *Serving) Open(ctx context.Context, pid uint32, etypes []uint16) (sampling.LocalSampler, uint64, error) {
+	n, err := s.ensureSnapshot(ctx, pid)
+	if err != nil {
+		return nil, 0, err
+	}
+	smp, _, err := n.OpenSampler(etypes, s.opts.MaxPinnedRuns)
+	if err != nil {
+		return nil, 0, err
+	}
+	return smp, n.SnapshotTS(), nil
+}
+
+// Refresh rebuilds pid's Ring at a fresh timestamp, no more often than
+// MinRebuildInterval; inside the interval it reports the current
+// timestamp and an error saying when the next is allowed.
+func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
+	p, err := s.partition(pid)
+	if err != nil {
+		return 0, err
+	}
+	p.building.Lock()
+	defer p.building.Unlock()
+	if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
+		return p.node.SnapshotTS(), fmt.Errorf("server: partition %d was rebuilt %s ago; next allowed in %s",
+			pid, since.Round(time.Millisecond), (s.opts.MinRebuildInterval - since).Round(time.Millisecond))
+	}
+	if err := s.rebuild(ctx, p); err != nil {
+		return 0, err
+	}
+	return p.node.SnapshotTS(), nil
+}
+
+// Close closes every attached node. The store belongs to the cluster node
+// and stays open.
+func (s *Serving) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for pid, p := range s.parts {
+		_ = p.node.Close()
+		delete(s.parts, pid)
+	}
+}
