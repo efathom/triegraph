@@ -50,6 +50,7 @@ message SampleBlock {
   bytes frontier = 3;              // fixed64[]: this hop's input vertices, degree-0 included
   repeated PartitionSnapshot snapshots = 4;
   repeated FeatureRef features = 5;
+  uint32 unrouted = 6;             // frontier vertices no partition's range holds; dropped
 }
 
 message HopRequest {
@@ -67,7 +68,11 @@ message HopRequest {
 message HopResponse { bytes edges = 1; fixed64 snapshot_ts = 2; }
 
 message RefreshRequest { uint32 partition_id = 1; }
-message RefreshResponse { fixed64 snapshot_ts = 1; }
+message RefreshResponse {
+  fixed64 snapshot_ts = 1;         // the partition's snapshot after this call
+  bool rebuilt = 2;                // false: inside the rate limit, snapshot_ts is the existing one
+  string reason = 3;               // why not, when not rebuilt
+}
 
 message FeatureRequest { string group = 1; bytes vids = 2; }
 message FeatureBlock {
@@ -79,6 +84,12 @@ message GraphDelta {
   fixed64 ts = 1; uint32 partition_id = 2;
   bytes inserted = 3;              // packed edge columns, seed = src, hop = 0
   bytes deleted = 4;
-  bool resync = 5;                 // since_ts predates the ring: re-read from snapshot_ts
+  // resync: changes after since_ts were lost (the ring lapped the
+  // subscriber, or was born after them). Nothing older than this delta's
+  // ts is recoverable from the stream: call RefreshSnapshot, re-read the
+  // partition from the snapshot it reports, and subscribe again from that
+  // timestamp. snapshot_ts is the snapshot the node holds now, which may
+  // itself predate the loss.
+  bool resync = 5;
   fixed64 snapshot_ts = 6;
 }

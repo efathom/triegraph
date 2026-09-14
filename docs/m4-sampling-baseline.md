@@ -115,6 +115,29 @@ which a per-vertex edge-type index on the Ring would remove; that is a
 change to the Ring's format and is left for when a workload asks for
 every type at the target latency.
 
+## Limits worth knowing
+
+- **Deltas need a managed store.** `SubscribeDeltas` answers
+  `FAILED_PRECONDITION` on an unmanaged store: its change entries would
+  carry the Raft log index, which restarts at 1 in a partition a split
+  creates, so a cursor carried across the split would skip everything
+  until the new group's index caught up. A managed store's entries carry
+  PD's commit timestamps, which order across partitions. After a
+  `resync`, call `RefreshSnapshot`, re-read the partition from the
+  snapshot it reports, and subscribe again from that timestamp.
+- **Vertex ids are 47 bits in the Ring.** A partition whose range starts
+  at or above 2^47 cannot build a snapshot, and so cannot be sampled. The
+  cluster test harness tiles the keyspace evenly across 64 bits, which is
+  why the sampling tests give partitions explicit ranges.
+- **Every-type sampling is 5× the typed cost** (23 run-table probes per
+  frontier vertex); see above.
+- **`SET n.emb = [...]` from Cypher is not implemented.** Feature rows
+  reach the store through the loader (`--features`) only.
+- **Feature refs are held until the stream ends**, and a group's gather
+  region is sized for one copy of its rows: enough concurrent streams over
+  one group exhaust it, and the block fails `RESOURCE_EXHAUSTED` for the
+  trainer to retry.
+
 ## Not measured here
 
 - **Distributed p99 < 50 ms** (hops fanned out to other nodes over

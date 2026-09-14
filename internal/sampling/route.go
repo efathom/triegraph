@@ -1,6 +1,11 @@
 package sampling
 
-import "context"
+import (
+	"context"
+	"errors"
+
+	"triegraph/internal/pd"
+)
 
 // Router places vertices and names the node to ask for a partition.
 // Satisfied by the PD-directory adapter in pdrouter.go.
@@ -21,18 +26,23 @@ type bucket struct {
 	seedOf   []uint64
 }
 
-// bucketFrontier groups a frontier by partition. A vertex no partition
-// routes to is dropped and counted: the directory is the only authority
+// bucketFrontier groups a frontier by partition. A vertex no partition's
+// range holds is dropped and counted: the directory is the only authority
 // on placement, and guessing a partition would sample a vertex that is
-// not there and report nothing wrong.
-func bucketFrontier(ctx context.Context, r Router, frontier, seedOf []uint64) (map[uint32]*bucket, int) {
+// not there and report nothing wrong. Any other routing failure (the
+// directory could not be fetched at all) fails the hop: dropping the whole
+// frontier would be an empty block with OK on it.
+func bucketFrontier(ctx context.Context, r Router, frontier, seedOf []uint64) (map[uint32]*bucket, int, error) {
 	out := map[uint32]*bucket{}
 	unrouted := 0
 	for i, v := range frontier {
 		pid, err := r.Route(ctx, v)
-		if err != nil {
+		if errors.Is(err, pd.ErrNoRoute) {
 			unrouted++
 			continue
+		}
+		if err != nil {
+			return nil, 0, err
 		}
 		b := out[pid]
 		if b == nil {
@@ -42,5 +52,5 @@ func bucketFrontier(ctx context.Context, r Router, frontier, seedOf []uint64) (m
 		b.frontier = append(b.frontier, v)
 		b.seedOf = append(b.seedOf, seedOf[i])
 	}
-	return out, unrouted
+	return out, unrouted, nil
 }

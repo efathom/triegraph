@@ -257,6 +257,18 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 		if snap != nil {
 			m = uint64(snap.OutEdges())
 			mSource = "snapshot (deduplicated)"
+			// The counters are per-partition singletons that a split does
+			// not move, so a partition born of one has none and would
+			// see no edge types at all -- an edgeless graph. The snapshot
+			// knows which types it holds; the union covers both what the
+			// Ring has and what the counters say has been written since.
+			for _, et := range snap.OutEtypes() {
+				if !slices.Contains(all, et) {
+					all = append(all, et)
+				}
+			}
+			slices.Sort(all)
+			etypes = all
 		}
 	} else {
 		total, err := n.rawEdgeCount(etypes)

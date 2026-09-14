@@ -116,3 +116,33 @@ func TestHubDecodesAdjacencyOps(t *testing.T) {
 		t.Error("Hub.Wait returned with nothing new")
 	}
 }
+
+// A ring born after history, or reset by a snapshot install, tells a
+// subscriber from before that point to resync; one from at or after it
+// is served normally.
+func TestResetMarksEverythingBeforeItAsLost(t *testing.T) {
+	r := NewRing(8)
+	r.Append([]Entry{{TS: 5}, {TS: 6}})
+	r.Reset(20)
+	if out, resync, _ := r.Since(0, 10); !resync || len(out) != 0 {
+		t.Fatalf("since 0 after a reset at 20: %v resync=%v; want resync and nothing held", out, resync)
+	}
+	if _, resync, _ := r.Since(19, 10); !resync {
+		t.Error("since 19 < reset 20 should resync")
+	}
+	if _, resync, _ := r.Since(20, 10); resync {
+		t.Error("since 20 == reset should not resync")
+	}
+	r.Append([]Entry{{TS: 21}})
+	out, resync, next := r.Since(20, 10)
+	if resync || len(out) != 1 || next != 21 {
+		t.Errorf("after the reset: %v %v %d", out, resync, next)
+	}
+	// A second lap reports resync again for a cursor it lapped.
+	for ts := uint64(22); ts < 40; ts++ {
+		r.Append([]Entry{{TS: ts}})
+	}
+	if _, resync, _ := r.Since(21, 10); !resync {
+		t.Error("a subscriber lapped after the reset was not told to resync")
+	}
+}

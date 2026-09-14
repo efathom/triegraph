@@ -28,8 +28,9 @@ import (
 // service straight from its Node: no cluster, no PD.
 type benchLocal struct{ n *server.Node }
 
-func (b benchLocal) Hosted() []uint32      { return []uint32{b.n.PID()} }
-func (b benchLocal) Hosts(pid uint32) bool { return pid == b.n.PID() }
+func (b benchLocal) Hosted() []uint32         { return []uint32{b.n.PID()} }
+func (b benchLocal) Owns(uint32, uint64) bool { return true }
+func (b benchLocal) Hosts(pid uint32) bool    { return pid == b.n.PID() }
 func (b benchLocal) Open(_ context.Context, pid uint32, etypes []uint16) (sampling.LocalSampler, uint64, error) {
 	if pid != b.n.PID() {
 		return nil, 0, fmt.Errorf("partition %d is not this node's", pid)

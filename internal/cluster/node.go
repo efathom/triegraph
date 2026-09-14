@@ -60,9 +60,11 @@ type Node struct {
 	// and gone.
 	localTS atomic.Uint64
 
-	// listeners see every batch the state machine lands, after it lands.
-	// Guarded by mu. See OnApply.
-	listeners []ApplyListener
+	// listeners see every batch the state machine lands, after it lands;
+	// installListeners see a Raft snapshot replace a partition's state
+	// wholesale. Guarded by mu. See OnApply and OnSnapshotInstall.
+	listeners        []ApplyListener
+	installListeners []func(pid uint32, ts uint64)
 
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
@@ -246,6 +248,26 @@ func (n *Node) OnApply(fn ApplyListener) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.listeners = append(n.listeners, fn)
+}
+
+// OnSnapshotInstall registers a listener for a Raft snapshot install: the
+// partition's rows were replaced without passing through the apply path,
+// so an apply listener's view of the partition is stale through ts (the
+// newest version installed on a managed store, the log index otherwise).
+// Same rules as OnApply: quick, and no calls back into the node.
+func (n *Node) OnSnapshotInstall(fn func(pid uint32, ts uint64)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.installListeners = append(n.installListeners, fn)
+}
+
+func (n *Node) notifyInstalled(pid uint32, ts uint64) {
+	n.mu.RLock()
+	ls := n.installListeners
+	n.mu.RUnlock()
+	for _, fn := range ls {
+		fn(pid, ts)
+	}
 }
 
 // notifyApplied tells every listener about a landed batch. ts is the
@@ -588,6 +610,19 @@ func (n *Node) ReadAt(ts uint64, pid uint32, fn func(*kv.Txn) error) error {
 		return fmt.Errorf("cluster: partition %d: reading at a timestamp needs a managed store", pid)
 	}
 	return n.data.ViewAt(ts, fn)
+}
+
+// AppliedThrough is a timestamp at or above every commit this node has
+// applied to pid: a fresh one from the same source commits draw from (PD,
+// or the local counter) on a managed store, the applied log index
+// otherwise. A change feed born now marks its history as lost through
+// this. It mints a timestamp rather than reading the store's MaxVersion,
+// which Badger updates without synchronisation on its write path.
+func (n *Node) AppliedThrough(ctx context.Context, pid uint32) (uint64, error) {
+	if !n.data.Managed() {
+		return n.AppliedIndex(pid)
+	}
+	return n.commitTS(ctx, pid)
 }
 
 // CommitTSForTest exposes commitTS to the cluster test package, which

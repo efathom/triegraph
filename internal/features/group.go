@@ -58,7 +58,12 @@ type Group struct {
 	mu      sync.Mutex
 	scratch uint64 // next free byte of the gather region
 	live    int    // spans handed out and not yet released
-	closed  bool
+	// refs counts holders that may read the mapping (Acquire/Release);
+	// Close unmaps only when it drops to zero, so a reader streaming rows
+	// during a refresh never touches an unmapped page -- a fault there
+	// is a SIGBUS, not a recoverable error.
+	refs   int
+	closed bool
 }
 
 func (g *Group) width() int { return g.dims * g.dtype.Width() }
@@ -201,6 +206,29 @@ func mapFile(path string, size int, create bool) ([]byte, error) {
 	return buf, nil
 }
 
+// Acquire takes a reference for a reader that will hold views past the
+// call that got them; it fails once Close has been called. Every Acquire
+// is paired with a Release.
+func (g *Group) Acquire() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.refs++
+	return true
+}
+
+// Release drops a reference, unmapping if Close is waiting on it.
+func (g *Group) Release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refs--
+	if g.refs == 0 && g.closed {
+		_ = g.unmapLocked()
+	}
+}
+
 // Row is a zero-copy view of one vertex's row.
 func (g *Group) Row(vid uint64) ([]byte, bool) {
 	r, ok := g.index[vid]
@@ -277,7 +305,8 @@ func (g *Group) Gather(vids []uint64) (offset, length uint64, missing []uint64, 
 	return offset, need, missing, release, nil
 }
 
-// Close unmaps the file. Views handed out before are invalid after.
+// Close marks the group closed and unmaps the file once no reference
+// holds it. Views taken without a reference are invalid after.
 func (g *Group) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -285,7 +314,19 @@ func (g *Group) Close() error {
 		return nil
 	}
 	g.closed = true
-	return unix.Munmap(g.buf)
+	if g.refs > 0 {
+		return nil
+	}
+	return g.unmapLocked()
+}
+
+func (g *Group) unmapLocked() error {
+	if g.buf == nil {
+		return nil
+	}
+	err := unix.Munmap(g.buf)
+	g.buf = nil
+	return err
 }
 
 // sortRows orders rows by vid. Rows from a prefix scan arrive in key

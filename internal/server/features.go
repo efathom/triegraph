@@ -119,22 +119,29 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 	return nil
 }
 
-// group returns pid's group by name, once its snapshot exists; nil when
-// this partition holds no vector rows under that name. That is not an
-// error here: a label can be absent from a partition, and the catalog is
-// per partition, so nothing local can tell an empty group from a wrong
-// name. Refs answers with an empty ref; Bytes fails only when no routed
-// partition has the group.
+// group returns pid's group by name with a reference taken, once its
+// snapshot exists; nil when this partition holds no vector rows under that
+// name. That is not an error here: a label can be absent from a
+// partition, and the catalog is per partition, so nothing local can tell
+// an empty group from a wrong name. Refs answers with an empty ref; Bytes
+// fails only when no routed partition has the group. The caller releases
+// a non-nil group.
 func (s *Serving) group(ctx context.Context, pid uint32, name string) (*features.Group, error) {
 	if _, err := s.ensureSnapshot(ctx, pid); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.parts[pid].groups[name], nil
+	g := s.parts[pid].groups[name]
+	if g != nil && !g.Acquire() {
+		// Closed between the swap and here: only Serving.Close does that.
+		return nil, errors.New("server: serving is closed")
+	}
+	return g, nil
 }
 
-// Refs implements sampling.FeatureSource: one gathered span per call.
+// Refs implements sampling.FeatureSource: one gathered span per call,
+// held -- with the group's mapping -- until release.
 func (s *Serving) Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error) {
 	g, err := s.group(ctx, pid, group)
 	if err != nil {
@@ -143,9 +150,17 @@ func (s *Serving) Refs(ctx context.Context, pid uint32, group string, vids []uin
 	if g == nil {
 		return &rpc.FeatureRef{PartitionId: pid, Group: group}, func() {}, nil
 	}
-	off, length, missing, release, err := g.Gather(vids)
+	off, length, missing, releaseSpan, err := g.Gather(vids)
 	if err != nil {
+		g.Release()
+		if errors.Is(err, features.ErrScratchFull) {
+			err = fmt.Errorf("%w: %v", sampling.ErrFeaturesBusy, err)
+		}
 		return nil, nil, err
+	}
+	release := func() {
+		releaseSpan()
+		g.Release()
 	}
 	present := vids
 	if len(missing) > 0 {
@@ -208,7 +223,7 @@ func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit f
 	found := false
 	defer func() {
 		if !found && err == nil {
-			err = fmt.Errorf("server: no partition on this node has a feature group %q", group)
+			err = fmt.Errorf("%w: no partition on this node has %q", sampling.ErrNoFeatureGroup, group)
 		}
 	}()
 	for _, pid := range pids {
@@ -220,29 +235,38 @@ func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit f
 			continue
 		}
 		found = true
-		width := g.Dims() * g.DType().Width()
-		perBlock := max(featureBlockBytes/width, 1)
-		want := byPID[pid]
-		for len(want) > 0 {
-			chunk := want[:min(perBlock, len(want))]
-			want = want[len(chunk):]
-			tensor := make([]byte, 0, len(chunk)*width)
-			present := make([]uint64, 0, len(chunk))
-			for _, v := range chunk {
-				if r, ok := g.Row(v); ok {
-					tensor = append(tensor, r...)
-					present = append(present, v)
-				}
+		if err := s.streamGroup(g, byPID[pid], emit); err != nil {
+			g.Release()
+			return err
+		}
+		g.Release()
+	}
+	return nil
+}
+
+// streamGroup emits want's rows of g in blocks of at most featureBlockBytes.
+func (s *Serving) streamGroup(g *features.Group, want []uint64, emit func(*rpc.FeatureBlock) error) error {
+	width := g.Dims() * g.DType().Width()
+	perBlock := max(featureBlockBytes/width, 1)
+	for len(want) > 0 {
+		chunk := want[:min(perBlock, len(want))]
+		want = want[len(chunk):]
+		tensor := make([]byte, 0, len(chunk)*width)
+		present := make([]uint64, 0, len(chunk))
+		for _, v := range chunk {
+			if r, ok := g.Row(v); ok {
+				tensor = append(tensor, r...)
+				present = append(present, v)
 			}
-			if len(present) == 0 {
-				continue
-			}
-			if err := emit(&rpc.FeatureBlock{
-				Tensor: tensor, Dtype: rpc.DType(g.DType()), Rows: uint32(len(present)),
-				Dims: uint32(g.Dims()), Vids: sampling.EncodeVIDs(present),
-			}); err != nil {
-				return err
-			}
+		}
+		if len(present) == 0 {
+			continue
+		}
+		if err := emit(&rpc.FeatureBlock{
+			Tensor: tensor, Dtype: rpc.DType(g.DType()), Rows: uint32(len(present)),
+			Dims: uint32(g.Dims()), Vids: sampling.EncodeVIDs(present),
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

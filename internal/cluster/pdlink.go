@@ -167,6 +167,17 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 	return req
 }
 
+// ReportToPD heartbeats once, so PD's directory learns this node's
+// current topology now rather than at the next tick. Operators PD returns
+// are NOT applied: this is a report, not a scheduling round, which is
+// what a test that has just split a partition and wants the directory to
+// know needs -- the loop would also run PD's balancer, which merges a
+// tiny new partition straight back.
+func (n *Node) ReportToPD(ctx context.Context, c *pd.Client) error {
+	_, err := c.Heartbeat(ctx, n.heartbeatRequest())
+	return err
+}
+
 // StartPDLink runs the heartbeat loop until the node closes.
 //
 // Operators arrive in the heartbeat RESPONSE, so PD never dials a store.

@@ -246,7 +246,9 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 // moved edges as inserts under the new partition and deletes under the
 // old one -- the tiling a trainer's cached adjacency must follow.
 func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
-	c := StartWithSampling(t, 3, 1)
+	// Managed: deltas carry PD's commit timestamps, which is what keeps a
+	// cursor meaningful across the split below.
+	c := StartWithSampling(t, 3, 1, WithManagedStore())
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	conn, err := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(),
@@ -256,7 +258,21 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 	cl := rpc.NewSamplingClient(conn)
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	// The ring was born after the harness's own writes (the range records),
+	// so a subscriber from 0 is behind it and must be told so; one from a
+	// timestamp taken after the birth is not.
+	early, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, err := early.Recv(); err != nil || !d.GetResync() {
+		t.Fatalf("a subscriber from before the ring's birth got %v, %v; want resync", d, err)
+	}
+	since, err := c.PD.Client().Timestamp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +296,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 			t.Fatal(err)
 		}
 		if d.GetResync() {
-			t.Fatal("a subscriber from 0 on a fresh ring was told to resync")
+			t.Fatal("a subscriber from after the ring's birth was told to resync")
 		}
 		ins, _ := sampling.DecodeEdges(d.GetInserted())
 		for _, e := range ins {
@@ -308,7 +324,9 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	if d.GetPartitionId() != 1 || len(del) != 1 || del[0].Src != 5000 || del[0].Dst != 1 {
 		t.Fatalf("after the split partition 1 reported %v (deleted %v), want the moved edge deleted", d, del)
 	}
-	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{2}})
+	// Partition 2's ring was born by the split itself, with the moved rows
+	// as its first entries: nothing before them to have missed.
+	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{2}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,4 +338,91 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	if d.GetPartitionId() != 2 || len(ins) != 1 || ins[0].Src != 5000 || ins[0].Dst != 1 {
 		t.Fatalf("partition 2's first delta = %v (inserted %v), want the moved edge", d, ins)
 	}
+}
+
+// GATE: a partition that splits between a coordinator reading the
+// directory and asking for a hop refuses the vertices it no longer holds;
+// the coordinator re-routes them through a fresh directory, so the block
+// still tiles the frontier. Until PD has heard of the split the request
+// fails outright -- never a block short of some seeds with OK on it.
+func TestASplitMidRequestStillTilesTheFrontier(t *testing.T) {
+	c := StartWithSampling(t, 3, 1, WithManagedStore(), WithNonHostingNode())
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	for s := uint64(1); s <= 4; s++ {
+		vid := s
+		if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+				return err
+			}
+			return x.SetEdgeOut(1, vid, 3, 100+vid, 0, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.RefreshAllSnapshots(t)
+	req := &rpc.SampleRequest{Seeds: []uint64{1, 2, 3, 4}, Fanout: []uint32{1}, Seed: 1}
+	// The coordinator (a node hosting nothing) reads and caches the
+	// directory: one partition holds everything.
+	hops, _ := sampleFrom(t, c.Addr(4), req)
+	if len(hops[0]) != 4 {
+		t.Fatalf("before the split: %d edges, want 4", len(hops[0]))
+	}
+
+	// Vertices 3 and 4 move to partition 2. The holders' Rings for
+	// partition 1 still contain them until a refresh; ownership is what
+	// keeps them from being served from there.
+	c.SplitPartition(t, 1, 2, 3)
+
+	conn, err := grpc.NewClient(c.Addr(4), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	cl := rpc.NewSamplingClient(conn)
+	// Before PD has heard of the split: the coordinator's directory still
+	// says partition 1 holds everything, partition 1 refuses 3 and 4, the
+	// fresh directory says the same, and the request fails -- rather
+	// than a block short of two seeds.
+	stream, err := cl.SampleNeighbors(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("with PD behind the split: %v, want UNAVAILABLE", err)
+	}
+	Eventually(t, "the coordinator to sample across the split", func() bool {
+		// Tell PD; its directory adopts the split from the reported ranges.
+		for _, n := range c.Nodes() {
+			if err := n.ReportToPD(ctx, c.PD.Client()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stream, err := cl.SampleNeighbors(ctx, req)
+		if err != nil {
+			return false
+		}
+		b, err := stream.Recv()
+		if err != nil {
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("mid-split sample failed with %v, want UNAVAILABLE or a complete block", err)
+			}
+			return false
+		}
+		edges, _ := sampling.DecodeEdges(b.GetEdges())
+		per := map[uint64]bool{}
+		for _, e := range edges {
+			per[e.Seed] = true
+		}
+		if len(per) != 4 {
+			t.Fatalf("a block short of seeds was answered OK: seeds %v (unrouted %d, snapshots %v)",
+				per, b.GetUnrouted(), b.GetSnapshots())
+		}
+		snaps := b.GetSnapshots()
+		if len(snaps) != 2 || snaps[0].GetPartitionId() != 1 || snaps[1].GetPartitionId() != 2 {
+			t.Fatalf("snapshots = %v, want partitions 1 and 2", snaps)
+		}
+		return true
+	})
 }

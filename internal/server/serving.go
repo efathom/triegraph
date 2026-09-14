@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"triegraph/internal/cluster"
@@ -48,6 +49,11 @@ type servedPartition struct {
 	node      *Node
 	building  sync.Mutex // one rebuild at a time per partition
 	lastBuild time.Time  // guarded by building
+	// built is set once the first rebuild has published a Ring. Open
+	// checks it without the lock: a rebuild swaps the Ring atomically and
+	// the old one serves until then, so sampling must not queue behind a
+	// refresh that takes seconds.
+	built atomic.Bool
 	// groups is the current generation of feature groups, by name. Guarded
 	// by Serving.mu; replaced wholesale by buildGroups.
 	groups map[string]*features.Group
@@ -66,9 +72,27 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
 		hub: deltas.NewHub(opts.DeltaRingEntries)}
 	// Every batch from here on feeds the rings. Changes applied before
-	// this point are in the snapshot a subscriber starts from, not in
-	// the ring; a since_ts older than that is a resync.
+	// this point are not in them, so each hosted partition's ring is born
+	// with its history through now marked lost: a subscriber from an older
+	// timestamp (one that outlived a restart, say) is told to resync
+	// rather than served the gap as if nothing happened. A Raft snapshot
+	// install replaces a partition's rows the same way and resets the
+	// ring likewise.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, pid := range cn.Partitions() {
+		ts, err := cn.AppliedThrough(ctx, pid)
+		if err != nil {
+			// No timestamp source (PD not linked yet): everything so far
+			// is lost from the ring's point of view, whatever its
+			// timestamp. MaxUint64 makes every subscriber resync once,
+			// which is the honest answer when the birth cannot be dated.
+			ts = ^uint64(0)
+		}
+		s.hub.Reset(pid, ts)
+	}
 	cn.OnApply(s.hub.OnApply)
+	cn.OnSnapshotInstall(s.hub.Reset)
 	return s
 }
 
@@ -90,8 +114,25 @@ func (s *Serving) Hosts(pid uint32) bool {
 	return false
 }
 
+// Owns implements sampling.Local: whether pid's current range holds vid.
+// A partition with no range record yet owns everything it is asked.
+func (s *Serving) Owns(pid uint32, vid uint64) bool {
+	r, err := s.cn.Range(pid)
+	if err != nil {
+		return true
+	}
+	return r.Contains(vid)
+}
+
 // Partitions implements sampling.DeltaSource: the partitions with a ring.
 func (s *Serving) Partitions() []uint32 { return s.hub.Partitions() }
+
+// Timestamped implements sampling.DeltaSource: only a managed store's
+// entries carry a commit timestamp that orders across partitions. An
+// unmanaged store's entries carry the log index, which restarts at 1 in a
+// partition a split creates, so a cursor carried across a split would
+// skip everything until the new group's index caught up.
+func (s *Serving) Timestamped() bool { return s.cn.Store().Managed() }
 
 // Ring implements sampling.DeltaSource.
 func (s *Serving) Ring(pid uint32) *deltas.Ring { return s.hub.Ring(pid) }
@@ -162,6 +203,7 @@ func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
 		return err
 	}
 	p.lastBuild = time.Now()
+	p.built.Store(true)
 	return nil
 }
 
@@ -171,9 +213,12 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 	if err != nil {
 		return nil, err
 	}
+	if p.built.Load() {
+		return p.node, nil
+	}
 	p.building.Lock()
 	defer p.building.Unlock()
-	if !p.lastBuild.IsZero() {
+	if p.built.Load() {
 		return p.node, nil
 	}
 	if err := s.rebuild(ctx, p); err != nil {
@@ -206,8 +251,9 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	p.building.Lock()
 	defer p.building.Unlock()
 	if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
-		return p.node.SnapshotTS(), fmt.Errorf("server: partition %d was rebuilt %s ago; next allowed in %s",
-			pid, since.Round(time.Millisecond), (s.opts.MinRebuildInterval - since).Round(time.Millisecond))
+		return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
+			sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),
+			(s.opts.MinRebuildInterval - since).Round(time.Millisecond))
 	}
 	if err := s.rebuild(ctx, p); err != nil {
 		return 0, err

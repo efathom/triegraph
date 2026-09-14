@@ -383,6 +383,7 @@ type SampleBlock struct {
 	Frontier      []byte                 `protobuf:"bytes,3,opt,name=frontier,proto3" json:"frontier,omitempty"` // fixed64[]: this hop's input vertices, degree-0 included
 	Snapshots     []*PartitionSnapshot   `protobuf:"bytes,4,rep,name=snapshots,proto3" json:"snapshots,omitempty"`
 	Features      []*FeatureRef          `protobuf:"bytes,5,rep,name=features,proto3" json:"features,omitempty"`
+	Unrouted      uint32                 `protobuf:"varint,6,opt,name=unrouted,proto3" json:"unrouted,omitempty"` // frontier vertices no partition's range holds; dropped
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -450,6 +451,13 @@ func (x *SampleBlock) GetFeatures() []*FeatureRef {
 		return x.Features
 	}
 	return nil
+}
+
+func (x *SampleBlock) GetUnrouted() uint32 {
+	if x != nil {
+		return x.Unrouted
+	}
+	return 0
 }
 
 type HopRequest struct {
@@ -658,7 +666,9 @@ func (x *RefreshRequest) GetPartitionId() uint32 {
 
 type RefreshResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SnapshotTs    uint64                 `protobuf:"fixed64,1,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
+	SnapshotTs    uint64                 `protobuf:"fixed64,1,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"` // the partition's snapshot after this call
+	Rebuilt       bool                   `protobuf:"varint,2,opt,name=rebuilt,proto3" json:"rebuilt,omitempty"`                          // false: inside the rate limit, snapshot_ts is the existing one
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                             // why not, when not rebuilt
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -698,6 +708,20 @@ func (x *RefreshResponse) GetSnapshotTs() uint64 {
 		return x.SnapshotTs
 	}
 	return 0
+}
+
+func (x *RefreshResponse) GetRebuilt() bool {
+	if x != nil {
+		return x.Rebuilt
+	}
+	return false
+}
+
+func (x *RefreshResponse) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
 }
 
 type FeatureRequest struct {
@@ -881,13 +905,19 @@ func (x *DeltaSubscription) GetPartitionIds() []uint32 {
 }
 
 type GraphDelta struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Ts            uint64                 `protobuf:"fixed64,1,opt,name=ts,proto3" json:"ts,omitempty"`
-	PartitionId   uint32                 `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
-	Inserted      []byte                 `protobuf:"bytes,3,opt,name=inserted,proto3" json:"inserted,omitempty"` // packed edge columns, seed = src, hop = 0
-	Deleted       []byte                 `protobuf:"bytes,4,opt,name=deleted,proto3" json:"deleted,omitempty"`
-	Resync        bool                   `protobuf:"varint,5,opt,name=resync,proto3" json:"resync,omitempty"` // since_ts predates the ring: re-read from snapshot_ts
-	SnapshotTs    uint64                 `protobuf:"fixed64,6,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Ts          uint64                 `protobuf:"fixed64,1,opt,name=ts,proto3" json:"ts,omitempty"`
+	PartitionId uint32                 `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Inserted    []byte                 `protobuf:"bytes,3,opt,name=inserted,proto3" json:"inserted,omitempty"` // packed edge columns, seed = src, hop = 0
+	Deleted     []byte                 `protobuf:"bytes,4,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	// resync: changes after since_ts were lost (the ring lapped the
+	// subscriber, or was born after them). Nothing older than this delta's
+	// ts is recoverable from the stream: call RefreshSnapshot, re-read the
+	// partition from the snapshot it reports, and subscribe again from that
+	// timestamp. snapshot_ts is the snapshot the node holds now, which may
+	// itself predate the loss.
+	Resync        bool   `protobuf:"varint,5,opt,name=resync,proto3" json:"resync,omitempty"`
+	SnapshotTs    uint64 `protobuf:"fixed64,6,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -994,13 +1024,14 @@ const file_proto_sampling_proto_rawDesc = "" +
 	"\x05dtype\x18\x06 \x01(\x0e2\x1c.triegraph.sampling.v1.DTypeR\x05dtype\x12\x12\n" +
 	"\x04rows\x18\a \x01(\rR\x04rows\x12\x12\n" +
 	"\x04dims\x18\b \x01(\rR\x04dims\x12\x12\n" +
-	"\x04vids\x18\t \x01(\fR\x04vids\"\xd8\x01\n" +
+	"\x04vids\x18\t \x01(\fR\x04vids\"\xf4\x01\n" +
 	"\vSampleBlock\x12\x10\n" +
 	"\x03hop\x18\x01 \x01(\rR\x03hop\x12\x14\n" +
 	"\x05edges\x18\x02 \x01(\fR\x05edges\x12\x1a\n" +
 	"\bfrontier\x18\x03 \x01(\fR\bfrontier\x12F\n" +
 	"\tsnapshots\x18\x04 \x03(\v2(.triegraph.sampling.v1.PartitionSnapshotR\tsnapshots\x12=\n" +
-	"\bfeatures\x18\x05 \x03(\v2!.triegraph.sampling.v1.FeatureRefR\bfeatures\"\x99\x02\n" +
+	"\bfeatures\x18\x05 \x03(\v2!.triegraph.sampling.v1.FeatureRefR\bfeatures\x12\x1a\n" +
+	"\bunrouted\x18\x06 \x01(\rR\bunrouted\"\x99\x02\n" +
 	"\n" +
 	"HopRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\rR\vpartitionId\x12\x1a\n" +
@@ -1017,10 +1048,12 @@ const file_proto_sampling_proto_rawDesc = "" +
 	"\vsnapshot_ts\x18\x02 \x01(\x06R\n" +
 	"snapshotTs\"3\n" +
 	"\x0eRefreshRequest\x12!\n" +
-	"\fpartition_id\x18\x01 \x01(\rR\vpartitionId\"2\n" +
+	"\fpartition_id\x18\x01 \x01(\rR\vpartitionId\"d\n" +
 	"\x0fRefreshResponse\x12\x1f\n" +
 	"\vsnapshot_ts\x18\x01 \x01(\x06R\n" +
-	"snapshotTs\":\n" +
+	"snapshotTs\x12\x18\n" +
+	"\arebuilt\x18\x02 \x01(\bR\arebuilt\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\":\n" +
 	"\x0eFeatureRequest\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\tR\x05group\x12\x12\n" +
 	"\x04vids\x18\x02 \x01(\fR\x04vids\"\x96\x01\n" +

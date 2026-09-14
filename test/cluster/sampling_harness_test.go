@@ -50,7 +50,7 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 		t.Fatalf("bootstrap PD: %v", err)
 	}
 	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{}}
-	opts = append(opts, WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
+	opts = append(opts, WithPD(p), WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
 		return []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) {
 				svc := sampling.NewService(sampling.Options{Self: id})

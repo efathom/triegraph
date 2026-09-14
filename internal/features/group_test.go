@@ -146,3 +146,31 @@ func TestGatherScratchNeverAliasesALiveSpan(t *testing.T) {
 		t.Error("a gather larger than the whole region was accepted")
 	}
 }
+
+// Close waits for the last reference before unmapping, so a reader that
+// acquired the group keeps a valid mapping through a refresh's Close.
+func TestCloseDefersUnmapToTheLastReference(t *testing.T) {
+	g, err := Build(t.TempDir(), 1, "emb", 1, []Row{{VID: 1, Data: row(7)}}, exec.VecFP32, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.Acquire() {
+		t.Fatal("could not acquire an open group")
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r, ok := g.Row(1); !ok || !bytes.Equal(r, row(7)) {
+		t.Fatal("the mapping went away under a live reference")
+	}
+	if g.Acquire() {
+		t.Error("acquired a closed group")
+	}
+	if _, _, _, _, err := g.Gather([]uint64{1}); err == nil {
+		t.Error("gathered from a closed group")
+	}
+	g.Release()
+	if g.buf != nil {
+		t.Error("the last release did not unmap")
+	}
+}

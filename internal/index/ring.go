@@ -34,6 +34,9 @@ type Ring struct {
 	// sampler per hop was paying on each open.
 	outEdges     int
 	outEdgesOnce sync.Once
+	// outEtypes is OutEtypes' answer, computed once for the same reason.
+	outEtypes     []uint16
+	outEtypesOnce sync.Once
 }
 
 type runEntry struct {
@@ -222,21 +225,28 @@ func (r *Ring) Close() {
 // guessing from the catalog -- a type the catalog knows about but this
 // snapshot has no edges for would cost an empty table, and a type the catalog
 // has forgotten would be missed entirely.
+//
+// Computed once and shared: the Ring is immutable, and a sampler opened
+// per hop must not pay a pass over every run each time. Callers must not
+// modify the result.
 func (r *Ring) OutEtypes() []uint16 {
-	seen := map[uint16]bool{}
-	var out []uint16
-	for _, e := range r.runs {
-		if e.key>>63 != 1 || e.len == 0 {
-			continue
+	r.outEtypesOnce.Do(func() {
+		seen := map[uint16]bool{}
+		var out []uint16
+		for _, e := range r.runs {
+			if e.key>>63 != 1 || e.len == 0 {
+				continue
+			}
+			et := uint16(e.key >> vidBits)
+			if !seen[et] {
+				seen[et] = true
+				out = append(out, et)
+			}
 		}
-		et := uint16(e.key >> vidBits)
-		if !seen[et] {
-			seen[et] = true
-			out = append(out, et)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		r.outEtypes = out
+	})
+	return r.outEtypes
 }
 
 // OutVertices yields every vertex that has an out-run for etype, in run-key

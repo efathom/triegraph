@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -478,8 +479,13 @@ func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
 	if err := leader.Split(ctx, pid, newPID, at); err != nil {
 		t.Fatalf("split partition %d at %d: %v", pid, at, err)
 	}
-	Eventually(t, fmt.Sprintf("every node to host partition %d", newPID), func() bool {
+	// Every replica of the parent ends up hosting the child; a node that
+	// hosts nothing (WithNonHostingNode) never does.
+	Eventually(t, fmt.Sprintf("every replica to host partition %d", newPID), func() bool {
 		for _, n := range c.Nodes() {
+			if !slices.Contains(n.Partitions(), pid) {
+				continue
+			}
 			r, err := n.Range(newPID)
 			if err != nil || r.Lo != at {
 				return false

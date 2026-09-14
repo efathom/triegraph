@@ -3,6 +3,7 @@ package sampling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -14,14 +15,16 @@ import (
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/deltas"
+	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 )
 
 // fakeLocal serves partition 1 from fakeSampler at snapshot ts 100.
 type fakeLocal struct{ s fakeSampler }
 
-func (f fakeLocal) Hosts(pid uint32) bool { return pid == 1 }
-func (f fakeLocal) Hosted() []uint32      { return []uint32{1} }
+func (f fakeLocal) Hosts(pid uint32) bool    { return pid == 1 }
+func (f fakeLocal) Hosted() []uint32         { return []uint32{1} }
+func (f fakeLocal) Owns(uint32, uint64) bool { return true }
 func (f fakeLocal) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != 1 {
 		return nil, 0, errors.New("not hosted")
@@ -186,8 +189,9 @@ type localFor struct {
 	ts  uint64
 }
 
-func (l localFor) Hosts(pid uint32) bool { return pid == l.pid }
-func (l localFor) Hosted() []uint32      { return []uint32{l.pid} }
+func (l localFor) Hosts(pid uint32) bool    { return pid == l.pid }
+func (l localFor) Hosted() []uint32         { return []uint32{l.pid} }
+func (l localFor) Owns(uint32, uint64) bool { return true }
 func (l localFor) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != l.pid {
 		return nil, 0, errors.New("not hosted")
@@ -356,9 +360,13 @@ func TestFeatureGroupsWithoutASourceAreUnimplemented(t *testing.T) {
 }
 
 // fakeDeltas is a Hub over fakeLocal's partition 1 at snapshot 100.
-type fakeDeltas struct{ hub *deltas.Hub }
+type fakeDeltas struct {
+	hub         *deltas.Hub
+	unmanagedTS bool
+}
 
 func (f fakeDeltas) Partitions() []uint32         { return f.hub.Partitions() }
+func (f fakeDeltas) Timestamped() bool            { return !f.unmanagedTS }
 func (f fakeDeltas) Ring(pid uint32) *deltas.Ring { return f.hub.Ring(pid) }
 func (f fakeDeltas) Wait(ctx context.Context, cursors map[uint32]uint64) error {
 	return f.hub.Wait(ctx, cursors)
@@ -368,7 +376,7 @@ func (f fakeDeltas) SnapshotTS(uint32) uint64 { return 100 }
 func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 	hub := deltas.NewHub(4)
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
-		func(b *Binding) { b.Deltas = fakeDeltas{hub} })
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
 	cl := startService(t, svc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -413,5 +421,199 @@ func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 	bad, _ := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{PartitionIds: []uint32{9}})
 	if _, err := bad.Recv(); status.Code(err) != codes.NotFound {
 		t.Errorf("unhosted partition: %v, want NOT_FOUND", err)
+	}
+}
+
+// A ring that has lost everything (born after history, or reset by a
+// snapshot install) reports the resync once and then serves what lands
+// after the loss; a second lap reports again.
+func TestSubscribeDeltasReportsEveryLoss(t *testing.T) {
+	hub := deltas.NewHub(4)
+	hub.Reset(1, 50)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := stream.Recv()
+	if err != nil || !d.GetResync() {
+		t.Fatalf("first delta = %v, %v; want a resync for a ring born at 50", d, err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{{TS: 51, Src: 1}})
+	d, err = stream.Recv()
+	if err != nil || d.GetResync() || d.GetTs() != 51 {
+		t.Fatalf("after the resync: %v, %v; want entry 51 with no resync", d, err)
+	}
+	// Lap the 4-entry ring while the subscriber is not reading.
+	var es []deltas.Entry
+	for ts := uint64(52); ts < 70; ts++ {
+		es = append(es, deltas.Entry{TS: ts, Src: ts})
+	}
+	hub.Ring(1).Append(es)
+	d, err = stream.Recv()
+	if err != nil || !d.GetResync() {
+		t.Fatalf("lapped subscriber got %v, %v; want a second resync", d, err)
+	}
+}
+
+func TestSubscribeDeltasRefusesAnUnmanagedStore(t *testing.T) {
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4), unmanagedTS: true} })
+	cl := startService(t, svc)
+	stream, _ := cl.SubscribeDeltas(context.Background(), &rpc.DeltaSubscription{PartitionIds: []uint32{1}})
+	if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("got %v, want FAILED_PRECONDITION", err)
+	}
+}
+
+// splitLocal is partition 1 that has just split at cut: it still holds a
+// Ring with every vertex, but owns only those below cut.
+type splitLocal struct {
+	s   fakeSampler
+	cut uint64
+}
+
+func (l splitLocal) Hosts(pid uint32) bool { return pid == 1 }
+func (l splitLocal) Hosted() []uint32      { return []uint32{1} }
+func (l splitLocal) Owns(pid uint32, vid uint64) bool {
+	return pid != 1 || vid < l.cut
+}
+func (l splitLocal) Open(context.Context, uint32, []uint16) (LocalSampler, uint64, error) {
+	return l.s, 1, nil
+}
+
+// staleRouter routes everything to partition 1 until invalidated, then
+// (when it learns) sends vids at or above cut to partition 2 on node 2.
+type staleRouter struct {
+	cut         uint64
+	learns      bool
+	invalidated int
+}
+
+func (r *staleRouter) Route(_ context.Context, vid uint64) (uint32, error) {
+	if r.invalidated > 0 && r.learns && vid >= r.cut {
+		return 2, nil
+	}
+	return 1, nil
+}
+func (r *staleRouter) Serve(context.Context, uint32) (uint64, error) { return 2, nil }
+func (r *staleRouter) Invalidate()                                   { r.invalidated++ }
+
+// A partition asked for vertices its range no longer holds says so, and
+// the coordinator re-routes them through a fresh directory: the block
+// still tiles the frontier. A directory that stays stale fails the hop
+// rather than answering short.
+func TestASplitMidRequestIsReroutedNotAnsweredShort(t *testing.T) {
+	deg := map[uint64]int{1: 1, 2: 1, 10: 1, 11: 1}
+	holder := newService(localFor{pid: 2, s: fakeSampler{deg: deg}, ts: 7}, &staleRouter{}, Options{Self: 2})
+	holderCl := startService(t, holder)
+	for _, learns := range []bool{true, false} {
+		router := &staleRouter{cut: 10, learns: learns}
+		svc := newService(splitLocal{s: fakeSampler{deg: deg}, cut: 10}, router, Options{Self: 1},
+			func(b *Binding) {
+				b.Peer = func(uint64) (rpc.SamplingClient, error) { return holderCl, nil }
+			})
+		cl := startService(t, svc)
+		stream, err := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
+			Seeds: []uint64{1, 2, 10, 11}, Fanout: []uint32{1}, Seed: 3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := stream.Recv()
+		if !learns {
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("stale directory: got %v, want UNAVAILABLE rather than a short block", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("directory that learns: %v", err)
+		}
+		if router.invalidated != 1 {
+			t.Errorf("directory invalidated %d times, want once", router.invalidated)
+		}
+		edges, _ := DecodeEdges(b.GetEdges())
+		per := map[uint64]bool{}
+		for _, e := range edges {
+			per[e.Seed] = true
+		}
+		if len(per) != 4 {
+			t.Errorf("seeds with an edge: %v, want all four after the re-route", per)
+		}
+		snaps := b.GetSnapshots()
+		if len(snaps) != 2 || snaps[0].GetPartitionId() != 1 || snaps[1].GetPartitionId() != 2 {
+			t.Errorf("snapshots = %v, want partitions 1 and 2", snaps)
+		}
+	}
+}
+
+// A routing failure that is not "no partition holds it" fails the hop;
+// a vertex outside every range is dropped and counted.
+type failingRouter struct{ err error }
+
+func (r failingRouter) Route(_ context.Context, vid uint64) (uint32, error) {
+	if vid == 99 {
+		return 0, r.err
+	}
+	return 1, nil
+}
+func (failingRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
+func (failingRouter) Invalidate()                                   {}
+
+func TestUnroutableVerticesAreCountedButDirectoryFailuresFail(t *testing.T) {
+	deg := map[uint64]int{1: 1, 99: 1}
+	svc := newService(fakeLocal{fakeSampler{deg: deg}}, failingRouter{err: fmt.Errorf("%w: 99", pd.ErrNoRoute)}, Options{Self: 1})
+	cl := startService(t, svc)
+	stream, _ := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{Seeds: []uint64{1, 99}, Fanout: []uint32{1}})
+	b, err := stream.Recv()
+	if err != nil || b.GetUnrouted() != 1 {
+		t.Fatalf("block = %v, %v; want one unrouted vertex", b, err)
+	}
+	edges, _ := DecodeEdges(b.GetEdges())
+	if len(edges) != 1 || edges[0].Seed != 1 {
+		t.Errorf("edges = %v, want only seed 1's", edges)
+	}
+	svc = newService(fakeLocal{fakeSampler{deg: deg}}, failingRouter{err: errors.New("pd: directory unavailable")}, Options{Self: 1})
+	cl = startService(t, svc)
+	stream, _ = cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{Seeds: []uint64{1, 99}, Fanout: []uint32{1}})
+	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
+		t.Errorf("directory failure: %v, want UNAVAILABLE", err)
+	}
+}
+
+// RefreshSnapshot inside the rate limit answers OK with the snapshot the
+// node has and says it did not rebuild.
+type refreshLocal struct {
+	fakeLocal
+	calls int
+}
+
+func (r *refreshLocal) Refresh(context.Context, uint32) (uint64, error) {
+	r.calls++
+	if r.calls > 1 {
+		return 100, fmt.Errorf("%w: just now", ErrRefreshTooSoon)
+	}
+	return 200, nil
+}
+
+func TestRefreshSnapshotReportsTheTimestampWhenRateLimited(t *testing.T) {
+	rl := &refreshLocal{fakeLocal: fakeLocal{fakeSampler{deg: map[uint64]int{}}}}
+	svc := newService(rl, oneRouter{}, Options{Self: 1})
+	cl := startService(t, svc)
+	resp, err := cl.RefreshSnapshot(context.Background(), &rpc.RefreshRequest{PartitionId: 1})
+	if err != nil || !resp.GetRebuilt() || resp.GetSnapshotTs() != 200 {
+		t.Fatalf("first refresh: %v, %v", resp, err)
+	}
+	resp, err = cl.RefreshSnapshot(context.Background(), &rpc.RefreshRequest{PartitionId: 1})
+	if err != nil || resp.GetRebuilt() || resp.GetSnapshotTs() != 100 || resp.GetReason() == "" {
+		t.Fatalf("rate-limited refresh: %v, %v; want OK, not rebuilt, ts 100, a reason", resp, err)
+	}
+	if _, err := cl.RefreshSnapshot(context.Background(), &rpc.RefreshRequest{PartitionId: 9}); status.Code(err) != codes.NotFound {
+		t.Errorf("unhosted partition: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ package deltas
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"triegraph/internal/kv"
@@ -30,8 +31,11 @@ type Ring struct {
 	capacity int
 	head     int // next write position
 	n        int // entries held
-	// evictedTS is the timestamp of the newest entry overwritten. A
-	// subscriber asking since an older timestamp has missed something.
+	// evictedTS is the timestamp of the newest change the ring no longer
+	// holds: an entry overwritten, or -- set by Reset -- everything that
+	// happened before the ring existed or before a snapshot replaced the
+	// partition's state wholesale. A subscriber asking since an older
+	// timestamp has missed something.
 	evictedTS uint64
 	evicted   bool
 	notify    func() // the hub's broadcast, when there is one
@@ -68,6 +72,25 @@ func (r *Ring) Append(es []Entry) {
 		r.buf[r.head] = e
 		r.head = (r.head + 1) % len(r.buf)
 	}
+	r.mu.Unlock()
+	r.cond.Broadcast()
+	if r.notify != nil {
+		r.notify()
+	}
+}
+
+// Reset marks everything at or before ts as lost: the ring was born at ts
+// (a process start, with the partition's history applied before it), or
+// the partition's state was replaced at ts by a Raft snapshot whose rows
+// never went through the apply path. Entries held are dropped, since the
+// installed state supersedes them.
+func (r *Ring) Reset(ts uint64) {
+	r.mu.Lock()
+	r.n, r.head = 0, 0
+	if ts > r.evictedTS {
+		r.evictedTS = ts
+	}
+	r.evicted = true
 	r.mu.Unlock()
 	r.cond.Broadcast()
 	if r.notify != nil {
@@ -113,6 +136,14 @@ func (r *Ring) Since(since uint64, max int) ([]Entry, bool, uint64) {
 		next = e.TS
 	}
 	return out, resync, next
+}
+
+// EvictedTS is the timestamp through which entries have been lost, 0 if
+// none have.
+func (r *Ring) EvictedTS() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.evictedTS
 }
 
 // Newest is the TS of the newest entry, 0 when empty.
@@ -217,6 +248,10 @@ func (h *Hub) Wait(ctx context.Context, cursors map[uint32]uint64) error {
 	return ctx.Err()
 }
 
+// Reset is Ring.Reset for pid: born now with history through ts, or
+// replaced by a snapshot at ts.
+func (h *Hub) Reset(pid uint32, ts uint64) { h.Ring(pid).Reset(ts) }
+
 // OnApply records every out-adjacency op in a batch. Only TagAdjOut: the
 // in-edge row is the same edge seen from the other end.
 func (h *Hub) OnApply(pid uint32, storeTS uint64, ops []kv.Op) {
@@ -233,10 +268,4 @@ func (h *Hub) OnApply(pid uint32, storeTS uint64, ops []kv.Op) {
 	}
 }
 
-func sortU32(xs []uint32) {
-	for i := 1; i < len(xs); i++ {
-		for j := i; j > 0 && xs[j] < xs[j-1]; j-- {
-			xs[j], xs[j-1] = xs[j-1], xs[j]
-		}
-	}
-}
+func sortU32(xs []uint32) { slices.Sort(xs) }
