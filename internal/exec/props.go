@@ -48,6 +48,7 @@ const (
 	tagFloat  propTag = 3
 	tagString propTag = 4
 	tagBool   propTag = 5
+	tagVector propTag = 6
 )
 
 // EncodeValue serialises a property value: | tag:1 | payload |. Strings
@@ -60,6 +61,9 @@ func EncodeValue(v Value) []byte {
 	case KindString:
 		s, _ := v.AsString()
 		return append([]byte{byte(tagString)}, s...)
+	case KindVector:
+		// The vector's own header and data, as held in str.
+		return append([]byte{byte(tagVector)}, v.str...)
 	case KindVID:
 		t = tagVID
 	case KindInt:
@@ -85,6 +89,13 @@ func DecodeValue(b []byte) (Value, error) {
 		return Null(), nil
 	case tagString:
 		return Str(string(b[1:])), nil
+	case tagVector:
+		v := Value{kind: KindVector, str: string(b[1:])}
+		dt, dims, data, ok := v.AsVector()
+		if !ok || (dt != VecFP32 && dt != VecFP16) || len(data) != dims*dt.Width() {
+			return Null(), fmt.Errorf("exec: malformed vector property (%d bytes)", len(b))
+		}
+		return v, nil
 	case tagVID, tagInt, tagFloat, tagBool:
 		if len(b) != 9 {
 			return Null(), fmt.Errorf("exec: property of tag %d is %d bytes, want 9", t, len(b))
