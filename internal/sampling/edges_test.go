@@ -2,6 +2,9 @@ package sampling
 
 import (
 	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -64,5 +67,29 @@ func TestVIDColumnsRoundTrip(t *testing.T) {
 	}
 	if _, err := DecodeVIDs([]byte{1, 2, 3}); err == nil {
 		t.Error("a 3-byte buffer decoded as vids")
+	}
+}
+
+// The Python reader in sidecar/ decodes what Go writes. Skipped where uv is
+// not installed.
+func TestPythonReaderDecodesGoBlocks(t *testing.T) {
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Skip("uv not installed")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "edges.bin")
+	b := EncodeEdges([]Edge{
+		{Seed: 1, Src: 1, Dst: 2, EType: 3},
+		{Seed: 1, Src: 2, Dst: 9, EType: 3, Hop: 1},
+		{Seed: 7, Src: 7, Dst: 0, EType: 65535},
+	}, false)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("uv", "run", "--with", "pytest", "--with", "numpy", "pytest", "-q", "test_blocks.py")
+	cmd.Dir = filepath.Join("..", "..", "sidecar")
+	cmd.Env = append(os.Environ(), "TRIEGRAPH_EDGE_BLOCK="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("python reader: %v\n%s", err, out)
 	}
 }

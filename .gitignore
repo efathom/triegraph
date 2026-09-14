@@ -29,3 +29,7 @@ internal/bolt/testdata/fuzz/
 
 # Harness-created git worktrees and local agent state
 /.claude/
+
+# Python caches under the sidecar
+sidecar/__pycache__/
+sidecar/.pytest_cache/
