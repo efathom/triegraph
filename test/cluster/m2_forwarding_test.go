@@ -2,6 +2,7 @@ package clustertest
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -55,7 +56,9 @@ func TestATransactionForwardsFromANonHostingNode(t *testing.T) {
 		}
 	}
 
-	// Both halves landed on every voter.
+	// Both halves land on every voter. The secondary is roll-forward: its
+	// commit may still be in flight when Commit returns, so poll rather
+	// than assume it landed.
 	for _, id := range []uint64{1, 2, 3} {
 		n := c.Node(id)
 		for name, pid := range map[string]uint32{"a": 1, "b": 2} {
@@ -63,17 +66,17 @@ func TestATransactionForwardsFromANonHostingNode(t *testing.T) {
 			if name == "b" {
 				k = b
 			}
-			var ok bool
-			if err := n.Read(pid, func(x *kv.Txn) error {
-				rec, ts, found, err := txn.LatestWrite(x, pid, k, ^uint64(0))
-				ok = err == nil && found && rec.StartTS == startTS && ts == commitTS
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if !ok {
-				t.Errorf("node %d does not hold %s's decision at commit_ts %d", id, name, commitTS)
-			}
+			Eventually(t, fmt.Sprintf("node %d to hold %s's decision", id, name), func() bool {
+				var ok bool
+				if err := n.Read(pid, func(x *kv.Txn) error {
+					rec, ts, found, err := txn.LatestWrite(x, pid, k, ^uint64(0))
+					ok = err == nil && found && rec.StartTS == startTS && ts == commitTS
+					return nil
+				}); err != nil {
+					return false
+				}
+				return ok
+			})
 		}
 	}
 }
