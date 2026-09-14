@@ -14,20 +14,12 @@ type fakeSampler struct {
 	walks bool
 }
 
-func (f fakeSampler) OutDegree(v uint64) int { return f.deg[v] }
-func (f fakeSampler) OutNeighbors(v uint64, yield func(uint64) bool) {
-	for i := 1; i <= f.deg[v]; i++ {
-		if !yield(v*10 + uint64(i)) {
-			return
-		}
-	}
-}
-func (f fakeSampler) SampleOut(v uint64, rng *rand.Rand) (uint64, bool) {
+func (f fakeSampler) Run(v uint64, fn func(int, func(int) (uint64, uint16))) {
 	d := f.deg[v]
 	if d == 0 {
-		return 0, false
+		return
 	}
-	return v*10 + 1 + uint64(rng.IntN(d)), true
+	fn(d, func(i int) (uint64, uint16) { return v*10 + 1 + uint64(i), 3 })
 }
 func (f fakeSampler) SampleWalk(v uint64, _ float64, _ *rand.Rand) (uint64, bool) {
 	if !f.walks {

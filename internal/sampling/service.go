@@ -162,17 +162,25 @@ func (s *Service) SampleNeighbors(req *rpc.SampleRequest, stream rpc.Sampling_Sa
 		if err != nil {
 			return err
 		}
-		next, nextSeeds := nextFrontier(edges)
-		last := hop == len(req.GetFanout())-1 || len(next) == 0
+		lastHop := hop == len(req.GetFanout())-1
+		// The dsts are the next frontier, and on the last hop they are only
+		// needed to name the leaves' features: dedup-sorting a quarter of
+		// a million edges is a third of a mini-batch, so it is skipped when
+		// nothing asks.
+		var next, nextSeeds []uint64
+		if !lastHop || len(req.GetFeatureGroups()) > 0 {
+			next, nextSeeds = nextFrontier(edges)
+		}
 		block := &rpc.SampleBlock{
 			Hop: uint32(hop), Edges: EncodeEdges(edges, false), Frontier: EncodeVIDs(frontier),
 			Snapshots: snaps,
 		}
+		releaseEdges(edges)
 		// Refs cover this hop's inputs; the last block also covers its
 		// outputs, which no later hop will list as a frontier. Together
 		// that is every vertex the trainer holds an edge for.
 		want := frontier
-		if last {
+		if lastHop || len(next) == 0 {
 			want = union(frontier, next)
 		}
 		refs, releaseRefs, err := s.featureRefs(ctx, b, want, req.GetFeatureGroups())
@@ -185,7 +193,7 @@ func (s *Service) SampleNeighbors(req *rpc.SampleRequest, stream rpc.Sampling_Sa
 		if err != nil {
 			return err
 		}
-		if last {
+		if lastHop || len(next) == 0 {
 			break
 		}
 		frontier, seedOf = next, nextSeeds
@@ -271,41 +279,46 @@ func (s *Service) sampleAcross(ctx context.Context, b Binding, frontier, seedOf 
 		wg      sync.WaitGroup
 		first   error
 	)
-	fail := func(err error) {
-		mu.Lock()
-		if first == nil {
-			first = err
+	one := func(pid uint32, bk *bucket) {
+		var got []Edge
+		var ts uint64
+		var err error
+		if b.Local.Hosts(pid) {
+			got, ts, err = s.hopLocal(ctx, b.Local, pid, bk.frontier, bk.seedOf, etypes, p)
+		} else {
+			got, ts, err = s.hopRemote(ctx, b, pid, bk.frontier, bk.seedOf, etypes, p)
 		}
-		mu.Unlock()
+		if err == nil && wantTS > ts {
+			err = status.Errorf(codes.FailedPrecondition,
+				"sampling: partition %d's snapshot is at %d, older than the %d asked; call RefreshSnapshot",
+				pid, ts, wantTS)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+			return
+		}
+		results[pid] = hopResult{edges: got, ts: ts}
 	}
-	for pid, bk := range buckets {
-		wg.Add(1)
-		go func(pid uint32, bk *bucket) {
-			defer wg.Done()
-			var got []Edge
-			var ts uint64
-			var err error
-			if b.Local.Hosts(pid) {
-				got, ts, err = s.hopLocal(ctx, b.Local, pid, bk.frontier, bk.seedOf, etypes, p)
-			} else {
-				got, ts, err = s.hopRemote(ctx, b, pid, bk.frontier, bk.seedOf, etypes, p)
-			}
-			if err != nil {
-				fail(err)
-				return
-			}
-			if wantTS > ts {
-				fail(status.Errorf(codes.FailedPrecondition,
-					"sampling: partition %d's snapshot is at %d, older than the %d asked; call RefreshSnapshot",
-					pid, ts, wantTS))
-				return
-			}
-			mu.Lock()
-			results[pid] = hopResult{edges: got, ts: ts}
-			mu.Unlock()
-		}(pid, bk)
+	// One partition -- the whole single-node case -- runs on this
+	// goroutine; a hand-off per hop is measurable at the latencies here.
+	if len(buckets) == 1 {
+		for pid, bk := range buckets {
+			one(pid, bk)
+		}
+	} else {
+		for pid, bk := range buckets {
+			wg.Add(1)
+			go func(pid uint32, bk *bucket) {
+				defer wg.Done()
+				one(pid, bk)
+			}(pid, bk)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 	if first != nil {
 		return nil, nil, first
 	}
@@ -314,20 +327,25 @@ func (s *Service) sampleAcross(ctx context.Context, b Binding, frontier, seedOf 
 		pids = append(pids, pid)
 	}
 	slices.Sort(pids)
-	var edges []Edge
 	snaps := make([]*rpc.PartitionSnapshot, 0, len(pids))
+	total := 0
 	for _, pid := range pids {
 		r := results[pid]
-		edges = append(edges, r.edges...)
+		total += len(r.edges)
 		snaps = append(snaps, &rpc.PartitionSnapshot{PartitionId: pid, SnapshotTs: r.ts})
+	}
+	if len(pids) == 1 {
+		return results[pids[0]].edges, snaps, nil
+	}
+	edges := edgeBuf(total)
+	for _, pid := range pids {
+		edges = append(edges, results[pid].edges...)
+		releaseEdges(results[pid].edges)
 	}
 	return edges, snaps, nil
 }
 
-// hopLocal samples one partition held here. The edge type is stamped only
-// when the request named exactly one: a sampler over several types does
-// not say which type each neighbour came through, and stamping a guess
-// would be a wrong answer rather than a missing one.
+// hopLocal samples one partition held here.
 func (s *Service) hopLocal(ctx context.Context, local Local, pid uint32, frontier, seedOf []uint64,
 	etypes []uint16, p HopParams) ([]Edge, uint64, error) {
 	smp, ts, err := local.Open(ctx, pid, etypes)
@@ -335,13 +353,7 @@ func (s *Service) hopLocal(ctx context.Context, local Local, pid uint32, frontie
 		return nil, 0, status.Error(codes.Unavailable, err.Error())
 	}
 	defer smp.Close()
-	edges := sampleHop(smp, pid, frontier, seedOf, p)
-	if len(etypes) == 1 {
-		for i := range edges {
-			edges[i].EType = etypes[0]
-		}
-	}
-	return edges, ts, nil
+	return sampleHop(smp, pid, frontier, seedOf, p), ts, nil
 }
 
 // hopRemote asks the node serving pid for one hop. One retry after a
@@ -404,30 +416,28 @@ func dedupSeeds(seeds []uint64) (frontier, seedOf []uint64) {
 
 // nextFrontier is the distinct dsts of a hop, ascending, each with the
 // seed it descends from: the first seed that reached it, in draw order.
+//
+// Sort the bare dst column (the specialised sort, no comparator), dedup,
+// then attribute seeds with a binary search per edge. A struct sort with
+// a comparator was 40% of a hop's CPU; this is a few percent.
 func nextFrontier(edges []Edge) (frontier, seedOf []uint64) {
 	if len(edges) == 0 {
 		return nil, nil
 	}
-	type reach struct{ dst, seed uint64 }
-	rs := make([]reach, len(edges))
+	frontier = make([]uint64, len(edges))
 	for i, e := range edges {
-		rs[i] = reach{e.Dst, e.Seed}
+		frontier[i] = e.Dst
 	}
-	slices.SortStableFunc(rs, func(a, b reach) int {
-		switch {
-		case a.dst < b.dst:
-			return -1
-		case a.dst > b.dst:
-			return 1
+	slices.Sort(frontier)
+	frontier = slices.Compact(frontier)
+	seedOf = make([]uint64, len(frontier))
+	seen := make([]bool, len(frontier))
+	for _, e := range edges {
+		i, _ := slices.BinarySearch(frontier, e.Dst)
+		if !seen[i] {
+			seen[i] = true
+			seedOf[i] = e.Seed
 		}
-		return 0
-	})
-	for _, r := range rs {
-		if len(frontier) > 0 && frontier[len(frontier)-1] == r.dst {
-			continue
-		}
-		frontier = append(frontier, r.dst)
-		seedOf = append(seedOf, r.seed)
 	}
 	return frontier, seedOf
 }

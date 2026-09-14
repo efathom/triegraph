@@ -69,6 +69,7 @@ var _ analytics.NeighborSampler = (*RingSampler)(nil)
 type RingSampler struct {
 	src      exec.CursorSource
 	sampling exec.SamplingCursorSource // nil when src has no fast path
+	etypes   []uint16                  // the types src is configured for; see Run
 	maxPins  int
 
 	mu     sync.Mutex
@@ -263,6 +264,100 @@ func (s *RingSampler) OutNeighbors(v uint64, yield func(w uint64) bool) {
 	}
 }
 
+// Run hands v's out-adjacency to fn for the duration of the call and
+// keeps nothing: n edges, at(i) the i'th as (neighbour, edge type), grouped
+// by type in ascending type order and ascending neighbour within a type.
+// An edge of each type is its own edge here, the way the graph holds
+// them -- not the deduplicated union the cursor paths answer, which a
+// neighbour sampler would draw wrongly from (a neighbour reachable by two
+// types is two edges). Not called for a vertex with no edges.
+//
+// Nothing is memoised. A sampling hop touches each frontier vertex once
+// and draws from it a handful of times, so memoising the run would only
+// churn the LRU -- at 25k frontier vertices against a 4k cap, every open
+// past the cap paid an O(cap) eviction scan, which was most of a hop's
+// time. The snapshot path pins each type's view for the call only. A
+// vertex the snapshot cannot answer alone (dirty, in the delta, or no
+// snapshot) is read type by type through the typed cursor source, which
+// keeps the merge two-deep instead of one Merge2 per type: that chain is
+// what made an every-type hop three hundred times slower than a typed one.
+//
+// fn must not call back into the sampler.
+func (s *RingSampler) Run(v uint64, fn func(n int, at func(i int) (uint64, uint16))) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	if multi, ok := s.src.(exec.MultiRunSource); ok {
+		if runs, ok := multi.OutRuns(v, s.etypes); ok {
+			runWithViews(runs, fn)
+			return
+		}
+	}
+	typed, ok := s.src.(exec.TypedCursorSource)
+	if !ok {
+		return
+	}
+	var dsts []uint64
+	var ets []uint16
+	for _, et := range s.etypes {
+		c := typed.OutTyped(v, []uint16{et})
+		for ; !c.AtEnd(); c.Next() {
+			dsts = append(dsts, c.Key())
+			ets = append(ets, et)
+		}
+		err := c.Err()
+		c.Close()
+		if err != nil {
+			s.mu.Lock()
+			if s.err == nil {
+				s.err = fmt.Errorf("analytics: sampler: vertex %d: %w", v, err)
+			}
+			s.mu.Unlock()
+			return
+		}
+	}
+	if len(dsts) > 0 {
+		fn(len(dsts), func(i int) (uint64, uint16) { return dsts[i], ets[i] })
+	}
+}
+
+// runWithViews presents several typed views as one indexable run and
+// releases them after.
+func runWithViews(runs []exec.TypedRunView, fn func(n int, at func(i int) (uint64, uint16))) {
+	defer func() {
+		for _, r := range runs {
+			r.View.Release()
+		}
+	}()
+	n := 0
+	for _, r := range runs {
+		n += r.View.Len()
+	}
+	if n == 0 {
+		return
+	}
+	if len(runs) == 1 {
+		v, et := runs[0].View, runs[0].EType
+		fn(n, func(i int) (uint64, uint16) { return v.At(i), et })
+		return
+	}
+	// starts[k] is the first index of run k; a draw walks the few runs.
+	starts := make([]int, len(runs))
+	for k := 1; k < len(runs); k++ {
+		starts[k] = starts[k-1] + runs[k-1].View.Len()
+	}
+	fn(n, func(i int) (uint64, uint16) {
+		k := len(runs) - 1
+		for k > 0 && starts[k] > i {
+			k--
+		}
+		return runs[k].View.At(i - starts[k]), runs[k].EType
+	})
+}
+
 func (s *RingSampler) SampleOut(v uint64, rng *rand.Rand) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -403,6 +498,15 @@ func (s *RingSampler) getLocked(v uint64) *sampleRun {
 	}
 	if s.sampling != nil {
 		if view, ok := s.sampling.OutRun(v); ok {
+			if view.Len() == 0 {
+				// Proven empty by the snapshot: memoise as an empty run
+				// that holds no pin, the way a materialised empty run
+				// would, so it never counts against the pin cap.
+				view.Release()
+				r := &sampleRun{used: s.clock}
+				s.runs[v] = r
+				return r
+			}
 			r := &sampleRun{view: view, used: s.clock}
 			s.runs[v] = r
 			s.pinned = append(s.pinned, v)

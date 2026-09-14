@@ -220,3 +220,88 @@ func TestOpenSamplerOverASnapshotSizesATypedSubsetFromPerTypeCounters(t *testing
 		t.Errorf("EdgeCountSource = %q, want %q", got, want)
 	}
 }
+
+// Run yields every out-edge with its type -- an edge of each type is its
+// own edge, unlike the deduplicated cursor union -- from the snapshot for
+// a clean vertex and through the typed cursors for a dirty one, and is
+// not called for a vertex with none.
+func TestRunYieldsTypedEdgesFromSnapshotAndForDirtyVertices(t *testing.T) {
+	n, err := Open(Options{PID: 1, InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	var a, b, c uint64
+	if err := n.Seed(func(w Writer) error {
+		var err error
+		if a, err = w.Vertex("P", map[string]any{"id": 1}); err != nil {
+			return err
+		}
+		if b, err = w.Vertex("P", map[string]any{"id": 2}); err != nil {
+			return err
+		}
+		if c, err = w.Vertex("P", map[string]any{"id": 3}); err != nil {
+			return err
+		}
+		if err := w.Edge(a, "K", b); err != nil {
+			return err
+		}
+		if err := w.Edge(a, "L", b); err != nil { // same neighbour, second type
+			return err
+		}
+		return w.Edge(a, "L", c)
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	kID, _ := n.Catalog().EdgeTypeID("K")
+	lID, _ := n.Catalog().EdgeTypeID("L")
+
+	collect := func(smp *RingSampler, v uint64) (dsts []uint64, ets []uint16, called bool) {
+		smp.Run(v, func(n int, at func(int) (uint64, uint16)) {
+			called = true
+			for i := 0; i < n; i++ {
+				d, e := at(i)
+				dsts = append(dsts, d)
+				ets = append(ets, e)
+			}
+		})
+		return
+	}
+	smp, _, err := n.OpenSampler(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsts, ets, _ := collect(smp, a)
+	smp.Close()
+	if len(dsts) != 3 || dsts[0] != b || ets[0] != kID || dsts[1] != b || ets[1] != lID || dsts[2] != c || ets[2] != lID {
+		t.Fatalf("clean vertex: dsts %v types %v; want [b b c] as [K L L]", dsts, ets)
+	}
+
+	// A single-type sampler sees only that type.
+	smp, _, _ = n.OpenSampler([]uint16{lID}, 0)
+	dsts, _, _ = collect(smp, a)
+	smp.Close()
+	if len(dsts) != 2 {
+		t.Errorf("typed sampler saw %v, want two L edges", dsts)
+	}
+
+	// Write after the snapshot: the vertex is dirty and the new edge must
+	// show, through the cursors.
+	if err := n.Write(func(x *kv.Txn) error {
+		return x.SetEdgeLocal(1, a, kID, c, 0, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	smp, _, _ = n.OpenSampler(nil, 0)
+	defer smp.Close()
+	dsts, ets, _ = collect(smp, a)
+	if len(dsts) != 4 || ets[0] != kID || ets[1] != kID || dsts[1] != c {
+		t.Errorf("dirty vertex: dsts %v types %v; want the new K edge to c as well", dsts, ets)
+	}
+	if _, _, called := collect(smp, c); called {
+		t.Error("Run called fn for a vertex with no out-edges")
+	}
+}

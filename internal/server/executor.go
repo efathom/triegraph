@@ -275,6 +275,7 @@ func (n *Node) OpenSampler(etypes []uint16, maxPinnedRuns int) (*RingSampler, ui
 	}
 
 	s := NewRingSampler(src, maxPinnedRuns)
+	s.etypes = etypes
 	s.AddCloser(kvSrc.Close)
 	s.setEdgeCountSource(mSource)
 	// A walk table covers ONE edge type, matching the Ring run it was sampled

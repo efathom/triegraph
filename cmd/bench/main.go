@@ -46,6 +46,8 @@ func run() int {
 		return gate(os.Args[2:])
 	case "ssppr":
 		return ssppr(os.Args[2:])
+	case "sample":
+		return sample(os.Args[2:])
 	default:
 		usage()
 		return 2
@@ -59,6 +61,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       triegraph-bench gate  --data <dir> [--reference] [--sources N] [--k 20]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench sample --data <dir> [--seeds 1024] [--fanout 25,10] [--rounds 50] [--label Person] [--type KNOWS] [--policy uniform|ppr]")
 }
 
 // gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen

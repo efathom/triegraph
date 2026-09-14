@@ -79,7 +79,7 @@ func TestServingBuildsASnapshotOnFirstUseAndRateLimitsRefresh(t *testing.T) {
 	if ts != 0 {
 		t.Errorf("snapshot ts on an unmanaged store = %d, want 0", ts)
 	}
-	if d := smp.OutDegree(1); d != 1 {
+	if d := outDegree(smp, 1); d != 1 {
 		t.Errorf("vertex 1 has out-degree %d in the snapshot, want 1", d)
 	}
 	// A refresh inside the interval is refused with the current ts.
@@ -121,7 +121,7 @@ func TestServingRefreshSeesNewEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer smp.Close()
-	if d := smp.OutDegree(1); d != 2 {
+	if d := outDegree(smp, 1); d != 2 {
 		t.Errorf("after a refresh vertex 1 has out-degree %d, want 2", d)
 	}
 }
@@ -228,4 +228,11 @@ func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
 	if _, err := os.Stat(oldPath); err == nil {
 		t.Error("the previous generation's file was kept")
 	}
+}
+
+// outDegree counts v's out-edges through the hop's Run surface.
+func outDegree(smp sampling.LocalSampler, v uint64) int {
+	d := 0
+	smp.Run(v, func(n int, _ func(int) (uint64, uint16)) { d = n })
+	return d
 }
