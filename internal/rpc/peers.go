@@ -25,6 +25,7 @@ type Peer struct {
 	client    RaftTransportClient
 	expansion ExpansionClient
 	pie       PieClient
+	txnSteps  TxnStepsClient
 }
 
 // Client returns the raft transport stub for this peer.
@@ -41,6 +42,11 @@ func (p *Peer) Expansion() ExpansionClient { return p.expansion }
 // reason Expansion does — a second connection to the same node would double
 // the HTTP/2 sessions for no benefit.
 func (p *Peer) Pie() PieClient { return p.pie }
+
+// TxnSteps returns the transactional-step stub for this peer: a coordinator
+// on a node that does not host a partition asks a holder to apply the step
+// through its group. Shares the peer's single ClientConn like the others.
+func (p *Peer) TxnSteps() TxnStepsClient { return p.txnSteps }
 
 // Registry maps node ids to addresses and owns one gRPC connection per peer.
 //
@@ -137,6 +143,7 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 		client:    NewRaftTransportClient(conn),
 		expansion: NewExpansionClient(conn),
 		pie:       NewPieClient(conn),
+		txnSteps:  NewTxnStepsClient(conn),
 	}
 	r.peers[id] = p
 	return p, nil

@@ -138,6 +138,70 @@ func (TxnStatus) EnumDescriptor() ([]byte, []int) {
 	return file_proto_cluster_proto_rawDescGZIP(), []int{1}
 }
 
+// TxnStepResult is precise enough for the coordinator to react: a conflict
+// aborts, a lock is resolved and retried, a move is re-routed, a host
+// refusal tries another holder.
+type TxnStepResult int32
+
+const (
+	TxnStepResult_TXN_STEP_RESULT_OK                  TxnStepResult = 0
+	TxnStepResult_TXN_STEP_RESULT_CONFLICT            TxnStepResult = 1
+	TxnStepResult_TXN_STEP_RESULT_LOCKED              TxnStepResult = 2
+	TxnStepResult_TXN_STEP_RESULT_MOVED               TxnStepResult = 3
+	TxnStepResult_TXN_STEP_RESULT_ALREADY_ROLLED_BACK TxnStepResult = 4
+	TxnStepResult_TXN_STEP_RESULT_NOT_HOSTED          TxnStepResult = 5
+	TxnStepResult_TXN_STEP_RESULT_ERROR               TxnStepResult = 6
+)
+
+// Enum value maps for TxnStepResult.
+var (
+	TxnStepResult_name = map[int32]string{
+		0: "TXN_STEP_RESULT_OK",
+		1: "TXN_STEP_RESULT_CONFLICT",
+		2: "TXN_STEP_RESULT_LOCKED",
+		3: "TXN_STEP_RESULT_MOVED",
+		4: "TXN_STEP_RESULT_ALREADY_ROLLED_BACK",
+		5: "TXN_STEP_RESULT_NOT_HOSTED",
+		6: "TXN_STEP_RESULT_ERROR",
+	}
+	TxnStepResult_value = map[string]int32{
+		"TXN_STEP_RESULT_OK":                  0,
+		"TXN_STEP_RESULT_CONFLICT":            1,
+		"TXN_STEP_RESULT_LOCKED":              2,
+		"TXN_STEP_RESULT_MOVED":               3,
+		"TXN_STEP_RESULT_ALREADY_ROLLED_BACK": 4,
+		"TXN_STEP_RESULT_NOT_HOSTED":          5,
+		"TXN_STEP_RESULT_ERROR":               6,
+	}
+)
+
+func (x TxnStepResult) Enum() *TxnStepResult {
+	p := new(TxnStepResult)
+	*p = x
+	return p
+}
+
+func (x TxnStepResult) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TxnStepResult) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_cluster_proto_enumTypes[2].Descriptor()
+}
+
+func (TxnStepResult) Type() protoreflect.EnumType {
+	return &file_proto_cluster_proto_enumTypes[2]
+}
+
+func (x TxnStepResult) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TxnStepResult.Descriptor instead.
+func (TxnStepResult) EnumDescriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{2}
+}
+
 // WriteBatch is the replicated command: the key/value EFFECTS one write
 // produced, not the code that produced it (see internal/kv.Simulate).
 //
@@ -1050,6 +1114,402 @@ func (x *TxnMutation) GetKind() uint32 {
 	return 0
 }
 
+type TxnStepRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cmd           *TxnCommand            `protobuf:"bytes,1,opt,name=cmd,proto3" json:"cmd,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnStepRequest) Reset() {
+	*x = TxnStepRequest{}
+	mi := &file_proto_cluster_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnStepRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnStepRequest) ProtoMessage() {}
+
+func (x *TxnStepRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnStepRequest.ProtoReflect.Descriptor instead.
+func (*TxnStepRequest) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *TxnStepRequest) GetCmd() *TxnCommand {
+	if x != nil {
+		return x.Cmd
+	}
+	return nil
+}
+
+type TxnStepResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Result TxnStepResult          `protobuf:"varint,1,opt,name=result,proto3,enum=triegraph.cluster.v1.TxnStepResult" json:"result,omitempty"`
+	// error carries the message for ERROR and context for the other
+	// refusals.
+	Error string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	// lock and locked_key are set for LOCKED, so the coordinator can resolve
+	// the blocker without another round trip.
+	Lock          []byte `protobuf:"bytes,3,opt,name=lock,proto3" json:"lock,omitempty"`
+	LockedKey     []byte `protobuf:"bytes,4,opt,name=locked_key,json=lockedKey,proto3" json:"locked_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnStepResponse) Reset() {
+	*x = TxnStepResponse{}
+	mi := &file_proto_cluster_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnStepResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnStepResponse) ProtoMessage() {}
+
+func (x *TxnStepResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnStepResponse.ProtoReflect.Descriptor instead.
+func (*TxnStepResponse) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TxnStepResponse) GetResult() TxnStepResult {
+	if x != nil {
+		return x.Result
+	}
+	return TxnStepResult_TXN_STEP_RESULT_OK
+}
+
+func (x *TxnStepResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *TxnStepResponse) GetLock() []byte {
+	if x != nil {
+		return x.Lock
+	}
+	return nil
+}
+
+func (x *TxnStepResponse) GetLockedKey() []byte {
+	if x != nil {
+		return x.LockedKey
+	}
+	return nil
+}
+
+type TxnCheckPrimaryRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Pid           uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Primary       []byte                 `protobuf:"bytes,2,opt,name=primary,proto3" json:"primary,omitempty"`
+	StartTs       uint64                 `protobuf:"varint,3,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
+	NowMs         uint64                 `protobuf:"varint,4,opt,name=now_ms,json=nowMs,proto3" json:"now_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnCheckPrimaryRequest) Reset() {
+	*x = TxnCheckPrimaryRequest{}
+	mi := &file_proto_cluster_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnCheckPrimaryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnCheckPrimaryRequest) ProtoMessage() {}
+
+func (x *TxnCheckPrimaryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnCheckPrimaryRequest.ProtoReflect.Descriptor instead.
+func (*TxnCheckPrimaryRequest) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TxnCheckPrimaryRequest) GetPid() uint32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *TxnCheckPrimaryRequest) GetPrimary() []byte {
+	if x != nil {
+		return x.Primary
+	}
+	return nil
+}
+
+func (x *TxnCheckPrimaryRequest) GetStartTs() uint64 {
+	if x != nil {
+		return x.StartTs
+	}
+	return 0
+}
+
+func (x *TxnCheckPrimaryRequest) GetNowMs() uint64 {
+	if x != nil {
+		return x.NowMs
+	}
+	return 0
+}
+
+type TxnCheckPrimaryResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        TxnStepResult          `protobuf:"varint,1,opt,name=result,proto3,enum=triegraph.cluster.v1.TxnStepResult" json:"result,omitempty"`
+	Status        TxnStatus              `protobuf:"varint,2,opt,name=status,proto3,enum=triegraph.cluster.v1.TxnStatus" json:"status,omitempty"`
+	CommitTs      uint64                 `protobuf:"varint,3,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	Error         string                 `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnCheckPrimaryResponse) Reset() {
+	*x = TxnCheckPrimaryResponse{}
+	mi := &file_proto_cluster_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnCheckPrimaryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnCheckPrimaryResponse) ProtoMessage() {}
+
+func (x *TxnCheckPrimaryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnCheckPrimaryResponse.ProtoReflect.Descriptor instead.
+func (*TxnCheckPrimaryResponse) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *TxnCheckPrimaryResponse) GetResult() TxnStepResult {
+	if x != nil {
+		return x.Result
+	}
+	return TxnStepResult_TXN_STEP_RESULT_OK
+}
+
+func (x *TxnCheckPrimaryResponse) GetStatus() TxnStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TxnStatus_TXN_STATUS_PENDING
+}
+
+func (x *TxnCheckPrimaryResponse) GetCommitTs() uint64 {
+	if x != nil {
+		return x.CommitTs
+	}
+	return 0
+}
+
+func (x *TxnCheckPrimaryResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+type TxnReadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Pid           uint32                 `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Key           []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	ReadTs        uint64                 `protobuf:"varint,3,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnReadRequest) Reset() {
+	*x = TxnReadRequest{}
+	mi := &file_proto_cluster_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnReadRequest) ProtoMessage() {}
+
+func (x *TxnReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnReadRequest.ProtoReflect.Descriptor instead.
+func (*TxnReadRequest) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *TxnReadRequest) GetPid() uint32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *TxnReadRequest) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *TxnReadRequest) GetReadTs() uint64 {
+	if x != nil {
+		return x.ReadTs
+	}
+	return 0
+}
+
+type TxnReadResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        TxnStepResult          `protobuf:"varint,1,opt,name=result,proto3,enum=triegraph.cluster.v1.TxnStepResult" json:"result,omitempty"`
+	Value         []byte                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	Found         bool                   `protobuf:"varint,3,opt,name=found,proto3" json:"found,omitempty"`
+	Lock          []byte                 `protobuf:"bytes,4,opt,name=lock,proto3" json:"lock,omitempty"`
+	LockedKey     []byte                 `protobuf:"bytes,5,opt,name=locked_key,json=lockedKey,proto3" json:"locked_key,omitempty"`
+	Error         string                 `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TxnReadResponse) Reset() {
+	*x = TxnReadResponse{}
+	mi := &file_proto_cluster_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TxnReadResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TxnReadResponse) ProtoMessage() {}
+
+func (x *TxnReadResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TxnReadResponse.ProtoReflect.Descriptor instead.
+func (*TxnReadResponse) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *TxnReadResponse) GetResult() TxnStepResult {
+	if x != nil {
+		return x.Result
+	}
+	return TxnStepResult_TXN_STEP_RESULT_OK
+}
+
+func (x *TxnReadResponse) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *TxnReadResponse) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *TxnReadResponse) GetLock() []byte {
+	if x != nil {
+		return x.Lock
+	}
+	return nil
+}
+
+func (x *TxnReadResponse) GetLockedKey() []byte {
+	if x != nil {
+		return x.LockedKey
+	}
+	return nil
+}
+
+func (x *TxnReadResponse) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
 var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
@@ -1115,7 +1575,37 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\vTxnMutation\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x12\n" +
-	"\x04kind\x18\x03 \x01(\rR\x04kind*\x8a\x01\n" +
+	"\x04kind\x18\x03 \x01(\rR\x04kind\"D\n" +
+	"\x0eTxnStepRequest\x122\n" +
+	"\x03cmd\x18\x01 \x01(\v2 .triegraph.cluster.v1.TxnCommandR\x03cmd\"\x97\x01\n" +
+	"\x0fTxnStepResponse\x12;\n" +
+	"\x06result\x18\x01 \x01(\x0e2#.triegraph.cluster.v1.TxnStepResultR\x06result\x12\x14\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x12\n" +
+	"\x04lock\x18\x03 \x01(\fR\x04lock\x12\x1d\n" +
+	"\n" +
+	"locked_key\x18\x04 \x01(\fR\tlockedKey\"v\n" +
+	"\x16TxnCheckPrimaryRequest\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x18\n" +
+	"\aprimary\x18\x02 \x01(\fR\aprimary\x12\x19\n" +
+	"\bstart_ts\x18\x03 \x01(\x04R\astartTs\x12\x15\n" +
+	"\x06now_ms\x18\x04 \x01(\x04R\x05nowMs\"\xc2\x01\n" +
+	"\x17TxnCheckPrimaryResponse\x12;\n" +
+	"\x06result\x18\x01 \x01(\x0e2#.triegraph.cluster.v1.TxnStepResultR\x06result\x127\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x1f.triegraph.cluster.v1.TxnStatusR\x06status\x12\x1b\n" +
+	"\tcommit_ts\x18\x03 \x01(\x04R\bcommitTs\x12\x14\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\"M\n" +
+	"\x0eTxnReadRequest\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\x12\x17\n" +
+	"\aread_ts\x18\x03 \x01(\x04R\x06readTs\"\xc3\x01\n" +
+	"\x0fTxnReadResponse\x12;\n" +
+	"\x06result\x18\x01 \x01(\x0e2#.triegraph.cluster.v1.TxnStepResultR\x06result\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\x12\x14\n" +
+	"\x05found\x18\x03 \x01(\bR\x05found\x12\x12\n" +
+	"\x04lock\x18\x04 \x01(\fR\x04lock\x12\x1d\n" +
+	"\n" +
+	"locked_key\x18\x05 \x01(\fR\tlockedKey\x12\x14\n" +
+	"\x05error\x18\x06 \x01(\tR\x05error*\x8a\x01\n" +
 	"\x05TxnOp\x12\x16\n" +
 	"\x12TXN_OP_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fTXN_OP_PREWRITE\x10\x01\x12\x11\n" +
@@ -1126,7 +1616,19 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\tTxnStatus\x12\x16\n" +
 	"\x12TXN_STATUS_PENDING\x10\x00\x12\x18\n" +
 	"\x14TXN_STATUS_COMMITTED\x10\x01\x12\x1a\n" +
-	"\x16TXN_STATUS_ROLLED_BACK\x10\x02B\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
+	"\x16TXN_STATUS_ROLLED_BACK\x10\x02*\xe0\x01\n" +
+	"\rTxnStepResult\x12\x16\n" +
+	"\x12TXN_STEP_RESULT_OK\x10\x00\x12\x1c\n" +
+	"\x18TXN_STEP_RESULT_CONFLICT\x10\x01\x12\x1a\n" +
+	"\x16TXN_STEP_RESULT_LOCKED\x10\x02\x12\x19\n" +
+	"\x15TXN_STEP_RESULT_MOVED\x10\x03\x12'\n" +
+	"#TXN_STEP_RESULT_ALREADY_ROLLED_BACK\x10\x04\x12\x1e\n" +
+	"\x1aTXN_STEP_RESULT_NOT_HOSTED\x10\x05\x12\x19\n" +
+	"\x15TXN_STEP_RESULT_ERROR\x10\x062\xa1\x02\n" +
+	"\bTxnSteps\x12S\n" +
+	"\x04Step\x12$.triegraph.cluster.v1.TxnStepRequest\x1a%.triegraph.cluster.v1.TxnStepResponse\x12k\n" +
+	"\fCheckPrimary\x12,.triegraph.cluster.v1.TxnCheckPrimaryRequest\x1a-.triegraph.cluster.v1.TxnCheckPrimaryResponse\x12S\n" +
+	"\x04Read\x12$.triegraph.cluster.v1.TxnReadRequest\x1a%.triegraph.cluster.v1.TxnReadResponseB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
 	file_proto_cluster_proto_rawDescOnce sync.Once
@@ -1140,39 +1642,57 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 	return file_proto_cluster_proto_rawDescData
 }
 
-var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_proto_cluster_proto_goTypes = []any{
-	(TxnOp)(0),             // 0: triegraph.cluster.v1.TxnOp
-	(TxnStatus)(0),         // 1: triegraph.cluster.v1.TxnStatus
-	(*WriteBatch)(nil),     // 2: triegraph.cluster.v1.WriteBatch
-	(*ReadCheck)(nil),      // 3: triegraph.cluster.v1.ReadCheck
-	(*Op)(nil),             // 4: triegraph.cluster.v1.Op
-	(*ClusterCommand)(nil), // 5: triegraph.cluster.v1.ClusterCommand
-	(*GCCommand)(nil),      // 6: triegraph.cluster.v1.GCCommand
-	(*SplitCommand)(nil),   // 7: triegraph.cluster.v1.SplitCommand
-	(*MergeCommand)(nil),   // 8: triegraph.cluster.v1.MergeCommand
-	(*SealCommand)(nil),    // 9: triegraph.cluster.v1.SealCommand
-	(*TxnCommand)(nil),     // 10: triegraph.cluster.v1.TxnCommand
-	(*TxnMutation)(nil),    // 11: triegraph.cluster.v1.TxnMutation
+	(TxnOp)(0),                      // 0: triegraph.cluster.v1.TxnOp
+	(TxnStatus)(0),                  // 1: triegraph.cluster.v1.TxnStatus
+	(TxnStepResult)(0),              // 2: triegraph.cluster.v1.TxnStepResult
+	(*WriteBatch)(nil),              // 3: triegraph.cluster.v1.WriteBatch
+	(*ReadCheck)(nil),               // 4: triegraph.cluster.v1.ReadCheck
+	(*Op)(nil),                      // 5: triegraph.cluster.v1.Op
+	(*ClusterCommand)(nil),          // 6: triegraph.cluster.v1.ClusterCommand
+	(*GCCommand)(nil),               // 7: triegraph.cluster.v1.GCCommand
+	(*SplitCommand)(nil),            // 8: triegraph.cluster.v1.SplitCommand
+	(*MergeCommand)(nil),            // 9: triegraph.cluster.v1.MergeCommand
+	(*SealCommand)(nil),             // 10: triegraph.cluster.v1.SealCommand
+	(*TxnCommand)(nil),              // 11: triegraph.cluster.v1.TxnCommand
+	(*TxnMutation)(nil),             // 12: triegraph.cluster.v1.TxnMutation
+	(*TxnStepRequest)(nil),          // 13: triegraph.cluster.v1.TxnStepRequest
+	(*TxnStepResponse)(nil),         // 14: triegraph.cluster.v1.TxnStepResponse
+	(*TxnCheckPrimaryRequest)(nil),  // 15: triegraph.cluster.v1.TxnCheckPrimaryRequest
+	(*TxnCheckPrimaryResponse)(nil), // 16: triegraph.cluster.v1.TxnCheckPrimaryResponse
+	(*TxnReadRequest)(nil),          // 17: triegraph.cluster.v1.TxnReadRequest
+	(*TxnReadResponse)(nil),         // 18: triegraph.cluster.v1.TxnReadResponse
 }
 var file_proto_cluster_proto_depIdxs = []int32{
-	4,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
-	3,  // 1: triegraph.cluster.v1.WriteBatch.reads:type_name -> triegraph.cluster.v1.ReadCheck
-	2,  // 2: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
-	7,  // 3: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
-	8,  // 4: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
-	10, // 5: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
-	6,  // 6: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
-	9,  // 7: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
+	5,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
+	4,  // 1: triegraph.cluster.v1.WriteBatch.reads:type_name -> triegraph.cluster.v1.ReadCheck
+	3,  // 2: triegraph.cluster.v1.ClusterCommand.write:type_name -> triegraph.cluster.v1.WriteBatch
+	8,  // 3: triegraph.cluster.v1.ClusterCommand.split:type_name -> triegraph.cluster.v1.SplitCommand
+	9,  // 4: triegraph.cluster.v1.ClusterCommand.merge:type_name -> triegraph.cluster.v1.MergeCommand
+	11, // 5: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
+	7,  // 6: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
+	10, // 7: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
 	0,  // 8: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
-	11, // 9: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	12, // 9: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
 	1,  // 10: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	11, // 11: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
+	2,  // 12: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	2,  // 13: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	1,  // 14: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
+	2,  // 15: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	13, // 16: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
+	15, // 17: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
+	17, // 18: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
+	14, // 19: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
+	16, // 20: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
+	18, // 21: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
+	19, // [19:22] is the sub-list for method output_type
+	16, // [16:19] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -1193,10 +1713,10 @@ func file_proto_cluster_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   10,
+			NumEnums:      3,
+			NumMessages:   16,
 			NumExtensions: 0,
-			NumServices:   0,
+			NumServices:   1,
 		},
 		GoTypes:           file_proto_cluster_proto_goTypes,
 		DependencyIndexes: file_proto_cluster_proto_depIdxs,

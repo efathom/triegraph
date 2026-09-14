@@ -241,3 +241,83 @@ message TxnMutation {
   // carry on disk, so the wire and the store agree by construction.
   uint32 kind = 3;
 }
+
+// TxnSteps lets a coordinator finish a transaction whose partition this
+// node does not host.
+//
+// A step is proposed through a partition's Raft group, and a node that runs
+// no group for the partition has nothing to propose on and no raft message
+// to forward. It asks a holder instead: the holder's group does the
+// replication and the holder's own apply produces the reply. Every
+// refusal is a RESULT, not an RPC status, because the coordinator acts on
+// WHICH refusal it was -- resolve a lock, re-route a move, abort a
+// conflict -- and a transport error would erase that distinction.
+service TxnSteps {
+  // Step applies one replicated transactional command (prewrite, commit,
+  // rollback or resolve).
+  rpc Step(TxnStepRequest) returns (TxnStepResponse);
+  // CheckPrimary applies a CHECK_PRIMARY on the primary's holder and reads
+  // the decision back THERE. As two calls the read could land on a lagging
+  // replica and answer pending for a decision already made.
+  rpc CheckPrimary(TxnCheckPrimaryRequest) returns (TxnCheckPrimaryResponse);
+  // Read serves one transactional key at a snapshot, barrier first, from a
+  // node that hosts the partition.
+  rpc Read(TxnReadRequest) returns (TxnReadResponse);
+}
+
+message TxnStepRequest {
+  TxnCommand cmd = 1;
+}
+
+message TxnStepResponse {
+  TxnStepResult result = 1;
+  // error carries the message for ERROR and context for the other
+  // refusals.
+  string error = 2;
+  // lock and locked_key are set for LOCKED, so the coordinator can resolve
+  // the blocker without another round trip.
+  bytes lock = 3;
+  bytes locked_key = 4;
+}
+
+// TxnStepResult is precise enough for the coordinator to react: a conflict
+// aborts, a lock is resolved and retried, a move is re-routed, a host
+// refusal tries another holder.
+enum TxnStepResult {
+  TXN_STEP_RESULT_OK = 0;
+  TXN_STEP_RESULT_CONFLICT = 1;
+  TXN_STEP_RESULT_LOCKED = 2;
+  TXN_STEP_RESULT_MOVED = 3;
+  TXN_STEP_RESULT_ALREADY_ROLLED_BACK = 4;
+  TXN_STEP_RESULT_NOT_HOSTED = 5;
+  TXN_STEP_RESULT_ERROR = 6;
+}
+
+message TxnCheckPrimaryRequest {
+  uint32 pid = 1;
+  bytes primary = 2;
+  uint64 start_ts = 3;
+  uint64 now_ms = 4;
+}
+
+message TxnCheckPrimaryResponse {
+  TxnStepResult result = 1;
+  TxnStatus status = 2;
+  uint64 commit_ts = 3;
+  string error = 4;
+}
+
+message TxnReadRequest {
+  uint32 pid = 1;
+  bytes key = 2;
+  uint64 read_ts = 3;
+}
+
+message TxnReadResponse {
+  TxnStepResult result = 1;
+  bytes value = 2;
+  bool found = 3;
+  bytes lock = 4;
+  bytes locked_key = 5;
+  string error = 6;
+}
