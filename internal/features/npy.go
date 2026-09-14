@@ -87,6 +87,16 @@ func WriteNPY(w io.Writer, dtype exec.VecDType, rows, dims int, data []byte) err
 	if len(data) != rows*dims*dtype.Width() {
 		return fmt.Errorf("features: %d bytes for a %d×%d array of width %d", len(data), rows, dims, dtype.Width())
 	}
+	if err := WriteNPYHeader(w, dtype, rows, dims); err != nil {
+		return err
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+// WriteNPYHeader writes the preamble and header for a rows×dims array;
+// the caller streams the body after it. For a table too big to hold.
+func WriteNPYHeader(w io.Writer, dtype exec.VecDType, rows, dims int) error {
 	descr := "<f4"
 	if dtype == exec.VecFP16 {
 		descr = "<f2"
@@ -105,9 +115,6 @@ func WriteNPY(w io.Writer, dtype exec.VecDType, rows, dims int, data []byte) err
 	if _, err := w.Write(pre[:]); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(w, header); err != nil {
-		return err
-	}
-	_, err := w.Write(data)
+	_, err := io.WriteString(w, header)
 	return err
 }

@@ -2,12 +2,19 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
 	"net"
+	"os"
 	"testing"
 	"time"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/cluster"
+	"triegraph/internal/exec"
+	"triegraph/internal/features"
 	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
 	"triegraph/internal/sampling"
 )
 
@@ -124,5 +131,101 @@ func TestServingRefreshSeesNewEdges(t *testing.T) {
 func TestSamplingPPRAlphaMatchesTheWalkTable(t *testing.T) {
 	if sampling.PPRAlpha != WalkTableAlpha {
 		t.Fatalf("sampling.PPRAlpha = %v, server.WalkTableAlpha = %v", sampling.PPRAlpha, WalkTableAlpha)
+	}
+}
+
+// Vector properties become a feature group at snapshot time; refs gather
+// rows into a span of the group's file; Bytes streams them.
+func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cat, err := catalog.Open(cn.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb, err := cat.EnsureProp("emb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, _ := cat.EnsureProp("name")
+	for v := uint64(1); v <= 3; v++ {
+		vid := v
+		if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+				return err
+			}
+			if err := x.Set(kv.VertexPropKey(1, vid, name), exec.EncodeValue(exec.Str("v"))); err != nil {
+				return err
+			}
+			return x.Set(kv.VertexPropKey(1, vid, emb), exec.EncodeValue(exec.Vector32([]float32{float32(vid), 0.5})))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: dir})
+	defer s.Close()
+	ref, release, err := s.Refs(ctx, 1, "emb", []uint64{3, 1, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if ref.GetRows() != 2 || ref.GetDims() != 2 || ref.GetLength() != 16 || ref.GetDtype() != rpc.DType_FP32 {
+		t.Fatalf("ref = %v", ref)
+	}
+	vids, _ := sampling.DecodeVIDs(ref.GetVids())
+	if len(vids) != 2 || vids[0] != 3 || vids[1] != 1 {
+		t.Errorf("ref vids = %v, want [3 1] (vid 9 has no row)", vids)
+	}
+	// The span is in the file, at the offset the ref names.
+	g, err := features.Open(features.GroupPath(dir, 1, "emb", ref.GetGeneration()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = g.Close() }()
+	span := g.Bytes(ref.GetOffset(), ref.GetLength())
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(span[0:4])); f != 3 {
+		t.Errorf("row 0 of the span starts with %v, want 3 (vid 3's row)", f)
+	}
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(span[8:12])); f != 1 {
+		t.Errorf("row 1 of the span starts with %v, want 1 (vid 1's row)", f)
+	}
+	if ref, _, err := s.Refs(ctx, 1, "name", []uint64{1}); err != nil || ref.GetRows() != 0 || ref.GetLength() != 0 {
+		t.Errorf("a string property served as a feature group: %v, %v", ref, err)
+	}
+	if err := s.Bytes(ctx, "name", []uint64{1}, func(*rpc.FeatureBlock) error { return nil }); err == nil {
+		t.Error("Bytes for a group no partition has succeeded")
+	}
+
+	var blocks []*rpc.FeatureBlock
+	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, func(b *rpc.FeatureBlock) error {
+		blocks = append(blocks, b)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 || blocks[0].GetRows() != 2 || len(blocks[0].GetTensor()) != 16 {
+		t.Fatalf("blocks = %v", blocks)
+	}
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(blocks[0].GetTensor()[8:12])); f != 3 {
+		t.Errorf("Bytes row 1 = %v, want 3", f)
+	}
+
+	// A refresh builds a new generation and the old file is gone.
+	oldPath := g.Path()
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	ref2, release2, err := s.Refs(ctx, 1, "emb", []uint64{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+	if ref2.GetGeneration() == ref.GetGeneration() {
+		t.Error("a refresh kept the generation")
+	}
+	if _, err := os.Stat(oldPath); err == nil {
+		t.Error("the previous generation's file was kept")
 	}
 }

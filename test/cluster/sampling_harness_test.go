@@ -51,7 +51,7 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 	opts = append(opts, WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
 		return []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) {
-				svc := sampling.NewService(nil, nil, sampling.Options{Self: id})
+				svc := sampling.NewService(sampling.Options{Self: id})
 				svc.Register(gs)
 				sc.services[id] = svc
 			},
@@ -75,12 +75,16 @@ func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 	// default is 30 s.
 	serving := server.NewServing(n, sc.PD.Client(), server.ServingOptions{MinRebuildInterval: time.Nanosecond})
 	sc.servings[id] = serving
-	sc.services[id].Bind(serving, sampling.NewPDRouter(sc.PD.Client(), id), func(node uint64) (rpc.SamplingClient, error) {
-		peer, err := n.Peers().Peer(node)
-		if err != nil {
-			return nil, err
-		}
-		return peer.Sampling(), nil
+	sc.services[id].Bind(sampling.Binding{
+		Local: serving, Router: sampling.NewPDRouter(sc.PD.Client(), id),
+		Peer: func(node uint64) (rpc.SamplingClient, error) {
+			peer, err := n.Peers().Peer(node)
+			if err != nil {
+				return nil, err
+			}
+			return peer.Sampling(), nil
+		},
+		Features: serving,
 	})
 }
 

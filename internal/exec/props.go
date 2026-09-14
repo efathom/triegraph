@@ -51,6 +51,10 @@ const (
 	tagVector propTag = 6
 )
 
+// VectorTag is the first byte of an encoded KindVector property, exported
+// so a scan can skip non-vector rows without decoding them.
+const VectorTag = byte(tagVector)
+
 // EncodeValue serialises a property value: | tag:1 | payload |. Strings
 // carry their bytes; scalars carry 8 big-endian bytes.
 func EncodeValue(v Value) []byte {

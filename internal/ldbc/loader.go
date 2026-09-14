@@ -16,6 +16,7 @@ import (
 
 	"triegraph/internal/catalog"
 	"triegraph/internal/exec"
+	"triegraph/internal/features"
 	"triegraph/internal/kv"
 	"triegraph/internal/server"
 )
@@ -28,7 +29,18 @@ type Options struct {
 	// defaultWorkers. Vertices are always serial: they share a vid
 	// counter, and it would not help -- see streamVertices.
 	Workers int
+	// Features maps a vertex label to a .npy file whose row i is the
+	// feature vector of that label's CSV row i (design 2026-09-12, §5).
+	// The array must be 2-D float32 or float16 with exactly one row per
+	// CSV row; anything else fails the load rather than misaligning
+	// features against vertices. Each row is stored as the KindVector
+	// property FeatureProp on its vertex.
+	Features map[string]string
 }
+
+// FeatureProp is the property a loaded feature row is stored under, and
+// so the name of the feature group the sampling service serves it as.
+const FeatureProp = "emb"
 
 // defaultWorkers is the edge-phase concurrency. Badger merges concurrent
 // commits into one write, so the gain is in overlapping parsing with
@@ -274,6 +286,17 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 	if err != nil {
 		return err
 	}
+	var feats *featureTable
+	if fpath, ok := opts.Features[vf.Label]; ok {
+		feats, err = openFeatures(fpath)
+		if err != nil {
+			return fmt.Errorf("ldbc: features for %s: %w", vf.Label, err)
+		}
+		feats.prop, err = l.cat.EnsureProp(FeatureProp)
+		if err != nil {
+			return err
+		}
+	}
 	typeCol := -1
 	if vf.TypeColumn != "" {
 		if i, ok := col[vf.TypeColumn]; ok {
@@ -332,6 +355,16 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 					}
 					spent.spend(1, len(enc))
 				}
+				if feats != nil {
+					enc, err := feats.next(base, line)
+					if err != nil {
+						return err
+					}
+					if err := x.Set(kv.VertexPropKey(l.pid, vid, feats.prop), enc); err != nil {
+						return err
+					}
+					spent.spend(1, len(enc))
+				}
 				rep.Vertices++
 				if spent.full() {
 					return nil // commit here; the outer loop opens another
@@ -346,9 +379,47 @@ func (l *Loader) streamVertices(path string, vf vertexFile, opts Options, rep *R
 			opts.Progress(*rep)
 		}
 		if done {
+			if feats != nil && feats.used != feats.rows {
+				return fmt.Errorf("ldbc: %s has %d rows but its feature file has %d", base, feats.used, feats.rows)
+			}
 			return nil
 		}
 	}
+}
+
+// featureTable is one label's .npy, handed out row by row in CSV order.
+type featureTable struct {
+	dtype exec.VecDType
+	rows  int
+	dims  int
+	data  []byte
+	width int
+	used  int
+	prop  uint16
+}
+
+func openFeatures(path string) (*featureTable, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	dt, rows, dims, data, err := features.ReadNPY(f)
+	if err != nil {
+		return nil, err
+	}
+	return &featureTable{dtype: dt, rows: rows, dims: dims, data: data, width: dims * dt.Width()}, nil
+}
+
+// next is the encoded vector for the next CSV row; one row past the end
+// is the misalignment the load must fail on.
+func (t *featureTable) next(base string, line int) ([]byte, error) {
+	if t.used >= t.rows {
+		return nil, fmt.Errorf("ldbc: %s line %d: more rows than the feature file's %d", base, line, t.rows)
+	}
+	row := t.data[t.used*t.width : (t.used+1)*t.width]
+	t.used++
+	return exec.EncodeValue(exec.VectorRaw(t.dtype, t.dims, row)), nil
 }
 
 // derivedLabel maps a `type` column value onto its own label ("city" ->

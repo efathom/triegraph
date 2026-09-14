@@ -32,6 +32,17 @@ func (oneRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil 
 func (oneRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
 func (oneRouter) Invalidate()                                   {}
 
+// newService is a bound service for tests.
+func newService(local Local, router Router, opts Options, bind ...func(*Binding)) *Service {
+	svc := NewService(opts)
+	b := Binding{Local: local, Router: router}
+	for _, f := range bind {
+		f(&b)
+	}
+	svc.Bind(b)
+	return svc
+}
+
 func startService(t *testing.T, svc *Service) rpc.SamplingClient {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -67,7 +78,7 @@ func collect(t *testing.T, stream rpc.Sampling_SampleNeighborsClient) []*rpc.Sam
 
 func TestTwoHopSampleOverOnePartition(t *testing.T) {
 	deg := map[uint64]int{1: 2, 11: 3, 12: 0}
-	svc := NewService(fakeLocal{fakeSampler{deg: deg}}, oneRouter{}, Options{Self: 1})
+	svc := newService(fakeLocal{fakeSampler{deg: deg}}, oneRouter{}, Options{Self: 1})
 	cl := startService(t, svc)
 	stream, err := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
 		Seeds: []uint64{1}, Fanout: []uint32{2, 2}, Seed: 5, WithReplacement: true,
@@ -102,7 +113,7 @@ func TestTwoHopSampleOverOnePartition(t *testing.T) {
 }
 
 func TestSnapshotOlderThanAskedIsRefused(t *testing.T) {
-	svc := NewService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, Options{Self: 1})
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, Options{Self: 1})
 	cl := startService(t, svc)
 	stream, err := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
 		Seeds: []uint64{1}, Fanout: []uint32{1}, Ts: 101,
@@ -124,7 +135,7 @@ func TestSnapshotOlderThanAskedIsRefused(t *testing.T) {
 }
 
 func TestQuotaRefusesAnOversizedRequest(t *testing.T) {
-	svc := NewService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, Options{Self: 1, MaxDraws: 10})
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, Options{Self: 1, MaxDraws: 10})
 	cl := startService(t, svc)
 	stream, _ := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
 		Seeds: []uint64{1, 2, 3}, Fanout: []uint32{5},
@@ -135,13 +146,13 @@ func TestQuotaRefusesAnOversizedRequest(t *testing.T) {
 }
 
 func TestUnboundServiceIsUnavailable(t *testing.T) {
-	svc := NewService(nil, nil, Options{Self: 1})
+	svc := NewService(Options{Self: 1})
 	cl := startService(t, svc)
 	stream, _ := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{Seeds: []uint64{1}, Fanout: []uint32{1}})
 	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
 		t.Fatalf("got %v, want UNAVAILABLE before Bind", err)
 	}
-	svc.Bind(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, nil)
+	svc.Bind(Binding{Local: fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, Router: oneRouter{}})
 	stream, _ = cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{Seeds: []uint64{1}, Fanout: []uint32{1}})
 	if _, err := stream.Recv(); err != nil {
 		t.Fatalf("after Bind: %v", err)
@@ -156,7 +167,7 @@ func (twoRouter) Serve(context.Context, uint32) (uint64, error)       { return 2
 func (twoRouter) Invalidate()                                         {}
 
 func TestRemotePartitionWithoutFanOutIsUnavailable(t *testing.T) {
-	svc := NewService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1, 2: 1}}}, twoRouter{}, Options{Self: 1})
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1, 2: 1}}}, twoRouter{}, Options{Self: 1})
 	cl := startService(t, svc)
 	stream, _ := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{Seeds: []uint64{1, 2}, Fanout: []uint32{1}})
 	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
@@ -182,15 +193,17 @@ func (l localFor) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler,
 
 func TestHopsFanOutToThePeerHoldingThePartition(t *testing.T) {
 	deg := map[uint64]int{1: 2, 2: 2}
-	remote := NewService(localFor{pid: 2, s: fakeSampler{deg: deg}, ts: 7}, twoRouter{}, Options{Self: 2})
+	remote := newService(localFor{pid: 2, s: fakeSampler{deg: deg}, ts: 7}, twoRouter{}, Options{Self: 2})
 	remoteCl := startService(t, remote)
-	svc := NewService(localFor{pid: 1, s: fakeSampler{deg: deg}, ts: 9}, twoRouter{}, Options{Self: 1,
-		Peer: func(node uint64) (rpc.SamplingClient, error) {
-			if node != 2 {
-				return nil, errors.New("unknown node")
+	svc := newService(localFor{pid: 1, s: fakeSampler{deg: deg}, ts: 9}, twoRouter{}, Options{Self: 1},
+		func(b *Binding) {
+			b.Peer = func(node uint64) (rpc.SamplingClient, error) {
+				if node != 2 {
+					return nil, errors.New("unknown node")
+				}
+				return remoteCl, nil
 			}
-			return remoteCl, nil
-		}})
+		})
 	cl := startService(t, svc)
 	stream, err := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
 		Seeds: []uint64{1, 2}, Fanout: []uint32{2}, Seed: 3, WithReplacement: true,
@@ -241,5 +254,99 @@ func TestCostSaturatesInsteadOfOverflowing(t *testing.T) {
 	}
 	if c := cost(1<<20, []uint32{1 << 30, 1 << 30, 1 << 30}); c != 1<<40 {
 		t.Errorf("overflowing cost = %d, want the cap", c)
+	}
+}
+
+// fakeFeatures has a row for every vid it is asked about and records the
+// asks; Bytes serves one block per call.
+type fakeFeatures struct{ asked [][]uint64 }
+
+func (f *fakeFeatures) Refs(_ context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error) {
+	f.asked = append(f.asked, vids)
+	return &rpc.FeatureRef{PartitionId: pid, Group: group, Generation: 1, Rows: uint32(len(vids)), Dims: 2,
+		Vids: EncodeVIDs(vids)}, func() {}, nil
+}
+
+func (f *fakeFeatures) Bytes(_ context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error {
+	if group == "remote" {
+		return ErrFeaturesRemote
+	}
+	return emit(&rpc.FeatureBlock{Rows: uint32(len(vids)), Dims: 2, Vids: EncodeVIDs(vids), Tensor: make([]byte, 8*len(vids))})
+}
+
+func TestBlocksCarryOneRefPerGroupAndPartition(t *testing.T) {
+	deg := map[uint64]int{1: 2, 2: 2, 11: 1, 12: 1, 21: 1, 22: 1}
+	ff := &fakeFeatures{}
+	svc := newService(fakeLocal{fakeSampler{deg: deg}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Features = ff })
+	cl := startService(t, svc)
+	stream, err := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
+		Seeds: []uint64{2, 1, 1}, Fanout: []uint32{2, 1}, Seed: 5, FeatureGroups: []string{"emb", "pos"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := collect(t, stream)
+	if len(blocks) != 2 {
+		t.Fatalf("%d blocks", len(blocks))
+	}
+	// Hop 0: refs over the deduped seeds, one per group.
+	refs := blocks[0].GetFeatures()
+	if len(refs) != 2 || refs[0].GetGroup() != "emb" || refs[1].GetGroup() != "pos" || refs[0].GetRows() != 2 {
+		t.Fatalf("hop 0 refs = %v", refs)
+	}
+	if got, _ := DecodeVIDs(refs[0].GetVids()); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("hop 0 ref vids = %v, want the deduped seeds", got)
+	}
+	// Last hop: refs cover its frontier AND its dsts.
+	f1, _ := DecodeVIDs(blocks[1].GetFrontier())
+	e1, _ := DecodeEdges(blocks[1].GetEdges())
+	leaves, _ := nextFrontier(e1)
+	want := union(f1, leaves)
+	got, _ := DecodeVIDs(blocks[1].GetFeatures()[0].GetVids())
+	if len(got) != len(want) {
+		t.Errorf("last block ref vids = %v, want frontier ∪ dsts = %v", got, want)
+	}
+	for i := range got {
+		if i < len(want) && got[i] != want[i] {
+			t.Errorf("last block ref vids = %v, want %v", got, want)
+			break
+		}
+	}
+}
+
+func TestGetFeaturesStreamsBlocksAndMapsRemoteToUnimplemented(t *testing.T) {
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Features = &fakeFeatures{} })
+	cl := startService(t, svc)
+	stream, err := cl.GetFeatures(context.Background(), &rpc.FeatureRequest{Group: "emb", Vids: EncodeVIDs([]uint64{3, 4})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, err := stream.Recv()
+	if err != nil || blk.GetRows() != 2 || len(blk.GetTensor()) != 16 {
+		t.Fatalf("block = %v, %v", blk, err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Errorf("after the last block: %v", err)
+	}
+	stream, _ = cl.GetFeatures(context.Background(), &rpc.FeatureRequest{Group: "remote", Vids: EncodeVIDs([]uint64{3})})
+	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
+		t.Errorf("a remote partition's features: %v, want UNIMPLEMENTED", err)
+	}
+	stream, _ = cl.GetFeatures(context.Background(), &rpc.FeatureRequest{Group: "emb", Vids: []byte{1, 2, 3}})
+	if _, err := stream.Recv(); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("a malformed vid column: %v, want INVALID_ARGUMENT", err)
+	}
+}
+
+func TestFeatureGroupsWithoutASourceAreUnimplemented(t *testing.T) {
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1}}}, oneRouter{}, Options{Self: 1})
+	cl := startService(t, svc)
+	stream, _ := cl.SampleNeighbors(context.Background(), &rpc.SampleRequest{
+		Seeds: []uint64{1}, Fanout: []uint32{1}, FeatureGroups: []string{"emb"},
+	})
+	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
+		t.Errorf("got %v, want UNIMPLEMENTED", err)
 	}
 }

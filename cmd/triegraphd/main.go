@@ -216,7 +216,7 @@ func runCluster(opts clusterOptions) int {
 	// inside cluster.Open, so it is registered through the hook -- unbound,
 	// answering UNAVAILABLE -- and bound below once the node and PD client
 	// exist. Without PD it stays unbound: a hop cannot be routed.
-	samplingSvc := sampling.NewService(nil, nil, sampling.Options{Self: cfg.NodeID})
+	samplingSvc := sampling.NewService(sampling.Options{Self: cfg.NodeID})
 	cfg.RegisterServices = append(cfg.RegisterServices, func(g *grpc.Server, _ *cluster.Node) {
 		samplingSvc.Register(g)
 	})
@@ -282,12 +282,16 @@ func runCluster(opts clusterOptions) int {
 	// Peer lookup goes through the static registry: a node PD adds later
 	// is not in it, and a hop routed there fails UNAVAILABLE until this
 	// node is restarted with the new topology. Acceptable for M4.
-	samplingSvc.Bind(serving, sampling.NewPDRouter(c, cfg.NodeID), func(id uint64) (rpc.SamplingClient, error) {
-		p, err := node.Peers().Peer(id)
-		if err != nil {
-			return nil, err
-		}
-		return p.Sampling(), nil
+	samplingSvc.Bind(sampling.Binding{
+		Local: serving, Router: sampling.NewPDRouter(c, cfg.NodeID),
+		Peer: func(id uint64) (rpc.SamplingClient, error) {
+			p, err := node.Peers().Peer(id)
+			if err != nil {
+				return nil, err
+			}
+			return p.Sampling(), nil
+		},
+		Features: serving,
 	})
 	log.Printf("triegraphd: sampling service bound over partitions %v", hosted)
 

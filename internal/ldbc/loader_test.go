@@ -2,12 +2,16 @@ package ldbc
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"triegraph/internal/exec"
+	"triegraph/internal/features"
 	"triegraph/internal/kv"
 	"triegraph/internal/server"
 )
@@ -430,5 +434,82 @@ func TestReloadResolvesToExistingVertices(t *testing.T) {
 		if got, ok := after[k]; !ok || string(got) != string(v) {
 			t.Errorf("row %x changed on reload: %x -> %x", k, v, got)
 		}
+	}
+}
+
+// writeNPY writes a rows×dims float32 array whose row i is [i, i+0.5, ...].
+func writeNPY(t *testing.T, path string, rows, dims int) {
+	t.Helper()
+	data := make([]byte, 0, rows*dims*4)
+	for i := 0; i < rows; i++ {
+		for d := 0; d < dims; d++ {
+			data = binary.LittleEndian.AppendUint32(data, math.Float32bits(float32(i)+float32(d)*0.5))
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := features.WriteNPY(f, exec.VecFP32, rows, dims, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A label's feature file is stored row by row as a vector property, in
+// CSV order; a row count that does not match is a failed load.
+func TestLoadStoresFeatureRowsAsVectorProperties(t *testing.T) {
+	n, err := server.Open(server.Options{InMemory: true, PID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	path := filepath.Join(t.TempDir(), "person.npy")
+	writeNPY(t, path, 3, 4) // person_0_0.csv has 3 rows
+	if _, err := Load("testdata", n, Options{BatchSize: 8, Features: map[string]string{"Person": path}}); err != nil {
+		t.Fatal(err)
+	}
+	// 933 is the first person in the fixture, so it holds row 0.
+	l := New(n)
+	vid, err := l.Resolve("Person", 933)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prop, ok := n.Catalog().PropID(FeatureProp)
+	if !ok {
+		t.Fatal("no emb property")
+	}
+	var val exec.Value
+	if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		b, err := x.Get(kv.VertexPropKey(1, vid, prop))
+		if err != nil {
+			return err
+		}
+		val, err = exec.DecodeValue(b)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dt, dims, data, ok := val.AsVector()
+	if !ok || dt != exec.VecFP32 || dims != 4 {
+		t.Fatalf("emb = %v (%v %d)", val, dt, dims)
+	}
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(data[4:8])); f != 0.5 {
+		t.Errorf("row 0 element 1 = %v, want 0.5", f)
+	}
+
+	short := filepath.Join(t.TempDir(), "short.npy")
+	writeNPY(t, short, 2, 4)
+	n2, _ := server.Open(server.Options{InMemory: true, PID: 1})
+	defer func() { _ = n2.Close() }()
+	if _, err := Load("testdata", n2, Options{BatchSize: 8, Features: map[string]string{"Person": short}}); err == nil {
+		t.Error("a feature file with fewer rows than the CSV loaded")
+	}
+	long := filepath.Join(t.TempDir(), "long.npy")
+	writeNPY(t, long, 4, 4)
+	n3, _ := server.Open(server.Options{InMemory: true, PID: 1})
+	defer func() { _ = n3.Close() }()
+	if _, err := Load("testdata", n3, Options{BatchSize: 8, Features: map[string]string{"Person": long}}); err == nil {
+		t.Error("a feature file with more rows than the CSV loaded")
 	}
 }

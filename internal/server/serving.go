@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
 	"triegraph/internal/cluster"
+	"triegraph/internal/features"
 	"triegraph/internal/pd"
 	"triegraph/internal/sampling"
 )
@@ -18,6 +20,9 @@ type ServingOptions struct {
 	MinRebuildInterval time.Duration
 	// MaxPinnedRuns is passed to OpenSampler. 0 means 4096.
 	MaxPinnedRuns int
+	// FeaturesDir is where sealed feature group files go. Empty means
+	// <data dir>/features.
+	FeaturesDir string
 }
 
 // Serving holds a per-partition server.Node for every partition this
@@ -38,6 +43,9 @@ type servedPartition struct {
 	node      *Node
 	building  sync.Mutex // one rebuild at a time per partition
 	lastBuild time.Time  // guarded by building
+	// groups is the current generation of feature groups, by name. Guarded
+	// by Serving.mu; replaced wholesale by buildGroups.
+	groups map[string]*features.Group
 }
 
 func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
@@ -107,6 +115,9 @@ func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
 	if err := p.node.RebuildSnapshotAt(ctx, ts); err != nil {
 		return err
 	}
+	if err := s.buildGroups(p); err != nil {
+		return err
+	}
 	p.lastBuild = time.Now()
 	return nil
 }
@@ -161,12 +172,17 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	return p.node.SnapshotTS(), nil
 }
 
-// Close closes every attached node. The store belongs to the cluster node
-// and stays open.
+// Close closes every attached node and removes its group files: they are
+// derived from the store and rebuilt on the next open. The store belongs
+// to the cluster node and stays open.
 func (s *Serving) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for pid, p := range s.parts {
+		for _, g := range p.groups {
+			_ = g.Close()
+			_ = os.Remove(g.Path())
+		}
 		_ = p.node.Close()
 		delete(s.parts, pid)
 	}

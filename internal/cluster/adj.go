@@ -126,6 +126,10 @@ func (n *Node) Peers() *rpc.Registry { return n.reg }
 // ID reports this node's identity.
 func (n *Node) ID() uint64 { return n.cfg.NodeID }
 
+// DataDir is the data store's directory, for state that lives beside it
+// (feature group files).
+func (n *Node) DataDir() string { return n.cfg.DataDir }
+
 // Hosts reports whether this node runs a group for pid. It consults the
 // LIVE group map, not the static config: a partition created by a split is
 // hosted the moment its group starts, and the config never mentions it.

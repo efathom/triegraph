@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"triegraph/internal/exec"
+	"triegraph/internal/features"
 )
 
 func digest(t *testing.T, path string) string {
@@ -154,4 +157,32 @@ func dataLines(t *testing.T, path string) int64 {
 		}
 	}
 	return n - 1 // the header
+}
+
+// --features writes one .npy per vertex file, with a row per vertex, that
+// the features package reads back.
+func TestGenerateWritesFeatureFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "out")
+	st, err := Generate(Options{Dir: dir, Scale: 0.001, Features: 8, Jobs: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := counts(0.001)
+	for k := Kind(0); k < numKinds; k++ {
+		f, err := os.Open(filepath.Join(dir, vertexPrefixes[k]+"_features.npy"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dt, rows, dims, data, err := features.ReadNPY(f)
+		_ = f.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", k, err)
+		}
+		if dt != exec.VecFP32 || int64(rows) != c.Of(k) || dims != 8 || len(data) != rows*8*4 {
+			t.Errorf("%s: %v %d×%d, want fp32 %d×8", k, dt, rows, dims, c.Of(k))
+		}
+	}
+	if st.Vertices == 0 {
+		t.Error("no vertices counted")
+	}
 }

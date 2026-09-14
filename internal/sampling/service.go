@@ -2,6 +2,7 @@ package sampling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -21,18 +22,42 @@ type PeerFunc func(node uint64) (rpc.SamplingClient, error)
 type Options struct {
 	Self     uint64
 	MaxDraws int64 // 0 means 4M: four 1024×[25,10] mini-batches in flight
+}
+
+// Binding is what the service samples from, attached with Bind once the
+// node it serves is up. *server.Serving satisfies Local, FeatureSource and
+// DeltaSource at once.
+type Binding struct {
+	Local  Local
+	Router Router
 	// Peer is the fan-out to other nodes. nil means none: a hop over a
 	// partition this node does not hold fails UNAVAILABLE.
 	Peer PeerFunc
-	// Features and Deltas are the feature and delta sources; nil makes
-	// their RPCs UNIMPLEMENTED and leaves sample blocks without refs.
+	// Features and Deltas may be nil: GetFeatures and SubscribeDeltas are
+	// then UNIMPLEMENTED and sample blocks carry no refs.
 	Features FeatureSource
 	Deltas   DeltaSource
 }
 
-// FeatureSource and DeltaSource are defined by the feature and delta
-// tasks. Declared here so Options compiles before then.
-type FeatureSource interface{}
+// FeatureSource hands out feature rows: as arena references for the
+// partitions this node holds, and as bytes for GetFeatures.
+type FeatureSource interface {
+	// Refs gathers vids' rows of group in partition pid into one span of
+	// the group's arena and describes it; release frees the span. Vids
+	// without a row are left out of the ref's vid list.
+	Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error)
+	// Bytes streams the rows of vids in group, in blocks. An error
+	// wrapping ErrFeaturesRemote means a vid lives on another node.
+	Bytes(ctx context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error
+}
+
+// ErrFeaturesRemote is wrapped by a FeatureSource asked for a partition
+// this node does not hold. Feature refs are arena offsets on one host, so
+// a remote partition's rows are the sidecar's business, not a hop.
+var ErrFeaturesRemote = errors.New("sampling: features for a partition this node does not hold")
+
+// DeltaSource is defined by the delta task. Declared here so Binding
+// compiles before then.
 type DeltaSource interface{}
 
 // Service implements rpc.SamplingServer.
@@ -47,25 +72,23 @@ type Service struct {
 	opts  Options
 	quota *Quota
 
-	mu     sync.RWMutex
-	local  Local
-	router Router
+	mu sync.RWMutex
+	b  Binding
 }
 
-func NewService(local Local, router Router, opts Options) *Service {
+func NewService(opts Options) *Service {
 	if opts.MaxDraws <= 0 {
 		opts.MaxDraws = 4 << 20
 	}
-	return &Service{local: local, router: router, opts: opts, quota: NewQuota(opts.MaxDraws)}
+	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws)}
 }
 
-// Bind attaches the local sampler, router and peer fan-out. The features
-// and deltas sources stay as constructed: they are Options, not bindings.
-func (s *Service) Bind(local Local, router Router, peer PeerFunc) {
+// Bind attaches what the service samples from. May be called again to
+// rebind; RPCs in flight keep the binding they started with.
+func (s *Service) Bind(b Binding) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.local, s.router = local, router
-	s.opts.Peer = peer
+	s.b = b
 }
 
 // Register puts the service on g.
@@ -73,20 +96,14 @@ func (s *Service) Register(g *grpc.Server) { rpc.RegisterSamplingServer(g, s) }
 
 func (s *Service) String() string { return fmt.Sprintf("sampling.Service(node %d)", s.opts.Self) }
 
-// bound returns the local sampler and router, or UNAVAILABLE before Bind.
-func (s *Service) bound() (Local, Router, error) {
+// bound returns the binding, or UNAVAILABLE before Bind.
+func (s *Service) bound() (Binding, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.local == nil || s.router == nil {
-		return nil, nil, status.Error(codes.Unavailable, "sampling: service not bound to a node yet")
+	if s.b.Local == nil || s.b.Router == nil {
+		return Binding{}, status.Error(codes.Unavailable, "sampling: service not bound to a node yet")
 	}
-	return s.local, s.router, nil
-}
-
-func (s *Service) peer() PeerFunc {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.opts.Peer
+	return s.b, nil
 }
 
 // cost is the draw budget a request needs: seeds × Π fan-out, capped so a
@@ -116,9 +133,12 @@ func (s *Service) SampleNeighbors(req *rpc.SampleRequest, stream rpc.Sampling_Sa
 			return status.Error(codes.InvalidArgument, "sampling: a fan-out of 0 samples nothing")
 		}
 	}
-	local, router, err := s.bound()
+	b, err := s.bound()
 	if err != nil {
 		return err
+	}
+	if len(req.GetFeatureGroups()) > 0 && b.Features == nil {
+		return status.Error(codes.Unimplemented, "sampling: this node serves no feature groups")
 	}
 	release, err := s.quota.Acquire(ctx, cost(len(req.GetSeeds()), req.GetFanout()))
 	if err != nil {
@@ -131,23 +151,97 @@ func (s *Service) SampleNeighbors(req *rpc.SampleRequest, stream rpc.Sampling_Sa
 	for hop, k := range req.GetFanout() {
 		p := HopParams{K: int(k), Policy: req.GetPolicy(), WithReplacement: req.GetWithReplacement(),
 			Hop: uint8(hop), RNGSeed: req.GetSeed()}
-		edges, snaps, err := s.sampleAcross(ctx, local, router, frontier, seedOf, etypes, p, req.GetTs())
+		edges, snaps, err := s.sampleAcross(ctx, b, frontier, seedOf, etypes, p, req.GetTs())
 		if err != nil {
 			return err
 		}
+		next, nextSeeds := nextFrontier(edges)
+		last := hop == len(req.GetFanout())-1 || len(next) == 0
 		block := &rpc.SampleBlock{
 			Hop: uint32(hop), Edges: EncodeEdges(edges, false), Frontier: EncodeVIDs(frontier),
 			Snapshots: snaps,
 		}
-		if err := stream.Send(block); err != nil {
+		// Refs cover this hop's inputs; the last block also covers its
+		// outputs, which no later hop will list as a frontier. Together
+		// that is every vertex the trainer holds an edge for.
+		want := frontier
+		if last {
+			want = union(frontier, next)
+		}
+		refs, releaseRefs, err := s.featureRefs(ctx, b, want, req.GetFeatureGroups())
+		if err != nil {
 			return err
 		}
-		frontier, seedOf = nextFrontier(edges)
-		if len(frontier) == 0 {
+		block.Features = refs
+		err = stream.Send(block)
+		releaseRefs()
+		if err != nil {
+			return err
+		}
+		if last {
 			break
 		}
+		frontier, seedOf = next, nextSeeds
 	}
 	return nil
+}
+
+// featureRefs gathers one ref per (group, local partition) over vids.
+// Partitions not held here get no ref: an arena offset means nothing
+// off-host, and the trainer's sidecar pulls those through GetFeatures.
+func (s *Service) featureRefs(ctx context.Context, b Binding, vids []uint64, groups []string) ([]*rpc.FeatureRef, func(), error) {
+	if len(groups) == 0 || len(vids) == 0 {
+		return nil, func() {}, nil
+	}
+	buckets, _ := bucketFrontier(ctx, b.Router, vids, vids)
+	pids := make([]uint32, 0, len(buckets))
+	for pid := range buckets {
+		if b.Local.Hosts(pid) {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	var refs []*rpc.FeatureRef
+	var releases []func()
+	releaseAll := func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+	for _, pid := range pids {
+		for _, group := range groups {
+			ref, release, err := b.Features.Refs(ctx, pid, group, buckets[pid].frontier)
+			if err != nil {
+				releaseAll()
+				return nil, nil, status.Error(codes.Unavailable, err.Error())
+			}
+			refs = append(refs, ref)
+			releases = append(releases, release)
+		}
+	}
+	return refs, releaseAll, nil
+}
+
+// union merges two ascending, distinct vid lists.
+func union(a, b []uint64) []uint64 {
+	out := make([]uint64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] < b[j]:
+			out = append(out, a[i])
+			i++
+		case a[i] > b[j]:
+			out = append(out, b[j])
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
 }
 
 // hopResult is one partition's share of a hop.
@@ -160,10 +254,10 @@ type hopResult struct {
 // local ones in this process and the rest over SampleHop, concurrently.
 // Edges come back ordered by partition then draw order, so a replay
 // yields byte-identical blocks whichever goroutine finished first.
-func (s *Service) sampleAcross(ctx context.Context, local Local, router Router, frontier, seedOf []uint64,
+func (s *Service) sampleAcross(ctx context.Context, b Binding, frontier, seedOf []uint64,
 	etypes []uint16, p HopParams, wantTS uint64) ([]Edge, []*rpc.PartitionSnapshot, error) {
 
-	buckets, _ := bucketFrontier(ctx, router, frontier, seedOf)
+	buckets, _ := bucketFrontier(ctx, b.Router, frontier, seedOf)
 	var (
 		mu      sync.Mutex
 		results = map[uint32]hopResult{}
@@ -177,17 +271,17 @@ func (s *Service) sampleAcross(ctx context.Context, local Local, router Router, 
 		}
 		mu.Unlock()
 	}
-	for pid, b := range buckets {
+	for pid, bk := range buckets {
 		wg.Add(1)
-		go func(pid uint32, b *bucket) {
+		go func(pid uint32, bk *bucket) {
 			defer wg.Done()
 			var got []Edge
 			var ts uint64
 			var err error
-			if local.Hosts(pid) {
-				got, ts, err = s.hopLocal(ctx, local, pid, b.frontier, b.seedOf, etypes, p)
+			if b.Local.Hosts(pid) {
+				got, ts, err = s.hopLocal(ctx, b.Local, pid, bk.frontier, bk.seedOf, etypes, p)
 			} else {
-				got, ts, err = s.hopRemote(ctx, router, pid, b.frontier, b.seedOf, etypes, p)
+				got, ts, err = s.hopRemote(ctx, b, pid, bk.frontier, bk.seedOf, etypes, p)
 			}
 			if err != nil {
 				fail(err)
@@ -202,7 +296,7 @@ func (s *Service) sampleAcross(ctx context.Context, local Local, router Router, 
 			mu.Lock()
 			results[pid] = hopResult{edges: got, ts: ts}
 			mu.Unlock()
-		}(pid, b)
+		}(pid, bk)
 	}
 	wg.Wait()
 	if first != nil {
@@ -246,9 +340,9 @@ func (s *Service) hopLocal(ctx context.Context, local Local, pid uint32, frontie
 // hopRemote asks the node serving pid for one hop. One retry after a
 // directory refresh: a split between routing and asking moves the
 // partition, and the first node says NOT_FOUND.
-func (s *Service) hopRemote(ctx context.Context, router Router, pid uint32, frontier, seedOf []uint64,
+func (s *Service) hopRemote(ctx context.Context, b Binding, pid uint32, frontier, seedOf []uint64,
 	etypes []uint16, p HopParams) ([]Edge, uint64, error) {
-	peer := s.peer()
+	peer, router := b.Peer, b.Router
 	if peer == nil {
 		return nil, 0, status.Errorf(codes.Unavailable,
 			"sampling: partition %d is not hosted on node %d and no fan-out is configured", pid, s.opts.Self)
@@ -344,10 +438,11 @@ func toEtypes(in []uint32) []uint16 {
 
 // SampleHop serves one hop over one local partition for a peer.
 func (s *Service) SampleHop(ctx context.Context, req *rpc.HopRequest) (*rpc.HopResponse, error) {
-	local, _, err := s.bound()
+	b, err := s.bound()
 	if err != nil {
 		return nil, err
 	}
+	local := b.Local
 	pid := req.GetPartitionId()
 	if !local.Hosts(pid) {
 		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
@@ -383,10 +478,11 @@ type Refresher interface {
 }
 
 func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) (*rpc.RefreshResponse, error) {
-	local, _, err := s.bound()
+	b, err := s.bound()
 	if err != nil {
 		return nil, err
 	}
+	local := b.Local
 	r, ok := local.(Refresher)
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "sampling: this node cannot rebuild snapshots")
@@ -402,4 +498,32 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 		return &rpc.RefreshResponse{SnapshotTs: ts}, status.Error(codes.ResourceExhausted, err.Error())
 	}
 	return &rpc.RefreshResponse{SnapshotTs: ts}, nil
+}
+
+// GetFeatures streams the rows of the requested vids in one group.
+func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFeaturesServer) error {
+	b, err := s.bound()
+	if err != nil {
+		return err
+	}
+	if b.Features == nil {
+		return status.Error(codes.Unimplemented, "sampling: this node serves no feature groups")
+	}
+	vids, err := DecodeVIDs(req.GetVids())
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if req.GetGroup() == "" || len(vids) == 0 {
+		return status.Error(codes.InvalidArgument, "sampling: group and vids are required")
+	}
+	err = b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrFeaturesRemote):
+		return status.Error(codes.Unimplemented, err.Error())
+	case status.Code(err) != codes.Unknown:
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }

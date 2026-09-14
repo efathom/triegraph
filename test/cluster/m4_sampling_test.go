@@ -2,15 +2,23 @@ package clustertest
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
+	"triegraph/internal/catalog"
+	"triegraph/internal/exec"
+	"triegraph/internal/features"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 	"triegraph/internal/sampling"
@@ -146,5 +154,90 @@ func TestSampleAcrossTwoPartitionsMatchesTheOracle(t *testing.T) {
 		if len(blocks[0].GetSnapshots()) != 1 || blocks[0].GetSnapshots()[0].GetPartitionId() != 1 {
 			t.Errorf("hop 0 snapshots = %v, want partition 1 only", blocks[0].GetSnapshots())
 		}
+	}
+}
+
+// Feature refs ride in the blocks: a hosting coordinator gets a ref into
+// its own arena for the partition it holds, a non-hosting one gets none
+// and pulls rows through GetFeatures instead -- which for a partition off
+// that node is UNIMPLEMENTED, honestly, rather than a copy.
+func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
+	c := StartWithSampling(t, 3, 2, WithNonHostingNode(), WithRanges(twoPartitionRanges))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var emb uint16
+	for _, n := range c.Nodes() {
+		cat, err := catalog.Open(n.Store(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if emb, err = cat.EnsureProp("emb"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for s := uint64(1); s <= 4; s++ {
+		vid := s
+		if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+				return err
+			}
+			if err := x.Set(kv.VertexPropKey(1, vid, emb), exec.EncodeValue(exec.Vector32([]float32{float32(vid), 1}))); err != nil {
+				return err
+			}
+			return x.SetEdgeOut(1, vid, 3, cut+vid, 0, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.RefreshAllSnapshots(t)
+
+	req := &rpc.SampleRequest{Seeds: []uint64{1, 2, 3, 4}, Fanout: []uint32{1}, Seed: 1, FeatureGroups: []string{"emb"}}
+	_, blocks := sampleFrom(t, c.Addr(1), req)
+	// One hop, so the block covers seeds and leaves: partition 1's four
+	// seeds have rows, partition 2's leaves have none and say so.
+	refs := blocks[0].GetFeatures()
+	if len(refs) != 2 || refs[0].GetPartitionId() != 1 || refs[0].GetRows() != 4 || refs[0].GetDims() != 2 ||
+		refs[1].GetPartitionId() != 2 || refs[1].GetRows() != 0 {
+		t.Fatalf("hosting coordinator's refs = %v, want four rows in partition 1 and none in 2", refs)
+	}
+	g, err := features.Open(features.GroupPath(filepath.Join(c.Node(1).DataDir(), "features"), 1, "emb", refs[0].GetGeneration()))
+	if err != nil {
+		t.Fatalf("the ref names a generation with no file: %v", err)
+	}
+	defer func() { _ = g.Close() }()
+	span := g.Bytes(refs[0].GetOffset(), refs[0].GetLength())
+	if got := math.Float32frombits(binary.LittleEndian.Uint32(span[8:12])); got != 2 {
+		t.Errorf("second gathered row starts with %v, want 2 (vid 2)", got)
+	}
+
+	_, blocks = sampleFrom(t, c.Addr(4), req)
+	if n := len(blocks[0].GetFeatures()); n != 0 {
+		t.Errorf("the non-hosting coordinator produced %d refs; it holds no arena to point into", n)
+	}
+	conn, err := grpc.NewClient(c.Addr(4), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	stream, err := rpc.NewSamplingClient(conn).GetFeatures(ctx, &rpc.FeatureRequest{Group: "emb", Vids: sampling.EncodeVIDs([]uint64{1})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
+		t.Errorf("GetFeatures on a node without the partition: %v, want UNIMPLEMENTED", err)
+	}
+	conn2, _ := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	defer func() { _ = conn2.Close() }()
+	stream, err = rpc.NewSamplingClient(conn2).GetFeatures(ctx, &rpc.FeatureRequest{Group: "emb", Vids: sampling.EncodeVIDs([]uint64{4, 1})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, err := stream.Recv()
+	if err != nil || blk.GetRows() != 2 || len(blk.GetTensor()) != 16 {
+		t.Fatalf("GetFeatures on a holder: %v, %v", blk, err)
+	}
+	if got := math.Float32frombits(binary.LittleEndian.Uint32(blk.GetTensor()[0:4])); got != 4 {
+		t.Errorf("first streamed row starts with %v, want 4", got)
 	}
 }
