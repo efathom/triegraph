@@ -241,3 +241,83 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 		t.Errorf("first streamed row starts with %v, want 4", got)
 	}
 }
+
+// GATE: a subscriber sees edges as they land, and a split reports the
+// moved edges as inserts under the new partition and deletes under the
+// old one -- the tiling a trainer's cached adjacency must follow.
+func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
+	c := StartWithSampling(t, 3, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	cl := rpc.NewSamplingClient(conn)
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three edges, two below the coming split point and one above it.
+	for _, e := range [][2]uint64{{1, 2}, {2, 3}, {5000, 1}} {
+		src, dst := e[0], e[1]
+		if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, src, []uint16{7}); err != nil {
+				return err
+			}
+			return x.SetEdgeOut(1, src, 3, dst, 0, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[[2]uint64]bool{}
+	var lastTS uint64
+	for len(got) < 3 {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetResync() {
+			t.Fatal("a subscriber from 0 on a fresh ring was told to resync")
+		}
+		ins, _ := sampling.DecodeEdges(d.GetInserted())
+		for _, e := range ins {
+			if e.EType != 3 {
+				t.Errorf("inserted edge %+v has the wrong type", e)
+			}
+			got[[2]uint64{e.Src, e.Dst}] = true
+		}
+		if d.GetTs() < lastTS {
+			t.Errorf("deltas out of order: %d after %d", d.GetTs(), lastTS)
+		}
+		lastTS = d.GetTs()
+	}
+	if !got[[2]uint64{1, 2}] || !got[[2]uint64{2, 3}] || !got[[2]uint64{5000, 1}] {
+		t.Fatalf("inserted edges = %v", got)
+	}
+
+	// Split at 1000: the edge from 5000 moves to partition 2.
+	c.SplitPartition(t, 1, 2, 1000)
+	d, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	del, _ := sampling.DecodeEdges(d.GetDeleted())
+	if d.GetPartitionId() != 1 || len(del) != 1 || del[0].Src != 5000 || del[0].Dst != 1 {
+		t.Fatalf("after the split partition 1 reported %v (deleted %v), want the moved edge deleted", d, del)
+	}
+	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err = moved.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, _ := sampling.DecodeEdges(d.GetInserted())
+	if d.GetPartitionId() != 2 || len(ins) != 1 || ins[0].Src != 5000 || ins[0].Dst != 1 {
+		t.Fatalf("partition 2's first delta = %v (inserted %v), want the moved edge", d, ins)
+	}
+}

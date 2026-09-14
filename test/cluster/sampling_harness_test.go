@@ -84,7 +84,7 @@ func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 			}
 			return peer.Sampling(), nil
 		},
-		Features: serving,
+		Features: serving, Deltas: serving,
 	})
 }
 

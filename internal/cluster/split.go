@@ -138,6 +138,11 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		}); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
+		// The rows now exist in newPID and, once step 4 runs, not in pid.
+		// Both sides are reported here, where the moved set is in hand;
+		// step 4's DeleteRange yields no ops to report from.
+		n.notifyApplied(newPID, c.GetStoreTs(), index, moved)
+		n.notifyApplied(pid, c.GetStoreTs(), index, deleteOps(moved, pid))
 	}
 
 	// STEP 2: the new group. Same voters: the data is already on all of

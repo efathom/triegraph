@@ -271,6 +271,8 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
+		n.notifyApplied(pid, c.GetStoreTs(), index, moved)
+		n.notifyApplied(from, c.GetStoreTs(), index, deleteOps(moved, from))
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},

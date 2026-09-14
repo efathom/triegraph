@@ -291,7 +291,7 @@ func runCluster(opts clusterOptions) int {
 			}
 			return p.Sampling(), nil
 		},
-		Features: serving,
+		Features: serving, Deltas: serving,
 	})
 	log.Printf("triegraphd: sampling service bound over partitions %v", hosted)
 

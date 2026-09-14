@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"triegraph/internal/cluster"
+	"triegraph/internal/deltas"
 	"triegraph/internal/features"
 	"triegraph/internal/pd"
 	"triegraph/internal/sampling"
@@ -23,6 +24,8 @@ type ServingOptions struct {
 	// FeaturesDir is where sealed feature group files go. Empty means
 	// <data dir>/features.
 	FeaturesDir string
+	// DeltaRingEntries bounds each partition's change ring. 0 means 1M.
+	DeltaRingEntries int
 }
 
 // Serving holds a per-partition server.Node for every partition this
@@ -34,6 +37,8 @@ type Serving struct {
 	cn   *cluster.Node
 	pc   *pd.Client
 	opts ServingOptions
+
+	hub *deltas.Hub
 
 	mu    sync.Mutex
 	parts map[uint32]*servedPartition
@@ -55,10 +60,25 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	if opts.MaxPinnedRuns <= 0 {
 		opts.MaxPinnedRuns = 4096
 	}
-	return &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{}}
+	if opts.DeltaRingEntries <= 0 {
+		opts.DeltaRingEntries = 1 << 20
+	}
+	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
+		hub: deltas.NewHub(opts.DeltaRingEntries)}
+	// Every batch from here on feeds the rings. Changes applied before
+	// this point are in the snapshot a subscriber starts from, not in
+	// the ring; a since_ts older than that is a resync.
+	cn.OnApply(s.hub.OnApply)
+	return s
 }
 
-var _ sampling.Local = (*Serving)(nil)
+var (
+	_ sampling.Local       = (*Serving)(nil)
+	_ sampling.DeltaSource = (*Serving)(nil)
+)
+
+// Hosted lists the partitions this node holds, ascending.
+func (s *Serving) Hosted() []uint32 { return s.cn.Partitions() }
 
 // Hosts reports whether this node holds pid, as a voter or a learner.
 func (s *Serving) Hosts(pid uint32) bool {
@@ -68,6 +88,29 @@ func (s *Serving) Hosts(pid uint32) bool {
 		}
 	}
 	return false
+}
+
+// Partitions implements sampling.DeltaSource: the partitions with a ring.
+func (s *Serving) Partitions() []uint32 { return s.hub.Partitions() }
+
+// Ring implements sampling.DeltaSource.
+func (s *Serving) Ring(pid uint32) *deltas.Ring { return s.hub.Ring(pid) }
+
+// Wait implements sampling.DeltaSource.
+func (s *Serving) Wait(ctx context.Context, cursors map[uint32]uint64) error {
+	return s.hub.Wait(ctx, cursors)
+}
+
+// SnapshotTS implements sampling.DeltaSource: the served node's current
+// snapshot timestamp, 0 before one is built.
+func (s *Serving) SnapshotTS(pid uint32) uint64 {
+	s.mu.Lock()
+	p := s.parts[pid]
+	s.mu.Unlock()
+	if p == nil {
+		return 0
+	}
+	return p.node.SnapshotTS()
 }
 
 // Partition returns the served node for pid, attaching it on first use.

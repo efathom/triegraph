@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/deltas"
 	"triegraph/internal/rpc"
 )
 
@@ -56,9 +57,15 @@ type FeatureSource interface {
 // a remote partition's rows are the sidecar's business, not a hop.
 var ErrFeaturesRemote = errors.New("sampling: features for a partition this node does not hold")
 
-// DeltaSource is defined by the delta task. Declared here so Binding
-// compiles before then.
-type DeltaSource interface{}
+// DeltaSource is the change feed: one ring per hosted partition, and the
+// snapshot a resyncing subscriber should re-read from.
+type DeltaSource interface {
+	Partitions() []uint32
+	Ring(pid uint32) *deltas.Ring
+	// Wait blocks until some ring has an entry newer than its cursor.
+	Wait(ctx context.Context, cursors map[uint32]uint64) error
+	SnapshotTS(pid uint32) uint64
+}
 
 // Service implements rpc.SamplingServer.
 //
@@ -526,4 +533,76 @@ func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFe
 		return err
 	}
 	return status.Error(codes.Unavailable, err.Error())
+}
+
+// deltaBatch bounds one GraphDelta's entries: 64k edges is ~2 MiB packed.
+const deltaBatch = 65536
+
+// SubscribeDeltas streams adjacency changes since a timestamp, per
+// partition, and stays open until the client goes away. A subscriber
+// whose since_ts predates a ring gets one delta with resync set and the
+// snapshot timestamp to re-read from, then continues from there.
+func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Sampling_SubscribeDeltasServer) error {
+	b, err := s.bound()
+	if err != nil {
+		return err
+	}
+	if b.Deltas == nil {
+		return status.Error(codes.Unimplemented, "sampling: no delta source on this node")
+	}
+	ctx := stream.Context()
+	pids := req.GetPartitionIds()
+	if len(pids) == 0 {
+		pids = b.Local.Hosted()
+	}
+	for _, pid := range pids {
+		if !b.Local.Hosts(pid) {
+			return status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
+		}
+	}
+	cursors := make(map[uint32]uint64, len(pids))
+	for _, pid := range pids {
+		cursors[pid] = req.GetSinceTs()
+	}
+	// A resync is reported once per partition, on the first delta.
+	resynced := map[uint32]bool{}
+	send := func(pid uint32, es []deltas.Entry, resync bool) error {
+		var ins, del []Edge
+		var ts uint64
+		for _, e := range es {
+			edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
+			if e.Del {
+				del = append(del, edge)
+			} else {
+				ins = append(ins, edge)
+			}
+			ts = e.TS
+		}
+		return stream.Send(&rpc.GraphDelta{
+			Ts: ts, PartitionId: pid, Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
+			Resync: resync, SnapshotTs: b.Deltas.SnapshotTS(pid),
+		})
+	}
+	for {
+		progressed := false
+		for _, pid := range pids {
+			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatch)
+			resync = resync && !resynced[pid]
+			if len(es) == 0 && !resync {
+				continue
+			}
+			progressed = true
+			if err := send(pid, es, resync); err != nil {
+				return err
+			}
+			resynced[pid] = resynced[pid] || resync
+			cursors[pid] = next
+		}
+		if progressed {
+			continue
+		}
+		if err := b.Deltas.Wait(ctx, cursors); err != nil {
+			return status.FromContextError(err).Err()
+		}
+	}
 }

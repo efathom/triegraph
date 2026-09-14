@@ -6,12 +6,14 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/deltas"
 	"triegraph/internal/rpc"
 )
 
@@ -19,6 +21,7 @@ import (
 type fakeLocal struct{ s fakeSampler }
 
 func (f fakeLocal) Hosts(pid uint32) bool { return pid == 1 }
+func (f fakeLocal) Hosted() []uint32      { return []uint32{1} }
 func (f fakeLocal) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != 1 {
 		return nil, 0, errors.New("not hosted")
@@ -184,6 +187,7 @@ type localFor struct {
 }
 
 func (l localFor) Hosts(pid uint32) bool { return pid == l.pid }
+func (l localFor) Hosted() []uint32      { return []uint32{l.pid} }
 func (l localFor) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != l.pid {
 		return nil, 0, errors.New("not hosted")
@@ -348,5 +352,66 @@ func TestFeatureGroupsWithoutASourceAreUnimplemented(t *testing.T) {
 	})
 	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
 		t.Errorf("got %v, want UNIMPLEMENTED", err)
+	}
+}
+
+// fakeDeltas is a Hub over fakeLocal's partition 1 at snapshot 100.
+type fakeDeltas struct{ hub *deltas.Hub }
+
+func (f fakeDeltas) Partitions() []uint32         { return f.hub.Partitions() }
+func (f fakeDeltas) Ring(pid uint32) *deltas.Ring { return f.hub.Ring(pid) }
+func (f fakeDeltas) Wait(ctx context.Context, cursors map[uint32]uint64) error {
+	return f.hub.Wait(ctx, cursors)
+}
+func (f fakeDeltas) SnapshotTS(uint32) uint64 { return 100 }
+
+func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
+	hub := deltas.NewHub(4)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{{TS: 101, Src: 1, Dst: 2, EType: 3}, {TS: 101, Src: 1, Dst: 3, EType: 3, Del: true}})
+	d, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, _ := DecodeEdges(d.GetInserted())
+	del, _ := DecodeEdges(d.GetDeleted())
+	if d.GetTs() != 101 || d.GetPartitionId() != 1 || d.GetResync() || d.GetSnapshotTs() != 100 ||
+		len(ins) != 1 || ins[0].Src != 1 || ins[0].Dst != 2 || ins[0].Seed != 1 || len(del) != 1 || del[0].Dst != 3 {
+		t.Fatalf("delta = %v (ins %v del %v)", d, ins, del)
+	}
+	// The stream waits for more, then delivers it.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		hub.Ring(1).Append([]deltas.Entry{{TS: 102, Src: 5, Dst: 6}})
+	}()
+	d, err = stream.Recv()
+	if err != nil || d.GetTs() != 102 {
+		t.Fatalf("second delta: %v, %v", d, err)
+	}
+
+	// Overflow the 4-entry ring, then subscribe from before it: resync.
+	for ts := uint64(103); ts < 110; ts++ {
+		hub.Ring(1).Append([]deltas.Entry{{TS: ts, Src: ts}})
+	}
+	late, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 101})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err = late.Recv()
+	if err != nil || !d.GetResync() || d.GetSnapshotTs() != 100 {
+		t.Fatalf("a subscriber behind the ring: %v, %v; want resync from snapshot 100", d, err)
+	}
+	// A partition this node does not hold is refused.
+	bad, _ := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{PartitionIds: []uint32{9}})
+	if _, err := bad.Recv(); status.Code(err) != codes.NotFound {
+		t.Errorf("unhosted partition: %v, want NOT_FOUND", err)
 	}
 }

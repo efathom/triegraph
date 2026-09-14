@@ -21,6 +21,8 @@ type LocalSampler interface {
 
 // Local opens samplers over the partitions this node holds.
 type Local interface {
+	// Hosted lists the partitions this node holds, ascending.
+	Hosted() []uint32
 	Hosts(pid uint32) bool
 	// Open returns a sampler over pid's current snapshot restricted to
 	// etypes (nil: every type), and the snapshot's timestamp -- 0 on an

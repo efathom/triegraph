@@ -60,6 +60,10 @@ type Node struct {
 	// and gone.
 	localTS atomic.Uint64
 
+	// listeners see every batch the state machine lands, after it lands.
+	// Guarded by mu. See OnApply.
+	listeners []ApplyListener
+
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
 	// writeMu serialises Simulate+propose per partition.
@@ -225,6 +229,41 @@ func Open(cfg Config) (*Node, error) {
 	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.
 	go n.data.Janitor(n.gcOff)
 	return n, nil
+}
+
+// ApplyListener observes applied batches: the partition, the store
+// timestamp the batch landed at (the log index on an unmanaged store, so
+// it still orders within a partition), and the ops. A split or merge
+// reports the rows it moved as inserts under the receiving partition and
+// deletes under the giving one.
+type ApplyListener func(pid uint32, storeTS uint64, ops []kv.Op)
+
+// OnApply registers a listener. It runs on the group's apply goroutine,
+// after the batch is durable and before the next entry applies, so it
+// must be quick and must never call back into the node. Ops are the
+// state machine's own slices: read them, do not keep them.
+func (n *Node) OnApply(fn ApplyListener) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.listeners = append(n.listeners, fn)
+}
+
+// notifyApplied tells every listener about a landed batch. ts is the
+// store timestamp, or the log index where the store has none.
+func (n *Node) notifyApplied(pid uint32, storeTS, index uint64, ops []kv.Op) {
+	n.mu.RLock()
+	ls := n.listeners
+	n.mu.RUnlock()
+	if len(ls) == 0 {
+		return
+	}
+	ts := storeTS
+	if ts == 0 {
+		ts = index
+	}
+	for _, fn := range ls {
+		fn(pid, ts, ops)
+	}
 }
 
 // ConfState is the partition group's current Raft configuration. Voters

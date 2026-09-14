@@ -56,6 +56,9 @@ const (
 	// that drifts from the service leaves an exemption that matches nothing,
 	// and nothing would fail to say so.
 	PieAwaitReleaseMethod = Pie_AwaitRelease_FullMethodName
+	// SubscribeDeltasMethod is a change feed: open for as long as the
+	// trainer wants changes.
+	SubscribeDeltasMethod = Sampling_SubscribeDeltas_FullMethodName
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
@@ -72,6 +75,7 @@ var LongLivedStreams = map[string]bool{
 	RaftStreamMethod:      true,
 	ExpandStreamMethod:    true,
 	PieAwaitReleaseMethod: true,
+	SubscribeDeltasMethod: true,
 }
 
 // ServerOptions is the whole server-side policy: deadline enforcement, trace
