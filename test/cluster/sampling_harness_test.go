@@ -2,6 +2,8 @@ package clustertest
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -95,11 +97,33 @@ func (sc *SamplingCluster) Addr(id uint64) string { return sc.cfgs[id].Addr }
 func (sc *SamplingCluster) Serving(id uint64) *server.Serving { return sc.servings[id] }
 
 // RefreshAllSnapshots rebuilds every hosted partition's Ring on every node,
-// so a sample after a write sees it.
+// so a sample after a write sees it -- on every node, not only the one
+// that took the write: a follower is refreshed only once it has applied
+// what the leader has, or its snapshot would miss the last few writes and
+// a sample coordinated there would be short.
 func (sc *SamplingCluster) RefreshAllSnapshots(t *testing.T) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	for _, pid := range sc.parts {
+		leader := sc.LeaderID(pid)
+		if leader == 0 {
+			sc.WaitForLeader(t, pid)
+			leader = sc.LeaderID(pid)
+		}
+		want := sc.AppliedIndex(t, leader, pid)
+		Eventually(t, fmt.Sprintf("every replica of partition %d to apply through %d", pid, want), func() bool {
+			for id, n := range sc.nodes {
+				if !slices.Contains(n.Partitions(), pid) {
+					continue
+				}
+				if sc.AppliedIndex(t, id, pid) < want {
+					return false
+				}
+			}
+			return true
+		})
+	}
 	for id, s := range sc.servings {
 		n, ok := sc.nodes[id]
 		if !ok {
