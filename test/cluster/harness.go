@@ -34,6 +34,10 @@ type startOptions struct {
 	learners int
 	managed  bool
 	pd       *PDCluster
+	// nonHosting is how many extra stores to bring up that host NO
+	// partition, for tests that need a coordinator which must forward every
+	// step to a holder.
+	nonHosting int
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -72,6 +76,13 @@ func WithLearners(n int) Option {
 	return func(o *startOptions) { o.learners = n }
 }
 
+// WithNonHostingNode adds one store that hosts NO partition. It is a
+// coordinator-only node: every transactional step and read it issues has
+// to be forwarded to a holder, which is the txn-forwarding path under test.
+func WithNonHostingNode() Option {
+	return func(o *startOptions) { o.nonHosting = 1 }
+}
+
 // Start brings up `nodes` nodes hosting `parts` partitions, every node a
 // voter in every partition, and waits for each partition to elect.
 func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
@@ -102,6 +113,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		learnerIDs = append(learnerIDs, id)
 		peers[id], lis[id] = reservePort(t)
 	}
+	observerIDs := make([]uint64, 0, o.nonHosting)
+	for i := nodes + o.learners + 1; i <= nodes+o.learners+o.nonHosting; i++ {
+		id := uint64(i)
+		observerIDs = append(observerIDs, id)
+		peers[id], lis[id] = reservePort(t)
+	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
@@ -114,13 +131,19 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		nodes: map[uint64]*cluster.Node{},
 		parts: pids,
 	}
-	for _, id := range append(append([]uint64(nil), ids...), learnerIDs...) {
+	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
+		partitions := pmap
+		for _, obs := range observerIDs {
+			if id == obs {
+				partitions = map[uint32]cluster.Partition{}
+			}
+		}
 		c.cfgs[id] = cluster.Config{
 			NodeID:     id,
 			Addr:       peers[id],
 			Listener:   lis[id],
 			Peers:      peers,
-			Partitions: pmap,
+			Partitions: partitions,
 			RaftDir:    t.TempDir(),
 			DataDir:    t.TempDir(),
 			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
@@ -191,6 +214,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			}
 			return true
 		})
+	}
+
+	// Coordinator-only nodes last: they host nothing, so the range
+	// replication above must not wait on them.
+	for _, id := range observerIDs {
+		c.open(t, id)
 	}
 	return c
 }

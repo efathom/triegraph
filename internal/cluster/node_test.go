@@ -183,7 +183,6 @@ func TestConfigValidation(t *testing.T) {
 	for name, mangle := range map[string]func(*Config){
 		"zero node id":             func(c *Config) { c.NodeID = 0 },
 		"no address for self":      func(c *Config) { c.Peers = map[uint64]string{2: "x"} },
-		"no partitions":            func(c *Config) { c.Partitions = nil },
 		"voter not in topology":    func(c *Config) { c.Partitions[1] = Partition{Voters: []uint64{1, 5}} },
 		"partition with no voters": func(c *Config) { c.Partitions[1] = Partition{} },
 		"same dir for both stores": func(c *Config) { c.DataDir = c.RaftDir },
@@ -198,6 +197,13 @@ func TestConfigValidation(t *testing.T) {
 	}
 	if err := base().Validate(); err != nil {
 		t.Errorf("Validate rejected a good config: %v", err)
+	}
+	// No partitions is a coordinator-only node: it hosts nothing and
+	// forwards every step to a holder. Deliberately accepted; see Validate.
+	c := base()
+	c.Partitions = nil
+	if err := c.Validate(); err != nil {
+		t.Errorf("Validate rejected a coordinator-only node: %v", err)
 	}
 }
 

@@ -204,13 +204,26 @@ func (r *TxnRouter) RouteKey(ctx context.Context, key []byte) (uint32, error) {
 // the grouping and not merely one step. The caller retries the transaction,
 // which re-routes against the directory this just corrected.
 func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
+	if !r.Node.Hosts(pid) {
+		// This node runs no group for the partition: there is nothing to
+		// propose on and no raft message to forward. Ask a holder, whose
+		// group does the replication. This is the txn-forwarding RPC the
+		// status register carried as open debt.
+		return r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
+			res, err := p.TxnSteps().Step(ctx, &rpc.TxnStepRequest{Cmd: c})
+			if err != nil {
+				// A transport error may have hidden an apply; every step
+				// is idempotent, so trying another holder is safe, and
+				// not trying one is a lost transaction.
+				return true, err
+			}
+			stepErr := stepError(res)
+			return errors.Is(stepErr, ErrNotHosted), stepErr
+		})
+	}
 	err := r.Node.WriteTxn(ctx, pid, c)
 	if err != nil && pd.IsStaleRoute(err) {
-		r.PD.InvalidateDirectory()
-		// A stale route proves the topology moved under this router, so
-		// any barrier cached for this partition was established under
-		// the old range. Drop it: the retry re-establishes.
-		r.invalidate(pid)
+		r.invalidateRoute(pid)
 		// ErrMoved guarantees the step did NOT apply: the partition
 		// refused it as stale-routed or sealed. The coordinator re-routes
 		// by the key's fresh route and retries. See
@@ -218,13 +231,171 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 		return fmt.Errorf("%w: %w", txn.ErrMoved, err)
 	}
 	if errors.Is(err, ErrNotHosted) {
-		// Not a stale route but a wrong node: this router sent a step
-		// for a partition hosted elsewhere. There is no forwarding
-		// path (txn steps replicate only on a hosting node's group),
-		// so say exactly that — partition, this node, and holder.
 		return r.notHostedError(ctx, pid)
 	}
 	return err
+}
+
+// invalidateRoute drops the cached directory and any barrier established
+// for pid under the old topology. A stale route proves both are wrong, and
+// the retry re-establishes them. PD may be absent in a unit test.
+func (r *TxnRouter) invalidateRoute(pid uint32) {
+	if r.PD != nil {
+		r.PD.InvalidateDirectory()
+	}
+	r.invalidate(pid)
+}
+
+// movedErr is the refusal a partition sends when it no longer owns a key:
+// retryable by construction, because the data is intact on the new owner
+// and only this client's route is stale.
+func movedErr(pid uint32, why string) error {
+	return fmt.Errorf("%w: partition %d: %s", txn.ErrMoved, pid, why)
+}
+
+// forward runs one call against the holders of pid, trying the next when a
+// candidate does not host it. retry reports whether another holder is worth
+// trying; a false return means the error is final for this call.
+func (r *TxnRouter) forward(ctx context.Context, pid uint32,
+	call func(ctx context.Context, p *rpc.Peer) (retry bool, err error)) error {
+	if r.PD == nil || r.Node == nil {
+		return r.notHostedError(ctx, pid)
+	}
+	d, err := r.PD.Directory(ctx)
+	if err != nil {
+		// No directory means no way to find a holder. Report it as the
+		// routing failure it is, with the cause kept for the operator:
+		// the caller acts on ErrNotHosted, not on a bare PD error.
+		return fmt.Errorf(
+			"txn: partition %d is not hosted on this node (node %d); the directory could not be read: %w: %w",
+			pid, r.Node.ID(), ErrNotHosted, err)
+	}
+	part, ok := d.Partitions[pid]
+	if !ok {
+		return r.notHostedError(ctx, pid)
+	}
+	// Leader first: it has the freshest log, so the proposal needs no
+	// raft-level hop. The rest are fallbacks for a directory that has not
+	// caught up with a leader change.
+	holders := make([]uint64, 0, 1+len(part.Voters))
+	if part.Leader != 0 {
+		holders = append(holders, part.Leader)
+	}
+	for _, v := range part.Voters {
+		if v != part.Leader {
+			holders = append(holders, v)
+		}
+	}
+	var last error
+	for _, id := range holders {
+		if id == r.Node.ID() {
+			continue // this node would have been the local path
+		}
+		peer, err := r.Node.Peers().Peer(id)
+		if err != nil {
+			last = err
+			continue
+		}
+		retry, err := call(ctx, peer)
+		if err == nil {
+			return nil
+		}
+		if !retry {
+			return err
+		}
+		last = err
+	}
+	if last == nil {
+		return r.notHostedError(ctx, pid)
+	}
+	return fmt.Errorf("%w: partition %d: %w", ErrNotHosted, pid, last)
+}
+
+// stepError reconstructs the step's error from the wire. The classes are
+// preserved because the coordinator acts on them: a lock is resolved and
+// retried, a move is re-routed, a conflict aborts.
+func stepError(res *rpc.TxnStepResponse) error {
+	switch res.GetResult() {
+	case rpc.TxnStepResult_TXN_STEP_RESULT_OK:
+		return nil
+	case rpc.TxnStepResult_TXN_STEP_RESULT_CONFLICT:
+		return fmt.Errorf("%w: %s", txn.ErrWriteConflict, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_ALREADY_ROLLED_BACK:
+		return fmt.Errorf("%w: %s", txn.ErrAlreadyRolledBack, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_MOVED:
+		return fmt.Errorf("%w: %s", txn.ErrMoved, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_NOT_HOSTED:
+		return fmt.Errorf("%w: %s", ErrNotHosted, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_LOCKED:
+		l, err := txn.DecodeLock(res.GetLock())
+		if err != nil {
+			return fmt.Errorf("txn: remote lock for %x: %w", res.GetLockedKey(), err)
+		}
+		return &txn.ErrLockedAt{Lock: l, Key: res.GetLockedKey()}
+	}
+	return errors.New(res.GetError())
+}
+
+// forwardRead serves a read from a holder of the partition.
+func (r *TxnRouter) forwardRead(ctx context.Context, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
+	var (
+		val   []byte
+		found bool
+	)
+	err := r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
+		res, err := p.TxnSteps().Read(ctx, &rpc.TxnReadRequest{Pid: pid, Key: key, ReadTs: readTS})
+		if err != nil {
+			return true, err
+		}
+		stepErr := stepError(&rpc.TxnStepResponse{
+			Result: res.GetResult(), Error: res.GetError(),
+			Lock: res.GetLock(), LockedKey: res.GetLockedKey(),
+		})
+		if errors.Is(stepErr, ErrNotHosted) {
+			return true, stepErr
+		}
+		if stepErr == nil {
+			val, found = res.GetValue(), res.GetFound()
+		}
+		return false, stepErr
+	})
+	if errors.Is(err, txn.ErrMoved) {
+		r.invalidateRoute(pid)
+	}
+	return val, found, err
+}
+
+// forwardCheckPrimary applies a CHECK_PRIMARY on the primary's holder and
+// returns the decision read back on the same node.
+func (r *TxnRouter) forwardCheckPrimary(ctx context.Context, pid uint32,
+	l txn.Lock, nowMillis uint64) (txn.Status, uint64, error) {
+	var (
+		st       txn.Status
+		commitTS uint64
+	)
+	err := r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
+		res, err := p.TxnSteps().CheckPrimary(ctx, &rpc.TxnCheckPrimaryRequest{
+			Pid: pid, Primary: l.Primary, StartTs: l.StartTS, NowMs: nowMillis,
+		})
+		if err != nil {
+			return true, err
+		}
+		stepErr := stepError(&rpc.TxnStepResponse{Result: res.GetResult(), Error: res.GetError()})
+		if errors.Is(stepErr, ErrNotHosted) {
+			return true, stepErr
+		}
+		if stepErr == nil {
+			st, commitTS = txn.DecodeStatus(res.GetStatus()), res.GetCommitTs()
+		}
+		return false, stepErr
+	})
+	if errors.Is(err, txn.ErrMoved) {
+		r.invalidateRoute(pid)
+	}
+	if err != nil {
+		return txn.StatusPending, 0, err
+	}
+	return st, commitTS, nil
 }
 
 // notHostedError names the partition, this node, and — when the directory
@@ -271,10 +442,13 @@ func (r *TxnRouter) Rollback(ctx context.Context, pid uint32, keys [][]byte, sta
 // Three steps, and the first two cannot be one: CHECK_PRIMARY must be
 // replicated, because an expired lock is rolled back by writing a record,
 // and that write is what makes the decision final. The answer, though, is
-// then in this node's own state machine — the command has applied locally by
-// the time WriteTxn returns — so reading it back costs nothing and needs no
-// barrier. A decision never changes once made, so even a read that races
-// ahead can only turn pending into decided.
+// then in the APPLYING node's state machine — the command has applied
+// locally by the time WriteTxn returns — so reading it back costs nothing
+// and needs no barrier. A decision never changes once made, so even a read
+// that races ahead can only turn pending into decided. When this node does
+// not host the primary, the apply and the read both go to a holder in one
+// CheckPrimary call, for the same reason: the read must see the entry the
+// apply just wrote, not a lagging replica's state.
 //
 // The third step is a different partition, hence a different Raft group and
 // a different log, so it is necessarily its own command.
@@ -283,24 +457,31 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 	if err != nil {
 		return txn.StatusPending, err
 	}
-	if err := r.writeTxn(ctx, primaryPID,
-		txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
-		return txn.StatusPending, err
-	}
 
 	var (
 		st       txn.Status
 		commitTS uint64
-		serr     error
 	)
-	if err := r.Node.Read(primaryPID, func(x *kv.Txn) error {
-		st, commitTS, serr = txn.PrimaryStatus(x, primaryPID, l.Primary, l.StartTS)
-		return nil
-	}); err != nil {
-		return txn.StatusPending, err
-	}
-	if serr != nil {
-		return txn.StatusPending, serr
+	if !r.Node.Hosts(primaryPID) {
+		st, commitTS, err = r.forwardCheckPrimary(ctx, primaryPID, l, nowMillis)
+		if err != nil {
+			return txn.StatusPending, err
+		}
+	} else {
+		if err := r.writeTxn(ctx, primaryPID,
+			txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
+			return txn.StatusPending, err
+		}
+		var serr error
+		if err := r.Node.Read(primaryPID, func(x *kv.Txn) error {
+			st, commitTS, serr = txn.PrimaryStatus(x, primaryPID, l.Primary, l.StartTS)
+			return nil
+		}); err != nil {
+			return txn.StatusPending, err
+		}
+		if serr != nil {
+			return txn.StatusPending, serr
+		}
 	}
 	if st == txn.StatusPending {
 		return st, nil
@@ -326,28 +507,43 @@ func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte,
 
 // getFrom reads one key from the partition a route chose.
 //
-// Two things have to hold, and they are different. The barrier proves the
-// local replica has applied everything the partition had committed when the
-// barrier was issued — freshness. Ownership is then checked two ways: the
-// seal catches a merge donor, whose range record is deleted at the merge and
-// which still holds pre-merge rows, and the range catches a split parent,
-// whose record narrowed while the key moved to the child. Without those
-// checks a read a few seconds stale returns pre-merge data, and a
-// read-modify-write transfer writes that stale base back — a lost update no
-// barrier can catch.
+// A node that hosts the partition reads it locally; one that does not asks
+// a holder. Two things have to hold either way, and they are different.
+// The barrier proves the serving replica has applied everything the
+// partition had committed when the barrier was issued — freshness.
+// Ownership is then checked two ways: the seal catches a merge donor,
+// whose range record is deleted at the merge and which still holds
+// pre-merge rows, and the range catches a split parent, whose record
+// narrowed while the key moved to the child. Without those checks a read a
+// few seconds stale returns pre-merge data, and a read-modify-write
+// transfer writes that stale base back — a lost update no barrier can
+// catch.
 //
 // The barrier also makes both checks race-free: the seal and the narrowed
 // range are committed in the partition's OWN log before any topology move
-// can complete, so a barrier taken after the directory moved guarantees this
-// replica has applied them.
+// can complete, so a barrier taken after the directory moved guarantees
+// the replica has applied them.
 func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
+	if !r.Node.Hosts(pid) {
+		return r.forwardRead(ctx, pid, key, readTS)
+	}
+	val, found, err := r.readLocal(ctx, pid, key, readTS)
+	if errors.Is(err, txn.ErrMoved) {
+		r.invalidateRoute(pid)
+	}
+	return val, found, err
+}
+
+// readLocal serves one key from THIS node's copy of pid. It does not touch
+// the directory: the caller decides what a refusal means for its route.
+func (r *TxnRouter) readLocal(ctx context.Context, pid uint32, key []byte, readTS uint64) ([]byte, bool, error) {
 	if err := r.barrier(ctx, pid, readTS); err != nil {
 		return nil, false, err
 	}
 	if _, sealed, err := r.Node.sealIndex(pid); err != nil {
 		return nil, false, err
 	} else if sealed {
-		return nil, false, r.refuseMoved(pid, "it is sealed for a merge")
+		return nil, false, movedErr(pid, "it is sealed for a merge")
 	}
 	if vid, ok := kv.OwnerVID(key); ok {
 		rng, err := r.Node.Range(pid)
@@ -358,7 +554,7 @@ func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS 
 		// partition that never split or merged still owns what PD
 		// routes to it, and only the seal can condemn a donor.
 		if !rng.Contains(vid) {
-			return nil, false, r.refuseMoved(pid,
+			return nil, false, movedErr(pid,
 				fmt.Sprintf("vertex %d is outside its range [%d,%d)", vid, rng.Lo, rng.Hi))
 		}
 	}
@@ -374,13 +570,4 @@ func (r *TxnRouter) getFrom(ctx context.Context, pid uint32, key []byte, readTS 
 		return nil, false, err
 	}
 	return val, found, gerr
-}
-
-// refuseMoved reports that the routed partition no longer owns the key as
-// txn.ErrMoved, after invalidating the cached directory and any barrier
-// established under the old range. The coordinator re-routes on it.
-func (r *TxnRouter) refuseMoved(pid uint32, why string) error {
-	r.PD.InvalidateDirectory()
-	r.invalidate(pid)
-	return fmt.Errorf("%w: partition %d: %s", txn.ErrMoved, pid, why)
 }

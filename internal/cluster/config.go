@@ -151,9 +151,11 @@ func (c Config) Validate() error {
 			return fmt.Errorf("cluster: PD entry %d has an empty id or address", id)
 		}
 	}
-	if len(c.Partitions) == 0 {
-		return errors.New("cluster: no partitions configured")
-	}
+	// An empty partition map is allowed: it is a coordinator-only node,
+	// which hosts nothing and forwards every transactional step and read
+	// to a holder over TxnSteps. Everything hazardous about a topology is
+	// still checked below (a partition with no voters, a voter with no
+	// address).
 	for pid, p := range c.Partitions {
 		if len(p.Voters) == 0 {
 			return fmt.Errorf("cluster: partition %d has no voters", pid)
