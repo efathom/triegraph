@@ -29,8 +29,8 @@ func (f fakeLocal) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler
 type oneRouter struct{}
 
 func (oneRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil }
-func (oneRouter) Serve(context.Context, uint32) (uint64, error)  { return 1, nil }
-func (oneRouter) Invalidate()                                     {}
+func (oneRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
+func (oneRouter) Invalidate()                                   {}
 
 func startService(t *testing.T, svc *Service) rpc.SamplingClient {
 	t.Helper()
@@ -152,8 +152,8 @@ func TestUnboundServiceIsUnavailable(t *testing.T) {
 type twoRouter struct{}
 
 func (twoRouter) Route(_ context.Context, vid uint64) (uint32, error) { return uint32(1 + vid%2), nil }
-func (twoRouter) Serve(context.Context, uint32) (uint64, error)        { return 2, nil }
-func (twoRouter) Invalidate()                                           {}
+func (twoRouter) Serve(context.Context, uint32) (uint64, error)       { return 2, nil }
+func (twoRouter) Invalidate()                                         {}
 
 func TestRemotePartitionWithoutFanOutIsUnavailable(t *testing.T) {
 	svc := NewService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1, 2: 1}}}, twoRouter{}, Options{Self: 1})
