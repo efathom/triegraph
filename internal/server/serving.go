@@ -11,6 +11,7 @@ import (
 	"triegraph/internal/cluster"
 	"triegraph/internal/deltas"
 	"triegraph/internal/features"
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/sampling"
 )
@@ -114,14 +115,14 @@ func (s *Serving) Hosts(pid uint32) bool {
 	return false
 }
 
-// Owns implements sampling.Local: whether pid's current range holds vid.
-// A partition with no range record yet owns everything it is asked.
-func (s *Serving) Owns(pid uint32, vid uint64) bool {
+// Range implements sampling.Local: pid's current vertex-id range. A
+// partition with no range record yet owns everything it is asked.
+func (s *Serving) Range(pid uint32) (kv.VIDRange, bool) {
 	r, err := s.cn.Range(pid)
 	if err != nil {
-		return true
+		return kv.VIDRange{}, false
 	}
-	return r.Contains(vid)
+	return r, true
 }
 
 // Partitions implements sampling.DeltaSource: the partitions with a ring.

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/deltas"
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 )
@@ -22,9 +23,9 @@ import (
 // fakeLocal serves partition 1 from fakeSampler at snapshot ts 100.
 type fakeLocal struct{ s fakeSampler }
 
-func (f fakeLocal) Hosts(pid uint32) bool    { return pid == 1 }
-func (f fakeLocal) Hosted() []uint32         { return []uint32{1} }
-func (f fakeLocal) Owns(uint32, uint64) bool { return true }
+func (f fakeLocal) Hosts(pid uint32) bool            { return pid == 1 }
+func (f fakeLocal) Hosted() []uint32                 { return []uint32{1} }
+func (f fakeLocal) Range(uint32) (kv.VIDRange, bool) { return kv.VIDRange{}, false }
 func (f fakeLocal) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != 1 {
 		return nil, 0, errors.New("not hosted")
@@ -189,9 +190,9 @@ type localFor struct {
 	ts  uint64
 }
 
-func (l localFor) Hosts(pid uint32) bool    { return pid == l.pid }
-func (l localFor) Hosted() []uint32         { return []uint32{l.pid} }
-func (l localFor) Owns(uint32, uint64) bool { return true }
+func (l localFor) Hosts(pid uint32) bool            { return pid == l.pid }
+func (l localFor) Hosted() []uint32                 { return []uint32{l.pid} }
+func (l localFor) Range(uint32) (kv.VIDRange, bool) { return kv.VIDRange{}, false }
 func (l localFor) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler, uint64, error) {
 	if pid != l.pid {
 		return nil, 0, errors.New("not hosted")
@@ -479,8 +480,11 @@ type splitLocal struct {
 
 func (l splitLocal) Hosts(pid uint32) bool { return pid == 1 }
 func (l splitLocal) Hosted() []uint32      { return []uint32{1} }
-func (l splitLocal) Owns(pid uint32, vid uint64) bool {
-	return pid != 1 || vid < l.cut
+func (l splitLocal) Range(pid uint32) (kv.VIDRange, bool) {
+	if pid != 1 {
+		return kv.VIDRange{}, false
+	}
+	return kv.VIDRange{Lo: 0, Hi: l.cut}, true
 }
 func (l splitLocal) Open(context.Context, uint32, []uint16) (LocalSampler, uint64, error) {
 	return l.s, 1, nil

@@ -444,12 +444,18 @@ func (s *Service) hopBuckets(ctx context.Context, b Binding, buckets map[uint32]
 }
 
 // checkOwned refuses a frontier that pid's current range does not hold
-// whole: the partition split after the caller's directory was read.
+// whole: the partition split after the caller's directory was read. The
+// range is read once per hop, not per vertex: it is a store read.
 func checkOwned(local Local, pid uint32, frontier []uint64) error {
+	r, ok := local.Range(pid)
+	if !ok {
+		return nil
+	}
 	for _, v := range frontier {
-		if !local.Owns(pid, v) {
+		if !r.Contains(v) {
 			return status.Errorf(codes.OutOfRange,
-				"sampling: vertex %d is no longer in partition %d's range; the directory is stale", v, pid)
+				"sampling: vertex %d is no longer in partition %d's range [%d,%d); the directory is stale",
+				v, pid, r.Lo, r.Hi)
 		}
 	}
 	return nil

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 	"triegraph/internal/sampling"
 	"triegraph/internal/server"
@@ -28,9 +29,9 @@ import (
 // service straight from its Node: no cluster, no PD.
 type benchLocal struct{ n *server.Node }
 
-func (b benchLocal) Hosted() []uint32         { return []uint32{b.n.PID()} }
-func (b benchLocal) Owns(uint32, uint64) bool { return true }
-func (b benchLocal) Hosts(pid uint32) bool    { return pid == b.n.PID() }
+func (b benchLocal) Hosted() []uint32                 { return []uint32{b.n.PID()} }
+func (b benchLocal) Range(uint32) (kv.VIDRange, bool) { return kv.VIDRange{}, false }
+func (b benchLocal) Hosts(pid uint32) bool            { return pid == b.n.PID() }
 func (b benchLocal) Open(_ context.Context, pid uint32, etypes []uint16) (sampling.LocalSampler, uint64, error) {
 	if pid != b.n.PID() {
 		return nil, 0, fmt.Errorf("partition %d is not this node's", pid)

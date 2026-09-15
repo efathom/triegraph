@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"sync"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
 
@@ -29,11 +30,11 @@ type Local interface {
 	// Hosted lists the partitions this node holds, ascending.
 	Hosted() []uint32
 	Hosts(pid uint32) bool
-	// Owns reports whether pid's current range holds vid. A partition
-	// that has split still answers for its old range from an old Ring;
-	// this is what stops it. True when the partition has no range record
-	// (a single-partition store owns everything).
-	Owns(pid uint32, vid uint64) bool
+	// Range is pid's current vertex-id range. A partition that has split
+	// still answers for its old range from an old Ring; this is what
+	// stops it. ok is false when the partition has no range record (a
+	// single-partition store owns everything).
+	Range(pid uint32) (r kv.VIDRange, ok bool)
 	// Open returns a sampler over pid's current snapshot restricted to
 	// etypes (nil: every type), and the snapshot's timestamp -- 0 on an
 	// unmanaged store.
