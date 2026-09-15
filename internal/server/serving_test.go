@@ -1,0 +1,238 @@
+package server
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"triegraph/internal/catalog"
+	"triegraph/internal/cluster"
+	"triegraph/internal/exec"
+	"triegraph/internal/features"
+	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
+	"triegraph/internal/sampling"
+)
+
+// singleClusterNode is one voter hosting partition 1 in temp dirs, with a
+// leader elected.
+func singleClusterNode(t *testing.T) *cluster.Node {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	cn, err := cluster.Open(cluster.Config{
+		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
+		RaftDir: t.TempDir(), DataDir: t.TempDir(),
+		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cn.Close() })
+	if err := cn.Campaign(1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for cn.LeaderID(1) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cn.LeaderID(1) == 0 {
+		t.Fatal("no leader")
+	}
+	return cn
+}
+
+// One cluster node hosting one partition: Serving attaches it on first
+// use, builds a snapshot, and refreshes no faster than the interval.
+func TestServingBuildsASnapshotOnFirstUseAndRateLimitsRefresh(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for v := uint64(1); v <= 5; v++ {
+		vid := v
+		if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+				return err
+			}
+			return x.SetEdgeLocal(1, vid, 3, vid+1, 0, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Hour})
+	defer s.Close()
+	if !s.Hosts(1) || s.Hosts(2) {
+		t.Fatal("Hosts is wrong")
+	}
+	smp, ts, err := s.Open(ctx, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer smp.Close()
+	if ts != 0 {
+		t.Errorf("snapshot ts on an unmanaged store = %d, want 0", ts)
+	}
+	if d := outDegree(smp, 1); d != 1 {
+		t.Errorf("vertex 1 has out-degree %d in the snapshot, want 1", d)
+	}
+	// A refresh inside the interval is refused with the current ts.
+	if _, err := s.Refresh(ctx, 1); err == nil {
+		t.Error("a refresh inside MinRebuildInterval was allowed")
+	}
+	if _, _, err := s.Open(ctx, 2, nil); err == nil {
+		t.Error("opened a partition this node does not host")
+	}
+}
+
+// A refresh outside the interval sees writes the first snapshot missed.
+func TestServingRefreshSeesNewEdges(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	write := func(src, dst uint64) {
+		t.Helper()
+		if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+			return x.SetEdgeLocal(1, src, 3, dst, 0, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1, 2)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond})
+	defer s.Close()
+	smp, _, err := s.Open(ctx, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smp.Close()
+	write(1, 3)
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	smp, _, err = s.Open(ctx, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer smp.Close()
+	if d := outDegree(smp, 1); d != 2 {
+		t.Errorf("after a refresh vertex 1 has out-degree %d, want 2", d)
+	}
+}
+
+// The hop's PPR alpha must be the one the walk tables are sampled at, or
+// every PPR draw misses the table and degrades to uniform.
+func TestSamplingPPRAlphaMatchesTheWalkTable(t *testing.T) {
+	if sampling.PPRAlpha != WalkTableAlpha {
+		t.Fatalf("sampling.PPRAlpha = %v, server.WalkTableAlpha = %v", sampling.PPRAlpha, WalkTableAlpha)
+	}
+}
+
+// Vector properties become a feature group at snapshot time; refs gather
+// rows into a span of the group's file; Bytes streams them.
+func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cat, err := catalog.Open(cn.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb, err := cat.EnsureProp("emb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, _ := cat.EnsureProp("name")
+	for v := uint64(1); v <= 3; v++ {
+		vid := v
+		if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+			if err := x.CreateVertex(1, vid, []uint16{7}); err != nil {
+				return err
+			}
+			if err := x.Set(kv.VertexPropKey(1, vid, name), exec.EncodeValue(exec.Str("v"))); err != nil {
+				return err
+			}
+			return x.Set(kv.VertexPropKey(1, vid, emb), exec.EncodeValue(exec.Vector32([]float32{float32(vid), 0.5})))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: dir})
+	defer s.Close()
+	ref, release, err := s.Refs(ctx, 1, "emb", []uint64{3, 1, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if ref.GetRows() != 2 || ref.GetDims() != 2 || ref.GetLength() != 16 || ref.GetDtype() != rpc.DType_FP32 {
+		t.Fatalf("ref = %v", ref)
+	}
+	vids, _ := sampling.DecodeVIDs(ref.GetVids())
+	if len(vids) != 2 || vids[0] != 3 || vids[1] != 1 {
+		t.Errorf("ref vids = %v, want [3 1] (vid 9 has no row)", vids)
+	}
+	// The span is in the file, at the offset the ref names.
+	g, err := features.Open(features.GroupPath(dir, 1, "emb", ref.GetGeneration()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = g.Close() }()
+	span := g.Bytes(ref.GetOffset(), ref.GetLength())
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(span[0:4])); f != 3 {
+		t.Errorf("row 0 of the span starts with %v, want 3 (vid 3's row)", f)
+	}
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(span[8:12])); f != 1 {
+		t.Errorf("row 1 of the span starts with %v, want 1 (vid 1's row)", f)
+	}
+	if ref, _, err := s.Refs(ctx, 1, "name", []uint64{1}); err != nil || ref.GetRows() != 0 || ref.GetLength() != 0 {
+		t.Errorf("a string property served as a feature group: %v, %v", ref, err)
+	}
+	if err := s.Bytes(ctx, "name", []uint64{1}, func(*rpc.FeatureBlock) error { return nil }); err == nil {
+		t.Error("Bytes for a group no partition has succeeded")
+	}
+
+	var blocks []*rpc.FeatureBlock
+	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, func(b *rpc.FeatureBlock) error {
+		blocks = append(blocks, b)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 || blocks[0].GetRows() != 2 || len(blocks[0].GetTensor()) != 16 {
+		t.Fatalf("blocks = %v", blocks)
+	}
+	if f := math.Float32frombits(binary.LittleEndian.Uint32(blocks[0].GetTensor()[8:12])); f != 3 {
+		t.Errorf("Bytes row 1 = %v, want 3", f)
+	}
+
+	// A refresh builds a new generation and the old file is gone.
+	oldPath := g.Path()
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	ref2, release2, err := s.Refs(ctx, 1, "emb", []uint64{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+	if ref2.GetGeneration() == ref.GetGeneration() {
+		t.Error("a refresh kept the generation")
+	}
+	if _, err := os.Stat(oldPath); err == nil {
+		t.Error("the previous generation's file was kept")
+	}
+}
+
+// outDegree counts v's out-edges through the hop's Run surface.
+func outDegree(smp sampling.LocalSampler, v uint64) int {
+	d := 0
+	smp.Run(v, func(n int, _ func(int) (uint64, uint16)) { d = n })
+	return d
+}

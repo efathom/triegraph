@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"triegraph/internal/arena"
@@ -28,6 +29,14 @@ type Ring struct {
 	base   uint32 // arena offset of the dsts region
 	edges  int
 	closed atomic.Bool
+	// outEdges is OutEdges' answer, computed once: the Ring is immutable
+	// and the count is a pass over every run, which a caller that opens a
+	// sampler per hop was paying on each open.
+	outEdges     int
+	outEdgesOnce sync.Once
+	// outEtypes is OutEtypes' answer, computed once for the same reason.
+	outEtypes     []uint16
+	outEtypesOnce sync.Once
 }
 
 type runEntry struct {
@@ -216,21 +225,28 @@ func (r *Ring) Close() {
 // guessing from the catalog -- a type the catalog knows about but this
 // snapshot has no edges for would cost an empty table, and a type the catalog
 // has forgotten would be missed entirely.
+//
+// Computed once and shared: the Ring is immutable, and a sampler opened
+// per hop must not pay a pass over every run each time. Callers must not
+// modify the result.
 func (r *Ring) OutEtypes() []uint16 {
-	seen := map[uint16]bool{}
-	var out []uint16
-	for _, e := range r.runs {
-		if e.key>>63 != 1 || e.len == 0 {
-			continue
+	r.outEtypesOnce.Do(func() {
+		seen := map[uint16]bool{}
+		var out []uint16
+		for _, e := range r.runs {
+			if e.key>>63 != 1 || e.len == 0 {
+				continue
+			}
+			et := uint16(e.key >> vidBits)
+			if !seen[et] {
+				seen[et] = true
+				out = append(out, et)
+			}
 		}
-		et := uint16(e.key >> vidBits)
-		if !seen[et] {
-			seen[et] = true
-			out = append(out, et)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		r.outEtypes = out
+	})
+	return r.outEtypes
 }
 
 // OutVertices yields every vertex that has an out-run for etype, in run-key
@@ -271,6 +287,11 @@ type RunView struct {
 }
 
 func (v *RunView) Len() int { return len(v.keys) }
+
+// EmptyRunView is a view of no keys, holding no pin: what a source answers
+// for a vertex it can prove has no out-edges, so the caller need not
+// fall back to a store cursor to learn the same thing.
+func EmptyRunView() *RunView { return &RunView{} }
 
 // At returns the i'th key. It panics on an out-of-range index, matching the
 // arena view accessors: an out-of-range adjacency index is a caller bug,
@@ -335,22 +356,34 @@ func (r *Ring) OutRunLen(vid uint64, etype uint16) int {
 // all -- and the FORA autotune needs this one, because Equation 10's r_max
 // is 1/sqrt(m*W) with m the deduplicated edge count.
 func (r *Ring) OutEdges() int {
-	n := 0
-	for _, e := range r.runs {
-		if e.key>>63 == 1 {
-			n += int(e.len)
+	r.outEdgesOnce.Do(func() {
+		for _, e := range r.runs {
+			if e.key>>63 == 1 {
+				r.outEdges += int(e.len)
+			}
 		}
-	}
-	return n
+	})
+	return r.outEdges
 }
 
-// entry binary-searches the run table.
+// entry binary-searches the run table. Written out rather than through
+// sort.Search: the closure call per probe was a third of a sampling hop
+// that probes every edge type of every frontier vertex.
 func (r *Ring) entry(key uint64) (runEntry, bool) {
-	i := sort.Search(len(r.runs), func(i int) bool { return r.runs[i].key >= key })
-	if i >= len(r.runs) || r.runs[i].key != key {
+	runs := r.runs
+	lo, hi := 0, len(runs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if runs[mid].key < key {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= len(runs) || runs[lo].key != key {
 		return runEntry{}, false
 	}
-	return r.runs[i], true
+	return runs[lo], true
 }
 
 // cursor binary-searches the run table and views the run's slice, holding a

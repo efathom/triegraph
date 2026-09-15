@@ -92,7 +92,11 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	binary.BigEndian.PutUint64(b[:], index)
 	idx := kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
 	if !n.data.Managed() {
-		return n.data.ApplyOps(append(ops, idx))
+		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
+			return err
+		}
+		n.notifyInstalled(pid, index)
+		return nil
 	}
 	// Each row at the version it had on the sender, so this replica's
 	// history matches its peers'. The explicit index goes at the newest
@@ -108,5 +112,9 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
 	}
 	idx.Version = top
-	return n.data.ApplyVersionedOps(append(ops, idx))
+	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
+		return err
+	}
+	n.notifyInstalled(pid, top)
+	return nil
 }

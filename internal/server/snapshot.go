@@ -151,6 +151,7 @@ func (n *Node) RebuildSnapshotAt(ctx context.Context, readTS uint64) error {
 	n.snapMu.Lock()
 	old := n.snapshot
 	n.snapshot = ring
+	n.snapshotTS = readTS
 	oldDelta := n.delta
 	n.delta = nil
 	// The table belongs to the snapshot it was sampled from, so it goes out
@@ -182,6 +183,15 @@ func (n *Node) RebuildSnapshotAt(ctx context.Context, readTS uint64) error {
 	// longer miss window, not a new failure mode.
 	n.startWalkTableBuild(ring, epoch)
 	return nil
+}
+
+// SnapshotTS is the read timestamp the current Tier-1 snapshot was built
+// at; 0 when there is none, or when it was built at latest (which is all
+// an unmanaged store can offer).
+func (n *Node) SnapshotTS() uint64 {
+	n.snapMu.RLock()
+	defer n.snapMu.RUnlock()
+	return n.snapshotTS
 }
 
 // WalkTableWalks is how many endpoints are pre-sampled per start vertex, and

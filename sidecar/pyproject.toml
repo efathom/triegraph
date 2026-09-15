@@ -1,0 +1,8 @@
+[project]
+name = "triegraph-sidecar"
+version = "0.0.1"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]

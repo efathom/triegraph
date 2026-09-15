@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package triegraph.sampling.v1;
+
+option go_package = "triegraph/internal/rpc;rpc";
+
+// Sampling serves GraphSAGE-style neighbour samples, feature references and
+// structural deltas to external trainers (spec §10.2-10.4, design
+// 2026-09-12-m4-sampling-server). Edge and vid payloads are PACKED COLUMNS
+// (bytes fields), not repeated fields: a trainer maps them with one
+// numpy.frombuffer per column and never parses.
+service Sampling {
+  rpc SampleNeighbors(SampleRequest) returns (stream SampleBlock);
+  // SampleHop is peer to peer: one hop over one partition, called by the
+  // node coordinating a SampleNeighbors for partitions it does not hold.
+  rpc SampleHop(HopRequest) returns (HopResponse);
+  rpc GetFeatures(FeatureRequest) returns (stream FeatureBlock);
+  rpc SubscribeDeltas(DeltaSubscription) returns (stream GraphDelta);
+  // RefreshSnapshot rebuilds a partition's Ring at a fresh timestamp, rate
+  // limited server-side. What a trainer calls after FAILED_PRECONDITION.
+  rpc RefreshSnapshot(RefreshRequest) returns (RefreshResponse);
+}
+
+enum Policy { UNIFORM = 0; EDGE_WEIGHT = 1; PPR_BIASED = 2; }
+enum DType { FP32 = 0; FP16 = 1; }
+
+message SampleRequest {
+  fixed64 ts = 1;                  // advisory: refuse if a Ring is older; 0 on unmanaged stores
+  repeated fixed64 seeds = 2;
+  repeated uint32 fanout = 3;      // per hop, e.g. [25, 10]
+  Policy policy = 4;
+  bool with_replacement = 5;
+  repeated uint32 etypes = 6;      // empty = every edge type
+  repeated string feature_groups = 7;
+  fixed64 seed = 8;                // RNG seed; 0 = random
+}
+
+message PartitionSnapshot { uint32 partition_id = 1; fixed64 snapshot_ts = 2; }
+
+message FeatureRef {
+  uint32 partition_id = 1; string group = 2; uint64 generation = 3;
+  fixed64 offset = 4; fixed64 length = 5; DType dtype = 6;
+  uint32 rows = 7; uint32 dims = 8;
+  bytes vids = 9;                  // fixed64[] row order
+}
+
+message SampleBlock {
+  uint32 hop = 1;
+  bytes edges = 2;                 // packed edge columns
+  bytes frontier = 3;              // fixed64[]: this hop's input vertices, degree-0 included
+  repeated PartitionSnapshot snapshots = 4;
+  repeated FeatureRef features = 5;
+  uint32 unrouted = 6;             // frontier vertices no partition's range holds; dropped
+}
+
+message HopRequest {
+  uint32 partition_id = 1;
+  bytes frontier = 2;              // fixed64[]
+  bytes seed_of = 3;               // fixed64[], parallel to frontier
+  uint32 k = 4;
+  Policy policy = 5;
+  bool with_replacement = 6;
+  repeated uint32 etypes = 7;
+  fixed64 rng_seed = 8;
+  uint32 hop = 9;
+}
+
+message HopResponse { bytes edges = 1; fixed64 snapshot_ts = 2; }
+
+message RefreshRequest { uint32 partition_id = 1; }
+message RefreshResponse {
+  fixed64 snapshot_ts = 1;         // the partition's snapshot after this call
+  bool rebuilt = 2;                // false: inside the rate limit, snapshot_ts is the existing one
+  string reason = 3;               // why not, when not rebuilt
+}
+
+message FeatureRequest { string group = 1; bytes vids = 2; }
+message FeatureBlock {
+  bytes tensor = 1; DType dtype = 2; uint32 rows = 3; uint32 dims = 4; bytes vids = 5;
+}
+
+message DeltaSubscription { fixed64 since_ts = 1; repeated uint32 partition_ids = 2; }
+message GraphDelta {
+  fixed64 ts = 1; uint32 partition_id = 2;
+  bytes inserted = 3;              // packed edge columns, seed = src, hop = 0
+  bytes deleted = 4;
+  // resync: changes after since_ts were lost (the ring lapped the
+  // subscriber, or was born after them). Nothing older than this delta's
+  // ts is recoverable from the stream: call RefreshSnapshot, re-read the
+  // partition from the snapshot it reports, and subscribe again from that
+  // timestamp. snapshot_ts is the snapshot the node holds now, which may
+  // itself predate the loss.
+  bool resync = 5;
+  fixed64 snapshot_ts = 6;
+}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/pprof"
 	"sort"
+	"strings"
 	"time"
 
 	"triegraph/internal/analytics"
@@ -45,6 +46,8 @@ func run() int {
 		return gate(os.Args[2:])
 	case "ssppr":
 		return ssppr(os.Args[2:])
+	case "sample":
+		return sample(os.Args[2:])
 	default:
 		usage()
 		return 2
@@ -58,6 +61,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       triegraph-bench gate  --data <dir> [--reference] [--sources N] [--k 20]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench sample --data <dir> [--seeds 1024] [--fanout 25,10] [--rounds 50] [--label Person] [--type KNOWS] [--policy uniform|ppr]")
 }
 
 // gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen
@@ -69,6 +73,7 @@ func gen(args []string) int {
 	scale := fs.Float64("scale", 1, "scale factor; 1.0 is the SF1 base")
 	seed := fs.Uint64("seed", snbgen.DefaultSeed, "generator seed")
 	jobs := fs.Int("jobs", 0, "concurrent files (0 = GOMAXPROCS)")
+	feats := fs.Int("features", 0, "also write <prefix>_features.npy per vertex file with this many float32 dims (0 = none)")
 	_ = fs.Parse(args)
 	if *out == "" {
 		log.Print("--out is required")
@@ -76,7 +81,7 @@ func gen(args []string) int {
 	}
 	last := time.Now()
 	st, err := snbgen.Generate(snbgen.Options{
-		Dir: *out, Scale: *scale, Seed: *seed, Jobs: *jobs,
+		Dir: *out, Scale: *scale, Seed: *seed, Jobs: *jobs, Features: *feats,
 		Progress: func(s snbgen.Stats) {
 			if time.Since(last) < 5*time.Second {
 				return
@@ -105,7 +110,13 @@ func load(args []string) int {
 	workers := fs.Int("workers", 0, "edge batches committing concurrently (0: the loader's default)")
 	managed := fs.Bool("managed", false, "open the store in Badger's managed mode (versioned; snapshot reads)")
 	cpuprofile := fs.String("cpuprofile", "", "write a CPU profile of the load here")
+	feats := fs.String("features", "", "feature files as Label=path.npy,... (e.g. Person=sf1/person_0_0_features.npy)")
 	_ = fs.Parse(args)
+	featureFiles, err := parseFeatureFiles(*feats)
+	if err != nil {
+		log.Printf("--features: %v", err)
+		return 2
+	}
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)
 		if err != nil {
@@ -144,6 +155,7 @@ func load(args []string) int {
 	rep, err := ldbc.Load(*input, n, ldbc.Options{
 		BatchSize: *batch,
 		Workers:   *workers,
+		Features:  featureFiles,
 		Progress: func(r ldbc.Report) {
 			if time.Since(last) < 5*time.Second {
 				return
@@ -177,6 +189,22 @@ func load(args []string) int {
 	}
 	fmt.Printf("snapshot: %d edges in %s\n", n.SnapshotEdges(), time.Since(start))
 	return 0
+}
+
+// parseFeatureFiles turns "Label=path,Label=path" into the loader's map.
+func parseFeatureFiles(list string) (map[string]string, error) {
+	if strings.TrimSpace(list) == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, entry := range strings.Split(list, ",") {
+		label, path, ok := strings.Cut(strings.TrimSpace(entry), "=")
+		if !ok || label == "" || path == "" {
+			return nil, fmt.Errorf("entry %q is not Label=path", entry)
+		}
+		out[label] = path
+	}
+	return out, nil
 }
 
 // nfr measures NFR-1 and NFR-4 from the system design specification:

@@ -43,6 +43,16 @@ func bootstrapFor(parts int) *rpc.BootstrapRequest {
 // their own ConfState, so a learner nobody names in the request is one
 // the run driver will never route to.
 func bootstrapWithLearners(parts int, learners []uint64) *rpc.BootstrapRequest {
+	ranges := make([]kv.VIDRange, parts)
+	for i := range ranges {
+		ranges[i] = ShardBounds(i, parts)
+	}
+	return bootstrapRanges(ranges, learners)
+}
+
+// bootstrapRanges is bootstrapWithLearners with explicit partition ranges,
+// for a cluster started with WithRanges.
+func bootstrapRanges(ranges []kv.VIDRange, learners []uint64) *rpc.BootstrapRequest {
 	req := &rpc.BootstrapRequest{}
 	stores := append([]uint64{1, 2, 3}, learners...)
 	for _, id := range stores {
@@ -50,8 +60,7 @@ func bootstrapWithLearners(parts int, learners []uint64) *rpc.BootstrapRequest {
 			Id: id, Addr: fmt.Sprintf("node-%d", id),
 		})
 	}
-	for i := 0; i < parts; i++ {
-		r := ShardBounds(i, parts)
+	for i, r := range ranges {
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id: uint32(i + 1), Voters: []uint64{1, 2, 3},
 			Learners: append([]uint64(nil), learners...),

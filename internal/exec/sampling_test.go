@@ -85,14 +85,27 @@ func TestTieredOutRunDeclinesMultipleEdgeTypes(t *testing.T) {
 	}
 }
 
-// A vertex with no snapshot run at all: nothing to view.
-func TestTieredOutRunDeclinesAbsentVertex(t *testing.T) {
+// A vertex with no snapshot run at all, clean and absent from the delta:
+// the snapshot proves it has no edges, so the answer is an empty view --
+// not a decline that would send the caller to a store cursor to learn
+// the same thing.
+func TestTieredOutRunAnswersAbsentVertexAsEmpty(t *testing.T) {
 	snap := buildRing(t, [][3]uint64{{1, 7, 2}})
 	defer snap.Close()
 	s := NewTieredCursorSource(snap, nil, nil, []uint16{7}, func(uint64) bool { return false })
 
-	if _, ok := s.OutRun(42); ok {
-		t.Fatal("fast path taken for a vertex with no run")
+	v, ok := s.OutRun(42)
+	if !ok {
+		t.Fatal("a provably empty vertex was declined")
+	}
+	defer v.Release()
+	if v.Len() != 0 {
+		t.Fatalf("empty view has %d keys", v.Len())
+	}
+	// Dirty: the snapshot proves nothing.
+	d := NewTieredCursorSource(snap, nil, nil, []uint16{7}, func(uint64) bool { return true })
+	if _, ok := d.OutRun(42); ok {
+		t.Fatal("fast path taken for a dirty vertex")
 	}
 }
 

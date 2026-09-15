@@ -181,7 +181,11 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	// chosen here would differ per replica and the replicas would stop
 	// being byte-for-byte identical, which is what
 	// TestReplicasConvergeAfterALeaderRestart exists to assert.
-	return n.applyOps(pid, wb.GetCommitTs(), append(ops, appliedOp(pid, index)))
+	if err := n.applyOps(pid, wb.GetCommitTs(), append(ops, appliedOp(pid, index))); err != nil {
+		return err
+	}
+	n.notifyApplied(pid, wb.GetCommitTs(), index, ops)
+	return nil
 }
 
 // applyTxn runs one transactional step against this replica's copy.
@@ -258,7 +262,11 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	}
 	// The applied index rides in the SAME batch as the data, so either both
 	// land or neither does.
-	return n.applyOps(pid, c.GetStoreTs(), append(ops, appliedOp(pid, index)))
+	if err := n.applyOps(pid, c.GetStoreTs(), append(ops, appliedOp(pid, index))); err != nil {
+		return err
+	}
+	n.notifyApplied(pid, c.GetStoreTs(), index, ops)
+	return nil
 }
 
 // rejectTxn records a rejected step's applied index and marks the reason as
@@ -327,4 +335,18 @@ func (n *Node) readAppliedIndex(pid uint32) (uint64, error) {
 func (n *Node) appliedIndex(pid uint32) uint64 {
 	i, _ := n.readAppliedIndex(pid)
 	return i
+}
+
+// deleteOps mirrors moved rows as deletes under their previous partition,
+// for listeners: a split or merge takes the rows out of one partition as
+// surely as it puts them in another.
+func deleteOps(moved []kv.Op, oldPID uint32) []kv.Op {
+	out := make([]kv.Op, 0, len(moved))
+	for _, op := range moved {
+		if op.Delete {
+			continue
+		}
+		out = append(out, kv.Op{Key: kv.RewritePID(op.Key, oldPID), Delete: true})
+	}
+	return out
 }

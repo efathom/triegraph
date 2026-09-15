@@ -3,6 +3,7 @@ package snbgen
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -19,6 +20,12 @@ type Options struct {
 	Seed     uint64      // 0 means the default, so a zero Options is usable
 	Jobs     int         // concurrent files; 0 means GOMAXPROCS
 	Progress func(Stats) // called from the coordinator, never from a worker
+	// Features, when positive, also writes <prefix>_features.npy per
+	// vertex file: a float32 array of that many dims with one row per
+	// vertex, in file order, for the loader's Options.Features. Seeded
+	// standard normal, so a dataset's features are reproducible like
+	// its rows.
+	Features int
 }
 
 // DefaultSeed is what an unset Options.Seed means.
@@ -84,6 +91,10 @@ type job struct {
 	prefix string
 	run    func(w *writer, r *rand.Rand) (rows int64, err error)
 	edges  bool
+	// raw, when set, writes the file itself (a .npy, not a CSV) and run
+	// is ignored. name is then the whole file name.
+	raw  func(f io.Writer, r *rand.Rand) (rows, bytes int64, err error)
+	name string
 }
 
 func jobs(opts Options) []job {
@@ -96,6 +107,16 @@ func jobs(opts Options) []job {
 				return writeVertexFile(w, k, c, opts.Seed)
 			},
 		})
+	}
+	if opts.Features > 0 {
+		for k := Kind(0); k < numKinds; k++ {
+			out = append(out, job{
+				name: vertexPrefixes[k] + "_features.npy",
+				raw: func(f io.Writer, r *rand.Rand) (int64, int64, error) {
+					return writeFeatureFile(f, c.Of(k), opts.Features, r)
+				},
+			})
+		}
 	}
 	for _, s := range edgeSpecs {
 		out = append(out, job{
@@ -131,15 +152,22 @@ func generateInto(dir string, opts Options) (Stats, error) {
 				return // an earlier file failed; do not write more
 			default:
 			}
-			n, b, err := writeFile(filepath.Join(dir, j.prefix+".csv"), j,
+			name := j.prefix + ".csv"
+			if j.raw != nil {
+				name = j.name
+			}
+			n, b, err := writeFile(filepath.Join(dir, name), j,
 				rand.New(rand.NewPCG(opts.Seed, uint64(i))))
 			if err != nil {
 				errOnce.Do(func() { firstErr = err; close(stop) })
 				return
 			}
-			if j.edges {
+			switch {
+			case j.raw != nil:
+				// Feature rows are neither vertices nor edges.
+			case j.edges:
 				edges.Add(n)
-			} else {
+			default:
 				vertices.Add(n)
 			}
 			bytes.Add(b)
@@ -185,6 +213,9 @@ func writeFile(path string, j job, r *rand.Rand) (rows, bytes int64, err error) 
 			err = cerr
 		}
 	}()
+	if j.raw != nil {
+		return j.raw(f, r)
+	}
 	w := newWriter(f)
 	rows, err = j.run(w, r)
 	if err != nil {

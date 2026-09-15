@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,6 +39,17 @@ type startOptions struct {
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
 	nonHosting int
+	// ranges overrides ShardBounds, one per partition. See WithRanges.
+	ranges []kv.VIDRange
+}
+
+// WithRanges gives the partitions explicit vid ranges instead of
+// ShardBounds' even tiling. The Ring keys vertices in 47 bits, so a test
+// that samples a multi-partition graph needs every partition's range to
+// start below 2^47 -- which the even tiling of a 64-bit space does not.
+// The ranges must tile the keyspace, as ShardBounds does.
+func WithRanges(ranges []kv.VIDRange) Option {
+	return func(o *startOptions) { o.ranges = ranges }
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -93,6 +105,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 	if nodes < 1 || parts < 1 {
 		t.Fatalf("Start(%d, %d): both must be positive", nodes, parts)
+	}
+	if o.ranges != nil && len(o.ranges) != parts {
+		t.Fatalf("Start(%d, %d): %d ranges given", nodes, parts, len(o.ranges))
 	}
 
 	// Every node's Peers map must be complete before ANY node starts, so
@@ -194,6 +209,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	// range and nothing changes.
 	for i, pid := range pids {
 		r := ShardBounds(i, parts)
+		if o.ranges != nil {
+			r = o.ranges[i]
+		}
 		leader := c.Leader(pid)
 		if leader == nil {
 			c.WaitForLeader(t, pid)
@@ -461,8 +479,13 @@ func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
 	if err := leader.Split(ctx, pid, newPID, at); err != nil {
 		t.Fatalf("split partition %d at %d: %v", pid, at, err)
 	}
-	Eventually(t, fmt.Sprintf("every node to host partition %d", newPID), func() bool {
+	// Every replica of the parent ends up hosting the child; a node that
+	// hosts nothing (WithNonHostingNode) never does.
+	Eventually(t, fmt.Sprintf("every replica to host partition %d", newPID), func() bool {
 		for _, n := range c.Nodes() {
+			if !slices.Contains(n.Partitions(), pid) {
+				continue
+			}
 			r, err := n.Range(newPID)
 			if err != nil || r.Lo != at {
 				return false

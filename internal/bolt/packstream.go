@@ -446,8 +446,25 @@ func ValueOf(v exec.Value) any {
 	case exec.KindBool:
 		b, _ := v.AsBool()
 		return b
+	case exec.KindVector:
+		return vectorOf(v)
 	default: // KindVID — drivers see the raw id until node objects land
 		id, _ := v.AsVID()
 		return int64(id)
 	}
+}
+
+// vectorOf renders a feature vector as a list of floats: the only shape a
+// driver has for it. fp16 is widened element by element; fp32 exactly.
+func vectorOf(v exec.Value) any {
+	dt, dims, data, _ := v.AsVector()
+	out := make([]any, dims)
+	for i := range out {
+		if dt == exec.VecFP16 {
+			out[i] = float64(exec.Float16ToFloat32(binary.LittleEndian.Uint16(data[2*i:])))
+		} else {
+			out[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(data[4*i:])))
+		}
+	}
+	return out
 }

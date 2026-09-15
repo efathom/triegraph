@@ -1,0 +1,786 @@
+package sampling
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"triegraph/internal/deltas"
+	"triegraph/internal/rpc"
+)
+
+// PeerFunc returns the sampling stub for another node, for hops over
+// partitions this node does not hold.
+type PeerFunc func(node uint64) (rpc.SamplingClient, error)
+
+// Options configures the service on one node.
+type Options struct {
+	Self     uint64
+	MaxDraws int64 // 0 means 4M: four 1024×[25,10] mini-batches in flight
+}
+
+// Binding is what the service samples from, attached with Bind once the
+// node it serves is up. *server.Serving satisfies Local, FeatureSource and
+// DeltaSource at once.
+type Binding struct {
+	Local  Local
+	Router Router
+	// Peer is the fan-out to other nodes. nil means none: a hop over a
+	// partition this node does not hold fails UNAVAILABLE.
+	Peer PeerFunc
+	// Features and Deltas may be nil: GetFeatures and SubscribeDeltas are
+	// then UNIMPLEMENTED and sample blocks carry no refs.
+	Features FeatureSource
+	Deltas   DeltaSource
+}
+
+// FeatureSource hands out feature rows: as arena references for the
+// partitions this node holds, and as bytes for GetFeatures.
+type FeatureSource interface {
+	// Refs gathers vids' rows of group in partition pid into one span of
+	// the group's arena and describes it; release frees the span. Vids
+	// without a row are left out of the ref's vid list.
+	Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error)
+	// Bytes streams the rows of vids in group, in blocks. An error
+	// wrapping ErrFeaturesRemote means a vid lives on another node.
+	Bytes(ctx context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error
+}
+
+// Errors a FeatureSource wraps so the service can answer with the right
+// status: a remote partition (feature refs are arena offsets on one host,
+// so its rows are the sidecar's business, not a hop) is UNIMPLEMENTED; a
+// group no partition has is NOT_FOUND; a gather region full of spans other
+// streams still hold is RESOURCE_EXHAUSTED, to retry.
+var (
+	ErrFeaturesRemote = errors.New("sampling: features for a partition this node does not hold")
+	ErrNoFeatureGroup = errors.New("sampling: no such feature group")
+	ErrFeaturesBusy   = errors.New("sampling: feature gather region is full")
+)
+
+// featureStatus maps a FeatureSource error to its status.
+func featureStatus(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrFeaturesRemote):
+		return status.Error(codes.Unimplemented, err.Error())
+	case errors.Is(err, ErrNoFeatureGroup):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, ErrFeaturesBusy):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case status.Code(err) != codes.Unknown:
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
+
+// DeltaSource is the change feed: one ring per hosted partition, and the
+// snapshot a resyncing subscriber should re-read from.
+type DeltaSource interface {
+	Partitions() []uint32
+	// Timestamped reports whether entries carry commit timestamps that
+	// order across partitions. Without them a cursor is meaningless
+	// across a split, and SubscribeDeltas refuses.
+	Timestamped() bool
+	Ring(pid uint32) *deltas.Ring
+	// Wait blocks until some ring has an entry newer than its cursor.
+	Wait(ctx context.Context, cursors map[uint32]uint64) error
+	SnapshotTS(pid uint32) uint64
+}
+
+// Service implements rpc.SamplingServer.
+//
+// The gRPC server it registers on lives inside cluster.Open, which starts
+// serving before it returns, so the service must exist before the things
+// it samples from (Serving needs the opened cluster node). Hence Bind:
+// register unbound, bind once the node is up. An RPC that arrives in
+// between is UNAVAILABLE, not wrong.
+type Service struct {
+	rpc.UnimplementedSamplingServer
+	opts  Options
+	quota *Quota
+
+	mu sync.RWMutex
+	b  Binding
+}
+
+func NewService(opts Options) *Service {
+	if opts.MaxDraws <= 0 {
+		opts.MaxDraws = 4 << 20
+	}
+	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws)}
+}
+
+// Bind attaches what the service samples from. May be called again to
+// rebind; RPCs in flight keep the binding they started with.
+func (s *Service) Bind(b Binding) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b = b
+}
+
+// Register puts the service on g.
+func (s *Service) Register(g *grpc.Server) { rpc.RegisterSamplingServer(g, s) }
+
+func (s *Service) String() string { return fmt.Sprintf("sampling.Service(node %d)", s.opts.Self) }
+
+// bound returns the binding, or UNAVAILABLE before Bind.
+func (s *Service) bound() (Binding, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.b.Local == nil || s.b.Router == nil {
+		return Binding{}, status.Error(codes.Unavailable, "sampling: service not bound to a node yet")
+	}
+	return s.b, nil
+}
+
+// cost is the draw budget a request needs: seeds × Π fan-out, capped so a
+// pathological fan-out cannot overflow into a small number.
+func cost(seeds int, fanout []uint32) int64 {
+	const maxCost = 1 << 40
+	c := int64(seeds)
+	for _, k := range fanout {
+		if k == 0 || c > maxCost/int64(k) {
+			return maxCost
+		}
+		c *= int64(k)
+	}
+	return c
+}
+
+func (s *Service) SampleNeighbors(req *rpc.SampleRequest, stream rpc.Sampling_SampleNeighborsServer) error {
+	ctx := stream.Context()
+	if len(req.GetSeeds()) == 0 || len(req.GetFanout()) == 0 {
+		return status.Error(codes.InvalidArgument, "sampling: seeds and fanout are required")
+	}
+	if len(req.GetFanout()) > 255 {
+		return status.Error(codes.InvalidArgument, "sampling: at most 255 hops")
+	}
+	for _, k := range req.GetFanout() {
+		if k == 0 {
+			return status.Error(codes.InvalidArgument, "sampling: a fan-out of 0 samples nothing")
+		}
+	}
+	b, err := s.bound()
+	if err != nil {
+		return err
+	}
+	if len(req.GetFeatureGroups()) > 0 && b.Features == nil {
+		return status.Error(codes.Unimplemented, "sampling: this node serves no feature groups")
+	}
+	release, err := s.quota.Acquire(ctx, cost(len(req.GetSeeds()), req.GetFanout()))
+	if err != nil {
+		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	defer release()
+
+	// Feature spans are held until the stream ends (spec §5): a trainer
+	// reads a block's span from the shared file after receiving the block,
+	// and a span released at Send could be reused by the next hop's gather
+	// before the read.
+	var releases []func()
+	defer func() {
+		for _, r := range releases {
+			r()
+		}
+	}()
+	etypes := toEtypes(req.GetEtypes())
+	frontier, seedOf := dedupSeeds(req.GetSeeds())
+	for hop, k := range req.GetFanout() {
+		p := HopParams{K: int(k), Policy: req.GetPolicy(), WithReplacement: req.GetWithReplacement(),
+			Hop: uint8(hop), RNGSeed: req.GetSeed()}
+		edges, snaps, unrouted, err := s.sampleAcross(ctx, b, frontier, seedOf, etypes, p, req.GetTs())
+		if err != nil {
+			return err
+		}
+		lastHop := hop == len(req.GetFanout())-1
+		// The dsts are the next frontier, and on the last hop they are only
+		// needed to name the leaves' features: dedup-sorting a quarter of
+		// a million edges is a third of a mini-batch, so it is skipped when
+		// nothing asks.
+		var next, nextSeeds []uint64
+		if !lastHop || len(req.GetFeatureGroups()) > 0 {
+			next, nextSeeds = nextFrontier(edges)
+		}
+		block := &rpc.SampleBlock{
+			Hop: uint32(hop), Edges: EncodeEdges(edges, false), Frontier: EncodeVIDs(frontier),
+			Snapshots: snaps, Unrouted: uint32(unrouted),
+		}
+		releaseEdges(edges)
+		// Refs cover this hop's inputs; the last block also covers its
+		// outputs, which no later hop will list as a frontier. Together
+		// that is every vertex the trainer holds an edge for.
+		want := frontier
+		if lastHop || len(next) == 0 {
+			want = union(frontier, next)
+		}
+		refs, releaseRefs, err := s.featureRefs(ctx, b, want, req.GetFeatureGroups())
+		if err != nil {
+			return err
+		}
+		releases = append(releases, releaseRefs)
+		block.Features = refs
+		if err := stream.Send(block); err != nil {
+			return err
+		}
+		if lastHop || len(next) == 0 {
+			break
+		}
+		frontier, seedOf = next, nextSeeds
+	}
+	return nil
+}
+
+// featureRefs gathers one ref per (group, local partition) over vids.
+// Partitions not held here get no ref: an arena offset means nothing
+// off-host, and the trainer's sidecar pulls those through GetFeatures.
+func (s *Service) featureRefs(ctx context.Context, b Binding, vids []uint64, groups []string) ([]*rpc.FeatureRef, func(), error) {
+	if len(groups) == 0 || len(vids) == 0 {
+		return nil, func() {}, nil
+	}
+	buckets, _, err := bucketFrontier(ctx, b.Router, vids, vids)
+	if err != nil {
+		return nil, nil, status.Error(codes.Unavailable, err.Error())
+	}
+	pids := make([]uint32, 0, len(buckets))
+	for pid := range buckets {
+		if b.Local.Hosts(pid) {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	var refs []*rpc.FeatureRef
+	var releases []func()
+	releaseAll := func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+	for _, pid := range pids {
+		for _, group := range groups {
+			ref, release, err := b.Features.Refs(ctx, pid, group, buckets[pid].frontier)
+			if err != nil {
+				releaseAll()
+				return nil, nil, featureStatus(err)
+			}
+			refs = append(refs, ref)
+			releases = append(releases, release)
+		}
+	}
+	return refs, releaseAll, nil
+}
+
+// union merges two ascending, distinct vid lists.
+func union(a, b []uint64) []uint64 {
+	out := make([]uint64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] < b[j]:
+			out = append(out, a[i])
+			i++
+		case a[i] > b[j]:
+			out = append(out, b[j])
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
+}
+
+// hopResult is one partition's share of a hop.
+type hopResult struct {
+	edges []Edge
+	ts    uint64
+}
+
+// sampleAcross runs one hop over every partition the frontier touches,
+// local ones in this process and the rest over SampleHop, concurrently.
+// Edges come back ordered by partition then draw order, so a replay
+// yields byte-identical blocks whichever goroutine finished first.
+//
+// A partition that answers OUT_OF_RANGE no longer holds some of what it
+// was asked -- it split after the directory was read. Its vertices are
+// routed again through a fresh directory and asked once more; a second
+// refusal means the directory is still behind, and the hop fails rather
+// than tiling the frontier short.
+func (s *Service) sampleAcross(ctx context.Context, b Binding, frontier, seedOf []uint64,
+	etypes []uint16, p HopParams, wantTS uint64) ([]Edge, []*rpc.PartitionSnapshot, int, error) {
+
+	buckets, unrouted, err := bucketFrontier(ctx, b.Router, frontier, seedOf)
+	if err != nil {
+		return nil, nil, 0, status.Error(codes.Unavailable, err.Error())
+	}
+	results := map[uint32]hopResult{}
+	moved, err := s.hopBuckets(ctx, b, buckets, etypes, p, wantTS, results)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if len(moved) > 0 {
+		b.Router.Invalidate()
+		var again, seeds []uint64
+		for _, bk := range moved {
+			again = append(again, bk.frontier...)
+			seeds = append(seeds, bk.seedOf...)
+		}
+		rebucketed, more, err := bucketFrontier(ctx, b.Router, again, seeds)
+		if err != nil {
+			return nil, nil, 0, status.Error(codes.Unavailable, err.Error())
+		}
+		unrouted += more
+		for pid := range rebucketed {
+			if _, done := results[pid]; done {
+				// Already answered this hop and now asked for more of its
+				// vertices: the merge below would interleave two draws.
+				// A split has moved vertices INTO a partition that was
+				// also asked; ask it whole, once more.
+				delete(results, pid)
+				rebucketed[pid].frontier = append(rebucketed[pid].frontier, buckets[pid].frontier...)
+				rebucketed[pid].seedOf = append(rebucketed[pid].seedOf, buckets[pid].seedOf...)
+			}
+		}
+		stillMoved, err := s.hopBuckets(ctx, b, rebucketed, etypes, p, wantTS, results)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if len(stillMoved) > 0 {
+			pids := make([]uint32, 0, len(stillMoved))
+			for pid := range stillMoved {
+				pids = append(pids, pid)
+			}
+			return nil, nil, 0, status.Errorf(codes.Unavailable,
+				"sampling: partitions %v refused vertices the directory routes to them; the directory is behind a split",
+				pids)
+		}
+	}
+	pids := make([]uint32, 0, len(results))
+	for pid := range results {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	snaps := make([]*rpc.PartitionSnapshot, 0, len(pids))
+	total := 0
+	for _, pid := range pids {
+		r := results[pid]
+		total += len(r.edges)
+		snaps = append(snaps, &rpc.PartitionSnapshot{PartitionId: pid, SnapshotTs: r.ts})
+	}
+	if len(pids) == 1 {
+		return results[pids[0]].edges, snaps, unrouted, nil
+	}
+	edges := edgeBuf(total)
+	for _, pid := range pids {
+		edges = append(edges, results[pid].edges...)
+		releaseEdges(results[pid].edges)
+	}
+	return edges, snaps, unrouted, nil
+}
+
+// hopBuckets runs one hop over each bucket, concurrently when there are
+// several, filling results. Buckets a partition refused as OUT_OF_RANGE
+// are returned for re-routing rather than failed.
+func (s *Service) hopBuckets(ctx context.Context, b Binding, buckets map[uint32]*bucket, etypes []uint16,
+	p HopParams, wantTS uint64, results map[uint32]hopResult) (map[uint32]*bucket, error) {
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		first error
+		moved = map[uint32]*bucket{}
+	)
+	one := func(pid uint32, bk *bucket) {
+		var got []Edge
+		var ts uint64
+		var err error
+		if b.Local.Hosts(pid) {
+			got, ts, err = s.hopLocal(ctx, b.Local, pid, bk.frontier, bk.seedOf, etypes, p, wantTS)
+		} else {
+			got, ts, err = s.hopRemote(ctx, b, pid, bk.frontier, bk.seedOf, etypes, p)
+		}
+		if err == nil && wantTS > ts {
+			err = staleSnapshot(pid, ts, wantTS)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case err == nil:
+			results[pid] = hopResult{edges: got, ts: ts}
+		case status.Code(err) == codes.OutOfRange:
+			moved[pid] = bk
+		case first == nil:
+			first = err
+		}
+	}
+	// One partition -- the whole single-node case -- runs on this
+	// goroutine; a hand-off per hop is measurable at the latencies here.
+	if len(buckets) == 1 {
+		for pid, bk := range buckets {
+			one(pid, bk)
+		}
+	} else {
+		for pid, bk := range buckets {
+			wg.Add(1)
+			go func(pid uint32, bk *bucket) {
+				defer wg.Done()
+				one(pid, bk)
+			}(pid, bk)
+		}
+		wg.Wait()
+	}
+	if first != nil {
+		return nil, first
+	}
+	return moved, nil
+}
+
+// checkOwned refuses a frontier that pid's current range does not hold
+// whole: the partition split after the caller's directory was read. The
+// range is read once per hop, not per vertex: it is a store read.
+func checkOwned(local Local, pid uint32, frontier []uint64) error {
+	r, ok := local.Range(pid)
+	if !ok {
+		return nil
+	}
+	for _, v := range frontier {
+		if !r.Contains(v) {
+			return status.Errorf(codes.OutOfRange,
+				"sampling: vertex %d is no longer in partition %d's range [%d,%d); the directory is stale",
+				v, pid, r.Lo, r.Hi)
+		}
+	}
+	return nil
+}
+
+// staleSnapshot is the FAILED_PRECONDITION for a Ring older than asked.
+func staleSnapshot(pid uint32, ts, wantTS uint64) error {
+	return status.Errorf(codes.FailedPrecondition,
+		"sampling: partition %d's snapshot is at %d, older than the %d asked; call RefreshSnapshot",
+		pid, ts, wantTS)
+}
+
+// hopLocal samples one partition held here. wantTS is checked before the
+// draws, not after: a hop over a stale Ring is work thrown away.
+func (s *Service) hopLocal(ctx context.Context, local Local, pid uint32, frontier, seedOf []uint64,
+	etypes []uint16, p HopParams, wantTS uint64) ([]Edge, uint64, error) {
+	if err := checkOwned(local, pid, frontier); err != nil {
+		return nil, 0, err
+	}
+	smp, ts, err := local.Open(ctx, pid, etypes)
+	if err != nil {
+		return nil, 0, status.Error(codes.Unavailable, err.Error())
+	}
+	defer smp.Close()
+	if wantTS > ts {
+		return nil, ts, staleSnapshot(pid, ts, wantTS)
+	}
+	return sampleHop(smp, pid, frontier, seedOf, p), ts, nil
+}
+
+// hopRemote asks the node serving pid for one hop. One retry after a
+// directory refresh: a split between routing and asking moves the
+// partition, and the first node says NOT_FOUND.
+func (s *Service) hopRemote(ctx context.Context, b Binding, pid uint32, frontier, seedOf []uint64,
+	etypes []uint16, p HopParams) ([]Edge, uint64, error) {
+	peer, router := b.Peer, b.Router
+	if peer == nil {
+		return nil, 0, status.Errorf(codes.Unavailable,
+			"sampling: partition %d is not hosted on node %d and no fan-out is configured", pid, s.opts.Self)
+	}
+	req := &rpc.HopRequest{
+		PartitionId: pid, Frontier: EncodeVIDs(frontier), SeedOf: EncodeVIDs(seedOf),
+		K: uint32(p.K), Policy: p.Policy, WithReplacement: p.WithReplacement,
+		RngSeed: p.RNGSeed, Hop: uint32(p.Hop),
+	}
+	for _, e := range etypes {
+		req.Etypes = append(req.Etypes, uint32(e))
+	}
+	for attempt := 0; ; attempt++ {
+		node, err := router.Serve(ctx, pid)
+		if err != nil {
+			return nil, 0, status.Error(codes.Unavailable, err.Error())
+		}
+		if node == s.opts.Self {
+			// The directory says we hold it and Hosts says we do not: the
+			// group is not up here yet (a learner still catching up, a
+			// split still applying). Nothing else can serve it either.
+			return nil, 0, status.Errorf(codes.Unavailable,
+				"sampling: partition %d is routed to this node but not open here yet", pid)
+		}
+		cl, err := peer(node)
+		if err != nil {
+			return nil, 0, status.Error(codes.Unavailable, err.Error())
+		}
+		resp, err := cl.SampleHop(ctx, req)
+		if err == nil {
+			edges, derr := DecodeEdges(resp.GetEdges())
+			if derr != nil {
+				return nil, 0, status.Error(codes.Internal, derr.Error())
+			}
+			return edges, resp.GetSnapshotTs(), nil
+		}
+		if status.Code(err) != codes.NotFound || attempt == 1 {
+			return nil, 0, err
+		}
+		router.Invalidate()
+	}
+}
+
+// dedupSeeds is the hop-0 frontier: the distinct seeds, ascending, each
+// its own seed.
+func dedupSeeds(seeds []uint64) (frontier, seedOf []uint64) {
+	frontier = slices.Clone(seeds)
+	slices.Sort(frontier)
+	frontier = slices.Compact(frontier)
+	return frontier, slices.Clone(frontier)
+}
+
+// nextFrontier is the distinct dsts of a hop, ascending, each with the
+// seed it descends from: the first seed that reached it, in draw order.
+//
+// Sort the bare dst column (the specialised sort, no comparator), dedup,
+// then attribute seeds with a binary search per edge. A struct sort with
+// a comparator was 40% of a hop's CPU; this is a few percent.
+func nextFrontier(edges []Edge) (frontier, seedOf []uint64) {
+	if len(edges) == 0 {
+		return nil, nil
+	}
+	frontier = make([]uint64, len(edges))
+	for i, e := range edges {
+		frontier[i] = e.Dst
+	}
+	slices.Sort(frontier)
+	frontier = slices.Compact(frontier)
+	seedOf = make([]uint64, len(frontier))
+	seen := make([]bool, len(frontier))
+	for _, e := range edges {
+		i, _ := slices.BinarySearch(frontier, e.Dst)
+		if !seen[i] {
+			seen[i] = true
+			seedOf[i] = e.Seed
+		}
+	}
+	return frontier, seedOf
+}
+
+func toEtypes(in []uint32) []uint16 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]uint16, len(in))
+	for i, e := range in {
+		out[i] = uint16(e)
+	}
+	return out
+}
+
+// SampleHop serves one hop over one local partition for a peer.
+func (s *Service) SampleHop(ctx context.Context, req *rpc.HopRequest) (*rpc.HopResponse, error) {
+	b, err := s.bound()
+	if err != nil {
+		return nil, err
+	}
+	local := b.Local
+	pid := req.GetPartitionId()
+	if !local.Hosts(pid) {
+		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
+	}
+	frontier, err := DecodeVIDs(req.GetFrontier())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	seedOf, err := DecodeVIDs(req.GetSeedOf())
+	if err != nil || len(seedOf) != len(frontier) {
+		return nil, status.Error(codes.InvalidArgument, "sampling: seed_of must parallel frontier")
+	}
+	if req.GetK() == 0 || req.GetHop() > 255 {
+		return nil, status.Error(codes.InvalidArgument, "sampling: k must be positive and hop at most 255")
+	}
+	release, err := s.quota.Acquire(ctx, cost(len(frontier), []uint32{req.GetK()}))
+	if err != nil {
+		return nil, status.Error(codes.ResourceExhausted, err.Error())
+	}
+	defer release()
+	p := HopParams{K: int(req.GetK()), Policy: req.GetPolicy(), WithReplacement: req.GetWithReplacement(),
+		Hop: uint8(req.GetHop()), RNGSeed: req.GetRngSeed()}
+	// A peer's snapshot rule is the coordinator's to apply: the hop
+	// returns its timestamp and the coordinator compares.
+	edges, ts, err := s.hopLocal(ctx, local, pid, frontier, seedOf, toEtypes(req.GetEtypes()), p, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &rpc.HopResponse{Edges: EncodeEdges(edges, false), SnapshotTs: ts}, nil
+}
+
+// Refresher is what RefreshSnapshot needs from Local; *server.Serving has it.
+type Refresher interface {
+	// Refresh rebuilds pid's snapshot and returns its timestamp. Inside
+	// the rate limit it returns the current timestamp and an error
+	// wrapping ErrRefreshTooSoon.
+	Refresh(ctx context.Context, pid uint32) (uint64, error)
+}
+
+// ErrRefreshTooSoon is wrapped by a Refresher inside its rate limit.
+var ErrRefreshTooSoon = errors.New("sampling: snapshot was rebuilt too recently")
+
+func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) (*rpc.RefreshResponse, error) {
+	b, err := s.bound()
+	if err != nil {
+		return nil, err
+	}
+	local := b.Local
+	r, ok := local.(Refresher)
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "sampling: this node cannot rebuild snapshots")
+	}
+	if !local.Hosts(req.GetPartitionId()) {
+		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d",
+			req.GetPartitionId(), s.opts.Self)
+	}
+	ts, err := r.Refresh(ctx, req.GetPartitionId())
+	if errors.Is(err, ErrRefreshTooSoon) {
+		// Inside the rate limit: OK with the snapshot the node has, and
+		// why it was not rebuilt. An error status would carry no
+		// timestamp (gRPC drops the response on a non-OK status), and
+		// the caller's next move depends on it.
+		return &rpc.RefreshResponse{SnapshotTs: ts, Rebuilt: false, Reason: err.Error()}, nil
+	}
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	return &rpc.RefreshResponse{SnapshotTs: ts, Rebuilt: true}, nil
+}
+
+// GetFeatures streams the rows of the requested vids in one group.
+func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFeaturesServer) error {
+	b, err := s.bound()
+	if err != nil {
+		return err
+	}
+	if b.Features == nil {
+		return status.Error(codes.Unimplemented, "sampling: this node serves no feature groups")
+	}
+	vids, err := DecodeVIDs(req.GetVids())
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if req.GetGroup() == "" || len(vids) == 0 {
+		return status.Error(codes.InvalidArgument, "sampling: group and vids are required")
+	}
+	return featureStatus(b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send))
+}
+
+// deltaBatch bounds one GraphDelta's entries: 64k edges is ~2 MiB packed.
+const deltaBatch = 65536
+
+// deltaSendTimeout is how long one delta may sit in a blocked Send before
+// the subscriber is dropped (spec §6): a trainer that cannot keep up
+// would otherwise hold ring entries' worth of memory in the transport
+// while the ring laps it anyway.
+const deltaSendTimeout = 5 * time.Second
+
+// sendWithin runs send and gives up after d, returning RESOURCE_EXHAUSTED.
+// A gRPC Send blocks on flow control with no timeout of its own; the
+// stream's context ends when the handler returns, which unblocks it.
+func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- send() }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case <-t.C:
+		return status.Errorf(codes.ResourceExhausted, "sampling: subscriber did not take a delta within %s; dropped", d)
+	}
+}
+
+// SubscribeDeltas streams adjacency changes since a timestamp, per
+// partition, and stays open until the client goes away. A subscriber
+// whose since_ts predates a ring gets one delta with resync set and the
+// snapshot timestamp to re-read from, then continues from there.
+func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Sampling_SubscribeDeltasServer) error {
+	b, err := s.bound()
+	if err != nil {
+		return err
+	}
+	if b.Deltas == nil {
+		return status.Error(codes.Unimplemented, "sampling: no delta source on this node")
+	}
+	if !b.Deltas.Timestamped() {
+		return status.Error(codes.FailedPrecondition,
+			"sampling: deltas need a managed store (managed_store: true), whose changes carry commit timestamps")
+	}
+	ctx := stream.Context()
+	pids := req.GetPartitionIds()
+	if len(pids) == 0 {
+		pids = b.Local.Hosted()
+	}
+	for _, pid := range pids {
+		if !b.Local.Hosts(pid) {
+			return status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
+		}
+	}
+	cursors := make(map[uint32]uint64, len(pids))
+	for _, pid := range pids {
+		cursors[pid] = req.GetSinceTs()
+	}
+	send := func(pid uint32, es []deltas.Entry, resync bool) error {
+		var ins, del []Edge
+		var ts uint64
+		for _, e := range es {
+			edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
+			if e.Del {
+				del = append(del, edge)
+			} else {
+				ins = append(ins, edge)
+			}
+			ts = e.TS
+		}
+		return sendWithin(ctx, deltaSendTimeout, func() error {
+			return stream.Send(&rpc.GraphDelta{
+				Ts: ts, PartitionId: pid, Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
+				Resync: resync, SnapshotTs: b.Deltas.SnapshotTS(pid),
+			})
+		})
+	}
+	for {
+		progressed := false
+		for _, pid := range pids {
+			// Each Since reports a resync on its own evidence: reported
+			// again only if the ring lapped the cursor again, which is
+			// exactly when a subscriber must hear it again.
+			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatch)
+			if len(es) == 0 && !resync {
+				continue
+			}
+			progressed = true
+			if err := send(pid, es, resync); err != nil {
+				return err
+			}
+			cursors[pid] = next
+			if resync && len(es) == 0 {
+				// Nothing held past the loss: continue from the loss
+				// point rather than reporting it forever.
+				cursors[pid] = max(cursors[pid], b.Deltas.Ring(pid).EvictedTS())
+			}
+		}
+		if progressed {
+			continue
+		}
+		if err := b.Deltas.Wait(ctx, cursors); err != nil {
+			return status.FromContextError(err).Err()
+		}
+	}
+}

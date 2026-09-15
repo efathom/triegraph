@@ -146,7 +146,7 @@ proto: tools
 	PATH="$(GOBIN_DIR):$$PATH" $(PROTOC) --proto_path=. \
 	  --go_out=. --go_opt=module=triegraph \
 	  --go-grpc_out=. --go-grpc_opt=module=triegraph \
-	  proto/raft.proto proto/cluster.proto proto/pd.proto proto/expand.proto proto/pie.proto
+	  proto/raft.proto proto/cluster.proto proto/pd.proto proto/expand.proto proto/pie.proto proto/sampling.proto
 
 grammar:
 	mkdir -p .tools internal/cypher/grammar internal/cypher/parser
