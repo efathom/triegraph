@@ -159,8 +159,11 @@ proto: tools
 	# The Python sidecar's stubs, from the same IDL. --proto_path=proto so
 	# the module is sampling_pb2, not proto/sampling_pb2; the grpc plugin
 	# emits an absolute import that the sed makes package-relative.
+	# grpcio-tools is pinned exactly (not >=) because the generated code embeds
+	# its protobuf runtime version — a bump changes committed output and must
+	# regenerate and commit the stubs, not just tick the pin.
 	@if command -v uv >/dev/null 2>&1; then \
-	  uv run --directory sidecar --with 'grpcio-tools>=1.71' python -m grpc_tools.protoc \
+	  uv run --directory sidecar --with 'grpcio-tools==1.84.0' python -m grpc_tools.protoc \
 	    --proto_path=../proto --python_out=triegraph/rpc --grpc_python_out=triegraph/rpc sampling.proto && \
 	  sed -i.bak 's/^import sampling_pb2 as sampling__pb2/from . import sampling_pb2 as sampling__pb2/' \
 	    sidecar/triegraph/rpc/sampling_pb2_grpc.py && rm -f sidecar/triegraph/rpc/sampling_pb2_grpc.py.bak; \
