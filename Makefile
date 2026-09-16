@@ -64,7 +64,7 @@ VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
 	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./internal/snbgen/ \
 	./cmd/... ./test/cluster/ ./test/acceptance/
 
-.PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci chaos \
+.PHONY: all build test race sidecar-test vet lint fmt-check tools proto grammar drift-check ci chaos \
 	bench-all bench-gc fuzz-parser clean
 
 all: build
@@ -77,6 +77,15 @@ test:
 
 race:
 	$(GO) test -race ./...
+
+# The Python sidecar's own tests. Skipped, never failed, where uv is
+# absent: the Go tests that drive the sidecar do the same.
+sidecar-test:
+	@if command -v uv >/dev/null 2>&1; then \
+	  (cd sidecar && uv run --extra test pytest -q); \
+	else \
+	  echo "uv not installed — skipping sidecar tests"; \
+	fi
 
 # Two passes, because a build tag hides files from the toolchain entirely.
 # The second covers test/chaos, which is tagged `chaos` and was therefore
@@ -201,7 +210,7 @@ drift-check: proto
 
 # fmt-check runs first: it is the cheapest check and the one most likely to
 # be the reason a diff is noisy.
-ci: fmt-check vet lint test race drift-check
+ci: fmt-check vet lint test race sidecar-test drift-check
 
 # Parse is network-facing; FuzzParse asserts it never panics and never
 # returns neither a statement nor a classified error.

@@ -31,5 +31,5 @@ internal/bolt/testdata/fuzz/
 /.claude/
 
 # Python caches under the sidecar
-sidecar/__pycache__/
+sidecar/**/__pycache__/
 sidecar/.pytest_cache/

@@ -86,7 +86,7 @@ func TestPythonReaderDecodesGoBlocks(t *testing.T) {
 	if err := os.WriteFile(path, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("uv", "run", "--with", "pytest", "--with", "numpy", "pytest", "-q", "test_blocks.py")
+	cmd := exec.Command("uv", "run", "--extra", "test", "pytest", "-q", "tests/test_blocks.py")
 	cmd.Dir = filepath.Join("..", "..", "sidecar")
 	cmd.Env = append(os.Environ(), "TRIEGRAPH_EDGE_BLOCK="+path)
 	if out, err := cmd.CombinedOutput(); err != nil {
