@@ -180,14 +180,7 @@ class Client:
                     copied = True
                 vid_parts.append(vids)
             missing = [int(v) for v in frontier if int(v) not in covered]
-            # A ref with rows == 0 means the group does not exist on that
-            # partition at all (internal/server/features.go's Refs: "g ==
-            # nil" answers with an empty ref, not an error). If every ref
-            # seen says so, the group is confirmed absent -- GetFeatures
-            # would only rediscover the same thing -- so skip the fetch
-            # rather than raise on frontier vertices no ref claimed.
-            confirmed_absent = bool(refs) and all(r.rows == 0 for r in refs)
-            if missing and not confirmed_absent:
+            if missing:
                 got_vids, rows = self.features(name, missing)
                 if rows.shape[0]:
                     views.append(rows.numpy())

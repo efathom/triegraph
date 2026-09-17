@@ -160,15 +160,22 @@ def test_frontier_vertices_without_a_ref_are_fetched(fake, tmp_path):
 
 
 def test_empty_ref_and_no_groups(fake, tmp_path):
+    from triegraph import FeaturesUnavailable
     servicer, addr = fake
     b = block_with_ref(tmp_path)
     b.features[0].rows = 0
     b.features[0].length = 0
     b.features[0].vids = b""
     servicer.blocks = [b]
+    servicer.rows["emb"] = {}
     c = Client(addr, features_dir=str(tmp_path))
     fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
     assert fv.tensor.shape[0] == 0 and fv.vids.shape[0] == 0
+    # An unknown feature group -- not merely one with no rows for these
+    # vids -- is an error the trainer must see, not an empty tensor.
+    del servicer.rows["emb"]
+    with pytest.raises(FeaturesUnavailable):
+        c.sample_all([1, 2], [2], groups=["emb"])
     servicer.blocks = two_hops()
     assert c.sample_all([1, 2], [2, 1])[0].features == {}
 
