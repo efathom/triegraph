@@ -134,7 +134,7 @@ uv run --with memray memray stats -n 15 sidecar.bin
 | Total allocations | 535,054 |
 | Total memory allocated | 1.749 GB (1.990 GB before the double-read fix) |
 | Peak resident | 154.2 MB |
-| Largest single allocation | 35.4 MB (two, neither at a `triegraph` line) |
+| Largest single allocation | 35.4 MB (the histogram's top bucket, `<=35.445MB`, holds 2 allocations) |
 
 Top allocation sites by total bytes:
 
