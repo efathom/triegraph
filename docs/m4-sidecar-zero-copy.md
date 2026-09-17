@@ -55,8 +55,8 @@ Two things the list above does not say by itself:
 - **The lifetime contract holds with one trainer per node.**
   `ConcurrentSample` guards one client; the server's gather region is per
   group, not per stream. It releases a stream's spans when the handler
-  returns and rewinds to the start once it fills while nothing is held,
-  and the next gather by any stream then lands on the released bytes --
+  returns and rewinds to the start as soon as nothing is held -- full or
+  not -- and the next gather by any stream then lands on the released bytes --
   so with a second trainer process on the same node, that process's
   `sample()` can overwrite this one's `sample_all()` views, or the last
   hop's view of an open `sample()`, with no error on either side. With
