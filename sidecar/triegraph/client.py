@@ -150,13 +150,12 @@ class Client:
         self._groups[key] = g
         return g
 
-    def _features(self, block, req):
+    def _features(self, block, req, frontier):
         """Every group asked for, as one FeatureView per group: views when
         every ref of the group resolved to a span, else one copied tensor in
         ref order followed by GetFeatures rows for frontier vertices no ref
-        covered."""
+        covered. frontier is the block's decoded frontier column."""
         out = {}
-        frontier = blocks.decode_vids(block.frontier)
         for name in req.feature_groups:
             refs = [r for r in block.features if r.group == name]
             covered = set()
@@ -202,8 +201,11 @@ class Client:
         return out
 
     def _hop(self, block, req):
-        cols = blocks.decode_edges(block.edges)
-        frontier = blocks.decode_vids(block.frontier)
+        # Read each bytes field once: protobuf copies it out of the
+        # message on every access, and the edge column is megabytes.
+        edges, frontier_buf = block.edges, block.frontier
+        cols = blocks.decode_edges(edges)
+        frontier = blocks.decode_vids(frontier_buf)
         return Hop(
             hop=block.hop,
             seed=as_tensor(cols["seed"].view(np.int64)),
@@ -213,8 +215,8 @@ class Client:
             frontier=as_tensor(frontier.view(np.int64)),
             snapshots={s.partition_id: s.snapshot_ts for s in block.snapshots},
             unrouted=block.unrouted,
-            features=self._features(block, req),
-            _keep=(block.edges, block.frontier),
+            features=self._features(block, req, frontier),
+            _keep=(edges, frontier_buf),
         )
 
     def refresh(self, partition):
