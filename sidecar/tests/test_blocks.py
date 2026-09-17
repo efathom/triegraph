@@ -4,7 +4,7 @@ import struct
 import numpy as np
 import pytest
 
-from blocks import decode_edges, decode_vids
+from triegraph.blocks import decode_edges, decode_vids
 
 
 def _block(n, with_weights):

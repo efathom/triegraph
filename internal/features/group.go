@@ -38,7 +38,7 @@ type Row struct {
 //	[magic "TGFA" 4][version u32][rows u32][dims u32][dtype u8][pad 3][generation u64][pad 8]
 //	rows × dims × width bytes          the rows, in vid order
 //	rows × 8 bytes                     the vid index, ascending
-//	rows × dims × width bytes          gather scratch
+//	scratchLen(rows × dims × width)    gather scratch
 //
 // The file is mapped MAP_SHARED, read-write, and that mapping is the
 // arena: a Row is a view into it and a Gather copies into the scratch
@@ -86,10 +86,28 @@ func GroupPath(dir string, pid uint32, name string, gen uint64) string {
 	return filepath.Join(dir, fmt.Sprintf("%d-%s-%d.arena", pid, name, gen))
 }
 
+// minScratch is the smallest gather region a sealed group gets.
+const minScratch = 4 << 20
+
+// scratchLen sizes the gather region for dataLen bytes of rows. A Sample
+// stream holds one span per hop until it ends, each over a distinct
+// frontier, and the last also over its leaves: at most hops+1 copies of
+// the rows, and on a small graph the frontiers really do approach the
+// whole row set. Four copies hold a three-hop stream outright; the floor
+// keeps a small group from being the limit while several streams are in
+// flight. The file is sparse, so bytes never gathered into cost nothing.
+func scratchLen(dataLen int) int { return max(4*dataLen, minScratch) }
+
 // Build packs rows (which must all be dims×width bytes) into a new sealed
 // group under dir. Rows are sorted by vid; a vid given twice is an error,
 // since two rows for one vertex is a loader bug and not a tie to break.
 func Build(dir string, pid uint32, name string, gen uint64, rows []Row, dtype exec.VecDType, dims int) (*Group, error) {
+	return build(dir, pid, name, gen, rows, dtype, dims, -1)
+}
+
+// build is Build with the gather region's length chosen by the caller;
+// scratch < 0 means scratchLen. Tests use it to fill a region.
+func build(dir string, pid uint32, name string, gen uint64, rows []Row, dtype exec.VecDType, dims, scratch int) (*Group, error) {
 	if dims <= 0 || dims > exec.MaxVectorDims {
 		return nil, fmt.Errorf("features: %d dims is outside 1..%d", dims, exec.MaxVectorDims)
 	}
@@ -109,7 +127,10 @@ func Build(dir string, pid uint32, name string, gen uint64, rows []Row, dtype ex
 	}
 	dataLen := len(sorted) * width
 	indexLen := len(sorted) * 8
-	total := groupHeaderLen + dataLen + indexLen + dataLen
+	if scratch < 0 {
+		scratch = scratchLen(dataLen)
+	}
+	total := groupHeaderLen + dataLen + indexLen + scratch
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -249,9 +270,9 @@ func (g *Group) Has(vid uint64) bool { _, ok := g.index[vid]; return ok }
 // A bump allocator: spans are appended until the region is full, and the
 // region rewinds when nothing is held. A gather that does not fit while
 // spans are live gets ErrScratchFull rather than a span over someone
-// else's bytes -- the region is sized for one copy of every row, which
-// one block never exceeds, so this only bites a caller that leaks
-// releases.
+// else's bytes -- the region is sized (scratchLen) for a whole stream's
+// spans and then some, so this bites only under many streams in flight,
+// or a caller that leaks releases.
 func (g *Group) Gather(vids []uint64) (offset, length uint64, missing []uint64, release func(), err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

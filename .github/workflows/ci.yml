@@ -36,6 +36,20 @@ jobs:
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      # uv, for the Python sidecar. Without it `sidecar-test`, the Go tests
+      # that drive the sidecar (TestPythonSidecar*, TestPythonReader*) and
+      # the Python half of drift-check all SKIP rather than fail -- and a
+      # skipped zero-copy proof is not a proof. Synced up front so the
+      # first Go test that shells out to pytest does not pay for it (or
+      # time out doing so). Torch resolves to the CPU wheel on Linux via
+      # the index pinned in sidecar/pyproject.toml.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: sync the sidecar environment
+        run: uv sync --extra test
+        working-directory: sidecar
+
       # protoc and the two plugins, pinned by the Makefile. Fetched before
       # `make ci` because drift-check now regenerates the protobuf output
       # rather than only asking whether the tree is dirty.

@@ -1,8 +1,36 @@
 [project]
-name = "triegraph-sidecar"
-version = "0.0.1"
-requires-python = ">=3.9"
-dependencies = ["numpy>=1.26"]
+name = "triegraph"
+version = "0.1.0"
+description = "Same-host trainer attachment for Triegraph's sampling service"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26",
+  "grpcio>=1.71",
+  # The committed gencode (triegraph/rpc/sampling_pb2.py) is protoc 7.35.1 and
+  # refuses to import on an older runtime; keep this at the gencode's version.
+  "protobuf>=7.35.1",
+  "torch>=2.4",
+]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "psutil>=6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["triegraph"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# Torch from PyPI on Linux is the CUDA build (multi-GB); CI runs on Linux and
+# needs only the CPU wheel. macOS resolves from PyPI as before.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -112,7 +112,8 @@ func TestGroupRefusesBadRows(t *testing.T) {
 // The scratch region rewinds only when nothing is held; while spans are
 // live a gather that does not fit is refused rather than aliased.
 func TestGatherScratchNeverAliasesALiveSpan(t *testing.T) {
-	g, err := Build(t.TempDir(), 1, "emb", 1, []Row{{VID: 1, Data: row(1)}, {VID: 2, Data: row(2)}}, exec.VecFP32, 1)
+	// A region of exactly two rows, so two one-row spans fill it.
+	g, err := build(t.TempDir(), 1, "emb", 1, []Row{{VID: 1, Data: row(1)}, {VID: 2, Data: row(2)}}, exec.VecFP32, 1, 8)
 	if err != nil {
 		t.Fatal(err)
 	}

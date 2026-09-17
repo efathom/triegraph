@@ -48,7 +48,7 @@ PROTOC_URL ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(P
 # it (VETSTRICT). golangci-lint's govet is the backstop for hand-written files
 # in VETLAX packages: it skips files carrying the "Code generated ...
 # DO NOT EDIT." header.
-GENDIRS     := internal/rpc internal/cypher/parser
+GENDIRS     := internal/rpc internal/cypher/parser sidecar/triegraph/rpc
 # Packages that transitively import the generated parser (regenerate with:
 # go list -f '{{.ImportPath}} {{.Deps}}' ./... | grep cypher/parser | cut -d' ' -f1).
 # A package newly importing the parser fails the strict pass — move it here.
@@ -64,7 +64,7 @@ VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
 	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./internal/snbgen/ \
 	./cmd/... ./test/cluster/ ./test/acceptance/
 
-.PHONY: all build test race vet lint fmt-check tools proto grammar drift-check ci chaos \
+.PHONY: all build test race sidecar-test vet lint fmt-check tools proto grammar drift-check ci chaos \
 	bench-all bench-gc fuzz-parser clean
 
 all: build
@@ -77,6 +77,15 @@ test:
 
 race:
 	$(GO) test -race ./...
+
+# The Python sidecar's own tests. Skipped, never failed, where uv is
+# absent: the Go tests that drive the sidecar do the same.
+sidecar-test:
+	@if command -v uv >/dev/null 2>&1; then \
+	  (cd sidecar && uv run --extra test pytest -q); \
+	else \
+	  echo "uv not installed — skipping sidecar tests"; \
+	fi
 
 # Two passes, because a build tag hides files from the toolchain entirely.
 # The second covers test/chaos, which is tagged `chaos` and was therefore
@@ -142,11 +151,25 @@ tools:
 # module prefix, so the files still land in internal/rpc/ rather than in a
 # proto/ subtree mirroring the source layout.
 proto: tools
-	mkdir -p internal/rpc
+	mkdir -p internal/rpc sidecar/triegraph/rpc
 	PATH="$(GOBIN_DIR):$$PATH" $(PROTOC) --proto_path=. \
 	  --go_out=. --go_opt=module=triegraph \
 	  --go-grpc_out=. --go-grpc_opt=module=triegraph \
 	  proto/raft.proto proto/cluster.proto proto/pd.proto proto/expand.proto proto/pie.proto proto/sampling.proto
+	# The Python sidecar's stubs, from the same IDL. --proto_path=proto so
+	# the module is sampling_pb2, not proto/sampling_pb2; the grpc plugin
+	# emits an absolute import that the sed makes package-relative.
+	# grpcio-tools is pinned exactly (not >=) because the generated code embeds
+	# its protobuf runtime version — a bump changes committed output and must
+	# regenerate and commit the stubs, not just tick the pin.
+	@if command -v uv >/dev/null 2>&1; then \
+	  uv run --directory sidecar --with 'grpcio-tools==1.84.0' python -m grpc_tools.protoc \
+	    --proto_path=../proto --python_out=triegraph/rpc --grpc_python_out=triegraph/rpc sampling.proto && \
+	  sed -i.bak 's/^import sampling_pb2 as sampling__pb2/from . import sampling_pb2 as sampling__pb2/' \
+	    sidecar/triegraph/rpc/sampling_pb2_grpc.py && rm -f sidecar/triegraph/rpc/sampling_pb2_grpc.py.bak; \
+	else \
+	  echo "uv not installed — Python stubs not regenerated"; \
+	fi
 
 grammar:
 	mkdir -p .tools internal/cypher/grammar internal/cypher/parser
@@ -201,7 +224,7 @@ drift-check: proto
 
 # fmt-check runs first: it is the cheapest check and the one most likely to
 # be the reason a diff is noisy.
-ci: fmt-check vet lint test race drift-check
+ci: fmt-check vet lint test race sidecar-test drift-check
 
 # Parse is network-facing; FuzzParse asserts it never panics and never
 # returns neither a statement nor a classified error.
