@@ -54,7 +54,9 @@ def write_group(path, partition, group, generation, vids, rows):
         f.write(hdr)
         f.write(body)
         f.write(vids.tobytes())
-        f.write(b"\0" * len(body))  # scratch region, one full copy of the rows
+        # Scratch region for gathered spans; the server sizes its own at
+        # max(4 x rows, 4 MiB), the reader accepts any tail.
+        f.write(b"\0" * len(body))
     _ = partition, group  # named by the path; not in the header
 
 

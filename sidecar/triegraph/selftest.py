@@ -71,8 +71,9 @@ def main(argv=None):
     per_round = edge_bytes / max(a.rounds, 1)
     growth = after - before
     print(f"rounds={a.rounds} rss_growth_bytes={growth} edge_bytes_per_round={per_round:.0f} views_checked={views_checked}")
-    if growth > 4 * per_round + (16 << 20):
-        # 16 MiB of slack for the allocator and torch's own arenas.
+    if growth > 4 * per_round + (2 << 20):
+        # 2 MiB of slack for the allocator's and torch's own arenas;
+        # measured noise is a few pages.
         print(f"resident memory grew by {growth} bytes over {a.rounds} rounds", file=sys.stderr)
         return 1
     return 0

@@ -60,6 +60,9 @@ func TestPythonSidecarReadsFeaturesZeroCopy(t *testing.T) {
 	for cn.LeaderID(1) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	if cn.LeaderID(1) == 0 {
+		t.Fatal("no leader")
+	}
 
 	const dims, n = 4, 64
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -104,8 +107,8 @@ func TestPythonSidecarReadsFeaturesZeroCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := osexec.Command("uv", "run", "--extra", "test", "python", "-m", "triegraph.selftest",
-		"--addr", addr, "--features-dir", dir, "--seeds", strconv.Itoa(n), "--rounds", "200",
+	cmd := osexec.CommandContext(ctx, "uv", "run", "--extra", "test", "python", "-m", "triegraph.selftest",
+		"--addr", addr, "--features-dir", dir, "--seeds", strconv.Itoa(n), "--rounds", "500",
 		"--dims", strconv.Itoa(dims))
 	cmd.Dir = filepath.Join("..", "..", "sidecar")
 	var out, errb bytes.Buffer
