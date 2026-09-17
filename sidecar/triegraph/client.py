@@ -6,6 +6,7 @@ Feature spans are valid while the sampling stream is open -- the server
 releases them when it ends -- so a Hop kept past the next sample() must
 be materialize()d first.
 """
+import os
 import warnings
 from dataclasses import dataclass, field
 from typing import Iterator
@@ -15,7 +16,8 @@ import numpy as np
 import torch
 
 from . import blocks
-from .errors import ConcurrentSample, status_to_error
+from .arenas import GroupFile, group_path
+from .errors import ArenaMismatch, ConcurrentSample, FeaturesUnavailable, SnapshotStale, status_to_error
 from .rpc import sampling_pb2 as pb
 from .rpc import sampling_pb2_grpc as pbg
 
@@ -49,6 +51,9 @@ class FeatureView:
 
 @dataclass
 class Hop:
+    """... vids are int64: torch has no uint64, so an id at or above 2**63
+    reads negative; reinterpret with .numpy().view("<u8") when it matters."""
+
     hop: int
     seed: torch.Tensor
     src: torch.Tensor
@@ -77,6 +82,7 @@ class Client:
         self._channel = grpc.insecure_channel(addr)
         self._stub = pbg.SamplingStub(self._channel)
         self._open = None  # the generator currently holding spans, if any
+        self._groups = {}  # (pid, group) -> GroupFile of the newest generation seen
 
     def close(self):
         self._channel.close()
@@ -106,14 +112,99 @@ class Client:
                 self._open = None
 
     def _blocks(self, req):
-        """The blocks of one request, with the snapshot rule handled:
-        FAILED_PRECONDITION on the first block refreshes the partitions
-        named and retries once (Task 5 fills this in; until then a plain
-        stream)."""
-        try:
-            yield from self._stub.SampleNeighbors(req, timeout=self.deadline)
-        except grpc.RpcError as e:
-            raise status_to_error(e) from None
+        """The blocks of one request. FAILED_PRECONDITION before the first
+        block means a partition's snapshot is older than req.ts: refresh
+        the partitions the message names and retry once. A second refusal
+        propagates -- something else is holding the snapshot back."""
+        for attempt in range(2):
+            try:
+                stream = self._stub.SampleNeighbors(req, timeout=self.deadline)
+                first = True
+                for block in stream:
+                    first = False
+                    yield block
+                return
+            except grpc.RpcError as e:
+                err = status_to_error(e)
+                if isinstance(err, SnapshotStale) and attempt == 0 and first and err.partitions:
+                    for pid in err.partitions:
+                        self.refresh(pid)
+                    continue
+                raise err from None
+
+    def _group(self, partition, group, generation):
+        """The mapped file for a ref, or None if it is not there (no
+        features_dir, or the generation was replaced). One mapping per
+        (partition, group); a newer generation displaces the older, which
+        unmaps once the last view over it is gone."""
+        if self.features_dir is None:
+            return None
+        key = (partition, group)
+        g = self._groups.get(key)
+        if g is not None and g.generation == generation:
+            return g
+        path = group_path(self.features_dir, partition, group, generation)
+        if not os.path.exists(path):
+            return None
+        g = GroupFile(path)  # raises ArenaMismatch on a bad file
+        self._groups[key] = g
+        return g
+
+    def _features(self, block, req):
+        """Every group asked for, as one FeatureView per group: views when
+        every ref of the group resolved to a span, else one copied tensor in
+        ref order followed by GetFeatures rows for frontier vertices no ref
+        covered."""
+        out = {}
+        frontier = blocks.decode_vids(block.frontier)
+        for name in req.feature_groups:
+            refs = [r for r in block.features if r.group == name]
+            covered = set()
+            parts = {}
+            views, vid_parts = [], []
+            copied = False
+            for r in refs:
+                vids = blocks.decode_vids(r.vids)
+                covered.update(int(v) for v in vids)
+                parts[r.partition_id] = r.generation
+                if r.rows == 0:
+                    continue
+                g = self._group(r.partition_id, name, r.generation)
+                if g is not None:
+                    if (g.dims, g.dtype) != (r.dims, np.dtype("<f4") if r.dtype == pb.FP32 else np.dtype("<f2")):
+                        raise ArenaMismatch(f"{g.path}: {g.dims} dims {g.dtype}, ref says {r.dims} dims dtype {r.dtype}")
+                    views.append(g.span(r.offset, r.length))
+                else:
+                    _, rows = self.features(name, vids)
+                    views.append(rows.numpy())
+                    copied = True
+                vid_parts.append(vids)
+            missing = [int(v) for v in frontier if int(v) not in covered]
+            # A ref with rows == 0 means the group does not exist on that
+            # partition at all (internal/server/features.go's Refs: "g ==
+            # nil" answers with an empty ref, not an error). If every ref
+            # seen says so, the group is confirmed absent -- GetFeatures
+            # would only rediscover the same thing -- so skip the fetch
+            # rather than raise on frontier vertices no ref claimed.
+            confirmed_absent = bool(refs) and all(r.rows == 0 for r in refs)
+            if missing and not confirmed_absent:
+                got_vids, rows = self.features(name, missing)
+                if rows.shape[0]:
+                    views.append(rows.numpy())
+                    vid_parts.append(got_vids.numpy().view("<u8"))
+                    copied = True
+            if not views:
+                out[name] = FeatureView(name, torch.empty(0, dtype=torch.int64), torch.empty(0, 0), False, parts)
+                continue
+            if len(views) == 1 and not copied:
+                tensor = as_tensor(views[0])
+                vids_t = as_tensor(vid_parts[0].view(np.int64))
+            else:
+                tensor = as_tensor(np.concatenate(views))
+                vids_t = as_tensor(np.concatenate(vid_parts).view(np.int64))
+                copied = True
+            out[name] = FeatureView(name, vids_t, tensor, copied, parts)
+        return out
 
     def _hop(self, block, req):
         cols = blocks.decode_edges(block.edges)
@@ -127,7 +218,7 @@ class Client:
             frontier=as_tensor(frontier.view(np.int64)),
             snapshots={s.partition_id: s.snapshot_ts for s in block.snapshots},
             unrouted=block.unrouted,
-            features={},
+            features=self._features(block, req),
             _keep=(block.edges, block.frontier),
         )
 

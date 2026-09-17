@@ -77,3 +77,113 @@ def test_server_status_becomes_a_typed_error(fake):
     c = Client(addr)
     with pytest.raises(QuotaExceeded):
         list(c.sample([1], [2]))
+
+
+from triegraph.arenas import GROUP_HEADER, group_path, write_group
+from triegraph import FeaturesUnavailable, SnapshotStale
+
+
+def block_with_ref(tmp_path, pid=1, gen=3, vids=(1, 2), missing=()):
+    """A hop-0 block whose ref points at a span the test wrote into the
+    group file's scratch region, the way the server gathers."""
+    all_vids = np.array([1, 2, 3], dtype="<u8")
+    rows = np.array([[v, v / 2] for v in all_vids], dtype="<f4")
+    path = group_path(str(tmp_path), pid, "emb", gen)
+    write_group(path, pid, "emb", gen, all_vids, rows)
+    # Gather [vids] into the scratch region (after rows and index).
+    width = 8
+    scratch = GROUP_HEADER + 3 * width + 3 * 8
+    span = np.array([[v, v / 2] for v in vids], dtype="<f4")
+    with open(path, "r+b") as f:
+        f.seek(scratch)
+        f.write(span.tobytes())
+    ref = pb.FeatureRef(partition_id=pid, group="emb", generation=gen, offset=scratch, length=len(vids) * width,
+                        dtype=pb.FP32, rows=len(vids), dims=2, vids=encode_vids(list(vids)))
+    return pb.SampleBlock(hop=0, edges=encode_edges([1, 2], [1, 2], [11, 21], [3, 3], 0),
+                          frontier=encode_vids([1, 2] + list(missing)),
+                          snapshots=[pb.PartitionSnapshot(partition_id=pid, snapshot_ts=100)], features=[ref])
+
+
+def test_ref_becomes_a_view_over_the_mapped_file(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path)]
+    c = Client(addr, features_dir=str(tmp_path))
+    hop = c.sample_all([1, 2], [2], groups=["emb"])[0]
+    fv = hop.features["emb"]
+    assert fv.vids.tolist() == [1, 2] and fv.tensor.tolist() == [[1.0, 0.5], [2.0, 1.0]]
+    assert not fv.copied and fv.partitions == {1: 3}
+    g = c._group(1, "emb", 3)
+    assert g.contains(fv.tensor.data_ptr())
+    # materialize() copies out of the mapping.
+    hop.materialize()
+    assert hop.features["emb"].copied and not g.contains(hop.features["emb"].tensor.data_ptr())
+    assert hop.features["emb"].tensor.tolist() == [[1.0, 0.5], [2.0, 1.0]]
+
+
+def test_wrong_features_dir_fails_on_the_first_ref(fake, tmp_path):
+    from triegraph import ArenaMismatch
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path)]
+    bad = tmp_path / "other"
+    bad.mkdir()
+    with open(group_path(str(bad), 1, "emb", 3), "wb") as f:
+        f.write(b"NOPE" + b"\0" * 100)
+    c = Client(addr, features_dir=str(bad))
+    with pytest.raises(ArenaMismatch):
+        c.sample_all([1, 2], [2], groups=["emb"])
+
+
+def test_missing_file_falls_back_to_get_features(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path)]
+    servicer.rows["emb"] = {1: np.array([1.0, 0.5], dtype="<f4"), 2: np.array([2.0, 1.0], dtype="<f4")}
+    c = Client(addr, features_dir=str(tmp_path / "nowhere"))
+    fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
+    assert fv.copied and fv.tensor.tolist() == [[1.0, 0.5], [2.0, 1.0]]
+    assert any(k[0] == "features" for k in servicer.calls)
+    # No features_dir at all: the same fallback.
+    c2 = Client(addr)
+    assert c2.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"].copied
+
+
+def test_frontier_vertices_without_a_ref_are_fetched(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path, missing=(9,))]
+    servicer.rows["emb"] = {9: np.array([9.0, 4.5], dtype="<f4")}
+    c = Client(addr, features_dir=str(tmp_path))
+    fv = c.sample_all([1, 2, 9], [2], groups=["emb"])[0].features["emb"]
+    assert fv.copied and fv.vids.tolist() == [1, 2, 9] and fv.tensor[2].tolist() == [9.0, 4.5]
+    # And a vertex on a partition this node does not hold is an error, not a gap.
+    servicer.remote_partitions = {9}
+    with pytest.raises(FeaturesUnavailable):
+        c.sample_all([1, 2, 9], [2], groups=["emb"])
+
+
+def test_empty_ref_and_no_groups(fake, tmp_path):
+    servicer, addr = fake
+    b = block_with_ref(tmp_path)
+    b.features[0].rows = 0
+    b.features[0].length = 0
+    b.features[0].vids = b""
+    servicer.blocks = [b]
+    c = Client(addr, features_dir=str(tmp_path))
+    fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
+    assert fv.tensor.shape[0] == 0 and fv.vids.shape[0] == 0
+    servicer.blocks = two_hops()
+    assert c.sample_all([1, 2], [2, 1])[0].features == {}
+
+
+def test_stale_snapshot_refreshes_once_then_retries(fake):
+    import grpc
+    servicer, addr = fake
+    servicer.blocks = two_hops()
+    servicer.fail = (grpc.StatusCode.FAILED_PRECONDITION,
+                     "sampling: partition 1's snapshot is at 5, older than the 9 asked; call RefreshSnapshot", 1)
+    c = Client(addr)
+    hops = c.sample_all([1, 2], [2, 1], ts=9)
+    assert len(hops) == 2
+    kinds = [k[0] for k in servicer.calls]
+    assert kinds == ["sample", "refresh", "sample"] and servicer.calls[1] == ("refresh", 1)
+    servicer.fail = (grpc.StatusCode.FAILED_PRECONDITION, "sampling: partition 1's snapshot is at 5, older than the 9 asked", 5)
+    with pytest.raises(SnapshotStale):
+        c.sample_all([1, 2], [2, 1], ts=9)
