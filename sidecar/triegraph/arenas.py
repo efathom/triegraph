@@ -7,7 +7,11 @@ File layout, written by internal/features/group.go:
     [magic "TGFA" 4][version u32][rows u32][dims u32][dtype u8][pad 3][generation u64][pad 4]  = 32 bytes
     rows x dims x width bytes            the rows, in vid order
     rows x 8 bytes                       the vid index, ascending
-    rows x dims x width bytes            gather scratch (server spans land here)
+    max(4 x rows x dims x width, 4 MiB)  gather scratch (server spans land here)
+
+The scratch size is the server's choice (group.go scratchLen); the
+reader accepts any tail past the index, and write_group here pads one
+row-region's worth.
 
 Note: generation sits at bytes [20:28]; the header is exactly 32 bytes, so
 only 4 pad bytes follow it (28..32), not 8 -- confirmed against

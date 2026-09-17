@@ -11,11 +11,14 @@ class SamplingError(Exception):
 
 class SnapshotStale(SamplingError):
     """A partition's snapshot is older than the timestamp asked, and a
-    refresh did not cure it (FAILED_PRECONDITION)."""
+    refresh did not cure it (FAILED_PRECONDITION). snapshot_ts and
+    asked_ts are the two timestamps the server named, None if it did
+    not."""
 
-    def __init__(self, message, partitions):
+    def __init__(self, message, partitions, snapshot_ts=None, asked_ts=None):
         super().__init__(message)
         self.partitions = partitions
+        self.snapshot_ts, self.asked_ts = snapshot_ts, asked_ts
 
 
 class QuotaExceeded(SamplingError):
@@ -55,13 +58,16 @@ class ArenaMismatch(SamplingError):
 
 
 _PARTITION = re.compile(r"partition (\d+)")
+_STALE_TS = re.compile(r"snapshot is at (\d+), older than the (\d+) asked")
 
 
 def status_to_error(err, *, features=False, group=None):
     """The typed error for a gRPC status."""
     code, msg = err.code(), err.details() or ""
     if code == grpc.StatusCode.FAILED_PRECONDITION:
-        return SnapshotStale(msg, [int(p) for p in _PARTITION.findall(msg)])
+        m = _STALE_TS.search(msg)
+        return SnapshotStale(msg, [int(p) for p in _PARTITION.findall(msg)],
+                             snapshot_ts=int(m.group(1)) if m else None, asked_ts=int(m.group(2)) if m else None)
     if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
         return QuotaExceeded(msg)
     if code == grpc.StatusCode.UNAVAILABLE:

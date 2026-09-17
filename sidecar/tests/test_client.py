@@ -181,7 +181,12 @@ def test_empty_ref_and_no_groups(fake, tmp_path):
     servicer.rows["emb"] = {}
     c = Client(addr, features_dir=str(tmp_path))
     fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
-    assert fv.tensor.shape[0] == 0 and fv.vids.shape[0] == 0
+    assert tuple(fv.tensor.shape) == (0, 2) and fv.vids.shape[0] == 0 and fv.tensor.dtype == torch.float32
+    # (0, dims), so it concatenates with a real hop's view.
+    servicer.blocks = [block_with_ref(tmp_path)]
+    real = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
+    assert torch.cat([fv.tensor, real.tensor]).tolist() == real.tensor.tolist()
+    servicer.blocks = [b]
     # An unknown feature group -- not merely one with no rows for these
     # vids -- is an error the trainer must see, not an empty tensor.
     del servicer.rows["emb"]
@@ -189,6 +194,38 @@ def test_empty_ref_and_no_groups(fake, tmp_path):
         c.sample_all([1, 2], [2], groups=["emb"])
     servicer.blocks = two_hops()
     assert c.sample_all([1, 2], [2, 1])[0].features == {}
+
+
+def test_ref_not_parallel_to_its_vids_is_a_mismatch(fake, tmp_path):
+    from triegraph import ArenaMismatch
+    servicer, addr = fake
+    c = Client(addr, features_dir=str(tmp_path))
+    # rows says 1, vids lists 2: the span would pair rows with the wrong vertices.
+    b = block_with_ref(tmp_path)
+    b.features[0].rows = 1
+    servicer.blocks = [b]
+    with pytest.raises(ArenaMismatch):
+        c.sample_all([1, 2], [2], groups=["emb"])
+    # length says one row's bytes, rows and vids say 2.
+    b = block_with_ref(tmp_path)
+    b.features[0].length = 8
+    servicer.blocks = [b]
+    with pytest.raises(ArenaMismatch):
+        c.sample_all([1, 2], [2], groups=["emb"])
+    # Consistent again: fine.
+    servicer.blocks = [block_with_ref(tmp_path)]
+    assert c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"].vids.tolist() == [1, 2]
+
+
+def test_close_releases_group_files_and_is_a_context_manager(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path)]
+    with Client(addr, features_dir=str(tmp_path)) as c:
+        fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
+        g = c._groups[(1, "emb")]
+        assert not g._f.closed
+    assert g._f.closed and c._groups == {}
+    assert fv.tensor.tolist() == [[1.0, 0.5], [2.0, 1.0]]  # the view outlives the client
 
 
 def test_stale_snapshot_refreshes_once_then_retries(fake):

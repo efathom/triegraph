@@ -33,6 +33,9 @@ def test_snapshot_stale_names_partitions():
     err = status_to_error(_Err(grpc.StatusCode.FAILED_PRECONDITION,
                                "sampling: partition 3's snapshot is at 5, older than the 9 asked; call RefreshSnapshot"))
     assert isinstance(err, SnapshotStale) and err.partitions == [3]
+    assert (err.snapshot_ts, err.asked_ts) == (5, 9)
+    bare = status_to_error(_Err(grpc.StatusCode.FAILED_PRECONDITION, "sampling: partition 3 is not ready"))
+    assert bare.partitions == [3] and (bare.snapshot_ts, bare.asked_ts) == (None, None)
 
 
 def test_feature_statuses():

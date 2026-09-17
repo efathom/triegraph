@@ -42,6 +42,12 @@ class Refresh:
 
 @dataclass
 class FeatureView:
+    """One group's rows for a hop's frontier, vids parallel to tensor.
+    Unless copied, tensor is a READ-ONLY view over the mapped group file:
+    an in-place op on it (add_, index assignment) is a SIGBUS, not a
+    Python exception. materialize() the hop, or .clone() the tensor,
+    before writing."""
+
     group: str
     vids: torch.Tensor
     tensor: torch.Tensor
@@ -51,7 +57,12 @@ class FeatureView:
 
 @dataclass
 class Hop:
-    """... vids are int64: torch has no uint64, so an id at or above 2**63
+    """One block of a sample() stream, every tensor a read-only view: the
+    edge columns over the message's bytes, each FeatureView over the
+    mapped group file. In-place ops on any of them are undefined -- a
+    feature view SIGBUSes -- so materialize() (or .clone()) first.
+
+    vids are int64: torch has no uint64, so an id at or above 2**63
     reads negative; reinterpret with .numpy().view("<u8") when it matters."""
 
     hop: int
@@ -85,7 +96,18 @@ class Client:
         self._groups = {}  # (pid, group) -> GroupFile of the newest generation seen
 
     def close(self):
+        """Close the channel and every mapped group file. Views still
+        held keep their mapping alive; the client holds nothing after."""
         self._channel.close()
+        for g in self._groups.values():
+            g.close()
+        self._groups.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def sample(self, seeds, fanout, *, groups=(), etypes=(), ts=0, policy="uniform",
                with_replacement=False, seed=0) -> Iterator[Hop]:
@@ -117,12 +139,18 @@ class Client:
         the partitions the message names and retry once. A second refusal
         propagates -- something else is holding the snapshot back."""
         for attempt in range(2):
+            first = True
             try:
                 stream = self._stub.SampleNeighbors(req, timeout=self.deadline)
-                first = True
-                for block in stream:
-                    first = False
-                    yield block
+                try:
+                    for block in stream:
+                        first = False
+                        yield block
+                finally:
+                    # A generator closed early (or dropped) cancels the call
+                    # now, which is what releases the server's spans, rather
+                    # than when GC reaches it. A no-op on a finished call.
+                    stream.cancel()
                 return
             except grpc.RpcError as e:
                 err = status_to_error(e)
@@ -172,6 +200,11 @@ class Client:
                 if g is not None:
                     if (g.dims, g.dtype) != (r.dims, np.dtype("<f4") if r.dtype == pb.FP32 else np.dtype("<f2")):
                         raise ArenaMismatch(f"{g.path}: {g.dims} dims {g.dtype}, ref says {r.dims} dims dtype {r.dtype}")
+                    # vids must be parallel to the span's rows; a server
+                    # slip here would pair rows with the wrong vertices.
+                    if len(vids) != r.rows or r.length != r.rows * g.width:
+                        raise ArenaMismatch(f"{g.path}: ref says {r.rows} rows in {r.length} bytes with {len(vids)} vids; "
+                                            f"want {r.rows * g.width} bytes and {r.rows} vids")
                     views.append(g.span(r.offset, r.length))
                     vid_parts.append(vids)
                 else:
@@ -188,7 +221,11 @@ class Client:
                     vid_parts.append(got_vids.numpy().view("<u8"))
                     copied = True
             if not views:
-                out[name] = FeatureView(name, torch.empty(0, dtype=torch.int64), torch.empty(0, 0), False, parts)
+                # Shaped (0, dims) from the ref so torch.cat with a real
+                # hop's view works; (0, 0) only when no ref said.
+                dims = refs[0].dims if refs else 0
+                dtype = torch.float16 if refs and refs[0].dtype == pb.FP16 else torch.float32
+                out[name] = FeatureView(name, torch.empty(0, dtype=torch.int64), torch.empty(0, dims, dtype=dtype), False, parts)
                 continue
             if len(views) == 1 and not copied:
                 tensor = as_tensor(views[0])
