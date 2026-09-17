@@ -35,6 +35,9 @@ def main(argv=None):
     p.add_argument("--group", default="emb")
     p.add_argument("--dims", type=int, default=4)
     p.add_argument("--fanout", default="4,2")
+    p.add_argument("--etype", type=int, default=3, help="edge type id to sample")
+    p.add_argument("--no-check-rows", action="store_true",
+                   help="skip assertion 1 (the store's rows are not v/2^d); keep 2 and 3")
     a = p.parse_args(argv)
     fanout = [int(k) for k in a.fanout.split(",")]
     c = Client(a.addr, features_dir=a.features_dir)
@@ -45,7 +48,7 @@ def main(argv=None):
 
     def one_round(check):
         nonlocal views_checked, edge_bytes
-        for hop in c.sample(seeds, fanout, groups=[a.group], etypes=[3], seed=1):
+        for hop in c.sample(seeds, fanout, groups=[a.group], etypes=[a.etype], seed=1):
             edge_bytes += hop.src.numel() * (8 + 8 + 8 + 2 + 1)
             fv = hop.features[a.group]
             if check:
@@ -55,6 +58,8 @@ def main(argv=None):
                 if g is None or not g.contains(fv.tensor.data_ptr()):
                     raise SystemExit(f"hop {hop.hop}: tensor at {fv.tensor.data_ptr():#x} is outside the mapping")
                 views_checked += 1
+                if a.no_check_rows:
+                    continue
                 rows = fv.tensor.numpy()
                 for i, vid in enumerate(fv.vids.tolist()):
                     if not np.allclose(rows[i], expected_row(vid, a.dims)):
