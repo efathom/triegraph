@@ -17,7 +17,7 @@ import torch
 
 from . import blocks
 from .arenas import GroupFile, group_path
-from .errors import ArenaMismatch, ConcurrentSample, FeaturesUnavailable, SnapshotStale, status_to_error
+from .errors import ArenaMismatch, ConcurrentSample, SnapshotStale, status_to_error
 from .rpc import sampling_pb2 as pb
 from .rpc import sampling_pb2_grpc as pbg
 
@@ -174,11 +174,13 @@ class Client:
                     if (g.dims, g.dtype) != (r.dims, np.dtype("<f4") if r.dtype == pb.FP32 else np.dtype("<f2")):
                         raise ArenaMismatch(f"{g.path}: {g.dims} dims {g.dtype}, ref says {r.dims} dims dtype {r.dtype}")
                     views.append(g.span(r.offset, r.length))
+                    vid_parts.append(vids)
                 else:
-                    _, rows = self.features(name, vids)
-                    views.append(rows.numpy())
-                    copied = True
-                vid_parts.append(vids)
+                    got_vids, rows = self.features(name, vids)
+                    if rows.shape[0]:
+                        views.append(rows.numpy())
+                        vid_parts.append(got_vids.numpy().view("<u8"))
+                        copied = True
             missing = [int(v) for v in frontier if int(v) not in covered]
             if missing:
                 got_vids, rows = self.features(name, missing)

@@ -146,6 +146,17 @@ def test_missing_file_falls_back_to_get_features(fake, tmp_path):
     assert c2.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"].copied
 
 
+def test_fallback_keeps_vids_parallel_to_rows(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path, vids=(1, 2))]
+    servicer.rows["emb"] = {2: np.array([2.0, 1.0], dtype="<f4")}
+    c = Client(addr, features_dir=str(tmp_path / "nowhere"))
+    fv = c.sample_all([1, 2], [2], groups=["emb"])[0].features["emb"]
+    assert fv.copied
+    assert fv.vids.tolist() == [2] and fv.tensor.tolist() == [[2.0, 1.0]]
+    assert fv.vids.shape[0] == fv.tensor.shape[0]
+
+
 def test_frontier_vertices_without_a_ref_are_fetched(fake, tmp_path):
     servicer, addr = fake
     servicer.blocks = [block_with_ref(tmp_path, missing=(9,))]
