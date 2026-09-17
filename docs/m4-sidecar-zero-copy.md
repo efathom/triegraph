@@ -44,6 +44,25 @@ the next request over the same group may reuse the region. So:
 Edge tensors have no such limit; they view Python-owned bytes, and each
 `Hop` holds the bytes its views alias.
 
+Two things the list above does not say by itself:
+
+- **Every tensor a hop carries is read-only.** The group file is mapped
+  `ACCESS_READ`, and the edge columns view `bytes`; torch's read-only
+  warning is suppressed in `as_tensor` because the client never writes.
+  An in-place op on a feature view -- `tensor.add_(1.0)`, `tensor[0] = 0`
+  -- is a SIGBUS that kills the process, not a Python exception. Call
+  `hop.materialize()` (or `.clone()` the tensor) before any in-place op.
+- **The lifetime contract holds with one trainer per node.**
+  `ConcurrentSample` guards one client; the server's gather region is per
+  group, not per stream. It releases a stream's spans when the handler
+  returns and rewinds to the start once it fills while nothing is held,
+  and the next gather by any stream then lands on the released bytes --
+  so with a second trainer process on the same node, that process's
+  `sample()` can overwrite this one's `sample_all()` views, or the last
+  hop's view of an open `sample()`, with no error on either side. With
+  more than one trainer on a node, `materialize()` every hop used after
+  the stream's last block.
+
 ## The three assertions
 
 `python -m triegraph.selftest` (design §8) asserts, per round of
