@@ -63,7 +63,7 @@ snapshot: 123718152 out-edges in 1m27s
 | Store on disk | 4.6 GB, 490 files |
 | Load | 8 m 49 s: vertices 35 s, edges 6 m 47 s, snapshot 1 m 27 s |
 
-Every later open of the store rebuilds the Ring in 1 m 09 s – 1 m 13 s
+Every later open of the store rebuilds the Ring in 1 m 11 s – 1 m 13 s
 and then builds the walk table in a further 2 m 09 s (see leg 1).
 
 ## Leg 1 — sampling on products
@@ -86,8 +86,12 @@ scale-1 SNB graph the baseline was measured on.
 **Throughput passes the gate by 11× over loopback and 15× in-process.**
 Per edge it is slower than at scale 1: 66 ns in-process against the
 baseline's 52 ns (19.4M/s), and 85 ns over loopback against 69 ns
-(14.4M/s) — about 20% more per edge on a graph with 30× the edges, whose
-1 GB Ring arena does not fit in cache the way 200k KNOWS edges did.
+(14.4M/s) — about 25% more per edge. Products holds 61.9M undirected
+edges (123.7M snapshot out-edges) against scale 1's 15.8M, 4–8×
+depending on which count is compared, and the one type sampled here is
+~300× KNOWS's ~200k; at 8 bytes a key the snapshot's run keys are about
+1 GB — arithmetic, not a measurement — which does not fit in cache the
+way KNOWS did.
 
 **The p99 < 10 ms local target from `docs/m4-sampling-baseline.md` is
 not met here, and neither is the p50.** A mini-batch is 37% more edges
@@ -113,17 +117,21 @@ sharing the machine with a background build is not a measurement.
 
 **Two heap allocations per frontier vertex in `sampleHop`.** The `emit`
 and draw closures were built inside the frontier loop; both escape
-through the `LocalSampler` interface, so a [25, 10] batch allocated
-~53k closures. `mallocgc` was 23% of the in-process profile and
-`memclrNoHeapPointers` (zeroing fresh spans for them) 18%. Hoisting them
+through the `LocalSampler` interface, so a [25, 10] batch's 26,624
+frontier vertices (1,024 at hop 0, 25,600 at hop 1) allocated ~53k
+closures. `runtime.newobject` called from `sampleHop` was 0.34 s of the
+3.57 s in-process profile (10%); `mallocgc` from every caller was 23%
+and `memclrNoHeapPointers` (zeroing fresh spans) 18%. Hoisting them
 to one pair per hop, over variables the loop updates, took the in-process
 run from 14.41M to 15.11M edges/s and its p99 from 18.4 to 16.9 ms.
 
-What is left in the profile, for the record: 25–40% of samples in
-`pthread_cond_signal` under `runtime.ready` (the scheduler waking a
-parked thread — Darwin's wakeup is a syscall — attributed the same way
-`docs/m3-exit-gate.md` saw it), `RunView.At` and `Ring.entry` at ~10% each
-(the random reads into the arena), and `nextFrontier`'s sort. The
+What the in-process profile before the closure fix showed, for the
+record (flat, of 3.57 s): `pthread_cond_signal` 30.5% under
+`runtime.ready` (the scheduler waking a parked thread — Darwin's wakeup
+is a syscall — attributed the same way `docs/m3-exit-gate.md` saw it),
+`memclrNoHeapPointers` 18.5%, `RunView.At` 9.5% and `Ring.entry` 7.6%
+(the random reads into the arena), `slices.BinarySearch` 3.1% under
+`nextFrontier` (7.8% cumulative). The
 per-vertex `*RunView` and `[]TypedRunView` allocations in `OutRuns` and
 the closure in `runWithViews` are the next allocations to remove; they
 were not removed here.
@@ -244,8 +252,9 @@ anything.
   nodes with fan-out): single node, single partition, loopback only.
 - **A multi-process stampede.** The stampede's clients are goroutines in
   the bench's process, sharing its cores and its Go scheduler with W1.
-- **mag240M** or any graph larger than products; the Ring arena here is
-  ~1 GB and fits in memory with room.
+- **mag240M** or any graph larger than products; the store's run keys
+  here are ~1 GB by arithmetic (123.7M × 8 B) and fit in memory with
+  room.
 - **A DistDGL / PyG comparison** on the same graph and batch shape.
 - **Assertion 1 of the selftest** (row equality against a known
   function) is skipped on products by design; the rows are OGB's.

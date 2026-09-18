@@ -85,9 +85,10 @@ func sampleHop(s LocalSampler, pid uint32, frontier, seedOf []uint64, p HopParam
 	var scratch []int
 	// One emit and one draw closure for the whole hop, not one pair per
 	// frontier vertex: both escape through the LocalSampler interface, so
-	// per-vertex closures were two heap objects per vertex -- 27k per
-	// [25, 10] mini-batch on ogbn-products, a tenth of the hop's CPU in
-	// mallocgc and the GC that followed it.
+	// per-vertex closures were two heap objects per vertex -- ~53k for
+	// the 26.6k frontier vertices of a 1024 x [25, 10] mini-batch on
+	// ogbn-products, a tenth of the in-process profile in newobject
+	// from here, plus the GC that followed it.
 	var v, seed uint64
 	emit := func(dst uint64, et uint16) {
 		out = append(out, Edge{Seed: seed, Src: v, Dst: dst, EType: et, Hop: p.Hop})
