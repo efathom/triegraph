@@ -48,6 +48,8 @@ func run() int {
 		return ssppr(os.Args[2:])
 	case "sample":
 		return sample(os.Args[2:])
+	case "stampede":
+		return stampede(os.Args[2:])
 	case "ogb":
 		return ogbCmd(os.Args[2:])
 	default:
