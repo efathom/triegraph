@@ -244,7 +244,11 @@ served a second, a queued request waits about half a second, so nothing
 reaches its deadline and the "only quota refusals" clause of the verdict
 is satisfied by there being no refusals at all. The quota did its job —
 16 in flight, never 164 — and the verdict's third clause did not test
-anything.
+anything. A request queued past its deadline surfaces client-side as
+`DEADLINE_EXCEEDED` (grpc ends the stream on the client's timer before the
+server's `RESOURCE_EXHAUSTED` arrives) and now counts as `exhausted`; the
+pasted runs predate that change, so their `failed 0` must not be read as
+covering the deadline case — it never arose.
 
 ## Not measured
 
