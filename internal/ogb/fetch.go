@@ -20,9 +20,11 @@ import (
 const ProductsURL = "http://snap.stanford.edu/ogb/data/nodeproppred/products.zip"
 
 // ProductsSHA256 is the zip's digest, recorded from the first download and
-// checked on every later one. Empty until then; Fetch refuses to run
-// without it, since an unverified dataset is a number with no provenance.
-var ProductsSHA256 = ""
+// checked on every later one: 1,480,993,786 bytes, fetched 2026-09-17
+// (the archive's members are dated 2020-05-04, RELEASE_v1). Fetch refuses
+// to run without it, since an unverified dataset is a number with no
+// provenance.
+var ProductsSHA256 = "5ea0a112edaec2141c0a2a612dd4aed58df97ff3e1ab1a0ca8238f43cbbb50a8"
 
 var (
 	ErrDigest   = errors.New("ogb: products.zip digest mismatch")
