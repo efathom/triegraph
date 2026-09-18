@@ -130,8 +130,8 @@ record (flat, of 3.57 s): `pthread_cond_signal` 30.5% under
 `runtime.ready` (the scheduler waking a parked thread — Darwin's wakeup
 is a syscall — attributed the same way `docs/m3-exit-gate.md` saw it),
 `memclrNoHeapPointers` 18.5%, `RunView.At` 9.5% and `Ring.entry` 7.6%
-(the random reads into the arena), `slices.BinarySearch` 3.1% under
-`nextFrontier` (7.8% cumulative). The
+(the random reads into the arena), `slices.BinarySearch` 3.1%, called from
+`nextFrontier`, which is 7.8% in the profile's cumulative view. The
 per-vertex `*RunView` and `[]TypedRunView` allocations in `OutRuns` and
 the closure in `runWithViews` are the next allocations to remove; they
 were not removed here.
