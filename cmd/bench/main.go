@@ -48,6 +48,8 @@ func run() int {
 		return ssppr(os.Args[2:])
 	case "sample":
 		return sample(os.Args[2:])
+	case "ogb":
+		return ogbCmd(os.Args[2:])
 	default:
 		usage()
 		return 2
@@ -62,6 +64,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench sample --data <dir> [--seeds 1024] [--fanout 25,10] [--rounds 50] [--label Person] [--type KNOWS] [--policy uniform|ppr]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb fetch --out <dir>")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb load  --input <dir> --data <db-dir> [--batch N] [--workers N] [--managed]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench stampede --data <db-dir> [--factor 10] [--duration 60s] [--label Product] [--type CO_PURCHASED]")
 }
 
 // gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen
