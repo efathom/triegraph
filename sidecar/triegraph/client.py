@@ -23,6 +23,15 @@ from .rpc import sampling_pb2_grpc as pbg
 
 POLICIES = {"uniform": pb.UNIFORM, "edge_weight": pb.EDGE_WEIGHT, "ppr": pb.PPR_BIASED}
 
+# The server's message cap (spec 11.4, internal/rpc MaxMessageBytes), which
+# the channel must mirror: grpc's default receive cap is 4 MiB, and one
+# hop-1 block of a 1024 x [25, 10] mini-batch on ogbn-products is ~8 MB.
+MAX_MESSAGE_BYTES = 32 << 20
+CHANNEL_OPTIONS = [
+    ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
+    ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
+]
+
 
 def as_tensor(arr):
     """torch.from_numpy without the read-only warning: the arrays here
@@ -90,7 +99,7 @@ class Client:
         self.addr = addr
         self.features_dir = features_dir
         self.deadline = deadline
-        self._channel = grpc.insecure_channel(addr)
+        self._channel = grpc.insecure_channel(addr, options=CHANNEL_OPTIONS)
         self._stub = pbg.SamplingStub(self._channel)
         self._open = None  # the generator currently holding spans, if any
         self._groups = {}  # (pid, group) -> GroupFile of the newest generation seen
