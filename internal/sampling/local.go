@@ -83,44 +83,51 @@ func sampleHop(s LocalSampler, pid uint32, frontier, seedOf []uint64, p HopParam
 	rng := hopRNG(p.RNGSeed, p.Hop, pid)
 	out := edgeBuf(len(frontier) * p.K)
 	var scratch []int
-	for i, v := range frontier {
-		seed := seedOf[i]
-		emit := func(dst uint64, et uint16) {
-			out = append(out, Edge{Seed: seed, Src: v, Dst: dst, EType: et, Hop: p.Hop})
-		}
-		s.Run(v, func(n int, at func(int) (uint64, uint16)) {
-			switch {
-			case p.Policy == rpc.Policy_PPR_BIASED:
-				// A walk endpoint is not an edge of one type; it carries
-				// no type, like a walk table carries none.
-				for j := 0; j < p.K; j++ {
-					if dst, ok := s.SampleWalk(v, PPRAlpha, rng); ok {
-						emit(dst, 0)
-					} else {
-						emit(at(rng.IntN(n)))
-					}
-				}
-			case p.WithReplacement:
-				for j := 0; j < p.K; j++ {
+	// One emit and one draw closure for the whole hop, not one pair per
+	// frontier vertex: both escape through the LocalSampler interface, so
+	// per-vertex closures were two heap objects per vertex -- 27k per
+	// [25, 10] mini-batch on ogbn-products, a tenth of the hop's CPU in
+	// mallocgc and the GC that followed it.
+	var v, seed uint64
+	emit := func(dst uint64, et uint16) {
+		out = append(out, Edge{Seed: seed, Src: v, Dst: dst, EType: et, Hop: p.Hop})
+	}
+	draw := func(n int, at func(int) (uint64, uint16)) {
+		switch {
+		case p.Policy == rpc.Policy_PPR_BIASED:
+			// A walk endpoint is not an edge of one type; it carries
+			// no type, like a walk table carries none.
+			for j := 0; j < p.K; j++ {
+				if dst, ok := s.SampleWalk(v, PPRAlpha, rng); ok {
+					emit(dst, 0)
+				} else {
 					emit(at(rng.IntN(n)))
 				}
-			case n <= p.K:
-				for j := 0; j < n; j++ {
-					emit(at(j))
-				}
-			default:
-				// Without replacement, degree > K: K distinct positions.
-				scratch = scratch[:0]
-				for j := 0; j < n; j++ {
-					scratch = append(scratch, j)
-				}
-				for j := 0; j < p.K; j++ {
-					r := j + rng.IntN(n-j)
-					scratch[j], scratch[r] = scratch[r], scratch[j]
-					emit(at(scratch[j]))
-				}
 			}
-		})
+		case p.WithReplacement:
+			for j := 0; j < p.K; j++ {
+				emit(at(rng.IntN(n)))
+			}
+		case n <= p.K:
+			for j := 0; j < n; j++ {
+				emit(at(j))
+			}
+		default:
+			// Without replacement, degree > K: K distinct positions.
+			scratch = scratch[:0]
+			for j := 0; j < n; j++ {
+				scratch = append(scratch, j)
+			}
+			for j := 0; j < p.K; j++ {
+				r := j + rng.IntN(n-j)
+				scratch[j], scratch[r] = scratch[r], scratch[j]
+				emit(at(scratch[j]))
+			}
+		}
+	}
+	for i := range frontier {
+		v, seed = frontier[i], seedOf[i]
+		s.Run(v, draw)
 	}
 	return out
 }
