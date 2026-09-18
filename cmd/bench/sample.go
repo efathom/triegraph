@@ -133,8 +133,9 @@ func sample(args []string) int {
 	// The walk table build that follows a snapshot rebuild runs in the
 	// background and would otherwise share the cores with the rounds; a
 	// serving node pays it once per refresh, not per mini-batch.
-	for wait := time.Now(); n.WalkTables() == 0 && time.Since(wait) < 2*time.Minute; {
-		time.Sleep(50 * time.Millisecond)
+	if err := waitWalkTables(n); err != nil {
+		log.Printf("walk tables: %v", err)
+		return 1
 	}
 	if *cpuprofile != "" {
 		f, err := os.Create(*cpuprofile)

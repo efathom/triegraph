@@ -554,6 +554,24 @@ func openForRead(dir string) (*server.Node, error) {
 	return n, nil
 }
 
+// waitWalkTables waits for the walk-table build openForRead's rebuild
+// started, however long it takes, and says how long that was. A fixed
+// grace period is wrong here: on ogbn-products the build runs for 2m09s
+// after the Ring is published, and rounds timed while it runs share the
+// cores with it -- the first products sampling run did exactly that.
+func waitWalkTables(n *server.Node) error {
+	start := time.Now()
+	if err := n.WaitWalkTables(context.Background()); err != nil {
+		return err
+	}
+	if n.WalkTables() == 0 {
+		log.Printf("walk tables: none built after %s; walks resolve live", time.Since(start).Round(time.Millisecond))
+		return nil
+	}
+	log.Printf("walk tables: %d built, waited %s", n.WalkTables(), time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
 // storeIsManaged reports whether a directory was loaded managed.
 //
 // A managed and an unmanaged Badger directory are not interchangeable --

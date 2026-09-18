@@ -318,6 +318,27 @@ func (n *Node) walkTableSettled() <-chan struct{} {
 	return n.walkDone
 }
 
+// WaitWalkTables blocks until the walk-table build that follows the last
+// RebuildSnapshot has finished -- published a table or failed -- or ctx
+// ends. It returns at once when no build is in flight.
+//
+// A serving node never needs this: the miss path walks live. A benchmark
+// does, because the build shares the cores with whatever is being timed
+// and on a large graph it outlasts any fixed grace period -- on
+// ogbn-products it runs for minutes after the Ring is published.
+func (n *Node) WaitWalkTables(ctx context.Context) error {
+	done := n.walkTableSettled()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // walkTableErr reports the last build failure, for diagnosis only.
 func (n *Node) walkTableErr() error {
 	n.snapMu.RLock()

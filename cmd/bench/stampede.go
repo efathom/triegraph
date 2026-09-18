@@ -115,8 +115,9 @@ func stampede(args []string) int {
 		log.Printf("seeds: %v (%d)", err, len(seeds))
 		return 1
 	}
-	for wait := time.Now(); n.WalkTables() == 0 && time.Since(wait) < 2*time.Minute; {
-		time.Sleep(50 * time.Millisecond)
+	if err := waitWalkTables(n); err != nil {
+		log.Printf("walk tables: %v", err)
+		return 1
 	}
 
 	// The sampling service on loopback, default quota.
