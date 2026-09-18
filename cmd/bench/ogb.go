@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"triegraph/internal/ogb"
@@ -77,10 +78,14 @@ func ogbLoad(args []string) int {
 			log.Printf("close: %v", err)
 		}
 	}()
+	// Progress is called from the edge workers concurrently; last is shared.
+	var progMu sync.Mutex
 	last := time.Now()
 	rep, err := ogb.Load(*input, n, ogb.Options{
 		BatchSize: *batch, Workers: *workers,
 		Progress: func(r ogb.Report) {
+			progMu.Lock()
+			defer progMu.Unlock()
 			if time.Since(last) < 5*time.Second {
 				return
 			}

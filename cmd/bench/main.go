@@ -14,6 +14,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"triegraph/internal/analytics"
@@ -158,12 +159,16 @@ func load(args []string) int {
 		}
 	}()
 
+	// Progress is called from the edge workers concurrently; last is shared.
+	var progMu sync.Mutex
 	last := time.Now()
 	rep, err := ldbc.Load(*input, n, ldbc.Options{
 		BatchSize: *batch,
 		Workers:   *workers,
 		Features:  featureFiles,
 		Progress: func(r ldbc.Report) {
+			progMu.Lock()
+			defer progMu.Unlock()
 			if time.Since(last) < 5*time.Second {
 				return
 			}
