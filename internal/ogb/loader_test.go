@@ -1,11 +1,13 @@
 package ogb
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"triegraph/internal/exec"
@@ -140,6 +142,52 @@ func TestLoadRefusesWrongDims(t *testing.T) {
 	n := openNode(t)
 	if _, err := Load(dir, n, Options{}); err == nil {
 		t.Fatal("a 3-dim feature line loaded")
+	}
+}
+
+// TestLoadRefusesATruncatedLabelStream guards against treating a real
+// read/gzip failure on node-label.csv.gz as end-of-file: that would
+// silently write -1 for the cut-off node and every node after it instead
+// of failing the load.
+func TestLoadRefusesATruncatedLabelStream(t *testing.T) {
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "raw")
+	if err := os.MkdirAll(raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"edge", "node-feat", "num-node-list", "num-edge-list"} {
+		b, err := os.ReadFile(filepath.Join("testdata", "raw", f+".csv.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(raw, f+".csv.gz"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	for _, l := range []string{"0", "1", "2", "", "4", "5"} {
+		if _, err := w.Write([]byte(l + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	truncated := buf.Bytes()[:20] // cut off mid gzip member
+	if err := os.WriteFile(filepath.Join(raw, "node-label.csv.gz"), truncated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n := openNode(t)
+	_, err := Load(dir, n, Options{})
+	if err == nil {
+		t.Fatal("a truncated label stream loaded")
+	}
+	if errors.Is(err, ErrCountMismatch) {
+		t.Fatalf("got ErrCountMismatch, want a node-label read error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "node-label") {
+		t.Fatalf("error %v does not mention node-label", err)
 	}
 }
 

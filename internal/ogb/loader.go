@@ -158,6 +158,15 @@ func loadVertices(raw string, n *server.Node, lid, embID, lblID uint16, opts Opt
 						}
 						label = v
 					}
+				} else if err := labels.Err(); err != nil {
+					// A false Scan is either true EOF (no label for this
+					// or any later node: err is nil, -1 stands) or a real
+					// read/gzip failure. Treating the latter as EOF would
+					// silently write -1 for this node and every node
+					// after it, and the phase would keep committing wrong
+					// data until this file's own error surfaced at the
+					// very end.
+					return fmt.Errorf("ogb: node-label.csv.gz line %d: %w", line, err)
 				}
 				if err := x.CreateVertex(pid, vid, []uint16{lid}); err != nil {
 					return err
