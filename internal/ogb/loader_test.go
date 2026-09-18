@@ -98,11 +98,40 @@ func TestLoadFixtureBothDirectionsAndProperties(t *testing.T) {
 	if l, _ := get(4, lbl).AsInt(); l != -1 {
 		t.Errorf("label of node 3 (missing) = %d, want -1", l)
 	}
-	// A second load changes nothing.
+	// The per-type counter agrees with the snapshot: 13 out-rows.
+	if got := edgeTypeCount(t, n); got != 13 {
+		t.Errorf("CO_PURCHASED counter = %d after the first load, want 13", got)
+	}
+	// A second load changes nothing, the counter included (the deferred
+	// bumps are applied once at the end; a re-run must not add them again).
 	rep2, err := Load("testdata", n, Options{BatchSize: 4})
 	if err != nil || rep2.Vertices != 6 || rep2.Edges != 7 || rep2.SnapshotEdges != 13 {
 		t.Errorf("reload: %+v, %v", rep2, err)
 	}
+	if got := edgeTypeCount(t, n); got != 13 {
+		t.Errorf("CO_PURCHASED counter = %d after the reload, want 13", got)
+	}
+}
+
+// edgeTypeCount reads the CO_PURCHASED per-type counter.
+func edgeTypeCount(t *testing.T, n *server.Node) uint64 {
+	t.Helper()
+	eid, ok := n.Catalog().EdgeTypeID(EdgeCoPurchased)
+	if !ok {
+		t.Fatal("no CO_PURCHASED edge type")
+	}
+	var got uint64
+	if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		return x.ForEachEdgeTypeCount(1, func(et uint16, c uint64) error {
+			if et == eid {
+				got = c
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return got
 }
 
 func TestLoadRefusesCountMismatch(t *testing.T) {
@@ -188,6 +217,34 @@ func TestLoadRefusesATruncatedLabelStream(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "node-label") {
 		t.Fatalf("error %v does not mention node-label", err)
+	}
+}
+
+// TestLoadRefusesSurplusLabelLines: a label file longer than the feature
+// file is a misaligned pair, not extra rows to drop.
+func TestLoadRefusesSurplusLabelLines(t *testing.T) {
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "raw")
+	if err := os.MkdirAll(raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"edge", "node-feat", "num-node-list", "num-edge-list"} {
+		b, err := os.ReadFile(filepath.Join("testdata", "raw", f+".csv.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(raw, f+".csv.gz"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeGZ(t, filepath.Join(raw, "node-label.csv.gz"), "0\n1\n2\n\n4\n5\n6\n") // 7 labels, 6 nodes
+	n := openNode(t)
+	_, err := Load(dir, n, Options{})
+	if err == nil {
+		t.Fatal("a label file with more lines than node-feat loaded")
+	}
+	if !strings.Contains(err.Error(), "more lines than node-feat") {
+		t.Fatalf("got %v", err)
 	}
 }
 

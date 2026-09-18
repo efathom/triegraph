@@ -191,6 +191,12 @@ func loadVertices(raw string, n *server.Node, lid, embID, lblID uint16, opts Opt
 			opts.Progress(*rep)
 		}
 	}
+	// The feature file is the row count; a label file with more lines is
+	// not the same dataset, and silently dropping the surplus would hide
+	// that the two are misaligned.
+	if labels.Scan() {
+		return fmt.Errorf("ogb: node-label.csv.gz has more lines than node-feat.csv.gz (%d)", line)
+	}
 	return labels.Err()
 }
 
