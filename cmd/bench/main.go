@@ -14,6 +14,7 @@ import (
 	"runtime/pprof"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"triegraph/internal/analytics"
@@ -48,6 +49,10 @@ func run() int {
 		return ssppr(os.Args[2:])
 	case "sample":
 		return sample(os.Args[2:])
+	case "stampede":
+		return stampede(os.Args[2:])
+	case "ogb":
+		return ogbCmd(os.Args[2:])
 	default:
 		usage()
 		return 2
@@ -62,6 +67,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       triegraph-bench nfr   --data <dir> [--samples N] [--label Person] [--type KNOWS] [--fanout 1000]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ssppr --data <dir> --source <vid> [--epsilon] [--k] [--repeat] [--exact]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench sample --data <dir> [--seeds 1024] [--fanout 25,10] [--rounds 50] [--label Person] [--type KNOWS] [--policy uniform|ppr]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb fetch --out <dir>")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb load  --input <dir> --data <db-dir> [--batch N] [--workers N] [--managed]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench stampede --data <db-dir> [--factor 10] [--duration 60s] [--label Product] [--type CO_PURCHASED]")
 }
 
 // gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen
@@ -151,12 +159,16 @@ func load(args []string) int {
 		}
 	}()
 
+	// Progress is called from the edge workers concurrently; last is shared.
+	var progMu sync.Mutex
 	last := time.Now()
 	rep, err := ldbc.Load(*input, n, ldbc.Options{
 		BatchSize: *batch,
 		Workers:   *workers,
 		Features:  featureFiles,
 		Progress: func(r ldbc.Report) {
+			progMu.Lock()
+			defer progMu.Unlock()
 			if time.Since(last) < 5*time.Second {
 				return
 			}
@@ -545,6 +557,24 @@ func openForRead(dir string) (*server.Node, error) {
 	}
 	log.Printf("snapshot: %d edges in %s", n.SnapshotEdges(), time.Since(start).Round(time.Millisecond))
 	return n, nil
+}
+
+// waitWalkTables waits for the walk-table build openForRead's rebuild
+// started, however long it takes, and says how long that was. A fixed
+// grace period is wrong here: on ogbn-products the build runs for 2m09s
+// after the Ring is published, and rounds timed while it runs share the
+// cores with it -- the first products sampling run did exactly that.
+func waitWalkTables(n *server.Node) error {
+	start := time.Now()
+	if err := n.WaitWalkTables(context.Background()); err != nil {
+		return err
+	}
+	if n.WalkTables() == 0 {
+		log.Printf("walk tables: none built after %s; walks resolve live", time.Since(start).Round(time.Millisecond))
+		return nil
+	}
+	log.Printf("walk tables: %d built, waited %s", n.WalkTables(), time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 // storeIsManaged reports whether a directory was loaded managed.

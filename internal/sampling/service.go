@@ -23,8 +23,12 @@ type PeerFunc func(node uint64) (rpc.SamplingClient, error)
 // Options configures the service on one node.
 type Options struct {
 	Self     uint64
-	MaxDraws int64 // 0 means 4M: four 1024×[25,10] mini-batches in flight
+	MaxDraws int64 // 0 means DefaultMaxDraws: four 1024×[25,10] mini-batches in flight
 }
+
+// DefaultMaxDraws is the quota's default when Options.MaxDraws is 0: four
+// 1024×[25,10] mini-batches in flight.
+const DefaultMaxDraws int64 = 4 << 20
 
 // Binding is what the service samples from, attached with Bind once the
 // node it serves is up. *server.Serving satisfies Local, FeatureSource and
@@ -113,7 +117,7 @@ type Service struct {
 
 func NewService(opts Options) *Service {
 	if opts.MaxDraws <= 0 {
-		opts.MaxDraws = 4 << 20
+		opts.MaxDraws = DefaultMaxDraws
 	}
 	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws)}
 }

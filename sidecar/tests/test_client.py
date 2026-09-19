@@ -242,3 +242,21 @@ def test_stale_snapshot_refreshes_once_then_retries(fake):
     servicer.fail = (grpc.StatusCode.FAILED_PRECONDITION, "sampling: partition 1's snapshot is at 5, older than the 9 asked", 5)
     with pytest.raises(SnapshotStale):
         c.sample_all([1, 2], [2, 1], ts=9)
+
+
+def test_a_block_over_grpc_default_4mib_is_received(fake):
+    # ogbn-products' hop-1 block for 1024 seeds x [25, 10] is ~8 MB of
+    # packed columns; grpc's default receive cap is 4 MiB and the server's
+    # cap (spec 11.4) is 32 MiB. The client must mirror the server's.
+    servicer, addr = fake
+    n = 300_000  # 27 bytes per edge: ~8.1 MB
+    ids = np.arange(1, n + 1, dtype=np.uint64)
+    servicer.blocks = [
+        pb.SampleBlock(hop=0, edges=encode_edges(ids, ids, ids + 1, np.full(n, 3), 0),
+                       frontier=encode_vids([1]),
+                       snapshots=[pb.PartitionSnapshot(partition_id=1, snapshot_ts=100)]),
+    ]
+    c = Client(addr)
+    hops = list(c.sample([1], [n], etypes=[3]))
+    assert len(hops) == 1 and hops[0].src.shape[0] == n
+    c.close()

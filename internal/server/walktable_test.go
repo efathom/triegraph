@@ -357,3 +357,42 @@ func TestStaleWalkTableFallsThroughToLiveWalks(t *testing.T) {
 // narrower interface is the whole mechanism: FORA's type assertion fails, so
 // it walks live without ever consulting a table.
 type liveOnly struct{ analytics.NeighborSampler }
+
+// A bench measures the served path, not the build that precedes it, so it
+// needs to wait for the build however long it takes -- on ogbn-products the
+// table build outlasts any fixed cap -- and to give up only on its context.
+func TestWaitWalkTablesReturnsWhenTheBuildFinishesOrTheContextEnds(t *testing.T) {
+	n := seedWalkGraph(t)
+
+	// Nothing in flight: returns at once.
+	if err := n.WaitWalkTables(context.Background()); err != nil {
+		t.Fatalf("WaitWalkTables with no build in flight: %v", err)
+	}
+
+	release := make(chan struct{})
+	n.setWalkBuild(func(r *index.Ring, epoch uint64) (map[uint16]*index.WalkTable, error) {
+		<-release
+		return buildWalkTables(r, epoch)
+	})
+	if err := n.RebuildSnapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The build is blocked: the wait ends with the context, not the build.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := n.WaitWalkTables(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitWalkTables on a blocked build = %v, want the context's deadline", err)
+	}
+	if got := n.WalkTables(); got != 0 {
+		t.Fatalf("%d walk tables while the build is still blocked", got)
+	}
+
+	close(release)
+	if err := n.WaitWalkTables(context.Background()); err != nil {
+		t.Fatalf("WaitWalkTables after the build was released: %v", err)
+	}
+	if got := n.WalkTables(); got != 1 {
+		t.Fatalf("%d walk tables after WaitWalkTables returned, want 1", got)
+	}
+}
