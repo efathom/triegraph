@@ -224,3 +224,35 @@ func TestASplitChildStartsAtTheSplitTimestamp(t *testing.T) {
 		t.Errorf("the parent's NewestAppliedTS = %d, want 300", got)
 	}
 }
+
+// A corrupt applied-state value is an error on both sides of a snapshot,
+// never a default: generating would otherwise report "nothing to dump",
+// and installing would land L=0 on a replica whose peers hold a real L.
+func TestACorruptAppliedStateFailsSnapshotGenerateAndInstall(t *testing.T) {
+	n := openManagedNode(t)
+	if err := writeAt(n, 1, 100, 1); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte{1, 2, 3, 4, 5}
+
+	payload, err := encodeSnapshotBatch(1, []kv.Op{
+		{Key: kv.VertexStubKey(1, 9), Val: []byte("v"), Version: 150},
+		{Key: kv.AppliedIndexKey(1), Val: corrupt, Version: 150},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.InstallSnapshot(1, 7, payload); err == nil {
+		t.Error("a snapshot carrying a corrupt applied state was installed")
+	}
+	if !keyPresent(t, n, kv.VertexStubKey(1, 1)) {
+		t.Error("the refused install dropped the replica's existing rows")
+	}
+
+	if err := n.data.ApplyOpsAt(200, []kv.Op{{Key: kv.AppliedIndexKey(1), Val: corrupt}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := n.GenerateSnapshot(1); err == nil {
+		t.Error("GenerateSnapshot over a corrupt applied state reported no error")
+	}
+}

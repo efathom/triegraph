@@ -43,9 +43,14 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range ops {
 		if bytes.Equal(op.Key, want) && !op.Delete {
-			if i, _, err := decodeAppliedState(pid, op.Val); err == nil {
-				index = i
+			// An undecodable value is corruption, not "nothing to dump":
+			// answering no-snapshot-needed would hide it until a follower
+			// that needs this snapshot never gets one.
+			i, _, err := decodeAppliedState(pid, op.Val)
+			if err != nil {
+				return 0, nil, err
 			}
+			index = i
 			break
 		}
 	}
@@ -79,9 +84,6 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
 			wb.GetPid(), pid)
 	}
-	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
-		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
-	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	// The sender's L rides in its applied state, newest version first.
 	// Installing it is what keeps the ordering rule a replicated fact: a
@@ -95,10 +97,19 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: op.GetVersion()})
 		if !haveApplied && !op.GetDel() && bytes.Equal(op.GetKey(), want) {
 			haveApplied = true
-			if _, l, err := decodeAppliedState(pid, op.GetVal()); err == nil {
-				newest = l
+			// Refused, not defaulted to zero: a replica installing L=0
+			// would accept commands its peers reject, and diverge.
+			_, l, err := decodeAppliedState(pid, op.GetVal())
+			if err != nil {
+				return fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
 			}
+			newest = l
 		}
+	}
+	// Dropped only once the payload has been read in full, so a refused
+	// snapshot leaves this replica's state as it was.
+	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
+		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
 	// The index is written explicitly as well as riding in the dump: a
 	// snapshot generated before the applied-index key existed would

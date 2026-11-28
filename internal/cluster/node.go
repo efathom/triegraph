@@ -461,12 +461,14 @@ func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
 	// out one increment per round trip. L is what this replica has
 	// applied, so after the refusal it reports (ProposeWait returns after
 	// the local apply) the next stamp is above the L that refused it.
-	if l, err := n.newestTS(pid); err == nil {
-		for {
-			cur := n.localTS.Load()
-			if cur >= l || n.localTS.CompareAndSwap(cur, l) {
-				break
-			}
+	l, err := n.newestTS(pid)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		cur := n.localTS.Load()
+		if cur >= l || n.localTS.CompareAndSwap(cur, l) {
+			break
 		}
 	}
 	return n.localTS.Add(1), nil

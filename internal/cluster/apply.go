@@ -236,10 +236,10 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // carried in the command; refusing zero rather than writing at it is what
 // keeps a batch from being accepted and then invisible to every reader.
 //
-// A split or merge replaying idempotently -- already applied, or invalid
-// against this state -- records only the index and passes zero here on a
-// managed store, which this refuses. That path must not be reached on a
-// managed store; applySplit and applyMerge use the command's store_ts.
+// Every caller passes the command's own timestamp, the idempotent replay
+// paths of applySplit and applyMerge included (they record the index at
+// the command's store_ts). Zero reaches here on a managed store only from
+// a command that never carried one, which is a proposer bug.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	if !n.data.Managed() {
 		return n.data.ApplyOps(ops)
