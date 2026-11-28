@@ -42,7 +42,7 @@ func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 func TestABusyPartitionIsNotClosed(t *testing.T) {
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = true
-		c.CloseInterval = time.Second
+		c.CloseInterval = 300 * time.Millisecond
 	})
 	closes := countCloses(n)
 	deadline := time.Now().Add(1500 * time.Millisecond)
