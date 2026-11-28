@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,19 +34,18 @@ func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 		c.CloseInterval = 50 * time.Millisecond
 	})
 	l0 := newestTS(t, n, 1)
-	time.Sleep(300 * time.Millisecond)
-	if l1 := newestTS(t, n, 1); l1 <= l0 {
-		t.Errorf("newest ts %d after 300ms idle, want > %d", l1, l0)
-	}
+	waitFor(t, "newest ts to advance", func() bool { return newestTS(t, n, 1) > l0 })
 }
 
+// The interval dwarfs the write gap, so a scheduling stall on a loaded
+// runner cannot make the partition look idle for a whole interval.
 func TestABusyPartitionIsNotClosed(t *testing.T) {
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = true
-		c.CloseInterval = 100 * time.Millisecond
+		c.CloseInterval = time.Second
 	})
 	closes := countCloses(n)
-	deadline := time.Now().Add(300 * time.Millisecond)
+	deadline := time.Now().Add(1500 * time.Millisecond)
 	for i := uint64(1); time.Now().Before(deadline); i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := n.Write(ctx, 1, func(x *kv.Txn) error {
@@ -97,5 +97,21 @@ func TestAStaleCloseIsRejectedAndRecordsNothing(t *testing.T) {
 	}
 	if got, _ := n.AppliedIndex(1); got != idx {
 		t.Errorf("applied index %d after a stale close, want %d", got, idx)
+	}
+}
+
+func TestACloseOnASealedPartitionIsRejectedButRecorded(t *testing.T) {
+	n := openManagedNode(t)
+	if err := n.applySeal(1, 1, &rpc.SealCommand{StoreTs: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.applyClose(1, 2, &rpc.CloseCommand{StoreTs: 200}); !errors.Is(err, ErrSealed) {
+		t.Fatalf("close on a sealed partition = %v, want ErrSealed", err)
+	}
+	if got := newestTS(t, n, 1); got != 200 {
+		t.Errorf("L = %d, want 200: a seal-rejected close records its applied state", got)
+	}
+	if got, _ := n.AppliedIndex(1); got != 2 {
+		t.Errorf("applied index = %d, want 2", got)
 	}
 }

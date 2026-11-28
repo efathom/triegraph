@@ -2,11 +2,14 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -25,6 +28,12 @@ func (n *Node) applyClose(pid uint32, index uint64, c *rpc.CloseCommand) error {
 	// Before everything: see requireFresh.
 	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
 		return err
+	}
+	// A sealed partition is fenced against every mutating command, and a
+	// close advancing a donor awaiting retirement is one. The rejection is
+	// recorded like any non-stale verdict, so L and the index still move.
+	if err := n.requireUnsealed(pid); err != nil {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	if err := n.landApplied(pid, index, c.GetStoreTs(), nil); err != nil {
 		return err
@@ -51,6 +60,12 @@ func (n *Node) proposeClose(ctx context.Context, pid uint32) error {
 // idle partition gets a close every interval, a partition taking writes
 // gets none. The first tick for a partition only records its index.
 //
+// Each proposal runs in its own goroutine, bounded by `every`, so a
+// leader that lost quorum on one partition cannot delay the others'
+// closes; a partition whose previous close is still in flight is skipped
+// rather than stacked. Sealed partitions are skipped: a donor awaiting
+// retirement has no time left to advance.
+//
 // Leader-only, like RunGC: only the leader can propose, a new leader
 // picks up on its next tick, and a close proposed to a stale leader is
 // refused by raft. Not started on an unmanaged store (no timestamps to
@@ -65,34 +80,65 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 	go func() {
 		t := time.NewTicker(every)
 		defer t.Stop()
+		var mu sync.Mutex // guards seen and inflight
 		seen := map[uint32]uint64{}
+		inflight := map[uint32]bool{}
 		for {
 			select {
 			case <-stop:
 				return
 			case <-t.C:
 			}
-			for _, pid := range n.Partitions() {
+			pids := n.Partitions()
+			live := make(map[uint32]bool, len(pids))
+			for _, pid := range pids {
+				live[pid] = true
 				idx, err := n.AppliedIndex(pid)
 				if err != nil {
 					continue
 				}
+				mu.Lock()
 				prev, known := seen[pid]
 				seen[pid] = idx
-				if !known || idx != prev || !n.IsLeader(pid) {
+				busy := inflight[pid]
+				mu.Unlock()
+				if !known || idx != prev || busy || !n.IsLeader(pid) {
 					continue
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), every)
-				err = n.proposeClose(ctx, pid)
-				cancel()
-				if err != nil {
-					log.Printf("cluster: node %d: close partition %d: %v", n.cfg.NodeID, pid, err)
+				if _, sealed, err := n.sealIndex(pid); err != nil || sealed {
 					continue
 				}
-				if idx, err := n.AppliedIndex(pid); err == nil {
-					seen[pid] = idx
+				mu.Lock()
+				inflight[pid] = true
+				mu.Unlock()
+				go func(pid uint32) {
+					ctx, cancel := context.WithTimeout(context.Background(), every)
+					err := n.proposeClose(ctx, pid)
+					cancel()
+					// A deadline or a stopping group is a leader without
+					// quorum or a node shutting down: expected, and one
+					// line per partition per interval would drown the log.
+					if err != nil && !errors.Is(err, context.DeadlineExceeded) &&
+						!errors.Is(err, context.Canceled) && !errors.Is(err, raftx.ErrStopped) {
+						log.Printf("cluster: node %d: close partition %d: %v", n.cfg.NodeID, pid, err)
+					}
+					after, aerr := n.AppliedIndex(pid)
+					mu.Lock()
+					if err == nil && aerr == nil {
+						seen[pid] = after
+					}
+					delete(inflight, pid)
+					mu.Unlock()
+				}(pid)
+			}
+			// Forget partitions this node no longer hosts.
+			mu.Lock()
+			for pid := range seen {
+				if !live[pid] {
+					delete(seen, pid)
 				}
 			}
+			mu.Unlock()
 		}
 	}()
 }
