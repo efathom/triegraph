@@ -249,6 +249,22 @@ func TestACorruptAppliedStateFailsSnapshotGenerateAndInstall(t *testing.T) {
 		t.Error("the refused install dropped the replica's existing rows")
 	}
 
+	// A managed snapshot with no versions is refused too, and also before
+	// anything is dropped.
+	unversioned, err := encodeSnapshotBatch(1, []kv.Op{
+		{Key: kv.VertexStubKey(1, 9), Val: []byte("v")},
+		{Key: kv.AppliedIndexKey(1), Val: appliedOp(1, 7, 150).Val},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.InstallSnapshot(1, 7, unversioned); err == nil {
+		t.Error("a managed snapshot carrying no versions was installed")
+	}
+	if !keyPresent(t, n, kv.VertexStubKey(1, 1)) {
+		t.Error("the refused unversioned install dropped the replica's existing rows")
+	}
+
 	if err := n.data.ApplyOpsAt(200, []kv.Op{{Key: kv.AppliedIndexKey(1), Val: corrupt}}); err != nil {
 		t.Fatal(err)
 	}

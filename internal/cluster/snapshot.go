@@ -106,8 +106,22 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 			newest = l
 		}
 	}
-	// Dropped only once the payload has been read in full, so a refused
-	// snapshot leaves this replica's state as it was.
+	// On a managed store the explicit index goes at the newest version any
+	// row in the dump carries: above everything installed, so a read at
+	// latest finds it, and no newer than the sender's own state.
+	var top uint64
+	if n.data.Managed() {
+		for _, op := range ops {
+			if op.Version > top {
+				top = op.Version
+			}
+		}
+		if top == 0 {
+			return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
+		}
+	}
+	// Dropped only once the payload has been read and checked in full, so
+	// every refusal above leaves this replica's state as it was.
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
@@ -126,18 +140,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return nil
 	}
 	// Each row at the version it had on the sender, so this replica's
-	// history matches its peers'. The explicit index goes at the newest
-	// version any row in the dump carries: above everything installed, so
-	// a read at latest finds it, and no newer than the sender's own state.
-	var top uint64
-	for _, op := range ops {
-		if op.Version > top {
-			top = op.Version
-		}
-	}
-	if top == 0 {
-		return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
-	}
+	// history matches its peers'.
 	idx.Version = top
 	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
 		return err
