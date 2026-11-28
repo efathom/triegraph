@@ -119,25 +119,29 @@ lowest vids and, in a skewed graph, the hubs). One measurement reads
 
 | Label | Properties | p50 | p99 | Verdict |
 |---|---|---|---|---|
-| Person | 7 | 23 µs | 35 µs | PASS |
-| Post | 7 | 23 µs | 98 µs | PASS |
+| Person | 7 | 20 µs | 29 µs | PASS |
+| Post | 7 | 20 µs | 28 µs | PASS |
 | Comment | 5 | 17 µs | 25 µs | PASS |
 
 ### scale 10
 
 | Label | Properties | p50 | p99 | Verdict |
 |---|---|---|---|---|
-| Person | 7 | 21 µs | 202 µs | PASS |
+| Person | 7 | 89–317 µs | 1.49–2.27 ms | PASS |
 
-Ten times the graph moves the p50 by nothing and the p99 from 35 µs to
-202 µs — still a factor of 25 inside the target. The p50 not moving is the
-expected shape for an LSM point read: the extra data adds levels, not
-work per lookup, and the p99 is where the extra levels show up.
+Read cold (no snapshot in memory), ten times the graph moves the p50 by
+nothing and the p99 from 35 µs to 213 µs — the expected shape for an LSM
+point read: the extra data adds levels, not work per lookup, and the p99
+is where the extra levels show up. The warm figure in the table is worse
+for a different reason; see "These are warm numbers" below.
 
-Post's p99 is four times its p50 because Post bodies are full size: the
-generator draws lengths from an exponential with mean 120 capped at 2000,
-so the tail of the latency distribution is the tail of the value-size
-distribution.
+The scale-1 rows are from 2026-11-27, each the second run on a warm OS
+page cache. The first run of a label after the SF10 store had been read
+was 6–9× slower at p50 (Post 132 µs, Comment 160 µs) — the store's files
+had been evicted, and that is what a cold page cache costs, not the
+engine. The 2026-09-08 run had put Post's p99 at 98 µs, four times its
+p50, and attributed it to full-size Post bodies; that tail did not
+reproduce here (28 µs).
 
 ## NFR-4 — 2-hop bounded expansion, fan-out ≤ 1k
 
@@ -147,17 +151,66 @@ Target: p99 < 50 ms.
 
 | Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
 |---|---|---|---|---|---|
-| KNOWS from :Person | 1000 | 435 µs | 2.04 ms | 1398.7 | PASS |
+| KNOWS from :Person | 1000 | 46 µs | 196 µs | 1398.7 | PASS |
 
 ### scale 10
 
 | Edge type | Seeds | p50 | p99 | Reached / seed | Verdict |
 |---|---|---|---|---|---|
-| KNOWS from :Person | 1000 | 527 µs | 2.20 ms | 1671.2 | PASS |
+| KNOWS from :Person | 1000 | 95–370 µs | 2.33–3.36 ms | 1671.2 | PASS |
 
 The measurement is bounded by the fan-out cap, not by the graph, which is
-the point of the NFR: ten times the vertices costs 21% more because each
-seed reaches 19% more vertices, not because the graph got bigger.
+the point of the NFR: each seed reaches 19% more vertices at ten times the
+vertices. The p99 at scale 10 is memory, as for NFR-1 below.
+
+### These are warm numbers, and at scale 10 the snapshot is not free
+
+Every figure above is taken with the Tier-1 snapshot rebuilt on open. The
+earlier set was not — see the note under the query workload — and the
+expansion additionally read raw adjacency cursors rather than the tiered
+path a query takes, which is the path NFR-4 is a claim about.
+
+Re-measured 2026-11-27 on the same machine, 1000 seeds, both builds back
+to back on one store each; "warm" also waits for the walk-table build to
+finish before timing (45 s at SF1, 9 m 8 s at SF10), so no round shares
+the cores with it.
+
+| | cold | warm |
+|---|---|---|
+| NFR-1 p50 / p99 @ SF1 | 19 µs / 52 µs | 20 µs / 29 µs |
+| NFR-4 p50 / p99 @ SF1 | 389 µs / 2.96 ms | **46 µs / 196 µs** |
+| NFR-1 p50 / p99 @ SF10 | 24 µs / 213 µs | **317 µs / 1.49 ms**; 89 µs / 2.27 ms |
+| NFR-4 p50 / p99 @ SF10 | 1.36 ms / 17.35 ms | **95 µs / 3.36 ms**; 370 µs / 2.33 ms |
+
+The two warm SF10 figures are two runs of the same build on the same
+store (walk-table waits 9 m 8 s and 8 m 27 s). They disagree by up to 4×
+at p50, which is what a memory-bound machine looks like; one run is not
+a number at this scale.
+
+The vertices reached are identical in every case — 1,398,654 at SF1 and
+1,671,173 at SF10 — so the tiered path returns the same neighbours, not
+merely faster ones.
+
+An earlier warm set (2026-09-10: NFR-4 324 µs / 1.14 ms at SF1, 455 µs /
+2.95 ms at SF10) was taken through the FORA sampler's old pin eviction,
+which scanned every pinned run on each open past a 1024 cap. Eviction is
+now O(1) and the default cap 65,536 (`internal/server/sampler.go`), which
+is most of the difference.
+
+**NFR-1 got worse at scale 10, and it does not read the snapshot at all.**
+A point property read goes straight to Badger; the Ring holds only
+adjacency. What changed is memory: a snapshot of 158M edges plus its walk
+tables is a multi-gigabyte arena competing with Badger's block cache on
+an 18 GiB machine, so point reads fault to disk more often. The p50 moved
+24 µs → 89–317 µs and the p99 213 µs → 1.5–2.3 ms, and NFR-4's p99 is
+held up by the same pressure even as its p50 fell four- to fourteen-fold.
+
+That is the trade the Ring makes at this size, and it is worth stating
+plainly: **adjacency-heavy work gets much faster, point reads get slower,
+and the crossover depends on how much memory the machine has.** Both
+NFRs still pass — NFR-1's p99 by a factor of two — so it does not
+change a verdict here, but on a machine with less headroom, or a
+snapshot larger relative to it, it would be the first thing to measure.
 
 Only a homogeneous edge type gives a real two-hop measurement. `HAS_TAG`
 from `:Post` reaches Tags on the first hop and nothing on the second,

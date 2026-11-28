@@ -244,7 +244,7 @@ func nfr(args []string) int {
 		*samples = 1
 	}
 
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -254,6 +254,10 @@ func nfr(args []string) int {
 			log.Printf("close: %v", err)
 		}
 	}()
+	if err := waitWalkTables(n); err != nil {
+		log.Printf("walk tables: %v", err)
+		return 1
+	}
 
 	cat := n.Catalog()
 	lid, err := cat.EnsureLabel(*label)
@@ -266,6 +270,24 @@ func nfr(args []string) int {
 		log.Printf("edge type %s: %v", *etype, err)
 		return 1
 	}
+
+	// The 2-hop expansion reads through the sampler, which is the TIERED
+	// path -- the Ring where it covers a vertex, Badger where it does not.
+	// Reading raw adjacency cursors instead would measure the storage
+	// layer rather than what an expansion in a query actually costs, and
+	// NFR-4 is a statement about the latter.
+	//
+	// NFR-1 is left on the direct read: "point vertex/property read" is a
+	// storage metric, and properties do not live in the Ring at all.
+	// Restricted to the named edge type, so --type still means what it
+	// says: a sampler opened over every type would expand along all of
+	// them and report a fan-out the flag never asked for.
+	smp, _, err := n.OpenSampler([]uint16{eid}, 0)
+	if err != nil {
+		log.Printf("open sampler: %v", err)
+		return 1
+	}
+	defer smp.Close()
 
 	seeds, err := sampleSeeds(n, lid, *samples)
 	if err != nil {
@@ -300,7 +322,7 @@ func nfr(args []string) int {
 	var reached int64
 	for _, vid := range seeds {
 		start := time.Now()
-		got, err := expand2(n, vid, eid, *fanout)
+		got, err := expand2(smp, vid, *fanout)
 		hop = append(hop, time.Since(start))
 		if err != nil {
 			log.Printf("expansion from %d: %v", vid, err)
@@ -418,14 +440,40 @@ func readVertex(n *server.Node, vid uint64, props []uint16) (int64, error) {
 // returns how many distinct vertices the second hop reached. The cap is
 // NFR-4's own: it names a bounded expansion, and an uncapped one over a
 // hub would measure the hub's degree rather than the traversal.
-func expand2(n *server.Node, src uint64, etype uint16, fanout int) (int, error) {
-	first, err := neighbours(n, src, etype, fanout)
+func expand2(smp *server.RingSampler, src uint64, fanout int) (int, error) {
+	first := neighbours(smp, src, fanout)
+	seen := make(map[uint64]struct{}, len(first)*8)
+	for _, v := range first {
+		for _, w := range neighbours(smp, v, fanout) {
+			seen[w] = struct{}{}
+		}
+	}
+	return len(seen), smp.Err()
+}
+
+func neighbours(smp *server.RingSampler, src uint64, limit int) []uint64 {
+	out := make([]uint64, 0, min(limit, 16))
+	smp.OutNeighbors(src, func(w uint64) bool {
+		out = append(out, w)
+		return len(out) < limit
+	})
+	return out
+}
+
+// expand2Direct is expand2 over raw adjacency cursors -- the storage
+// layer, not the tiered path. Only the stampede's W1 loop uses it, because
+// that is the path docs/m4-exit-gate.md's leg 3 was measured on; moving it
+// onto the sampler changes what those pasted numbers mean and needs the
+// products run repeated. It is the slower path, so a PASS on it is not
+// flattered.
+func expand2Direct(n *server.Node, src uint64, etype uint16, fanout int) (int, error) {
+	first, err := directNeighbours(n, src, etype, fanout)
 	if err != nil {
 		return 0, err
 	}
 	seen := make(map[uint64]struct{}, len(first)*8)
 	for _, v := range first {
-		second, err := neighbours(n, v, etype, fanout)
+		second, err := directNeighbours(n, v, etype, fanout)
 		if err != nil {
 			return 0, err
 		}
@@ -436,7 +484,7 @@ func expand2(n *server.Node, src uint64, etype uint16, fanout int) (int, error) 
 	return len(seen), nil
 }
 
-func neighbours(n *server.Node, src uint64, etype uint16, limit int) ([]uint64, error) {
+func directNeighbours(n *server.Node, src uint64, etype uint16, limit int) ([]uint64, error) {
 	c, err := n.Store().NewAdjCursor(0, n.PID(), src, etype)
 	if err != nil {
 		return nil, err
@@ -610,6 +658,10 @@ func query(args []string) int {
 			log.Printf("close: %v", err)
 		}
 	}()
+	if err := waitWalkTables(n); err != nil {
+		log.Printf("walk tables: %v", err)
+		return 1
+	}
 
 	if *repeat < 1 {
 		*repeat = 1
@@ -796,7 +848,11 @@ func ssppr(args []string) int {
 		*repeat = 1
 	}
 
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, InMemory: *data == ""})
+	// Rebuilt, not merely opened: OpenSampler only builds a tiered source
+	// when a snapshot exists, so without this FORA samples straight out of
+	// Badger and the walk-table fast path it is designed around is absent
+	// entirely.
+	n, err := openForRead(*data)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -806,6 +862,10 @@ func ssppr(args []string) int {
 			log.Printf("close: %v", err)
 		}
 	}()
+	if err := waitWalkTables(n); err != nil {
+		log.Printf("walk tables: %v", err)
+		return 1
+	}
 
 	// A pinned cost ratio, so repeated runs are comparable. A learning
 	// tuner would make run 20 do different work than run 1 and turn the

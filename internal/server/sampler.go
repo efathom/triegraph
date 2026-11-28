@@ -38,10 +38,15 @@ var _ analytics.NeighborSampler = (*RingSampler)(nil)
 // PIN LIFETIME. Every path-1 run holds one arena pin for as long as it is
 // memoized, so a run pins the snapshot arena for its whole walk phase. That
 // is safe by construction -- RebuildSnapshot may swap the snapshot, and the
-// old mapping survives until its last pin drops -- but it is a real memory
-// commitment, so maxPinnedRuns bounds how many are held and eviction drops
-// the least recently USED run (every lookup, hit or miss, refreshes the
-// run's use stamp). Least-recently-OPENED would be the wrong policy here:
+// old mapping survives until its last pin drops. One pin keeps the old
+// mapping alive exactly as long as a thousand do, so the cap does not bound
+// that; what it bounds is the per-run bookkeeping (a RunView, a sampleRun
+// and a map entry, ~200 bytes). maxPinnedRuns caps how many are held and
+// eviction drops the least recently USED run (every lookup, hit or miss,
+// moves the run to the front of the LRU list). The default is sized so a
+// walk phase's working set fits: at 1024, FORA on a 335k-vertex graph
+// re-opened runs 32M times and ran slower than the cold path; at 65536 it
+// re-opened 20k times and ran faster. Least-recently-OPENED would be the wrong policy here:
 // a walk phase concentrates on the same hub set for its whole life, so
 // evicting by open order evicts the hottest hubs first and re-opens them
 // immediately. Close releases all of them plus the pool, and is mandatory:
@@ -72,14 +77,17 @@ type RingSampler struct {
 	etypes   []uint16                  // the types src is configured for; see Run
 	maxPins  int
 
-	mu     sync.Mutex
-	runs   map[uint64]*sampleRun
-	pinned []uint64 // vids holding a live snapshot pin, unordered
-	// clock stamps each run's last use. A counter rather than an ordered
-	// list because the hot path is the lookup, not the eviction: stamping
-	// is O(1) per hit, and the O(len(pinned)) scan for the oldest run runs
-	// only when the cap is actually exceeded.
-	clock    uint64
+	mu   sync.Mutex
+	runs map[uint64]*sampleRun
+	// lru is every run holding a live snapshot pin, most recently used
+	// first, as an intrusive doubly-linked list through sampleRun; npinned
+	// is its length. A lookup moves its run to the front and eviction
+	// takes from the back, both O(1). It used to be an unordered slice
+	// with a use stamp per run, scanned in full for the oldest on every
+	// open past the cap: ~1024 map lookups per first touch at the default
+	// cap, which made FORA's warm path slower than its cold one.
+	lru      sampleRun // sentinel: lru.next is the newest, lru.prev the oldest
+	npinned  int
 	pool     *arena.Pool
 	pinnedAr map[*arena.Arena]bool // materialization segments we hold pins on
 	fastHits uint64
@@ -98,6 +106,12 @@ type RingSampler struct {
 	drifted  bool
 	walkHits uint64
 	walkMiss uint64
+
+	// evictions and evictExamined count evicted runs and the candidates
+	// looked at to find them; evictStats reports them to tests, which pin
+	// that eviction is O(1) per run.
+	evictions     uint64
+	evictExamined uint64
 }
 
 var _ analytics.WalkSampler = (*RingSampler)(nil)
@@ -187,9 +201,10 @@ func (s *RingSampler) WalkTableMisses() uint64 {
 type sampleRun struct {
 	view *index.RunView // path 1
 	keys []uint64       // path 2
-	// used is the clock tick of this run's last lookup; eviction drops the
-	// smallest.
-	used uint64
+	// vid, prev and next place a path-1 run on the sampler's LRU list;
+	// prev and next are nil for a run not on it (path 2, empty).
+	vid        uint64
+	prev, next *sampleRun
 	// inUse is how many enumerations are currently reading this run.
 	// Eviction skips a run with inUse > 0, which is what keeps
 	// OutNeighbors from reading through a view that a re-entrant open
@@ -211,11 +226,15 @@ func (r *sampleRun) at(i int) uint64 {
 	return r.keys[i]
 }
 
+// DefaultMaxPinnedRuns is NewRingSampler's pin cap when it is given none:
+// ~13 MB of bookkeeping at worst. See PIN LIFETIME on RingSampler.
+const DefaultMaxPinnedRuns = 1 << 16
+
 // NewRingSampler builds a sampler over src. maxPinnedRuns bounds how many
-// snapshot pins are held concurrently; <= 0 means a default of 1024.
+// snapshot pins are held concurrently; <= 0 means DefaultMaxPinnedRuns.
 func NewRingSampler(src exec.CursorSource, maxPinnedRuns int) *RingSampler {
 	if maxPinnedRuns <= 0 {
-		maxPinnedRuns = 1024
+		maxPinnedRuns = DefaultMaxPinnedRuns
 	}
 	s := &RingSampler{
 		src:      src,
@@ -223,6 +242,7 @@ func NewRingSampler(src exec.CursorSource, maxPinnedRuns int) *RingSampler {
 		runs:     map[uint64]*sampleRun{},
 		pinnedAr: map[*arena.Arena]bool{},
 	}
+	s.lru.next, s.lru.prev = &s.lru, &s.lru
 	if sc, ok := src.(exec.SamplingCursorSource); ok {
 		s.sampling = sc
 	}
@@ -394,7 +414,7 @@ func (s *RingSampler) FastPathHits() uint64 {
 func (s *RingSampler) PinnedRuns() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.pinned)
+	return s.npinned
 }
 
 // MaterializedRuns counts successful path-2 allocations: vertices drained
@@ -468,7 +488,8 @@ func (s *RingSampler) Close() {
 		}
 	}
 	s.runs = map[uint64]*sampleRun{}
-	s.pinned = nil
+	s.lru.next, s.lru.prev = &s.lru, &s.lru
+	s.npinned = 0
 	for a := range s.pinnedAr {
 		a.Unpin()
 	}
@@ -491,9 +512,11 @@ func (s *RingSampler) getLocked(v uint64) *sampleRun {
 	if s.closed {
 		return nil
 	}
-	s.clock++
 	if r, ok := s.runs[v]; ok {
-		r.used = s.clock
+		if r.next != nil {
+			s.lruUnlink(r)
+			s.lruPushFront(r)
+		}
 		return r
 	}
 	if s.sampling != nil {
@@ -503,13 +526,13 @@ func (s *RingSampler) getLocked(v uint64) *sampleRun {
 				// that holds no pin, the way a materialised empty run
 				// would, so it never counts against the pin cap.
 				view.Release()
-				r := &sampleRun{used: s.clock}
+				r := &sampleRun{}
 				s.runs[v] = r
 				return r
 			}
-			r := &sampleRun{view: view, used: s.clock}
+			r := &sampleRun{view: view, vid: v}
 			s.runs[v] = r
-			s.pinned = append(s.pinned, v)
+			s.lruPushFront(r)
 			s.fastHits++
 			// Excluded from its own eviction: the run is pinned and in the
 			// map but not yet in use, so at a small cap with every other
@@ -527,7 +550,7 @@ func (s *RingSampler) getLocked(v uint64) *sampleRun {
 		}
 		return nil
 	}
-	r := &sampleRun{keys: keys, used: s.clock}
+	r := &sampleRun{keys: keys}
 	s.runs[v] = r
 	return r
 }
@@ -608,7 +631,7 @@ func (s *RingSampler) evictLocked() { s.evict(0, false) }
 // its caller. s.mu must be held.
 //
 // That run needs holding out because it is not protected by anything else.
-// It is already in s.runs and s.pinned, so it is a normal LRU candidate,
+// It is already in s.runs and on s.lru, so it is a normal LRU candidate,
 // but inUse is still 0 -- acquire only marks it AFTER getLocked returns,
 // and OutDegree/SampleOut never mark it at all. So at a cap where every
 // other pinned run is in use it is the ONLY candidate, and eviction
@@ -636,38 +659,43 @@ func (s *RingSampler) evictExcluding(v uint64) { s.evict(v, true) }
 // at once is a bounded memory overshoot, whereas spinning or blocking here
 // would hang the push phase that is holding them.
 func (s *RingSampler) evict(exclude uint64, hasExclude bool) {
-	for len(s.pinned) > s.maxPins {
-		oldest := -1
-		for i, v := range s.pinned {
-			if hasExclude && v == exclude {
-				continue
-			}
-			r, ok := s.runs[v]
-			if !ok {
-				oldest = i // stale bookkeeping: drop the entry
-				break
-			}
-			if r.inUse > 0 {
-				continue
-			}
-			if oldest < 0 || r.used < s.runs[s.pinned[oldest]].used {
-				oldest = i
-			}
+	// Walk from the oldest end. A run skipped here (in use, or excluded) is
+	// one a live call stack is holding, so the walk passes at most a
+	// handful of them per eviction, and a pass that reaches the sentinel
+	// has found nothing evictable and stops.
+	r := s.lru.prev
+	for s.npinned > s.maxPins && r != &s.lru {
+		s.evictExamined++
+		prev := r.prev
+		if r.inUse > 0 || (hasExclude && r.vid == exclude) {
+			r = prev
+			continue
 		}
-		if oldest < 0 {
-			// Every pinned run is being read or is the one just opened;
-			// evict nothing. This is also what makes the loop terminate:
-			// each iteration either removes an entry from s.pinned or
-			// returns here.
-			return
-		}
-		v := s.pinned[oldest]
-		s.pinned = append(s.pinned[:oldest], s.pinned[oldest+1:]...)
-		if r, ok := s.runs[v]; ok {
-			if r.view != nil {
-				r.view.Release()
-			}
-			delete(s.runs, v)
-		}
+		s.evictions++
+		s.lruUnlink(r)
+		r.view.Release()
+		delete(s.runs, r.vid)
+		r = prev
 	}
+}
+
+func (s *RingSampler) lruPushFront(r *sampleRun) {
+	r.prev, r.next = &s.lru, s.lru.next
+	s.lru.next.prev = r
+	s.lru.next = r
+	s.npinned++
+}
+
+func (s *RingSampler) lruUnlink(r *sampleRun) {
+	r.prev.next, r.next.prev = r.next, r.prev
+	r.prev, r.next = nil, nil
+	s.npinned--
+}
+
+// evictStats reports how many runs eviction has dropped and how many
+// candidates it examined to find them.
+func (s *RingSampler) evictStats() (evictions, examined uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evictions, s.evictExamined
 }
