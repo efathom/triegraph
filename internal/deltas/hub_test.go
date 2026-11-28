@@ -94,22 +94,37 @@ func TestANonVectorPropertyIsIgnored(t *testing.T) {
 	}
 }
 
-// A delete carries no value, so a delete is a feature delete exactly when
-// the property has been seen as a vector on this partition.
-func TestDeletingAKnownFeaturePropertyIsAFeatureDelete(t *testing.T) {
+// A delete carries no value, so whether the property was a vector is
+// unknown here. Every property delete is reported; one for a property that
+// is no feature group is filtered out by name at subscription time (§5.1).
+func TestDeletingAPropertyIsAFeatureDelete(t *testing.T) {
 	h := NewHub(entries(16))
 	_, enc := vec4()
 	h.Apply(Batch{PID: 1, TS: 10, Ops: []kv.Op{{Key: kv.VertexPropKey(1, 77, 5), Val: enc}}})
 	h.Apply(Batch{PID: 1, TS: 11, Ops: []kv.Op{
 		{Key: kv.VertexPropKey(1, 78, 5), Delete: true},
-		{Key: kv.VertexPropKey(1, 78, 6), Delete: true}, // never a vector
+		{Key: kv.VertexPropKey(1, 78, 6), Delete: true}, // never a vector: reported, filtered later
 	}})
 	out, _, _ := h.Ring(1).Since(10, entries(10))
-	if len(out) != 1 {
-		t.Fatalf("got %d entries, want one feature delete: %+v", len(out), out)
+	if len(out) != 2 {
+		t.Fatalf("got %d entries, want two feature deletes: %+v", len(out), out)
 	}
-	if e := out[0]; e.Kind != KindFeature || !e.Del || e.VID != 78 || e.Prop != 5 || e.TS != 11 || e.Row != nil {
-		t.Fatalf("feature delete = %+v", e)
+	for i, prop := range []uint16{5, 6} {
+		if e := out[i]; e.Kind != KindFeature || !e.Del || e.VID != 78 || e.Prop != prop || e.TS != 11 || e.Row != nil || e.Dims != 0 {
+			t.Errorf("feature delete %d = %+v", i, e)
+		}
+	}
+}
+
+// After a restart or a snapshot install the hub has seen no writes, yet a
+// delete of a vector written before then must still reach the trainer, or
+// it keeps a ghost row.
+func TestAFreshHubReportsADeleteOfAPropertyItNeverSawWritten(t *testing.T) {
+	h := NewHub(entries(16))
+	h.Apply(Batch{PID: 1, TS: 21, Ops: []kv.Op{{Key: kv.VertexPropKey(1, 2000, 5), Delete: true}}})
+	out, _, _ := h.Ring(1).Since(20, entries(10))
+	if len(out) != 1 || out[0].Kind != KindFeature || !out[0].Del || out[0].VID != 2000 || out[0].Prop != 5 {
+		t.Fatalf("delete on a fresh hub: %+v", out)
 	}
 }
 
@@ -136,20 +151,6 @@ func TestABornPartitionStartsAtTheSplitTimestamp(t *testing.T) {
 	}
 	if _, resync, _ := r.Since(299, entries(10)); !resync {
 		t.Error("since 299 on a ring born at 300 did not resync")
-	}
-}
-
-// The child inherits what its parent knows are features, so deleting a
-// vector property after the split is still reported.
-func TestABornPartitionKnowsItsParentsFeatures(t *testing.T) {
-	h := NewHub(entries(16))
-	_, enc := vec4()
-	h.Apply(Batch{PID: 1, TS: 10, Ops: []kv.Op{{Key: kv.VertexPropKey(1, 2000, 5), Val: enc}}})
-	h.Apply(Batch{PID: 2, TS: 20, Topology: &Topology{Kind: TopologyBorn, Other: 1, At: 1000}})
-	h.Apply(Batch{PID: 2, TS: 21, Ops: []kv.Op{{Key: kv.VertexPropKey(2, 2000, 5), Delete: true}}})
-	out, _, _ := h.Ring(2).Since(20, entries(10))
-	if len(out) != 1 || out[0].Kind != KindFeature || !out[0].Del {
-		t.Fatalf("delete on the child after a split: %+v", out)
 	}
 }
 

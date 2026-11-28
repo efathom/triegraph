@@ -32,27 +32,16 @@ type Topology struct {
 	At    uint64
 }
 
-// vecShape is a feature property's element type and dimension, as last
-// written.
-type vecShape struct {
-	dtype uint8
-	dims  uint32
-}
-
 // Hub is one Ring per partition, fed from the apply path.
 type Hub struct {
 	capacity int
 	mu       sync.Mutex
 	cond     *sync.Cond
 	rings    map[uint32]*Ring
-	// features is, per partition, every property id seen with a vector
-	// value. A delete op carries no value, so this is how a delete is
-	// known to be a feature delete. Guarded by mu.
-	features map[uint32]map[uint16]vecShape
 }
 
 func NewHub(capacityBytes int) *Hub {
-	h := &Hub{capacity: capacityBytes, rings: map[uint32]*Ring{}, features: map[uint32]map[uint16]vecShape{}}
+	h := &Hub{capacity: capacityBytes, rings: map[uint32]*Ring{}}
 	h.cond = sync.NewCond(&h.mu)
 	return h
 }
@@ -61,10 +50,6 @@ func NewHub(capacityBytes int) *Hub {
 func (h *Hub) Ring(pid uint32) *Ring {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.ringLocked(pid)
-}
-
-func (h *Hub) ringLocked(pid uint32) *Ring {
 	r, ok := h.rings[pid]
 	if !ok {
 		r = NewRing(h.capacity)
@@ -133,10 +118,8 @@ func (h *Hub) Apply(b Batch) {
 		h.applyTopology(b, *t)
 		return
 	}
-	h.mu.Lock()
-	r := h.ringLocked(b.PID)
-	es := h.entriesLocked(b)
-	h.mu.Unlock()
+	r := h.Ring(b.PID)
+	es := decode(b)
 	if len(es) == 0 {
 		r.advance(b.NewestTS)
 		return
@@ -145,16 +128,7 @@ func (h *Hub) Apply(b Batch) {
 }
 
 func (h *Hub) applyTopology(b Batch, t Topology) {
-	h.mu.Lock()
-	r := h.ringLocked(b.PID)
-	// What one side knew were features, the other now holds rows of: a
-	// child gets its parent's, an acceptor its donor's. Without this a
-	// delete of a vector written before the split goes unreported.
-	switch t.Kind {
-	case TopologyBorn, TopologyMergedFrom:
-		h.learnLocked(b.PID, h.features[t.Other])
-	}
-	h.mu.Unlock()
+	r := h.Ring(b.PID)
 	if t.Kind == TopologyBorn {
 		r.Reset(b.TS)
 		r.advance(b.NewestTS)
@@ -163,27 +137,15 @@ func (h *Hub) applyTopology(b Batch, t Topology) {
 	r.apply([]Entry{{TS: b.TS, Kind: KindTopology, Topo: t.Kind, Other: t.Other, At: t.At}}, b.NewestTS)
 }
 
-func (h *Hub) learnLocked(pid uint32, from map[uint16]vecShape) {
-	if len(from) == 0 {
-		return
-	}
-	m := h.features[pid]
-	if m == nil {
-		m = map[uint16]vecShape{}
-		h.features[pid] = m
-	}
-	for p, s := range from {
-		if _, ok := m[p]; !ok {
-			m[p] = s
-		}
-	}
-}
-
-// entriesLocked decodes a batch's ops. Edges are TagAdjOut only: the
-// in-edge row is the same edge seen from the other end. A property op is
-// a feature when its value is a vector -- the rule buildGroups uses -- or
-// when it deletes a property this partition has seen as a vector.
-func (h *Hub) entriesLocked(b Batch) []Entry {
+// decode decodes a batch's ops. Edges are TagAdjOut only: the in-edge
+// row is the same edge seen from the other end. A property write is a
+// feature when its value is a vector -- the rule buildGroups uses. Every
+// property delete is a feature delete: the op carries no value, and a
+// set of "properties seen as vectors" would be empty after a restart or
+// snapshot install, losing the delete of a row written before it. A
+// delete for a property that is no feature group is filtered out by name
+// at subscription time (design §5.1).
+func decode(b Batch) []Entry {
 	var es []Entry
 	for _, op := range b.Ops {
 		if len(op.Key) <= kv.PIDLen {
@@ -197,7 +159,7 @@ func (h *Hub) entriesLocked(b Batch) []Entry {
 			_, _, src, etype, dst, _ := kv.ParseAdjKey(op.Key)
 			es = append(es, Entry{TS: b.TS, Src: src, Dst: dst, EType: etype, Del: op.Delete})
 		case kv.TagVertexProp:
-			if e, ok := h.featureLocked(b.PID, b.TS, op); ok {
+			if e, ok := feature(b.TS, op); ok {
 				es = append(es, e)
 			}
 		}
@@ -205,18 +167,14 @@ func (h *Hub) entriesLocked(b Batch) []Entry {
 	return es
 }
 
-func (h *Hub) featureLocked(pid uint32, ts uint64, op kv.Op) (Entry, bool) {
+func feature(ts uint64, op kv.Op) (Entry, bool) {
 	if len(op.Key) != kv.PropKeyLen {
 		return Entry{}, false
 	}
 	vid := binary.BigEndian.Uint64(op.Key[kv.HdrLen:])
 	prop := binary.BigEndian.Uint16(op.Key[kv.HdrLen+8:])
 	if op.Delete {
-		s, ok := h.features[pid][prop]
-		if !ok {
-			return Entry{}, false
-		}
-		return Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, DType: s.dtype, Dims: s.dims, Del: true}, true
+		return Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, Del: true}, true
 	}
 	if len(op.Val) == 0 || op.Val[0] != exec.VectorTag {
 		return Entry{}, false
@@ -229,10 +187,7 @@ func (h *Hub) featureLocked(pid uint32, ts uint64, op kv.Op) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	s := vecShape{dtype: uint8(dt), dims: uint32(dims)}
-	h.learnLocked(pid, map[uint16]vecShape{prop: s})
-	h.features[pid][prop] = s
 	// AsVector copies out of the decoded value, so the row is the hub's
 	// own and outlives the op, which belongs to the state machine.
-	return Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, DType: s.dtype, Dims: s.dims, Row: data}, true
+	return Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, DType: uint8(dt), Dims: uint32(dims), Row: data}, true
 }

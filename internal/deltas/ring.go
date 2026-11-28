@@ -7,6 +7,7 @@ package deltas
 import (
 	"context"
 	"sync"
+	"unsafe"
 )
 
 // Kind says which of Entry's field groups is meaningful.
@@ -42,7 +43,7 @@ type Entry struct {
 	VID  uint64 // KindFeature
 	At   uint64 // KindTopology
 	Row  []byte // KindFeature; nil when Del
-	Dims uint32 // KindFeature
+	Dims uint32 // KindFeature; 0 when Del
 	// Other is the partition on the other side of a split or merge.
 	Other uint32 // KindTopology
 	EType uint16 // KindEdge
@@ -51,14 +52,14 @@ type Entry struct {
 	// Del is an edge deleted (KindEdge) or a feature row gone
 	// (KindFeature).
 	Del   bool
-	DType uint8        // KindFeature: exec.VecDType
+	DType uint8        // KindFeature: exec.VecDType; 0 when Del
 	Topo  TopologyKind // KindTopology
 }
 
 // EntryBytes is what an entry costs against the ring's bound before its
-// row (design §5.1). It undercounts the 80-byte struct slightly, which
-// matters only to an edge-only ring, and those stay far under the bound.
-const EntryBytes = 64
+// row: the struct's real size, so the bound is the memory the ring holds
+// whether it carries edges or feature rows.
+const EntryBytes = int(unsafe.Sizeof(Entry{}))
 
 func (e *Entry) cost() int { return EntryBytes + len(e.Row) }
 

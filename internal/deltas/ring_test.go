@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // entries is n edge entries' worth of ring bytes.
@@ -147,5 +148,17 @@ func TestResetMarksEverythingBeforeItAsLost(t *testing.T) {
 	}
 	if _, resync, _ := r.Since(21, entries(10)); !resync {
 		t.Error("a subscriber lapped after the reset was not told to resync")
+	}
+}
+
+// The bound counts what an entry really occupies, so a ring of edges is
+// held to its bytes as honestly as a ring of feature rows.
+func TestAnEntryCostsItsRealSize(t *testing.T) {
+	if want := int(unsafe.Sizeof(Entry{})); EntryBytes != want {
+		t.Fatalf("EntryBytes = %d, an Entry is %d bytes", EntryBytes, want)
+	}
+	e := Entry{Kind: KindFeature, Row: make([]byte, 400)}
+	if got := e.cost(); got != EntryBytes+400 {
+		t.Errorf("a 400-byte row costs %d, want %d", got, EntryBytes+400)
 	}
 }
