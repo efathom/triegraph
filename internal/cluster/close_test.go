@@ -20,8 +20,8 @@ import (
 // notifies with none.
 func countCloses(n *Node) *atomic.Int64 {
 	var c atomic.Int64
-	n.OnApply(func(pid uint32, ts uint64, ops []kv.Op) {
-		if len(ops) == 0 {
+	n.OnApply(func(e ApplyEvent) {
+		if len(e.Ops) == 0 && e.Topology == nil {
 			c.Add(1)
 		}
 	})

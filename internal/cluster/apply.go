@@ -496,17 +496,3 @@ func (n *Node) appliedIndex(pid uint32) uint64 {
 	i, _ := n.readAppliedIndex(pid)
 	return i
 }
-
-// deleteOps mirrors moved rows as deletes under their previous partition,
-// for listeners: a split or merge takes the rows out of one partition as
-// surely as it puts them in another.
-func deleteOps(moved []kv.Op, oldPID uint32) []kv.Op {
-	out := make([]kv.Op, 0, len(moved))
-	for _, op := range moved {
-		if op.Delete {
-			continue
-		}
-		out = append(out, kv.Op{Key: kv.RewritePID(op.Key, oldPID), Delete: true})
-	}
-	return out
-}

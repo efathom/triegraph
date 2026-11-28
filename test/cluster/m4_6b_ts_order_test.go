@@ -45,12 +45,12 @@ func TestConcurrentWritersFromEveryNodeLandInTimestampOrder(t *testing.T) {
 		mu  sync.Mutex
 		tss []uint64
 	)
-	nodes[0].OnApply(func(pid uint32, ts uint64, _ []kv.Op) {
-		if pid != 1 {
+	nodes[0].OnApply(func(e cluster.ApplyEvent) {
+		if e.PID != 1 {
 			return
 		}
 		mu.Lock()
-		tss = append(tss, ts)
+		tss = append(tss, e.TS)
 		mu.Unlock()
 	})
 

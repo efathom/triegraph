@@ -90,6 +90,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		return err
 	}
 	newPID, splitAt := c.GetNewPid(), c.GetSplitAt()
+	reportSplit := false
 	r, err := n.Range(pid)
 	if err != nil {
 		return err
@@ -152,11 +153,13 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
 		n.setNewestTS(newPID, childL)
-		// The rows now exist in newPID and, once step 4 runs, not in pid.
-		// Both sides are reported here, where the moved set is in hand;
-		// step 4's DeleteRange yields no ops to report from.
-		n.notifyApplied(newPID, c.GetStoreTs(), index, moved)
-		n.notifyApplied(pid, c.GetStoreTs(), index, deleteOps(moved, pid))
+		// The child is reported here, after its L is set. The parent is
+		// reported once its own applied state has landed (step 5), so its
+		// NewestTS covers the split. Neither carries the moved rows: they
+		// are a copy under a new partition id, not edge changes.
+		n.emit(newPID, c.GetStoreTs(), index, nil,
+			&Topology{Kind: TopologyBorn, Other: pid, At: splitAt})
+		reportSplit = true
 	}
 
 	// STEP 2: the new group. Same voters: the data is already on all of
@@ -195,7 +198,14 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		n.cfg.NodeID, pid, splitAt, newPID, splitAt, oldHi)
 
 	// STEP 5: done, and only now.
-	return n.recordApplied(pid, index, c.GetStoreTs())
+	if err := n.recordApplied(pid, index, c.GetStoreTs()); err != nil {
+		return err
+	}
+	if reportSplit {
+		n.emit(pid, c.GetStoreTs(), index, nil,
+			&Topology{Kind: TopologySplit, Other: newPID, At: splitAt})
+	}
+	return nil
 }
 
 // Partitions lists the partitions this node currently hosts, ascending.

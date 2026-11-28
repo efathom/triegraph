@@ -263,14 +263,17 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
-		n.notifyApplied(pid, c.GetStoreTs(), index, moved)
-		n.notifyApplied(from, c.GetStoreTs(), index, deleteOps(moved, from))
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
 		}); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 		}
+		// Topology only: the moved rows are a copy under the acceptor's
+		// id, not edge changes. The acceptor's L advanced with the
+		// bookkeeping above; the donor's did not, and its event says so.
+		n.emit(pid, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedFrom, Other: from})
+		n.emit(from, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedInto, Other: pid})
 		log.Printf("cluster: node %d: partition %d absorbed partition %d; now holds [%d,%d)",
 			n.cfg.NodeID, pid, from, widened.Lo, widened.Hi)
 	} else if from == pid {

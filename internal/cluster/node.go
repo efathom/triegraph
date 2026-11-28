@@ -239,12 +239,43 @@ func Open(cfg Config) (*Node, error) {
 	return n, nil
 }
 
-// ApplyListener observes applied batches: the partition, the store
-// timestamp the batch landed at (the log index on an unmanaged store, so
-// it still orders within a partition), and the ops. A split or merge
-// reports the rows it moved as inserts under the receiving partition and
-// deletes under the giving one.
-type ApplyListener func(pid uint32, storeTS uint64, ops []kv.Op)
+// TopologyKind says which side of a split or merge an event reports.
+type TopologyKind uint8
+
+const (
+	TopologySplit      TopologyKind = iota + 1 // on the parent: Other = new pid, At = split vid
+	TopologyBorn                               // on the child:  Other = parent,  At = split vid
+	TopologyMergedFrom                         // on the acceptor: Other = donor
+	TopologyMergedInto                         // on the donor:    Other = acceptor
+)
+
+// Topology is a split or merge as a listener sees it: which partitions
+// are related and where, never the rows that moved. Rows move by copy
+// under a new partition id, so mirroring them as ops would hand a
+// consumer thousands of events that change no edge in the graph.
+type Topology struct {
+	Kind  TopologyKind
+	Other uint32
+	At    uint64
+}
+
+// ApplyEvent is one applied batch on one partition.
+type ApplyEvent struct {
+	PID uint32
+	// TS is the store timestamp the batch landed at (the log index on an
+	// unmanaged store, so it still orders within a partition).
+	TS uint64
+	// Ops is nil for a topology or close event.
+	Ops []kv.Op
+	// NewestTS is the partition's L after this batch: time on it has
+	// reached this value. Zero on an unmanaged store.
+	NewestTS uint64
+	// Topology is set for split and merge events only.
+	Topology *Topology
+}
+
+// ApplyListener observes applied batches.
+type ApplyListener func(ApplyEvent)
 
 // OnApply registers a listener. It runs on the group's apply goroutine,
 // after the batch is durable and before the next entry applies, so it
@@ -276,9 +307,15 @@ func (n *Node) notifyInstalled(pid uint32, ts uint64) {
 	}
 }
 
-// notifyApplied tells every listener about a landed batch. ts is the
-// store timestamp, or the log index where the store has none.
+// notifyApplied tells every listener about a landed batch. It must run
+// after the batch's L is set, so the event's NewestTS covers the batch.
 func (n *Node) notifyApplied(pid uint32, storeTS, index uint64, ops []kv.Op) {
+	n.emit(pid, storeTS, index, ops, nil)
+}
+
+// emit builds and delivers one event. storeTS is the store timestamp, or
+// the log index where the store has none.
+func (n *Node) emit(pid uint32, storeTS, index uint64, ops []kv.Op, topo *Topology) {
 	n.mu.RLock()
 	ls := n.listeners
 	n.mu.RUnlock()
@@ -289,8 +326,11 @@ func (n *Node) notifyApplied(pid uint32, storeTS, index uint64, ops []kv.Op) {
 	if ts == 0 {
 		ts = index
 	}
+	// A failed read leaves NewestTS at zero: "no promise", the safe side.
+	l, _ := n.newestTS(pid)
+	ev := ApplyEvent{PID: pid, TS: ts, Ops: ops, NewestTS: l, Topology: topo}
 	for _, fn := range ls {
-		fn(pid, ts, ops)
+		fn(ev)
 	}
 }
 

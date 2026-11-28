@@ -92,7 +92,18 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		}
 		s.hub.Reset(pid, ts)
 	}
-	cn.OnApply(s.hub.OnApply)
+	cn.OnApply(func(e cluster.ApplyEvent) {
+		switch {
+		case e.Topology == nil:
+			s.hub.OnApply(e.PID, e.TS, e.Ops)
+		case e.Topology.Kind == cluster.TopologyBorn:
+			// A child's ring used to be created by the moved-row inserts,
+			// dated at the split. Moved rows are no longer reported, so
+			// date its birth explicitly: a subscriber with an older cursor
+			// must resync, not read an empty ring as "nothing happened".
+			s.hub.Reset(e.PID, e.TS)
+		}
+	})
 	cn.OnSnapshotInstall(s.hub.Reset)
 	return s
 }

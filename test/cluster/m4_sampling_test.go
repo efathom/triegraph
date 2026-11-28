@@ -242,9 +242,8 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 	}
 }
 
-// GATE: a subscriber sees edges as they land, and a split reports the
-// moved edges as inserts under the new partition and deletes under the
-// old one -- the tiling a trainer's cached adjacency must follow.
+// GATE: a subscriber sees edges as they land, and a split reports no
+// moved edges (it is topology; Task 7 rewrites this test around that).
 func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	// Managed: deltas carry PD's commit timestamps, which is what keeps a
 	// cursor meaningful across the split below.
@@ -314,18 +313,30 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 		t.Fatalf("inserted edges = %v", got)
 	}
 
-	// Split at 1000: the edge from 5000 moves to partition 2.
+	// Split at 1000: the edge from 5000 moves to partition 2. A split is
+	// topology, not edges: neither partition reports the moved edge.
 	c.SplitPartition(t, 1, 2, 1000)
+	// A marker write on partition 1: the next delta on the stream must be
+	// it, with nothing deleted ahead of it.
+	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+		if err := x.CreateVertex(1, 7, []uint16{7}); err != nil {
+			return err
+		}
+		return x.SetEdgeOut(1, 7, 3, 8, 0, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	d, err := stream.Recv()
 	if err != nil {
 		t.Fatal(err)
 	}
+	ins, _ := sampling.DecodeEdges(d.GetInserted())
 	del, _ := sampling.DecodeEdges(d.GetDeleted())
-	if d.GetPartitionId() != 1 || len(del) != 1 || del[0].Src != 5000 || del[0].Dst != 1 {
-		t.Fatalf("after the split partition 1 reported %v (deleted %v), want the moved edge deleted", d, del)
+	if d.GetPartitionId() != 1 || len(del) != 0 || len(ins) != 1 || ins[0].Src != 7 {
+		t.Fatalf("after the split partition 1 reported %v (inserted %v, deleted %v), want only the marker edge", d, ins, del)
 	}
-	// Partition 2's ring was born by the split itself, with the moved rows
-	// as its first entries: nothing before them to have missed.
+	// Partition 2's ring is born at the split: a cursor from before it
+	// resyncs, and no moved edge is reported as an insert.
 	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{2}})
 	if err != nil {
 		t.Fatal(err)
@@ -334,9 +345,8 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ins, _ := sampling.DecodeEdges(d.GetInserted())
-	if d.GetPartitionId() != 2 || len(ins) != 1 || ins[0].Src != 5000 || ins[0].Dst != 1 {
-		t.Fatalf("partition 2's first delta = %v (inserted %v), want the moved edge", d, ins)
+	if ins, _ := sampling.DecodeEdges(d.GetInserted()); d.GetPartitionId() != 2 || len(ins) != 0 || !d.GetResync() {
+		t.Fatalf("partition 2's first delta = %v (inserted %v), want a resync with no moved edge", d, ins)
 	}
 }
 
