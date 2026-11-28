@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 
 	"google.golang.org/protobuf/proto"
@@ -43,8 +42,10 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	// Newest version first per key, so the first live hit is current.
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range ops {
-		if bytes.Equal(op.Key, want) && !op.Delete && len(op.Val) == 8 {
-			index = binary.BigEndian.Uint64(op.Val)
+		if bytes.Equal(op.Key, want) && !op.Delete {
+			if i, _, err := decodeAppliedState(pid, op.Val); err == nil {
+				index = i
+			}
 			break
 		}
 	}
@@ -82,15 +83,30 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
+	// The sender's L rides in its applied state, newest version first.
+	// Installing it is what keeps the ordering rule a replicated fact: a
+	// replica caught up by snapshot must refuse exactly the commands its
+	// peers refuse, so it must hold the L they hold. A legacy 8-byte value
+	// carries none, and reads as zero on every replica alike.
+	var newest uint64
+	haveApplied := false
+	want := kv.AppliedIndexKey(pid)
 	for _, op := range wb.GetOps() {
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: op.GetVersion()})
+		if !haveApplied && !op.GetDel() && bytes.Equal(op.GetKey(), want) {
+			haveApplied = true
+			if _, l, err := decodeAppliedState(pid, op.GetVal()); err == nil {
+				newest = l
+			}
+		}
 	}
 	// The index is written explicitly as well as riding in the dump: a
 	// snapshot generated before the applied-index key existed would
 	// otherwise install with no position at all.
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], index)
-	idx := kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
+	if !n.data.Managed() {
+		newest = 0
+	}
+	idx := appliedOp(pid, index, newest)
 	if !n.data.Managed() {
 		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
 			return err
@@ -115,6 +131,11 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
 		return err
 	}
+	// Set, not merely forgotten, once the rows are in: the install runs on
+	// the partition's own apply loop, so no check races it, and an
+	// unconditional set overrides whatever a concurrent NewestAppliedTS
+	// cached from the store while the prefix was dropped.
+	n.setNewestTS(pid, newest)
 	n.notifyInstalled(pid, top)
 	return nil
 }

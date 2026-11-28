@@ -258,6 +258,10 @@ func EncodeOrderableFloat64(f float64) uint64 {
 // be ahead of the data. Recovering from that number would skip entries that
 // were never applied. This one is written in the same batch as the data it
 // describes, so it cannot be ahead of it.
+//
+// Its value is the index followed by the partition's newest applied store
+// timestamp, 16 bytes big-endian; an older 8-byte value is the index alone.
+// See cluster.ErrStaleTimestamp.
 func AppliedIndexKey(pid uint32) []byte {
 	k := make([]byte, HdrLen)
 	putHdr(k, pid, TagApplyState)

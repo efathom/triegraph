@@ -25,8 +25,7 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if into == from {
 		return fmt.Errorf("%w: cannot merge partition %d into itself", ErrBadSplit, into)
 	}
-	g, err := n.group(into)
-	if err != nil {
+	if _, err := n.group(into); err != nil {
 		return err
 	}
 	if _, err := n.group(from); err != nil {
@@ -59,15 +58,9 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if err != nil {
 		return err
 	}
-	ts, err := n.commitTS(ctx, into)
-	if err != nil {
-		return err
-	}
-	cmd, err := encodeMerge(from, sealIndex, ts)
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, cmd)
+	return n.proposeFresh(ctx, into, func(ts uint64) ([]byte, error) {
+		return encodeMerge(from, sealIndex, ts)
+	})
 }
 
 // ErrSealed means the partition is closed to writes: it is being merged
@@ -81,24 +74,14 @@ func (n *Node) seal(ctx context.Context, pid uint32) (uint64, error) {
 	if idx, sealed, err := n.sealIndex(pid); err != nil || sealed {
 		return idx, err
 	}
-	g, err := n.group(pid)
-	if err != nil {
-		return 0, err
-	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
-		return 0, err
-	}
-	b, err := encodeSeal(ts)
-	if err != nil {
-		return 0, err
-	}
 	// The donor may have no leader yet -- it was born by a split moments
 	// ago, and this node is the acceptor's leader, not necessarily the
 	// donor's. raft drops a proposal made with no leader to forward it
-	// to; that is transient, and the merge is worth waiting for.
+	// to; that is transient, and the merge is worth waiting for. Each
+	// attempt takes its own timestamp (proposeFresh), so a dropped
+	// proposal's stamp is never reused after other writes have passed it.
 	for {
-		err := g.ProposeWait(ctx, b)
+		err := n.proposeFresh(ctx, pid, encodeSeal)
 		if err == nil {
 			break
 		}
@@ -125,11 +108,14 @@ func (n *Node) seal(ctx context.Context, pid uint32) (uint64, error) {
 // transactional step on this partition is rejected -- replicated state, so
 // every replica rejects the same entries.
 func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
+	// Before everything: see requireFresh.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], index)
-	return n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+	return n.landApplied(pid, index, c.GetStoreTs(), []kv.Op{
 		{Key: kv.PartitionSealedKey(pid), Val: b[:]},
-		appliedOp(pid, index),
 	})
 }
 
@@ -213,6 +199,12 @@ func (n *Node) donorRetention() time.Duration {
 // is the pivot: while it exists nothing has been absorbed; once it is gone
 // the acceptor holds the rows.
 func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
+	// Before everything, the wait for the donor's seal included: a stale
+	// merge must not park the acceptor's apply loop for a copy it will not
+	// make. See requireFresh.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
 	from := c.GetFromPid()
 	donorHasRecord, err := n.hasRangeRecord(from)
 	if err != nil {
@@ -337,6 +329,7 @@ func (n *Node) retireDonor(from uint32) error {
 	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {
 		return fmt.Errorf("drop rows: %w", err)
 	}
+	n.forgetNewestTS(from)
 	if err := n.raft.DropGroup(uint64(from)); err != nil {
 		return fmt.Errorf("drop raft log: %w", err)
 	}

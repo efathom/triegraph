@@ -20,8 +20,7 @@ var ErrBadSplit = errors.New("cluster: invalid split")
 // rows from its own copy of the data — see applySplit — so nothing is
 // transferred and there is no window in which the two halves disagree.
 func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) error {
-	g, err := n.group(pid)
-	if err != nil {
+	if _, err := n.group(pid); err != nil {
 		return err
 	}
 	if newPID == 0 || newPID == pid {
@@ -43,15 +42,9 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
-		return err
-	}
-	b, err := encodeSplit(newPID, splitAt, ts)
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeSplit(newPID, splitAt, ts)
+	})
 }
 
 // applySplit runs on EVERY replica, from the group's loop goroutine.
@@ -84,7 +77,18 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 // which is harmless — the bytes are identical, and no write can reach the
 // new one until its group is up. Only then is the old range narrowed and
 // the moved rows dropped.
+//
+// The child starts with L = the split's store timestamp, in the same batch
+// as its range record: every row it holds was moved at or below that
+// timestamp, and its first write must come after the split in the
+// timestamp order exactly as it does in time.
 func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
+	// Before everything: see requireFresh. A replay of a split that crashed
+	// part way meets the L recorded before it (its own is recorded last),
+	// so it is not mistaken for stale.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
 	newPID, splitAt := c.GetNewPid(), c.GetSplitAt()
 	r, err := n.Range(pid)
 	if err != nil {
@@ -133,11 +137,21 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
 		}
+		//
+		// The child's applied index is zero -- its own log has applied
+		// nothing -- and its L is the split's timestamp (zero on an
+		// unmanaged store).
+		childL := c.GetStoreTs()
+		if !n.data.Managed() {
+			childL = 0
+		}
 		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
+			appliedOp(newPID, 0, childL),
 		}); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
+		n.setNewestTS(newPID, childL)
 		// The rows now exist in newPID and, once step 4 runs, not in pid.
 		// Both sides are reported here, where the moved set is in hand;
 		// step 4's DeleteRange yields no ops to report from.

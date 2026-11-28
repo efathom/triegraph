@@ -195,17 +195,7 @@ func checkRange(pid uint32, r kv.VIDRange, ops []kv.Op) error {
 // which partitions it hosts, not which slice of the keyspace each holds —
 // that is PD's to decide, and PD is not necessarily running yet.
 func (n *Node) SetRange(ctx context.Context, pid uint32, r kv.VIDRange) error {
-	g, err := n.group(pid)
-	if err != nil {
-		return err
-	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
-		return err
-	}
-	b, err := encodeBatch(pid, []kv.Op{rangeOp(pid, r, 0)}, ts)
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeBatch(pid, []kv.Op{rangeOp(pid, r, 0)}, ts)
+	})
 }

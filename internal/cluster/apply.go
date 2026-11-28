@@ -76,16 +76,158 @@ func encodeSeal(storeTS uint64) ([]byte, error) {
 // a caller that sees it has exhausted the retries.
 var ErrWriteConflict = errors.New("cluster: write conflict: the state the closure read has changed")
 
+// ErrStaleTimestamp is the verdict on a command whose store timestamp is
+// not above the newest one its partition has applied (L).
+//
+// Per partition, store timestamps are strictly increasing in LOG order.
+// The proposer picks a command's timestamp before the command enters the
+// log, and two nodes proposing to one partition race between the two: a
+// write stamped 11 could apply after one stamped 12. A delta stream that
+// resumes by timestamp then skips the 11, a snapshot built at 12 misses
+// it, and a read at 12 is not repeatable. So the state machine refuses the
+// late one -- identically on every replica, since L is replicated state --
+// and the proposer takes a fresh timestamp and proposes again (see
+// proposeFresh). After this, L is a promise: nothing this partition will
+// ever apply carries a timestamp at or below it.
+var ErrStaleTimestamp = errors.New("cluster: store timestamp is not above the partition's newest applied timestamp")
+
+// appliedStateLen is the applied-state value: big-endian index || L. The
+// value written before L existed is the index alone, 8 bytes, and reads
+// as L = 0 -- no promise yet, so the first timestamped command is
+// accepted and makes one.
+const appliedStateLen = 16
+
 // appliedOp is the op that records how far a partition's data has been
-// applied. It rides in the same batch as the data it describes.
-func appliedOp(pid uint32, index uint64) kv.Op {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], index)
-	return kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
+// applied, and the newest store timestamp that application carried. It
+// rides in the same batch as the data it describes, so the index, L and
+// the rows can never disagree after a crash.
+func appliedOp(pid uint32, index, newest uint64) kv.Op {
+	b := make([]byte, appliedStateLen)
+	binary.BigEndian.PutUint64(b[:8], index)
+	binary.BigEndian.PutUint64(b[8:], newest)
+	return kv.Op{Key: kv.AppliedIndexKey(pid), Val: b}
+}
+
+// decodeAppliedState reads either form of the applied-state value.
+func decodeAppliedState(pid uint32, v []byte) (index, newest uint64, err error) {
+	switch len(v) {
+	case 8:
+		return binary.BigEndian.Uint64(v), 0, nil
+	case appliedStateLen:
+		return binary.BigEndian.Uint64(v[:8]), binary.BigEndian.Uint64(v[8:]), nil
+	}
+	return 0, 0, fmt.Errorf("cluster: partition %d applied state is %d bytes, want 8 or %d",
+		pid, len(v), appliedStateLen)
+}
+
+// newestTS is the partition's L as this replica holds it.
+//
+// From memory, because every apply consults it and a store read per entry
+// is a cost for nothing: the value only changes under this partition's own
+// apply loop (landApplied, InstallSnapshot) or, for a split's child before
+// its group exists, under its parent's. A partition not yet in the map is
+// loaded from the applied state, and installed only if still absent, so a
+// concurrent reader that loaded an older value cannot overwrite the newer
+// one an apply has just set.
+//
+// Zero on an unmanaged store, always: it has no timestamps to order.
+func (n *Node) newestTS(pid uint32) (uint64, error) {
+	if !n.data.Managed() {
+		return 0, nil
+	}
+	n.mu.RLock()
+	l, ok := n.newest[pid]
+	n.mu.RUnlock()
+	if ok {
+		return l, nil
+	}
+	_, l, err := n.readAppliedState(pid)
+	if err != nil {
+		return 0, err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if cur, ok := n.newest[pid]; ok {
+		return cur, nil
+	}
+	n.newest[pid] = l
+	return l, nil
+}
+
+// setNewestTS records L after the batch that persisted it has landed.
+// Unconditional: every recorded command's timestamp is above the L it was
+// checked against, so the newest write is the largest.
+func (n *Node) setNewestTS(pid uint32, l uint64) {
+	if !n.data.Managed() {
+		return
+	}
+	n.mu.Lock()
+	n.newest[pid] = l
+	n.mu.Unlock()
+}
+
+// forgetNewestTS drops the cached L of a partition whose rows are gone.
+func (n *Node) forgetNewestTS(pid uint32) {
+	n.mu.Lock()
+	delete(n.newest, pid)
+	n.mu.Unlock()
+}
+
+// NewestAppliedTS is pid's L: the newest store timestamp this replica has
+// applied to it, and a promise that nothing it applies later is at or
+// below it. Zero on an unmanaged store.
+func (n *Node) NewestAppliedTS(pid uint32) (uint64, error) {
+	if _, err := n.group(pid); err != nil {
+		return 0, err
+	}
+	return n.newestTS(pid)
+}
+
+// requireFresh is the rule, and it runs FIRST in every apply function that
+// lands rows at a store timestamp -- before seal checks, read checks, or a
+// merge's wait for its donor. A stale command is a non-event: it records
+// NOTHING, not even the applied index. That is what makes a replay
+// deterministic: the kvdb index stays at the last accepted entry, L is
+// unchanged, and the replayed entry meets the same L and the same verdict.
+// (Recording the index instead would have to record L too, and then a
+// stale command would be indistinguishable from an accepted one.)
+//
+// A zero timestamp on a managed store is not judged here: it is a
+// programming error, refused by applyOps with its own message, and a
+// proposer must not read it as "take a fresh timestamp and retry".
+func (n *Node) requireFresh(pid uint32, ts uint64) error {
+	if !n.data.Managed() || ts == 0 {
+		return nil
+	}
+	l, err := n.newestTS(pid)
+	if err != nil {
+		return err
+	}
+	if ts <= l {
+		return raftx.Reject(fmt.Errorf("%w: partition %d: %d <= %d", ErrStaleTimestamp, pid, ts, l))
+	}
+	return nil
+}
+
+// landApplied lands ops together with the applied state recording index
+// and ts as the partition's newest, then advances the in-memory L. Every
+// recorded command goes through here -- accepted, or rejected with a
+// verdict other than staleness -- so every recorded command advances L.
+// On an unmanaged store L is written as zero.
+func (n *Node) landApplied(pid uint32, index, ts uint64, ops []kv.Op) error {
+	newest := ts
+	if !n.data.Managed() {
+		newest = 0
+	}
+	if err := n.applyOps(pid, ts, append(ops, appliedOp(pid, index, newest))); err != nil {
+		return err
+	}
+	n.setNewestTS(pid, newest)
+	return nil
 }
 
 func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
-	return n.applyOps(pid, storeTS, []kv.Op{appliedOp(pid, index)})
+	return n.landApplied(pid, index, storeTS, nil)
 }
 
 // applyOps lands a replicated batch on either kind of store.
@@ -144,6 +286,9 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 // applyWrite is the state machine: it runs on every replica, including the
 // one that produced the batch, and must produce identical bytes on all.
 func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
+	if err := n.requireFresh(pid, wb.GetCommitTs()); err != nil {
+		return err
+	}
 	if wb.GetPid() != pid {
 		return raftx.Reject(fmt.Errorf(
 			"cluster: batch for partition %d applied to partition %d", wb.GetPid(), pid))
@@ -181,7 +326,7 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	// chosen here would differ per replica and the replicas would stop
 	// being byte-for-byte identical, which is what
 	// TestReplicasConvergeAfterALeaderRestart exists to assert.
-	if err := n.applyOps(pid, wb.GetCommitTs(), append(ops, appliedOp(pid, index))); err != nil {
+	if err := n.landApplied(pid, index, wb.GetCommitTs(), ops); err != nil {
 		return err
 	}
 	n.notifyApplied(pid, wb.GetCommitTs(), index, ops)
@@ -201,6 +346,10 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 // rejection is identical on every replica, which is exactly why it is safe
 // to report it to the proposer instead of treating it as a fault.
 func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
+	// Before everything, the seal included: see requireFresh.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
 	// A seal fences EVERY mutating step: prewrite, commit, rollback and
 	// resolve alike. The donor's state at the seal entry is then a cut that
 	// every acceptor replica extracts identically, so no post-seal record
@@ -262,7 +411,7 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	}
 	// The applied index rides in the SAME batch as the data, so either both
 	// land or neither does.
-	if err := n.applyOps(pid, c.GetStoreTs(), append(ops, appliedOp(pid, index))); err != nil {
+	if err := n.landApplied(pid, index, c.GetStoreTs(), ops); err != nil {
 		return err
 	}
 	n.notifyApplied(pid, c.GetStoreTs(), index, ops)
@@ -276,6 +425,12 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 // entry, reject it identically, and have gained nothing — and the entry would
 // pin the partition's data index behind the log's for as long as nothing else
 // was written.
+//
+// It records the step's store timestamp as the partition's newest, as an
+// accepted command would: the timestamp passed requireFresh, so it is
+// above L, and a rejection is as much a position in the timestamp order
+// as an acceptance. Only a STALE command records nothing -- see
+// requireFresh.
 //
 // Recording it is itself a store write, so it can fail on its own account.
 // That failure is NOT a verdict and is returned unwrapped, which stops the
@@ -313,8 +468,14 @@ func (n *Node) appliedFloor(group uint64) uint64 {
 }
 
 func (n *Node) readAppliedIndex(pid uint32) (uint64, error) {
-	var idx uint64
-	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+	idx, _, err := n.readAppliedState(pid)
+	return idx, err
+}
+
+// readAppliedState reads the applied index and L from kvdb, at latest.
+// Absent is (0, 0): nothing applied, no promise made.
+func (n *Node) readAppliedState(pid uint32) (index, newest uint64, err error) {
+	err = n.data.ViewAt(0, func(x *kv.Txn) error {
 		v, err := x.Get(kv.AppliedIndexKey(pid))
 		if errors.Is(err, kv.ErrNotFound) {
 			return nil // never applied anything
@@ -322,13 +483,10 @@ func (n *Node) readAppliedIndex(pid uint32) (uint64, error) {
 		if err != nil {
 			return err
 		}
-		if len(v) != 8 {
-			return fmt.Errorf("cluster: partition %d applied index is %d bytes, want 8", pid, len(v))
-		}
-		idx = binary.BigEndian.Uint64(v)
-		return nil
+		index, newest, err = decodeAppliedState(pid, v)
+		return err
 	})
-	return idx, err
+	return index, newest, err
 }
 
 // appliedIndex is readAppliedIndex without the error, for tests and metrics.

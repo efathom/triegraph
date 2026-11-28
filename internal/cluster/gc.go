@@ -19,6 +19,10 @@ import (
 // command names. Every replica applies the same command at the same log
 // index, so they reclaim the same versions and stay identical.
 func (n *Node) applyGC(pid uint32, index uint64, c *rpc.GCCommand) error {
+	// Before everything: see requireFresh.
+	if err := n.requireFresh(pid, c.GetCommitTs()); err != nil {
+		return err
+	}
 	if c.GetPid() != pid {
 		return raftx.Reject(fmt.Errorf(
 			"cluster: gc for partition %d applied to partition %d", c.GetPid(), pid))
@@ -30,27 +34,17 @@ func (n *Node) applyGC(pid uint32, index uint64, c *rpc.GCCommand) error {
 	if err != nil {
 		return fmt.Errorf("cluster: partition %d: gc at %d: %w", pid, index, err)
 	}
-	return n.applyOps(pid, c.GetCommitTs(), append(ops, appliedOp(pid, index)))
+	return n.landApplied(pid, index, c.GetCommitTs(), ops)
 }
 
 // ProposeGC replicates a GC of pid at safePoint. Only the leader can
 // propose; a follower gets raft's error.
 func (n *Node) ProposeGC(ctx context.Context, pid uint32, safePoint uint64) error {
-	g, err := n.group(pid)
-	if err != nil {
-		return err
-	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
-		return err
-	}
-	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Gc{
-		Gc: &rpc.GCCommand{Pid: pid, SafePoint: safePoint, CommitTs: ts},
-	}})
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Gc{
+			Gc: &rpc.GCCommand{Pid: pid, SafePoint: safePoint, CommitTs: ts},
+		}})
+	})
 }
 
 // GCSafePoint is the safe point txn.GC has advanced to in pid on this

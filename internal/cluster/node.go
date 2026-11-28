@@ -82,6 +82,10 @@ type Node struct {
 	// price of making read-then-write closures sound; TiKV pays it as
 	// per-key latches, which is finer-grained and much more machinery.
 	writeMu map[uint32]*sync.Mutex
+	// newest is each partition's L, the newest store timestamp it has
+	// applied, mirrored from its applied state; see newestTS. Managed
+	// stores only.
+	newest map[uint32]uint64
 
 	closeOnce sync.Once
 }
@@ -99,6 +103,7 @@ func Open(cfg Config) (*Node, error) {
 		cfg:     cfg,
 		groups:  map[uint32]*raftx.Group{},
 		writeMu: map[uint32]*sync.Mutex{},
+		newest:  map[uint32]uint64{},
 		gcOff:   make(chan struct{}),
 	}
 
@@ -328,10 +333,13 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	}
 	// The applied index comes from kvdb, not from the Raft store: see
 	// readAppliedIndex. raftdb's copy can be ahead after a crash.
-	applied, err := n.readAppliedIndex(pid)
+	applied, newest, err := n.readAppliedState(pid)
 	if err != nil {
 		return err
 	}
+	// L is loaded with the index, before the group can apply anything
+	// against it.
+	n.setNewestTS(pid, newest)
 	g, err := raftx.StartGroup(raftx.GroupConfig{
 		PartitionID: uint64(pid),
 		Self:        n.cfg.NodeID,
@@ -447,7 +455,70 @@ func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
 			"cluster: partition %d: a managed multi-partition cluster needs PD for "+
 				"commit timestamps; a local counter does not order across partitions", pid)
 	}
+	// Raised to the partition's L first. The counter is per node, and a
+	// replica that has applied another node's writes would otherwise keep
+	// stamping below them, have every proposal refused as stale, and climb
+	// out one increment per round trip. L is what this replica has
+	// applied, so after the refusal it reports (ProposeWait returns after
+	// the local apply) the next stamp is above the L that refused it.
+	if l, err := n.newestTS(pid); err == nil {
+		for {
+			cur := n.localTS.Load()
+			if cur >= l || n.localTS.CompareAndSwap(cur, l) {
+				break
+			}
+		}
+	}
 	return n.localTS.Add(1), nil
+}
+
+// staleRetries counts proposals refused as stale and re-proposed at a
+// fresh timestamp; see StaleRetries.
+var staleRetries atomic.Uint64
+
+// StaleRetries is how many proposals, process-wide, were refused with
+// ErrStaleTimestamp and retried. A test that means to exercise the
+// ordering rule checks it moved: passing because nothing raced proves
+// nothing.
+func StaleRetries() uint64 { return staleRetries.Load() }
+
+// proposeFresh allocates a store timestamp, proposes the command encode
+// builds at it, and waits for this node's apply. On ErrStaleTimestamp --
+// another proposer's later-allocated timestamp reached the log first --
+// it allocates a fresh one and proposes again, until ctx ends.
+//
+// A fresh timestamp is the whole remedy. PD allocates at the point of
+// use and monotonically, so a timestamp taken after the refusal is above
+// the L that refused it; one retry normally suffices, and no backoff is
+// needed because nothing is contended but the ordering. Every proposer of
+// a timestamped command comes through here (Write via writeOnce), so the
+// verdict never reaches a caller except as the cause of a context ending.
+//
+// On an unmanaged store commitTS is zero, the rule does not apply, and
+// this is one ProposeWait.
+func (n *Node) proposeFresh(ctx context.Context, pid uint32, encode func(ts uint64) ([]byte, error)) error {
+	g, err := n.group(pid)
+	if err != nil {
+		return err
+	}
+	for {
+		ts, err := n.commitTS(ctx, pid)
+		if err != nil {
+			return err
+		}
+		b, err := encode(ts)
+		if err != nil {
+			return err
+		}
+		err = g.ProposeWait(ctx, b)
+		if !errors.Is(err, ErrStaleTimestamp) {
+			return err
+		}
+		staleRetries.Add(1)
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("%w (giving up: %v)", err, cerr)
+		}
+	}
 }
 
 // partitionCount is how many partitions this node hosts.
@@ -488,8 +559,7 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 }
 
 func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
-	g, err := n.group(pid)
-	if err != nil {
+	if _, err := n.group(pid); err != nil {
 		return err
 	}
 	// Held across Simulate AND the propose. That excludes writers on THIS
@@ -521,15 +591,14 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
-		return err
-	}
-	b, err := encodeCheckedBatch(pid, ops, reads, ts)
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	// A stale refusal re-proposes the SAME ops and reads at a fresh
+	// timestamp, without re-running fn: the refused entry applied nothing
+	// and checked nothing, and the reads are checked again, at apply, for
+	// the new entry. A conflict is a different verdict, returned to Write,
+	// which re-runs fn.
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeCheckedBatch(pid, ops, reads, ts)
+	})
 }
 
 // WriteTxn replicates a transactional step as a COMMAND rather than as its
@@ -553,21 +622,19 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 // verdict, not a fault: every replica reaches it identically from the same
 // bytes.
 func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
-	g, err := n.group(pid)
-	if err != nil {
-		return err
-	}
-	// The store version, chosen here so every replica lands the rows at
-	// the same one. Distinct from the Percolator commit_ts the command may
-	// also carry.
-	if c.StoreTs, err = n.commitTS(ctx, pid); err != nil {
-		return err
-	}
-	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	// The store version, chosen per attempt so every replica lands the rows
+	// at the same one, and fresh on a stale refusal. Distinct from the
+	// Percolator commit_ts the command may also carry, which is the
+	// transaction's and never changes here.
+	//
+	// Only internal/txn's own keyspace (TagTxnLock, TagTxnData,
+	// TagTxnWrite, the GC safe point) is written through here; graph rows
+	// go through Write. That matters to the delta stream, which sees graph
+	// rows only.
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		c.StoreTs = ts
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
+	})
 }
 
 // Read runs fn against the local data store at the latest local state.
