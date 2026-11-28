@@ -375,7 +375,7 @@ func (f fakeDeltas) Wait(ctx context.Context, cursors map[uint32]uint64) error {
 func (f fakeDeltas) SnapshotTS(uint32) uint64 { return 100 }
 
 func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
-	hub := deltas.NewHub(4)
+	hub := deltas.NewHub(4 * deltas.EntryBytes)
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
 	cl := startService(t, svc)
@@ -429,7 +429,7 @@ func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 // snapshot install) reports the resync once and then serves what lands
 // after the loss; a second lap reports again.
 func TestSubscribeDeltasReportsEveryLoss(t *testing.T) {
-	hub := deltas.NewHub(4)
+	hub := deltas.NewHub(4 * deltas.EntryBytes)
 	hub.Reset(1, 50)
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
@@ -463,7 +463,7 @@ func TestSubscribeDeltasReportsEveryLoss(t *testing.T) {
 
 func TestSubscribeDeltasRefusesAnUnmanagedStore(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
-		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4), unmanagedTS: true} })
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4 * deltas.EntryBytes), unmanagedTS: true} })
 	cl := startService(t, svc)
 	stream, _ := cl.SubscribeDeltas(context.Background(), &rpc.DeltaSubscription{PartitionIds: []uint32{1}})
 	if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {

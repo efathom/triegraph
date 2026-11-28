@@ -26,8 +26,10 @@ type ServingOptions struct {
 	// FeaturesDir is where sealed feature group files go. Empty means
 	// <data dir>/features.
 	FeaturesDir string
-	// DeltaRingEntries bounds each partition's change ring. 0 means 1M.
-	DeltaRingEntries int
+	// DeltaRingBytes bounds each partition's change ring. Bytes, not
+	// entries: a feature row is hundreds of bytes where an edge is a few
+	// words. 0 means deltas.DefaultCapacityBytes (256 MiB).
+	DeltaRingBytes int
 }
 
 // Serving holds a per-partition server.Node for every partition this
@@ -67,11 +69,11 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	if opts.MaxPinnedRuns <= 0 {
 		opts.MaxPinnedRuns = 4096
 	}
-	if opts.DeltaRingEntries <= 0 {
-		opts.DeltaRingEntries = 1 << 20
+	if opts.DeltaRingBytes <= 0 {
+		opts.DeltaRingBytes = deltas.DefaultCapacityBytes
 	}
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
-		hub: deltas.NewHub(opts.DeltaRingEntries)}
+		hub: deltas.NewHub(opts.DeltaRingBytes)}
 	// Every batch from here on feeds the rings. Changes applied before
 	// this point are not in them, so each hosted partition's ring is born
 	// with its history through now marked lost: a subscriber from an older
@@ -92,22 +94,20 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		}
 		s.hub.Reset(pid, ts)
 	}
-	cn.OnApply(func(e cluster.ApplyEvent) {
-		switch {
-		case e.Topology == nil:
-			s.hub.OnApply(e.PID, e.TS, e.Ops)
-		// Split, MergedFrom and MergedInto are not recorded in the ring yet;
-		// the hub learns them in Task 4.
-		case e.Topology.Kind == cluster.TopologyBorn:
-			// A child's ring used to be created by the moved-row inserts,
-			// dated at the split. Moved rows are no longer reported, so
-			// date its birth explicitly: a subscriber with an older cursor
-			// must resync, not read an empty ring as "nothing happened".
-			s.hub.Reset(e.PID, e.TS)
-		}
-	})
+	cn.OnApply(func(e cluster.ApplyEvent) { s.hub.Apply(deltaBatch(e)) })
 	cn.OnSnapshotInstall(s.hub.Reset)
 	return s
+}
+
+// deltaBatch converts an apply event for the hub. deltas sits below
+// cluster in the import graph, so the conversion lives here; the topology
+// kinds are equal value for value (pinned by a test).
+func deltaBatch(e cluster.ApplyEvent) deltas.Batch {
+	b := deltas.Batch{PID: e.PID, TS: e.TS, Ops: e.Ops, NewestTS: e.NewestTS}
+	if t := e.Topology; t != nil {
+		b.Topology = &deltas.Topology{Kind: deltas.TopologyKind(t.Kind), Other: t.Other, At: t.At}
+	}
+	return b
 }
 
 var (

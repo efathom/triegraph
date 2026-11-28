@@ -683,8 +683,9 @@ func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFe
 	return featureStatus(b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send))
 }
 
-// deltaBatch bounds one GraphDelta's entries: 64k edges is ~2 MiB packed.
-const deltaBatch = 65536
+// deltaBatchBytes bounds one read of a ring, in the ring's own measure:
+// 64k edges, which is ~2 MiB packed on the wire.
+const deltaBatchBytes = 65536 * deltas.EntryBytes
 
 // deltaSendTimeout is how long one delta may sit in a blocked Send before
 // the subscriber is dropped (spec §6): a trainer that cannot keep up
@@ -744,6 +745,9 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 		var ins, del []Edge
 		var ts uint64
 		for _, e := range es {
+			if e.Kind != deltas.KindEdge {
+				continue // feature and topology entries are not on this stream yet
+			}
 			edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
 			if e.Del {
 				del = append(del, edge)
@@ -751,6 +755,9 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 				ins = append(ins, edge)
 			}
 			ts = e.TS
+		}
+		if len(ins)+len(del) == 0 && !resync {
+			return nil // nothing this stream carries
 		}
 		return sendWithin(ctx, deltaSendTimeout, func() error {
 			return stream.Send(&rpc.GraphDelta{
@@ -765,8 +772,11 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			// Each Since reports a resync on its own evidence: reported
 			// again only if the ring lapped the cursor again, which is
 			// exactly when a subscriber must hear it again.
-			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatch)
+			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatchBytes)
 			if len(es) == 0 && !resync {
+				// Time moved (a close) with nothing to send: take the new
+				// cursor, or Wait, which wakes on L, would wake at once.
+				cursors[pid] = max(cursors[pid], next)
 				continue
 			}
 			progressed = true
