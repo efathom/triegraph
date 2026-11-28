@@ -89,6 +89,7 @@ message ClusterCommand {
     TxnCommand txn = 4;
     GCCommand gc = 5;
     SealCommand seal = 6;
+    CloseCommand close = 7;
   }
 }
 
@@ -320,4 +321,13 @@ message TxnReadResponse {
   bytes lock = 4;
   bytes locked_key = 5;
   string error = 6;
+}
+
+// CloseCommand advances a partition's time. It changes no data: it exists
+// so an idle partition's newest applied timestamp keeps moving, which is
+// what lets a consumer waiting on that timestamp (the delta stream,
+// snapshot reads) make progress without writes. store_ts obeys the same
+// strictly-increasing rule as every timestamped command.
+message CloseCommand {
+  uint64 store_ts = 1;
 }

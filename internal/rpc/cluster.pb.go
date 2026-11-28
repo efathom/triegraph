@@ -493,6 +493,7 @@ type ClusterCommand struct {
 	//	*ClusterCommand_Txn
 	//	*ClusterCommand_Gc
 	//	*ClusterCommand_Seal
+	//	*ClusterCommand_Close
 	Cmd           isClusterCommand_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -589,6 +590,15 @@ func (x *ClusterCommand) GetSeal() *SealCommand {
 	return nil
 }
 
+func (x *ClusterCommand) GetClose() *CloseCommand {
+	if x != nil {
+		if x, ok := x.Cmd.(*ClusterCommand_Close); ok {
+			return x.Close
+		}
+	}
+	return nil
+}
+
 type isClusterCommand_Cmd interface {
 	isClusterCommand_Cmd()
 }
@@ -617,6 +627,10 @@ type ClusterCommand_Seal struct {
 	Seal *SealCommand `protobuf:"bytes,6,opt,name=seal,proto3,oneof"`
 }
 
+type ClusterCommand_Close struct {
+	Close *CloseCommand `protobuf:"bytes,7,opt,name=close,proto3,oneof"`
+}
+
 func (*ClusterCommand_Write) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Split) isClusterCommand_Cmd() {}
@@ -628,6 +642,8 @@ func (*ClusterCommand_Txn) isClusterCommand_Cmd() {}
 func (*ClusterCommand_Gc) isClusterCommand_Cmd() {}
 
 func (*ClusterCommand_Seal) isClusterCommand_Cmd() {}
+
+func (*ClusterCommand_Close) isClusterCommand_Cmd() {}
 
 // GCCommand reclaims MVCC versions in the transactional keyspace that no
 // reader at or above safe_point can observe.
@@ -1510,6 +1526,55 @@ func (x *TxnReadResponse) GetError() string {
 	return ""
 }
 
+// CloseCommand advances a partition's time. It changes no data: it exists
+// so an idle partition's newest applied timestamp keeps moving, which is
+// what lets a consumer waiting on that timestamp (the delta stream,
+// snapshot reads) make progress without writes. store_ts obeys the same
+// strictly-increasing rule as every timestamped command.
+type CloseCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StoreTs       uint64                 `protobuf:"varint,1,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseCommand) Reset() {
+	*x = CloseCommand{}
+	mi := &file_proto_cluster_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseCommand) ProtoMessage() {}
+
+func (x *CloseCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseCommand.ProtoReflect.Descriptor instead.
+func (*CloseCommand) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *CloseCommand) GetStoreTs() uint64 {
+	if x != nil {
+		return x.StoreTs
+	}
+	return 0
+}
+
 var File_proto_cluster_proto protoreflect.FileDescriptor
 
 const file_proto_cluster_proto_rawDesc = "" +
@@ -1533,14 +1598,15 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x10\n" +
 	"\x03del\x18\x03 \x01(\bR\x03del\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\x04R\aversion\"\xeb\x02\n" +
+	"\aversion\x18\x04 \x01(\x04R\aversion\"\xa7\x03\n" +
 	"\x0eClusterCommand\x128\n" +
 	"\x05write\x18\x01 \x01(\v2 .triegraph.cluster.v1.WriteBatchH\x00R\x05write\x12:\n" +
 	"\x05split\x18\x02 \x01(\v2\".triegraph.cluster.v1.SplitCommandH\x00R\x05split\x12:\n" +
 	"\x05merge\x18\x03 \x01(\v2\".triegraph.cluster.v1.MergeCommandH\x00R\x05merge\x124\n" +
 	"\x03txn\x18\x04 \x01(\v2 .triegraph.cluster.v1.TxnCommandH\x00R\x03txn\x121\n" +
 	"\x02gc\x18\x05 \x01(\v2\x1f.triegraph.cluster.v1.GCCommandH\x00R\x02gc\x127\n" +
-	"\x04seal\x18\x06 \x01(\v2!.triegraph.cluster.v1.SealCommandH\x00R\x04sealB\x05\n" +
+	"\x04seal\x18\x06 \x01(\v2!.triegraph.cluster.v1.SealCommandH\x00R\x04seal\x12:\n" +
+	"\x05close\x18\a \x01(\v2\".triegraph.cluster.v1.CloseCommandH\x00R\x05closeB\x05\n" +
 	"\x03cmd\"Y\n" +
 	"\tGCCommand\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x1d\n" +
@@ -1605,7 +1671,9 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x04lock\x18\x04 \x01(\fR\x04lock\x12\x1d\n" +
 	"\n" +
 	"locked_key\x18\x05 \x01(\fR\tlockedKey\x12\x14\n" +
-	"\x05error\x18\x06 \x01(\tR\x05error*\x8a\x01\n" +
+	"\x05error\x18\x06 \x01(\tR\x05error\")\n" +
+	"\fCloseCommand\x12\x19\n" +
+	"\bstore_ts\x18\x01 \x01(\x04R\astoreTs*\x8a\x01\n" +
 	"\x05TxnOp\x12\x16\n" +
 	"\x12TXN_OP_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fTXN_OP_PREWRITE\x10\x01\x12\x11\n" +
@@ -1643,7 +1711,7 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_proto_cluster_proto_goTypes = []any{
 	(TxnOp)(0),                      // 0: triegraph.cluster.v1.TxnOp
 	(TxnStatus)(0),                  // 1: triegraph.cluster.v1.TxnStatus
@@ -1664,6 +1732,7 @@ var file_proto_cluster_proto_goTypes = []any{
 	(*TxnCheckPrimaryResponse)(nil), // 16: triegraph.cluster.v1.TxnCheckPrimaryResponse
 	(*TxnReadRequest)(nil),          // 17: triegraph.cluster.v1.TxnReadRequest
 	(*TxnReadResponse)(nil),         // 18: triegraph.cluster.v1.TxnReadResponse
+	(*CloseCommand)(nil),            // 19: triegraph.cluster.v1.CloseCommand
 }
 var file_proto_cluster_proto_depIdxs = []int32{
 	5,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
@@ -1674,25 +1743,26 @@ var file_proto_cluster_proto_depIdxs = []int32{
 	11, // 5: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
 	7,  // 6: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
 	10, // 7: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
-	0,  // 8: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
-	12, // 9: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
-	1,  // 10: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
-	11, // 11: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
-	2,  // 12: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	2,  // 13: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	1,  // 14: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
-	2,  // 15: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	13, // 16: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
-	15, // 17: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
-	17, // 18: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
-	14, // 19: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
-	16, // 20: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
-	18, // 21: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
-	19, // [19:22] is the sub-list for method output_type
-	16, // [16:19] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	19, // 8: triegraph.cluster.v1.ClusterCommand.close:type_name -> triegraph.cluster.v1.CloseCommand
+	0,  // 9: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
+	12, // 10: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	1,  // 11: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
+	11, // 12: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
+	2,  // 13: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	2,  // 14: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	1,  // 15: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
+	2,  // 16: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	13, // 17: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
+	15, // 18: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
+	17, // 19: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
+	14, // 20: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
+	16, // 21: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
+	18, // 22: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
+	20, // [20:23] is the sub-list for method output_type
+	17, // [17:20] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -1707,6 +1777,7 @@ func file_proto_cluster_proto_init() {
 		(*ClusterCommand_Txn)(nil),
 		(*ClusterCommand_Gc)(nil),
 		(*ClusterCommand_Seal)(nil),
+		(*ClusterCommand_Close)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1714,7 +1785,7 @@ func file_proto_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   16,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

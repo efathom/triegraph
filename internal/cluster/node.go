@@ -231,6 +231,7 @@ func Open(cfg Config) (*Node, error) {
 		horizon = 10 * time.Minute
 	}
 	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
+	n.runCloser(n.gcOff, cfg.CloseInterval)
 	// The value-log janitor was written but never started: nothing called
 	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
 	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.

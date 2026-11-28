@@ -278,6 +278,8 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 		return n.applyGC(pid, index, c.Gc)
 	case *rpc.ClusterCommand_Seal:
 		return n.applySeal(pid, index, c.Seal)
+	case *rpc.ClusterCommand_Close:
+		return n.applyClose(pid, index, c.Close)
 	}
 	return raftx.Reject(fmt.Errorf(
 		"cluster: partition %d: unrecognised command at index %d", pid, index))

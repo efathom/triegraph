@@ -76,6 +76,13 @@ type Config struct {
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`
 
+	// CloseInterval is how often a partition leader that has applied
+	// nothing since the last tick proposes a CloseCommand, so an idle
+	// partition's newest timestamp keeps advancing. 0 means one second;
+	// negative disables it. Off regardless on an unmanaged store, which has
+	// no timestamps to advance.
+	CloseInterval time.Duration `json:"close_interval,omitempty"`
+
 	// MVCCGCHorizon is how far behind the wall clock the transactional
 	// keyspace's GC safe point trails. A snapshot read older than this is
 	// refused with txn.ErrSnapshotTooOld rather than answered from
