@@ -140,11 +140,12 @@ func (h *Hub) applyTopology(b Batch, t Topology) {
 // decode decodes a batch's ops. Edges are TagAdjOut only: the in-edge
 // row is the same edge seen from the other end. A property write is a
 // feature when its value is a vector -- the rule buildGroups uses. Every
-// property delete is a feature delete: the op carries no value, and a
-// set of "properties seen as vectors" would be empty after a restart or
-// snapshot install, losing the delete of a row written before it. A
-// delete for a property that is no feature group is filtered out by name
-// at subscription time (design §5.1).
+// other property op (a delete, a non-vector write) is a feature delete:
+// whether the property held a vector before is unknown here, and a set
+// of "properties seen as vectors" would be empty after a restart or
+// snapshot install, losing the removal of a row written before it. One
+// for a property that is no feature group is filtered out by name at
+// subscription time (design §5.1).
 func decode(b Batch) []Entry {
 	var es []Entry
 	for _, op := range b.Ops {
@@ -173,19 +174,20 @@ func feature(ts uint64, op kv.Op) (Entry, bool) {
 	}
 	vid := binary.BigEndian.Uint64(op.Key[kv.HdrLen:])
 	prop := binary.BigEndian.Uint16(op.Key[kv.HdrLen+8:])
-	if op.Delete {
-		return Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, Del: true}, true
-	}
-	if len(op.Val) == 0 || op.Val[0] != exec.VectorTag {
-		return Entry{}, false
+	// Anything that leaves the property without a vector -- a delete, or
+	// an overwrite with a scalar or a malformed vector, which buildGroups
+	// skips -- removes the feature row, if there was one.
+	gone := Entry{TS: ts, Kind: KindFeature, VID: vid, Prop: prop, Del: true}
+	if op.Delete || len(op.Val) == 0 || op.Val[0] != exec.VectorTag {
+		return gone, true
 	}
 	v, err := exec.DecodeValue(op.Val)
 	if err != nil {
-		return Entry{}, false // malformed: not a feature, as buildGroups treats it
+		return gone, true
 	}
 	dt, dims, data, ok := v.AsVector()
 	if !ok {
-		return Entry{}, false
+		return gone, true
 	}
 	// AsVector copies out of the decoded value, so the row is the hub's
 	// own and outlives the op, which belongs to the state machine.

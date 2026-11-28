@@ -683,8 +683,9 @@ func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFe
 	return featureStatus(b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send))
 }
 
-// deltaBatchBytes bounds one read of a ring, in the ring's own measure:
-// 64k edges, which is ~2 MiB packed on the wire.
+// deltaBatchBytes bounds what one Ring.Since call returns, in ring bytes
+// (deltas.EntryBytes per entry plus its row): 64k edge entries. It is not
+// the wire bound on a GraphDelta message.
 const deltaBatchBytes = 65536 * deltas.EntryBytes
 
 // deltaSendTimeout is how long one delta may sit in a blocked Send before
@@ -766,6 +767,9 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			})
 		})
 	}
+	// undatedSent marks a partition whose undated loss has been reported,
+	// so it is not reported again on every pass.
+	undatedSent := map[uint32]bool{}
 	for {
 		progressed := false
 		for _, pid := range pids {
@@ -779,15 +783,25 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 				cursors[pid] = max(cursors[pid], next)
 				continue
 			}
-			progressed = true
+			undated := resync && len(es) == 0 && b.Deltas.Ring(pid).EvictedTS() == deltas.Undated
+			if undated && undatedSent[pid] {
+				continue // already told; nothing more until a batch dates the loss
+			}
 			if err := send(pid, es, resync); err != nil {
 				return err
 			}
+			undatedSent[pid] = undated
+			before := cursors[pid]
 			cursors[pid] = next
-			if resync && len(es) == 0 {
+			if resync && len(es) == 0 && !undated {
 				// Nothing held past the loss: continue from the loss
-				// point rather than reporting it forever.
+				// point rather than reporting it forever. An undated loss
+				// has no point to continue from; the cursor stays where
+				// it is until the next batch dates it.
 				cursors[pid] = max(cursors[pid], b.Deltas.Ring(pid).EvictedTS())
+			}
+			if len(es) > 0 || cursors[pid] != before {
+				progressed = true
 			}
 		}
 		if progressed {

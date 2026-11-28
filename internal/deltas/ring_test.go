@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"triegraph/internal/kv"
 )
 
 // entries is n edge entries' worth of ring bytes.
@@ -160,5 +162,67 @@ func TestAnEntryCostsItsRealSize(t *testing.T) {
 	e := Entry{Kind: KindFeature, Row: make([]byte, 400)}
 	if got := e.cost(); got != EntryBytes+400 {
 		t.Errorf("a 400-byte row costs %d, want %d", got, EntryBytes+400)
+	}
+}
+
+// An entry larger than the whole ring cannot be held within the bound: it
+// is dropped and its loss reported, like any eviction.
+func TestAnEntryLargerThanTheRingIsDroppedAndLost(t *testing.T) {
+	r := NewRing(entries(4))
+	r.Append([]Entry{{TS: 1}})
+	r.Append([]Entry{{TS: 2, Kind: KindFeature, Row: make([]byte, entries(8))}})
+	if r.Bytes() > entries(4) {
+		t.Fatalf("ring holds %d bytes over its %d", r.Bytes(), entries(4))
+	}
+	out, resync, next := r.Since(0, entries(10))
+	if !resync || len(out) != 0 || next != 2 {
+		t.Fatalf("since 0: %v resync=%v next=%d; want resync, nothing held, next 2", out, resync, next)
+	}
+	if _, resync, _ := r.Since(2, entries(10)); resync {
+		t.Error("a cursor at the dropped entry should not resync")
+	}
+}
+
+// A birth that cannot be dated loses everything before it; the first
+// batch after it dates the loss, since every batch on a partition is
+// newer than the last.
+func TestAnUndatedResetIsDatedByTheNextBatch(t *testing.T) {
+	h := NewHub(entries(8))
+	h.Reset(1, Undated)
+	r := h.Ring(1)
+	if _, resync, _ := r.Since(1<<40, entries(10)); !resync {
+		t.Fatal("an undated loss did not resync")
+	}
+	h.Apply(Batch{PID: 1, TS: 51, NewestTS: 51, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, 2, 0)}}})
+	if got := r.EvictedTS(); got != 50 {
+		t.Fatalf("EvictedTS after the first batch = %d, want 50", got)
+	}
+	if out, resync, _ := r.Since(50, entries(10)); resync || len(out) != 1 {
+		t.Errorf("since 50: %v resync=%v; want entry 51, no resync", out, resync)
+	}
+	if _, resync, _ := r.Since(49, entries(10)); !resync {
+		t.Error("since 49 should resync")
+	}
+	// A close dates it just the same.
+	h.Reset(2, Undated)
+	h.Apply(Batch{PID: 2, TS: 70, NewestTS: 70})
+	if got := h.Ring(2).EvictedTS(); got != 69 {
+		t.Errorf("EvictedTS after a close = %d, want 69", got)
+	}
+}
+
+// A reset drops what it supersedes and keeps what landed after it: the
+// apply listener is registered before the birth reset, so a batch between
+// the two is already in the ring and must not vanish unreported.
+func TestResetKeepsEntriesNewerThanIt(t *testing.T) {
+	r := NewRing(entries(8))
+	r.Append([]Entry{{TS: 5}, {TS: 6}, {TS: 21}})
+	r.Reset(20)
+	out, resync, next := r.Since(20, entries(10))
+	if resync || len(out) != 1 || out[0].TS != 21 || next != 21 {
+		t.Fatalf("since 20 after a reset at 20: %v resync=%v next=%d; want entry 21", out, resync, next)
+	}
+	if r.Bytes() != entries(1) {
+		t.Errorf("ring holds %d bytes, want one entry's", r.Bytes())
 	}
 }

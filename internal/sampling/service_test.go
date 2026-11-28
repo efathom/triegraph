@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -364,12 +365,16 @@ func TestFeatureGroupsWithoutASourceAreUnimplemented(t *testing.T) {
 type fakeDeltas struct {
 	hub         *deltas.Hub
 	unmanagedTS bool
+	waits       *atomic.Int64 // counts Wait calls when set
 }
 
 func (f fakeDeltas) Partitions() []uint32         { return f.hub.Partitions() }
 func (f fakeDeltas) Timestamped() bool            { return !f.unmanagedTS }
 func (f fakeDeltas) Ring(pid uint32) *deltas.Ring { return f.hub.Ring(pid) }
 func (f fakeDeltas) Wait(ctx context.Context, cursors map[uint32]uint64) error {
+	if f.waits != nil {
+		f.waits.Add(1)
+	}
 	return f.hub.Wait(ctx, cursors)
 }
 func (f fakeDeltas) SnapshotTS(uint32) uint64 { return 100 }
@@ -619,5 +624,87 @@ func TestRefreshSnapshotReportsTheTimestampWhenRateLimited(t *testing.T) {
 	}
 	if _, err := cl.RefreshSnapshot(context.Background(), &rpc.RefreshRequest{PartitionId: 9}); status.Code(err) != codes.NotFound {
 		t.Errorf("unhosted partition: %v", err)
+	}
+}
+
+// A close on an idle partition moves L with nothing to say: the stream
+// takes the new cursor and sends nothing, and it does not spin on a Wait
+// that wakes on L.
+func TestSubscribeDeltasRidesOverACloseQuietly(t *testing.T) {
+	hub := deltas.NewHub(16 * deltas.EntryBytes)
+	waits := &atomic.Int64{}
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub, waits: waits} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan *rpc.GraphDelta, 8)
+	go func() {
+		for {
+			d, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			got <- d
+		}
+	}()
+	for ts := uint64(101); ts <= 105; ts++ {
+		hub.Apply(deltas.Batch{PID: 1, TS: ts, NewestTS: ts})
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case d := <-got:
+		t.Fatalf("a close was sent: %v", d)
+	default:
+	}
+	// One Wait to start and one per close; a spin would be thousands.
+	if n := waits.Load(); n > 10 {
+		t.Fatalf("%d Waits over 5 closes: the stream spins on L", n)
+	}
+	// What lands after the closes is delivered.
+	hub.Apply(deltas.Batch{PID: 1, TS: 106, NewestTS: 106, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, 2, 0)}}})
+	select {
+	case d := <-got:
+		if d.GetTs() != 106 || d.GetResync() {
+			t.Fatalf("after the closes: %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an edge after the closes was not delivered")
+	}
+}
+
+// A ring whose birth could not be dated (Reset at deltas.Undated) tells a
+// subscriber to resync, and still delivers what lands afterwards: the
+// cursor must not jump to the undated loss, where nothing can follow it.
+func TestSubscribeDeltasRecoversFromAnUndatedBirth(t *testing.T) {
+	hub := deltas.NewHub(16 * deltas.EntryBytes)
+	hub.Reset(1, deltas.Undated)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := stream.Recv()
+	if err != nil || !d.GetResync() {
+		t.Fatalf("first delta = %v, %v; want a resync for an undated birth", d, err)
+	}
+	hub.Apply(deltas.Batch{PID: 1, TS: 51, NewestTS: 51, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, 2, 0)}}})
+	for {
+		d, err = stream.Recv()
+		if err != nil {
+			t.Fatalf("waiting for entry 51: %v", err)
+		}
+		if ins, _ := DecodeEdges(d.GetInserted()); len(ins) == 1 && d.GetTs() == 51 {
+			return
+		}
 	}
 }

@@ -81,20 +81,24 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	// rather than served the gap as if nothing happened. A Raft snapshot
 	// install replaces a partition's rows the same way and resets the
 	// ring likewise.
+	//
+	// The listener goes first and the births after: a batch landing in
+	// between is then either in the ring (newer than the birth, kept by
+	// Reset) or covered by the birth's loss. The other order would drop a
+	// batch newer than the birth without a word.
+	cn.OnApply(func(e cluster.ApplyEvent) { s.hub.Apply(deltaBatch(e)) })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, pid := range cn.Partitions() {
 		ts, err := cn.AppliedThrough(ctx, pid)
 		if err != nil {
 			// No timestamp source (PD not linked yet): everything so far
-			// is lost from the ring's point of view, whatever its
-			// timestamp. MaxUint64 makes every subscriber resync once,
-			// which is the honest answer when the birth cannot be dated.
-			ts = ^uint64(0)
+			// is lost, whenever it was. The ring resyncs every cursor
+			// until the partition's next batch dates the loss.
+			ts = deltas.Undated
 		}
 		s.hub.Reset(pid, ts)
 	}
-	cn.OnApply(func(e cluster.ApplyEvent) { s.hub.Apply(deltaBatch(e)) })
 	cn.OnSnapshotInstall(s.hub.Reset)
 	return s
 }

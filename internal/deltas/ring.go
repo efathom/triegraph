@@ -67,6 +67,10 @@ func (e *Entry) cost() int { return EntryBytes + len(e.Row) }
 // arena.delta_run_max. Edge-only rings stay far under it.
 const DefaultCapacityBytes = 256 << 20
 
+// Undated is a Reset timestamp for a loss whose time could not be read:
+// everything applied before now is lost, whenever that was.
+const Undated = ^uint64(0)
+
 // Ring keeps the newest entries up to a byte bound, plus L: the time
 // through which the partition has applied everything. A subscriber older
 // than what the ring holds cannot be caught up from here; it is told to
@@ -119,6 +123,7 @@ func (r *Ring) Append(es []Entry) {
 // entry it has not been shown.
 func (r *Ring) apply(es []Entry, l uint64) {
 	r.mu.Lock()
+	r.date(es[0].TS)
 	for i := range es {
 		r.push(es[i])
 		l = max(l, es[i].TS)
@@ -174,23 +179,46 @@ func (r *Ring) wake() {
 // Reset marks everything at or before ts as lost: the ring was born at ts
 // (a process start, a split creating the partition), or the partition's
 // state was replaced at ts by a Raft snapshot whose rows never went
-// through the apply path. Entries held are dropped, since the installed
-// state supersedes them. L is left alone: a reset dates a loss, it does
-// not promise anything about what comes next (a reset whose time cannot
-// be read uses MaxUint64).
+// through the apply path. Entries at or before ts are dropped, since the
+// installed state supersedes them; newer ones are kept, so a listener
+// registered before the reset loses nothing that landed in between. L is
+// left alone: a reset dates a loss, it promises nothing about what comes
+// next.
+//
+// ts may be Undated when the time cannot be read. The loss then
+// resyncs every cursor until the next batch dates it (see date).
 func (r *Ring) Reset(ts uint64) {
 	r.mu.Lock()
-	clear(r.buf)
-	r.buf, r.start, r.bytes = r.buf[:0], 0, 0
+	for r.start < len(r.buf) && r.buf[r.start].TS <= ts {
+		e := &r.buf[r.start]
+		r.bytes -= e.cost()
+		*e = Entry{}
+		r.start++
+	}
+	if r.start == len(r.buf) {
+		r.buf, r.start = r.buf[:0], 0
+	}
 	r.markLost(ts)
 	r.mu.Unlock()
 	r.wake()
+}
+
+// date gives an Undated loss its time when the first batch after it
+// lands at ts: every batch on a partition is newer than the one before,
+// so everything the ring missed is at or before ts-1. A cursor can then
+// skip the loss; left Undated, a cursor moved past it could never be
+// reached by anything that follows. Caller holds mu.
+func (r *Ring) date(ts uint64) {
+	if r.evicted && r.evictedTS == Undated && ts > 0 {
+		r.evictedTS = ts - 1
+	}
 }
 
 // advance raises L with no entry: a close, or a batch that changed
 // nothing the ring records.
 func (r *Ring) advance(l uint64) {
 	r.mu.Lock()
+	r.date(l)
 	moved := l > r.newestTS
 	r.newestTS = max(r.newestTS, l)
 	r.mu.Unlock()

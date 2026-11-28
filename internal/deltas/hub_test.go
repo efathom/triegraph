@@ -3,6 +3,7 @@ package deltas
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,17 +81,23 @@ func TestAVectorPropertyWriteIsAFeatureEntry(t *testing.T) {
 	}
 }
 
-func TestANonVectorPropertyIsIgnored(t *testing.T) {
+// Overwriting a vector with a scalar removes the feature row as surely as
+// deleting it: a trainer must not keep the old vector.
+func TestANonVectorWriteIsAFeatureDelete(t *testing.T) {
 	h := NewHub(entries(16))
 	h.Apply(Batch{PID: 1, TS: 10, NewestTS: 10, Ops: []kv.Op{
 		{Key: kv.VertexPropKey(1, 77, 5), Val: exec.EncodeValue(exec.Str("name"))},
 		{Key: kv.VertexPropKey(1, 77, 6), Val: exec.EncodeValue(exec.Int(3))},
+		{Key: kv.VertexPropKey(1, 77, 7), Val: []byte{exec.VectorTag, 9}}, // malformed vector
 	}})
-	if out, _, _ := h.Ring(1).Since(0, entries(10)); len(out) != 0 {
-		t.Fatalf("non-vector properties produced entries: %+v", out)
+	out, _, _ := h.Ring(1).Since(0, entries(10))
+	if len(out) != 3 {
+		t.Fatalf("got %d entries, want three feature deletes: %+v", len(out), out)
 	}
-	if h.Ring(1).NewestTS() != 10 {
-		t.Error("a batch with no entries still advances L")
+	for i, prop := range []uint16{5, 6, 7} {
+		if e := out[i]; e.Kind != KindFeature || !e.Del || e.VID != 77 || e.Prop != prop || e.Row != nil {
+			t.Errorf("entry %d = %+v", i, e)
+		}
 	}
 }
 
@@ -175,5 +182,74 @@ func TestWaitWakesOnAClose(t *testing.T) {
 	defer cancel()
 	if err := h.Ring(1).Wait(ctx, 20); err == nil {
 		t.Error("Ring.Wait returned with L at its cursor")
+	}
+}
+
+// Batches on several partitions land concurrently with subscribers reading
+// and waiting; run with -race. Every subscriber ends having read every
+// partition's entries in order.
+func TestTheHubIsSafeUnderConcurrentApplyAndRead(t *testing.T) {
+	h := NewHub(entries(1 << 12))
+	const parts, batches = 4, 500
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for p := uint32(1); p <= parts; p++ {
+		wg.Add(1)
+		go func(pid uint32) {
+			defer wg.Done()
+			_, enc := vec4()
+			for ts := uint64(1); ts <= batches; ts++ {
+				op := kv.Op{Key: kv.AdjOutKey(pid, ts, 1, ts+1, 0)}
+				if ts%3 == 0 {
+					op = kv.Op{Key: kv.VertexPropKey(pid, ts, 5), Val: enc}
+				}
+				if ts%5 == 0 {
+					h.Apply(Batch{PID: pid, TS: ts, NewestTS: ts}) // a close
+					continue
+				}
+				h.Apply(Batch{PID: pid, TS: ts, NewestTS: ts, Ops: []kv.Op{op}})
+			}
+		}(p)
+	}
+	errs := make(chan error, 2)
+	for s := 0; s < 2; s++ {
+		go func() {
+			cursors := map[uint32]uint64{}
+			for p := uint32(1); p <= parts; p++ {
+				cursors[p] = 0
+			}
+			for {
+				done := true
+				for pid, c := range cursors {
+					es, _, next := h.Ring(pid).Since(c, entries(64))
+					for _, e := range es {
+						if e.TS <= c {
+							errs <- context.Canceled
+							return
+						}
+						c = e.TS
+					}
+					cursors[pid] = next
+					if next < batches {
+						done = false
+					}
+				}
+				if done {
+					errs <- nil
+					return
+				}
+				if err := h.Wait(ctx, cursors); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for s := 0; s < 2; s++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("subscriber: %v", err)
+		}
 	}
 }
