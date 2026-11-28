@@ -96,6 +96,8 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		switch {
 		case e.Topology == nil:
 			s.hub.OnApply(e.PID, e.TS, e.Ops)
+		// Split, MergedFrom and MergedInto are not recorded in the ring yet;
+		// the hub learns them in Task 4.
 		case e.Topology.Kind == cluster.TopologyBorn:
 			// A child's ring used to be created by the moved-row inserts,
 			// dated at the split. Moved rows are no longer reported, so

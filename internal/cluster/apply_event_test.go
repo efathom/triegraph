@@ -42,7 +42,7 @@ func (r *recorder) topologyOf(pid uint32) []ApplyEvent {
 	return out
 }
 
-// noRowsAfter fails if any event after the seeding carries moved rows: the
+// assertNoMovedRows fails if any event after the seeding carries moved rows: the
 // only ops events here come from the seed writes, which precede the count.
 func assertNoMovedRows(t *testing.T, r *recorder, from int) {
 	t.Helper()
@@ -55,8 +55,10 @@ func assertNoMovedRows(t *testing.T, r *recorder, from int) {
 }
 
 func TestASplitReportsTopologyNotRows(t *testing.T) {
-	n := singleNode(t)
-	seedVertices(t, n, 1, 10, 20, 60, 70, 80)
+	n := openManagedNode(t)
+	// 49's edge points at 50, across the cut; 60, 70 and 80 move with
+	// their adjacency rows.
+	seedVertices(t, n, 1, 10, 49, 60, 70, 80)
 	r := recordEvents(n)
 	before := len(r.all())
 
@@ -76,6 +78,10 @@ func TestASplitReportsTopologyNotRows(t *testing.T) {
 	if parent[0].Ops != nil {
 		t.Errorf("parent split event carries ops %v", parent[0].Ops)
 	}
+	splitTS := parent[0].TS
+	if splitTS == 0 || parent[0].NewestTS != splitTS {
+		t.Errorf("parent split event TS=%d NewestTS=%d, want both the split ts", splitTS, parent[0].NewestTS)
+	}
 	child := r.topologyOf(2)
 	if len(child) != 1 {
 		t.Fatalf("child topology events = %+v, want exactly one", child)
@@ -83,17 +89,39 @@ func TestASplitReportsTopologyNotRows(t *testing.T) {
 	if got := child[0].Topology; got.Kind != TopologyBorn || got.Other != 1 || got.At != 50 {
 		t.Errorf("child topology = %+v", got)
 	}
+	if child[0].TS != splitTS || child[0].NewestTS != splitTS {
+		t.Errorf("child born event TS=%d NewestTS=%d, want both %d", child[0].TS, child[0].NewestTS, splitTS)
+	}
 	assertNoMovedRows(t, r, before)
 }
 
 func TestAMergeReportsTopologyNotRows(t *testing.T) {
-	n := splitThen(t, 10, 20, 60, 70)
+	n := openManagedNode(t)
+	seedVertices(t, n, 1, 10, 20, 60, 70)
+	sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer scancel()
+	if err := n.Split(sctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
+	donorL, err := n.NewestAppliedTS(2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := recordEvents(n)
 	before := len(r.all())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := n.Merge(ctx, 1, 2); err != nil {
+	// Applied directly: a managed two-partition node would need PD to stamp
+	// a proposed merge, and the apply path is what emits the events.
+	l1, err := n.NewestAppliedTS(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := n.AppliedIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.applyMerge(1, idx+1, &rpc.MergeCommand{FromPid: 2, StoreTs: l1 + 1000}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -104,6 +132,14 @@ func TestAMergeReportsTopologyNotRows(t *testing.T) {
 	donor := r.topologyOf(2)
 	if len(donor) != 1 || donor[0].Topology.Kind != TopologyMergedInto || donor[0].Topology.Other != 1 {
 		t.Fatalf("donor topology events = %+v, want one MergedInto(1)", donor)
+	}
+	// L after the batch: the acceptor's moved to the merge's timestamp; the
+	// donor applied nothing of its own, so its L is where it was.
+	if acc[0].NewestTS != acc[0].TS || acc[0].TS == 0 {
+		t.Errorf("acceptor MergedFrom TS=%d NewestTS=%d, want both the merge ts", acc[0].TS, acc[0].NewestTS)
+	}
+	if donor[0].NewestTS != donorL {
+		t.Errorf("donor MergedInto NewestTS=%d, want its own L %d", donor[0].NewestTS, donorL)
 	}
 	assertNoMovedRows(t, r, before)
 }

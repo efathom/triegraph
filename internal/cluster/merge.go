@@ -206,6 +206,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		return err
 	}
 	from := c.GetFromPid()
+	reportMerge := false
 	donorHasRecord, err := n.hasRangeRecord(from)
 	if err != nil {
 		return err
@@ -269,11 +270,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		}); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 		}
-		// Topology only: the moved rows are a copy under the acceptor's
-		// id, not edge changes. The acceptor's L advanced with the
-		// bookkeeping above; the donor's did not, and its event says so.
-		n.emit(pid, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedFrom, Other: from})
-		n.emit(from, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedInto, Other: pid})
+		reportMerge = true
 		log.Printf("cluster: node %d: partition %d absorbed partition %d; now holds [%d,%d)",
 			n.cfg.NodeID, pid, from, widened.Lo, widened.Hi)
 	} else if from == pid {
@@ -283,7 +280,18 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	// The donor's group, rows and log outlive the merge by the retention
 	// window, for laggards. Then they go.
 	n.scheduleRetire(from)
-	return n.recordApplied(pid, index, c.GetStoreTs())
+	if err := n.recordApplied(pid, index, c.GetStoreTs()); err != nil {
+		return err
+	}
+	if reportMerge {
+		// Topology only: the moved rows are a copy under the acceptor's id,
+		// not edge changes. Reported here because recordApplied is the
+		// write that advances the acceptor's L, so NewestTS covers the
+		// merge. The donor applied nothing of its own: its L is unchanged.
+		n.emit(pid, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedFrom, Other: from})
+		n.emit(from, c.GetStoreTs(), index, nil, &Topology{Kind: TopologyMergedInto, Other: pid})
+	}
+	return nil
 }
 
 // scheduleRetire arranges for a merged-away donor to be dropped after the
