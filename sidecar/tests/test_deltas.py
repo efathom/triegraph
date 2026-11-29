@@ -27,9 +27,9 @@ def test_subscribe_decodes_edges_features_and_watermark(fake):
     assert (d.ts, d.partition, d.closed_ts) == (10, 3, 12) and d.watermark is None and not d.resync
     assert d.inserted.src.tolist() == [1, 2] and d.inserted.dst.tolist() == [5, 6]
     assert d.inserted.etype.tolist() == [4, 4] and d.deleted.dst.tolist() == [8]
-    f = d.features["emb"]
+    [f] = d.features["emb"]
     assert f.group == "emb" and f.vids.tolist() == [1, 2] and f.rows.tolist() == rows.tolist()
-    assert f.deleted.tolist() == [9]
+    assert d.feature_deletes["emb"].tolist() == [9]
     assert d.range is None and d.topology is None
     assert ds[1].watermark == 12 and ds[1].inserted is None
 
@@ -73,9 +73,31 @@ def test_resume_point_tracks_watermark_and_unfinished_resyncs():
     rp.resync_done(partition=4)
     assert rp.since_ts() == 90
     rp.observe(pb_delta(ts=70, partition=0, resync=True, snapshot_ts=0, range=(1, 2)))
-    assert rp.since_ts() == 0
-    rp.resync_done(range=(1, 2))
     assert rp.since_ts() == 90
+    assert rp.resync_done(range=(1, 2)) == 1
+    assert rp.since_ts() == 90
+
+
+def test_floorless_resync_does_not_pin_since_ts():
+    rp = ResumePoint(since_ts=0)
+    rp.observe(pb_delta(watermark=50))
+    rp.observe(pb_delta(ts=60, partition=4, resync=True, snapshot_ts=0, range=(100, 200)))
+    assert rp.since_ts() == 50 and rp.pending() == [(4, (100, 200), 0)]
+    assert rp.resync_done(partition=4) == 1 and rp.pending() == []
+
+
+def test_resync_done_needs_an_argument_and_counts():
+    rp = ResumePoint()
+    with pytest.raises(ValueError):
+        rp.resync_done()
+    assert rp.resync_done(partition=3) == 0
+
+
+def test_closed_ts_is_per_chunk(fake):
+    servicer, addr = fake
+    servicer.deltas = [pb.GraphDelta(ts=10, partition_id=1, closed_ts=9),
+                       pb.GraphDelta(ts=10, partition_id=1, closed_ts=10)]
+    assert [d.closed_ts for d in Client(addr).subscribe(0)] == [9, 10]
 
 
 def pb_delta(**kw):
@@ -89,12 +111,18 @@ def pb_delta(**kw):
 def test_group_split_over_row_shapes_is_kept(fake):
     servicer, addr = fake
     a = np.array([[1.0, 2.0]], dtype="<f4")
-    b = np.array([[1.0, 2.0]], dtype="<f4")
+    b = np.array([[5.0, 6.0]], dtype="<f4")
     c3 = np.array([[1.0, 2.0, 3.0]], dtype="<f4")
     servicer.deltas = [pb.GraphDelta(ts=1, partition_id=1, features=[
-        pb.FeatureDelta(group="g", dtype=pb.FP32, dims=2, vids=encode_vids([1]), rows=a.tobytes(), deleted=encode_vids([9])),
+        pb.FeatureDelta(group="g", deleted=encode_vids([9])),  # delete-only, dims 0
+        pb.FeatureDelta(group="g", dtype=pb.FP32, dims=2, vids=encode_vids([1]), rows=a.tobytes()),
         pb.FeatureDelta(group="g", dtype=pb.FP32, dims=2, vids=encode_vids([2]), rows=b.tobytes()),
-        pb.FeatureDelta(group="g", dtype=pb.FP32, dims=3, vids=encode_vids([3]), rows=c3.tobytes())])]
-    f = next(Client(addr).subscribe(0)).features["g"]
-    assert f.vids.tolist() == [1, 2] and f.deleted.tolist() == [9]
-    assert len(f.extra) == 1 and f.extra[0].vids.tolist() == [3] and f.extra[0].rows.shape == (1, 3)
+        pb.FeatureDelta(group="g", dtype=pb.FP32, dims=3, vids=encode_vids([3]), rows=c3.tobytes())]),
+        pb.GraphDelta(ts=2, partition_id=1, features=[pb.FeatureDelta(group="h", deleted=encode_vids([4]))])]
+    d, d2 = list(Client(addr).subscribe(0))
+    by = {fr.rows.shape[1]: fr for fr in d.features["g"]}
+    assert sorted(by) == [2, 3] and len(d.features["g"]) == 2
+    assert by[2].vids.tolist() == [1, 2] and by[2].rows.tolist() == [[1.0, 2.0], [5.0, 6.0]]
+    assert by[3].vids.tolist() == [3] and by[3].rows.tolist() == [[1.0, 2.0, 3.0]]
+    assert d.feature_deletes == {"g": d.feature_deletes["g"]} and d.feature_deletes["g"].tolist() == [9]
+    assert d2.features == {} and d2.feature_deletes["h"].tolist() == [4]

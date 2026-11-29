@@ -28,8 +28,8 @@ _KINDS = {pb.TopologyEvent.SPLIT: "split", pb.TopologyEvent.BORN: "born",
 
 @dataclass
 class Edges:
-    """Edge columns of a delta, int64 views over the message bytes (seed is
-    src on the wire and is not exposed)."""
+    """Edge columns of a delta, int64 views over the message bytes. seed
+    (= src), hop and weights are not exposed."""
     src: torch.Tensor
     dst: torch.Tensor
     etype: torch.Tensor
@@ -38,15 +38,11 @@ class Edges:
 
 @dataclass
 class FeatureRows:
-    """One group's changes in one delta: rows (len(vids), dims) set or
-    replaced for vids, and vids whose row was removed."""
+    """Rows set or replaced for one group in one delta, in one row shape:
+    rows is (len(vids), dims). Deletes are not here: see Delta.feature_deletes."""
     group: str
     vids: torch.Tensor
     rows: torch.Tensor
-    deleted: torch.Tensor
-    # Further FeatureRows of the same group whose row dims differ from
-    # these (one tensor has one dims); empty in the common case.
-    extra: list = field(default_factory=list)
 
 
 @dataclass
@@ -56,7 +52,12 @@ class Delta:
     closed_ts: int
     inserted: "Edges | None"
     deleted: "Edges | None"
+    # group -> one FeatureRows per row shape (dtype, dims) the group's rows
+    # came in; iterate the list to reach every row.
     features: dict = field(default_factory=dict)
+    # group -> vids whose row was removed, once per group (never repeated
+    # per shape); present even when the group has no rows in this delta.
+    feature_deletes: dict = field(default_factory=dict)
     watermark: "int | None" = None
     resync: bool = False
     range: "tuple[int, int] | None" = None  # [lo, hi), hi == 0 unbounded
@@ -77,40 +78,36 @@ def _vids(buf):
 
 
 def _features(fds):
-    parts = {}
+    """(features, deletes): one FeatureRows per (dtype, dims) per group, and
+    each group's deleted vids concatenated once. A delete-only FeatureDelta
+    (dims 0, no vids) yields deletes and no rows entry."""
+    shapes, dels, out = {}, {}, {}
     for fd in fds:
-        dt = np.dtype("<f4") if fd.dtype == pb.FP32 else np.dtype("<f2")
+        d = _vids(fd.deleted)
+        if d.shape[0]:
+            dels.setdefault(fd.group, []).append(d)
         vids = _vids(fd.vids)
+        if vids.shape[0] == 0:
+            continue
+        dt = np.dtype("<f4") if fd.dtype == pb.FP32 else np.dtype("<f2")
         rows = np.frombuffer(fd.rows, dtype=dt)
         if rows.size != vids.shape[0] * fd.dims:
             raise ValueError(f"feature delta {fd.group!r}: {rows.size} values for {vids.shape[0]} vids x {fd.dims} dims")
-        parts.setdefault(fd.group, []).append((vids, as_tensor(rows.reshape(vids.shape[0], fd.dims)), _vids(fd.deleted)))
-    out = {}
-    for g, ps in parts.items():
-        by_dims = {}
-        for v, r, dele in ps:
-            by_dims.setdefault(r.shape[1], []).append((v, r, dele))
-        groups = []
-        for items in by_dims.values():  # same dims: stack (dtypes promote to float32 if they differ)
-            if len(items) == 1:
-                groups.append(FeatureRows(g, *items[0]))
-            else:
-                rows = [r if len({x[1].dtype for x in items}) == 1 else r.float() for _, r, _ in items]
-                groups.append(FeatureRows(g, torch.cat([v for v, _, _ in items]), torch.cat(rows),
-                                          torch.cat([d for _, _, d in items])))
-        out[g] = groups[0]
-        out[g].extra = groups[1:]
-    return out
+        shapes.setdefault((fd.group, fd.dtype, fd.dims), []).append((vids, as_tensor(rows.reshape(vids.shape[0], fd.dims))))
+    for (g, _, _), items in shapes.items():
+        out.setdefault(g, []).append(FeatureRows(g, torch.cat([v for v, _ in items]), torch.cat([r for _, r in items])))
+    return out, {g: torch.cat(v) for g, v in dels.items()}
 
 
 def decode_delta(d):
     topo = None
     if d.HasField("topology"):
         topo = (_KINDS.get(d.topology.kind, "unspecified"), d.topology.other, d.topology.at)
+    feats, dels = _features(d.features)
     return Delta(
         ts=d.ts, partition=d.partition_id, closed_ts=d.closed_ts,
         inserted=_edges(d.inserted), deleted=_edges(d.deleted),
-        features=_features(d.features),
+        features=feats, feature_deletes=dels,
         watermark=d.watermark if d.watermark else None,
         resync=d.resync, range=(d.range.lo, d.range.hi) if d.HasField("range") else None,
         snapshot_ts=d.snapshot_ts, topology=topo)
@@ -124,7 +121,10 @@ class ResumePoint:
     minimum of the last watermark and the snapshot_ts of every resync not
     yet done (the watermark may pass a resync's snapshot before the
     consumer has re-read, so resuming from the watermark alone would lose
-    the redo). A resync repeats (an undated loss, then a dated one): each
+    the redo). A resync with snapshot_ts 0 names no floor ("re-read at a
+    refreshed snapshot") and does not pin since_ts; it is still in
+    pending(), which a trainer must redo after reconnecting whatever
+    since_ts() says. A resync repeats (an undated loss, then a dated one): each
     is tracked, and resync_done(partition=p) clears all of p's. A resync
     for a partition that no longer exists is cleared by its range.
     """
@@ -141,13 +141,18 @@ class ResumePoint:
 
     def resync_done(self, partition=None, range=None):
         """The re-read of `partition` and/or `range` finished: drop the
-        resyncs naming either."""
+        resyncs naming either. Returns how many were cleared; with neither
+        argument, ValueError."""
+        if partition is None and range is None:
+            raise ValueError("resync_done needs a partition or a range")
+        before = len(self._pending)
         self._pending = [(p, r, ts) for p, r, ts in self._pending
                          if not ((partition is not None and p == partition) or (range is not None and r == tuple(range)))]
+        return before - len(self._pending)
 
     def pending(self):
         """The unfinished resyncs as (partition, range, snapshot_ts)."""
         return list(self._pending)
 
     def since_ts(self):
-        return min([self._watermark] + [ts for _, _, ts in self._pending])
+        return min([self._watermark] + [ts for _, _, ts in self._pending if ts > 0])

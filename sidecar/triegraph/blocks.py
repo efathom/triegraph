@@ -4,7 +4,6 @@ Every column is a numpy view over the incoming bytes: nothing is parsed
 or copied. A block that lies about its size raises rather than truncates.
 """
 import struct
-
 import warnings
 
 import numpy as np
