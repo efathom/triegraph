@@ -23,6 +23,8 @@ type SamplingCluster struct {
 	PD       *PDCluster
 	services map[uint64]*sampling.Service
 	servings map[uint64]*server.Serving
+	// ringBytes is WithDeltaRingBytes, kept for the Serving a Restart binds.
+	ringBytes map[uint64]int
 }
 
 // StartWithSampling is Start plus a PD (bootstrapped for `parts`), and the
@@ -55,7 +57,8 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 	if _, err := p.Client().Bootstrap(ctx, req); err != nil {
 		t.Fatalf("bootstrap PD: %v", err)
 	}
-	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{}}
+	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{},
+		ringBytes: o.ringBytes}
 	opts = append(opts, WithPD(p), WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
 		return []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) {
@@ -81,7 +84,8 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 	// A tiny rebuild interval so a test may refresh at will; the daemon's
 	// default is 30 s.
-	serving := server.NewServing(n, sc.PD.Client(), server.ServingOptions{MinRebuildInterval: time.Nanosecond})
+	serving := server.NewServing(n, sc.PD.Client(), server.ServingOptions{MinRebuildInterval: time.Nanosecond,
+		DeltaRingBytes: sc.ringBytes[id]})
 	sc.servings[id] = serving
 	sc.services[id].Bind(sampling.Binding{
 		Local: serving, Router: sampling.NewPDRouter(sc.PD.Client(), id),

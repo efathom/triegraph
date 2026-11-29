@@ -58,6 +58,8 @@ type startOptions struct {
 	placement map[uint32][]uint64
 	// ranges overrides ShardBounds, one per partition. See WithRanges.
 	ranges []kv.VIDRange
+	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
+	ringBytes map[uint64]int
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -76,6 +78,14 @@ func WithRanges(ranges []kv.VIDRange) Option {
 // partition.
 func WithPlacement(placement map[uint32][]uint64) Option {
 	return func(o *startOptions) { o.placement = placement }
+}
+
+// WithDeltaRingBytes sizes each listed node's delta rings (one per hosted
+// partition; server.ServingOptions.DeltaRingBytes) instead of the 256 MiB
+// default, so a test can make a stalled subscriber lap one. Only the
+// sampling harness binds a Serving, so only it reads this.
+func WithDeltaRingBytes(perNode map[uint64]int) Option {
+	return func(o *startOptions) { o.ringBytes = perNode }
 }
 
 // WithServices registers extra gRPC services on every node, before it starts

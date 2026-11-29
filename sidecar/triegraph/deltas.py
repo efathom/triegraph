@@ -24,7 +24,9 @@ Resuming after a reconnect: feed every Delta to ResumePoint.observe(); call
 resync_done(partition=/range=) when a resync's re-read finishes; subscribe
 again from since_ts() (min of the last watermark and the floors of pending
 resyncs), then redo every resync in pending() -- including floorless ones,
-which since_ts() does not reflect.
+which since_ts() does not reflect. A consumer that checkpoints across a
+process restart saves ResumePoint.state() with what it has applied and
+restores it with ResumePoint.from_state() (triegraph.replica does).
 """
 from dataclasses import dataclass, field
 
@@ -169,3 +171,15 @@ class ResumePoint:
 
     def since_ts(self):
         return min([self._watermark] + [ts for _, _, ts in self._pending if ts > 0])
+
+    def state(self):
+        """A JSON-able copy, for a consumer that checkpoints to disk: a
+        process restart is a reconnect too."""
+        return {"watermark": self._watermark,
+                "pending": [[p, list(r) if r else None, ts] for p, r, ts in self._pending]}
+
+    @classmethod
+    def from_state(cls, state):
+        rp = cls(state["watermark"])
+        rp._pending = [(p, tuple(r) if r else None, ts) for p, r, ts in state["pending"]]
+        return rp
