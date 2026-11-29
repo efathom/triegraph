@@ -315,10 +315,10 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	}
 
 	// Split at 1000: the edge from 5000 moves to partition 2. A split is
-	// topology, not edges: neither partition reports the moved edge.
+	// topology, not edges: partition 1 reports it as an event, and neither
+	// partition reports the moved edge.
 	c.SplitPartition(t, 1, 2, 1000)
-	// A marker write on partition 1: the next delta on the stream must be
-	// it, with nothing deleted ahead of it.
+	// A marker write on partition 1, after the event.
 	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
 		if err := x.CreateVertex(1, 7, []uint16{7}); err != nil {
 			return err
@@ -327,27 +327,60 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	d, err := stream.Recv()
+	// Closes may interleave as bare closed_ts deltas; everything else on
+	// the stream, in order, is the split and then the marker.
+	var splitAt uint64
+	for sawMarker := false; !sawMarker; {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, _ := sampling.DecodeEdges(d.GetInserted())
+		del, _ := sampling.DecodeEdges(d.GetDeleted())
+		switch tp := d.GetTopology(); {
+		case tp != nil:
+			if splitAt != 0 || tp.GetKind() != rpc.TopologyEvent_SPLIT || tp.GetOther() != 2 || tp.GetAt() != 1000 ||
+				d.GetPartitionId() != 1 || len(ins)+len(del) != 0 {
+				t.Fatalf("topology delta = %v", d)
+			}
+			splitAt = d.GetTs()
+		case len(ins)+len(del) > 0:
+			if splitAt == 0 || len(del) != 0 || len(ins) != 1 || ins[0].Src != 7 || d.GetPartitionId() != 1 {
+				t.Fatalf("after the split partition 1 reported %v (inserted %v, deleted %v), want the event then only the marker edge", d, ins, del)
+			}
+			sawMarker = true
+		}
+	}
+	// Partition 2's ring is born at the split: a cursor from the split's
+	// timestamp is not behind it, so no resync, and the edge that moved
+	// is not reported as an insert -- the first insert is a new write.
+	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: splitAt, PartitionIds: []uint32{2}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ins, _ := sampling.DecodeEdges(d.GetInserted())
-	del, _ := sampling.DecodeEdges(d.GetDeleted())
-	if d.GetPartitionId() != 1 || len(del) != 0 || len(ins) != 1 || ins[0].Src != 7 {
-		t.Fatalf("after the split partition 1 reported %v (inserted %v, deleted %v), want only the marker edge", d, ins, del)
-	}
-	// Partition 2's ring is born at the split: a cursor from before it
-	// resyncs, and no moved edge is reported as an insert.
-	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{2}})
-	if err != nil {
+	Eventually(t, "partition 2 to elect a leader", func() bool { return c.Leader(2) != nil })
+	if err := c.Leader(2).Write(ctx, 2, func(x *kv.Txn) error {
+		if err := x.CreateVertex(2, 5001, []uint16{7}); err != nil {
+			return err
+		}
+		return x.SetEdgeOut(2, 5001, 3, 9, 0, nil)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	d, err = moved.Recv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ins, _ := sampling.DecodeEdges(d.GetInserted()); d.GetPartitionId() != 2 || len(ins) != 0 || !d.GetResync() {
-		t.Fatalf("partition 2's first delta = %v (inserted %v), want a resync with no moved edge", d, ins)
+	for {
+		d, err := moved.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetResync() || d.GetPartitionId() != 2 {
+			t.Fatalf("partition 2 subscribed from the split sent %v", d)
+		}
+		if ins, _ := sampling.DecodeEdges(d.GetInserted()); len(ins) > 0 {
+			if len(ins) != 1 || ins[0].Src != 5001 {
+				t.Fatalf("partition 2 inserted %v, want only the new edge, not the one that moved", ins)
+			}
+			return
+		}
 	}
 }
 

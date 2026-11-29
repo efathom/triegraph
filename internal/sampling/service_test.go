@@ -1,11 +1,15 @@
 package sampling
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -403,6 +407,16 @@ type fakeDeltas struct {
 	waits       *atomic.Int64 // counts Wait calls when set
 }
 
+// embProp is the property id fakeDeltas gives the "emb" group.
+const embProp = 5
+
+func (f fakeDeltas) PropID(_ uint32, name string) (uint16, bool) {
+	if name == "emb" {
+		return embProp, true
+	}
+	return 0, false
+}
+
 func (f fakeDeltas) Partitions() []uint32         { return f.hub.Partitions() }
 func (f fakeDeltas) Timestamped() bool            { return !f.unmanagedTS }
 func (f fakeDeltas) Ring(pid uint32) *deltas.Ring { return f.hub.Ring(pid) }
@@ -662,10 +676,10 @@ func TestRefreshSnapshotReportsTheTimestampWhenRateLimited(t *testing.T) {
 	}
 }
 
-// A close on an idle partition moves L with nothing to say: the stream
-// takes the new cursor and sends nothing, and it does not spin on a Wait
-// that wakes on L.
-func TestSubscribeDeltasRidesOverACloseQuietly(t *testing.T) {
+// A close on an idle partition moves L with nothing to say but the new
+// closed timestamp: the stream sends that bare, and does not spin on a
+// Wait that wakes on L.
+func TestSubscribeDeltasRidesOverACloseWithABareClosedTS(t *testing.T) {
 	hub := deltas.NewHub(16 * deltas.EntryBytes)
 	waits := &atomic.Int64{}
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
@@ -677,7 +691,7 @@ func TestSubscribeDeltasRidesOverACloseQuietly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make(chan *rpc.GraphDelta, 8)
+	got := make(chan *rpc.GraphDelta, 64)
 	go func() {
 		for {
 			d, err := stream.Recv()
@@ -692,24 +706,193 @@ func TestSubscribeDeltasRidesOverACloseQuietly(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	time.Sleep(100 * time.Millisecond)
-	select {
-	case d := <-got:
-		t.Fatalf("a close was sent: %v", d)
-	default:
+	var last uint64
+	for len(got) > 0 {
+		d := <-got
+		if d.GetPartitionId() != 1 || d.GetResync() || len(d.GetInserted())+len(d.GetDeleted())+len(d.GetFeatures()) != 0 ||
+			d.GetClosedTs() <= last {
+			t.Fatalf("a close was sent as %v after closed_ts %d", d, last)
+		}
+		last = d.GetClosedTs()
+	}
+	if last != 105 {
+		t.Fatalf("closed_ts reached %d, want 105", last)
 	}
 	// One Wait to start and one per close; a spin would be thousands.
-	if n := waits.Load(); n > 10 {
+	if n := waits.Load(); n > 20 {
 		t.Fatalf("%d Waits over 5 closes: the stream spins on L", n)
 	}
 	// What lands after the closes is delivered.
 	hub.Apply(deltas.Batch{PID: 1, TS: 106, NewestTS: 106, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, 2, 0)}}})
 	select {
 	case d := <-got:
-		if d.GetTs() != 106 || d.GetResync() {
+		if d.GetTs() != 106 || d.GetResync() || d.GetClosedTs() != 106 {
 			t.Fatalf("after the closes: %v", d)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("an edge after the closes was not delivered")
+	}
+}
+
+func TestAnIdlePartitionAdvancesClosedTs(t *testing.T) {
+	hub := deltas.NewHub(16 * deltas.EntryBytes)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for ts := uint64(101); ctx.Err() == nil && ts < 140; ts++ {
+			hub.Apply(deltas.Batch{PID: 1, TS: ts, NewestTS: ts})
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	var last uint64
+	for range 3 {
+		d, err := stream.Recv()
+		if err != nil || d.GetClosedTs() <= last {
+			t.Fatalf("closed_ts %d after %d: %v, %v", d.GetClosedTs(), last, d, err)
+		}
+		last = d.GetClosedTs()
+	}
+}
+
+func fp32Row(vid uint64) []byte {
+	b := make([]byte, 16)
+	for i := range 4 {
+		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(float32(vid)+float32(i)/10))
+	}
+	return b
+}
+
+func featEntry(ts, vid uint64, prop uint16) deltas.Entry {
+	return deltas.Entry{TS: ts, Kind: deltas.KindFeature, VID: vid, Prop: prop, Dims: 4, Row: fp32Row(vid)}
+}
+
+func TestFeatureWritesArriveWithTheirRows(t *testing.T) {
+	hub := deltas.NewHub(0)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Written out of vid order, one overwritten, one deleted, and a row of
+	// a property that is no requested group.
+	hub.Ring(1).Append([]deltas.Entry{
+		featEntry(101, 9, embProp), featEntry(102, 3, embProp), featEntry(103, 5, embProp),
+		featEntry(104, 7, embProp), {TS: 105, Kind: deltas.KindFeature, VID: 7, Prop: embProp, Del: true},
+		featEntry(106, 3, embProp), featEntry(106, 4, embProp+1),
+	})
+	d, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.GetFeatures()) != 1 {
+		t.Fatalf("delta = %v, want one FeatureDelta", d)
+	}
+	f := d.GetFeatures()[0]
+	vids, _ := DecodeVIDs(f.GetVids())
+	dels, _ := DecodeVIDs(f.GetDeleted())
+	if f.GetGroup() != "emb" || f.GetDims() != 4 || f.GetDtype() != rpc.DType_FP32 ||
+		!slices.Equal(vids, []uint64{3, 5, 9}) || !slices.Equal(dels, []uint64{7}) || d.GetClosedTs() != 106 {
+		t.Fatalf("feature delta = %v (vids %v deleted %v)", d, vids, dels)
+	}
+	var want []byte
+	for _, v := range vids {
+		want = append(want, fp32Row(v)...)
+	}
+	if !bytes.Equal(f.GetRows(), want) {
+		t.Fatalf("rows are not in vid order: % x", f.GetRows())
+	}
+}
+
+func TestFeatureChangesAreFilteredByGroup(t *testing.T) {
+	hub := deltas.NewHub(0)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{featEntry(101, 1, embProp),
+		{TS: 101, Kind: deltas.KindFeature, VID: 2, Prop: embProp, Del: true}, {TS: 101, Src: 1, Dst: 2}})
+	d, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins, _ := DecodeEdges(d.GetInserted()); len(d.GetFeatures()) != 0 || len(ins) != 1 {
+		t.Fatalf("a subscription with no feature_groups got %v", d)
+	}
+}
+
+// rangedLocal is a fakeLocal whose partition owns r.
+type rangedLocal struct {
+	fakeLocal
+	r kv.VIDRange
+}
+
+func (l rangedLocal) Range(uint32) (kv.VIDRange, bool) { return l.r, true }
+
+func TestAResyncNamesTheRange(t *testing.T) {
+	hub := deltas.NewHub(0)
+	hub.Reset(1, 50)
+	svc := newService(rangedLocal{fakeLocal{fakeSampler{deg: map[uint64]int{}}}, kv.VIDRange{Lo: 10, Hi: 20}}, oneRouter{},
+		Options{Self: 1}, func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := stream.Recv()
+	if err != nil || !d.GetResync() || d.GetRange() == nil {
+		t.Fatalf("resync = %v, %v; want it to carry the range", d, err)
+	}
+	if r := d.GetRange(); r.GetLo() != 10 || r.GetHi() != 20 {
+		t.Fatalf("range = %v, want [10, 20)", r)
+	}
+}
+
+func TestATopologyEventIsItsOwnDelta(t *testing.T) {
+	hub := deltas.NewHub(0)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{{TS: 101, Src: 1, Dst: 2},
+		{TS: 102, Kind: deltas.KindTopology, Topo: deltas.TopologySplit, Other: 2, At: 1000}, {TS: 103, Src: 3, Dst: 4}})
+	var tops, edges int
+	for tops+edges < 3 {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tp := d.GetTopology(); tp != nil {
+			if tp.GetKind() != rpc.TopologyEvent_SPLIT || tp.GetOther() != 2 || tp.GetAt() != 1000 || d.GetTs() != 102 ||
+				len(d.GetInserted()) != 0 {
+				t.Fatalf("topology delta = %v", d)
+			}
+			tops++
+		}
+		ins, _ := DecodeEdges(d.GetInserted())
+		edges += len(ins)
 	}
 }
 

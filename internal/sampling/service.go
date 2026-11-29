@@ -2,10 +2,12 @@ package sampling
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -107,6 +109,10 @@ type DeltaSource interface {
 	// Wait blocks until some ring has an entry newer than its cursor.
 	Wait(ctx context.Context, cursors map[uint32]uint64) error
 	SnapshotTS(pid uint32) uint64
+	// PropID resolves a feature group's name to its property id in pid's
+	// catalog. ok is false while the partition has no such property: a
+	// group named before anything has written it streams nothing yet.
+	PropID(pid uint32, name string) (id uint16, ok bool)
 }
 
 // Service implements rpc.SamplingServer.
@@ -831,10 +837,13 @@ func remoteStatus(err error) error {
 	return status.Error(codes.Unavailable, err.Error())
 }
 
-// deltaBatchBytes bounds what one Ring.Since call returns, in ring bytes
-// (deltas.EntryBytes per entry plus its row): 64k edge entries. It is not
-// the wire bound on a GraphDelta message.
-const deltaBatchBytes = 65536 * deltas.EntryBytes
+// deltaBatchBytes bounds what one Ring.Since call returns, in ring bytes,
+// and so what one GraphDelta carries: the transport's 4 MiB message bound
+// (featureBlockBytes). Wire size is below ring size -- an edge is 16 bytes
+// on the wire against EntryBytes in the ring, a row is the same bytes plus
+// an 8-byte vid -- so a batch fits. Only one timestamp's entries larger
+// than the bound could exceed it, and Since never splits a timestamp.
+const deltaBatchBytes = 4 << 20
 
 // deltaSendTimeout is how long one delta may sit in a blocked Send before
 // the subscriber is dropped (spec §6): a trainer that cannot keep up
@@ -860,10 +869,161 @@ func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
 	}
 }
 
-// SubscribeDeltas streams adjacency changes since a timestamp, per
-// partition, and stays open until the client goes away. A subscriber
-// whose since_ts predates a ring gets one delta with resync set and the
-// snapshot timestamp to re-read from, then continues from there.
+// deltaAcc collects the data entries between two topology events into one
+// GraphDelta.
+type deltaAcc struct {
+	ins, del []Edge
+	// feats is, per property, the newest entry for each vid: a later write
+	// or delete of a vid supersedes an earlier one in the same message.
+	feats map[uint16]map[uint64]deltas.Entry
+	ts    uint64
+	any   bool
+}
+
+func (a *deltaAcc) add(e deltas.Entry, groups map[uint16]string) {
+	switch e.Kind {
+	case deltas.KindEdge:
+		edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
+		if e.Del {
+			a.del = append(a.del, edge)
+		} else {
+			a.ins = append(a.ins, edge)
+		}
+	case deltas.KindFeature:
+		// The ring records every property delete and every non-vector
+		// write, whatever the property, so the subscription's groups
+		// filter here.
+		if _, ok := groups[e.Prop]; !ok {
+			return
+		}
+		if a.feats == nil {
+			a.feats = map[uint16]map[uint64]deltas.Entry{}
+		}
+		if a.feats[e.Prop] == nil {
+			a.feats[e.Prop] = map[uint64]deltas.Entry{}
+		}
+		a.feats[e.Prop][e.VID] = e
+	default:
+		return
+	}
+	a.ts, a.any = e.TS, true
+}
+
+// featureDeltas packs each group's rows in vid order. A group whose rows
+// differ in dtype or dims (the property was rewritten with another shape)
+// gets one FeatureDelta per shape, since a FeatureDelta has one.
+func (a *deltaAcc) featureDeltas(groups map[uint16]string) []*rpc.FeatureDelta {
+	props := make([]uint16, 0, len(a.feats))
+	for p := range a.feats {
+		props = append(props, p)
+	}
+	slices.SortFunc(props, func(x, y uint16) int { return strings.Compare(groups[x], groups[y]) })
+	var out []*rpc.FeatureDelta
+	for _, p := range props {
+		rows := a.feats[p]
+		vids := make([]uint64, 0, len(rows))
+		for v := range rows {
+			vids = append(vids, v)
+		}
+		slices.Sort(vids)
+		type shape struct {
+			dt   uint8
+			dims uint32
+		}
+		first := len(out)
+		byShape := map[shape]*rpc.FeatureDelta{}
+		var deleted []uint64
+		for _, v := range vids {
+			e := rows[v]
+			if e.Del {
+				deleted = append(deleted, v)
+				continue
+			}
+			k := shape{e.DType, e.Dims}
+			fd := byShape[k]
+			if fd == nil {
+				fd = &rpc.FeatureDelta{Group: groups[p], Dtype: rpc.DType(e.DType), Dims: e.Dims}
+				byShape[k] = fd
+				out = append(out, fd)
+			}
+			fd.Vids = binary.LittleEndian.AppendUint64(fd.Vids, v)
+			fd.Rows = append(fd.Rows, e.Row...)
+		}
+		if len(deleted) > 0 {
+			if len(out) == first {
+				out = append(out, &rpc.FeatureDelta{Group: groups[p]})
+			}
+			out[first].Deleted = EncodeVIDs(deleted)
+		}
+	}
+	return out
+}
+
+func topologyKind(k deltas.TopologyKind) rpc.TopologyEvent_Kind {
+	switch k {
+	case deltas.TopologySplit:
+		return rpc.TopologyEvent_SPLIT
+	case deltas.TopologyBorn:
+		return rpc.TopologyEvent_BORN
+	case deltas.TopologyMergedFrom:
+		return rpc.TopologyEvent_MERGED_FROM
+	case deltas.TopologyMergedInto:
+		return rpc.TopologyEvent_MERGED_INTO
+	}
+	return rpc.TopologyEvent_KIND_UNSPECIFIED
+}
+
+// deltaMessages turns one Since result into GraphDeltas: the data entries
+// between topology events in one, each topology event in its own, in
+// timestamp order, so a consumer sees a split exactly between the changes
+// before it and after it. closed is where Since says everything through is
+// delivered; it rides the last message, and an earlier one carries its own
+// last timestamp, the most it can promise. With nothing to carry the result
+// is one bare message that only advances closed_ts.
+func deltaMessages(pid uint32, es []deltas.Entry, groups map[uint16]string, closed uint64) []*rpc.GraphDelta {
+	var out []*rpc.GraphDelta
+	var acc deltaAcc
+	flush := func() {
+		if !acc.any {
+			acc = deltaAcc{}
+			return
+		}
+		out = append(out, &rpc.GraphDelta{
+			Ts: acc.ts, PartitionId: pid, ClosedTs: acc.ts,
+			Inserted: EncodeEdges(acc.ins, false), Deleted: EncodeEdges(acc.del, false),
+			Features: acc.featureDeltas(groups),
+		})
+		acc = deltaAcc{}
+	}
+	for _, e := range es {
+		if e.Kind != deltas.KindTopology {
+			acc.add(e, groups)
+			continue
+		}
+		flush()
+		out = append(out, &rpc.GraphDelta{
+			Ts: e.TS, PartitionId: pid, ClosedTs: e.TS,
+			Topology: &rpc.TopologyEvent{Kind: topologyKind(e.Topo), Other: e.Other, At: e.At},
+		})
+	}
+	flush()
+	if len(out) == 0 {
+		return []*rpc.GraphDelta{{PartitionId: pid, ClosedTs: closed}}
+	}
+	out[len(out)-1].ClosedTs = max(out[len(out)-1].ClosedTs, closed)
+	return out
+}
+
+// SubscribeDeltas streams a partition's changes since a timestamp -- edges,
+// the subscribed feature groups' rows, split and merge events -- and stays
+// open until the client goes away. Every GraphDelta carries closed_ts, the
+// partition's time through which everything has been delivered, so an idle
+// partition still lets a consumer's clock move. A subscriber whose since_ts
+// predates a ring gets one delta with resync set, the vid range to re-read
+// and the snapshot timestamp to re-read it from, then continues.
+//
+// Until the merged stream exists both values of local get this per-node
+// form.
 func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Sampling_SubscribeDeltasServer) error {
 	b, err := s.bound()
 	if err != nil {
@@ -890,30 +1050,37 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	for _, pid := range pids {
 		cursors[pid] = req.GetSinceTs()
 	}
-	send := func(pid uint32, es []deltas.Entry, resync bool) error {
-		var ins, del []Edge
-		var ts uint64
-		for _, e := range es {
-			if e.Kind != deltas.KindEdge {
-				continue // feature and topology entries are not on this stream yet
+	send := func(pid uint32, es []deltas.Entry, resync bool, closed uint64) error {
+		// Resolved on every send: a group's property may be created after
+		// the subscription began, and the catalog is a shared map lookup.
+		groups := map[uint16]string{}
+		for _, g := range req.GetFeatureGroups() {
+			if id, ok := b.Deltas.PropID(pid, g); ok {
+				groups[id] = g
 			}
-			edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
-			if e.Del {
-				del = append(del, edge)
+		}
+		msgs := deltaMessages(pid, es, groups, closed)
+		for _, m := range msgs {
+			m.SnapshotTs = b.Deltas.SnapshotTS(pid)
+		}
+		if resync {
+			msgs[0].Resync = true
+			if r, ok := b.Local.Range(pid); ok {
+				hi := r.Hi
+				if hi == ^uint64(0) {
+					hi = 0 // the wire's "unbounded"
+				}
+				msgs[0].Range = &rpc.VidRange{Lo: r.Lo, Hi: hi}
 			} else {
-				ins = append(ins, edge)
+				msgs[0].Range = &rpc.VidRange{}
 			}
-			ts = e.TS
 		}
-		if len(ins)+len(del) == 0 && !resync {
-			return nil // nothing this stream carries
+		for _, m := range msgs {
+			if err := sendWithin(ctx, deltaSendTimeout, func() error { return stream.Send(m) }); err != nil {
+				return err
+			}
 		}
-		return sendWithin(ctx, deltaSendTimeout, func() error {
-			return stream.Send(&rpc.GraphDelta{
-				Ts: ts, PartitionId: pid, Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
-				Resync: resync, SnapshotTs: b.Deltas.SnapshotTS(pid),
-			})
-		})
+		return nil
 	}
 	// undatedSent marks a partition whose undated loss has been reported,
 	// so it is not reported again on every pass.
@@ -926,16 +1093,22 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			// exactly when a subscriber must hear it again.
 			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatchBytes)
 			if len(es) == 0 && !resync {
-				// Time moved (a close) with nothing to send: take the new
-				// cursor, or Wait, which wakes on L, would wake at once.
-				cursors[pid] = max(cursors[pid], next)
+				// Time moved (a close) with nothing else to say: tell the
+				// consumer, and take the new cursor, or Wait, which wakes
+				// on L, would wake at once.
+				if next > cursors[pid] {
+					if err := send(pid, nil, false, next); err != nil {
+						return err
+					}
+					cursors[pid] = next
+				}
 				continue
 			}
 			undated := resync && len(es) == 0 && b.Deltas.Ring(pid).EvictedTS() == deltas.Undated
 			if undated && undatedSent[pid] {
 				continue // already told; nothing more until a batch dates the loss
 			}
-			if err := send(pid, es, resync); err != nil {
+			if err := send(pid, es, resync, next); err != nil {
 				return err
 			}
 			undatedSent[pid] = undated

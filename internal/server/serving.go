@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/cluster"
 	"triegraph/internal/deltas"
 	"triegraph/internal/features"
@@ -206,6 +207,16 @@ func (s *Serving) SnapshotTS(pid uint32) uint64 {
 		return 0
 	}
 	return p.node.SnapshotTS()
+}
+
+// PropID implements sampling.DeltaSource: a feature group is named by its
+// property, which each partition's catalog resolves for itself.
+func (s *Serving) PropID(pid uint32, name string) (uint16, bool) {
+	cat, err := catalog.Open(s.cn.Store(), pid)
+	if err != nil {
+		return 0, false
+	}
+	return cat.PropID(name)
 }
 
 // Partition returns the served node for pid, attaching it on first use.
