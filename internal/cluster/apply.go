@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
@@ -48,19 +49,19 @@ func encodeSnapshotBatch(pid uint32, ops []kv.Op) ([]byte, error) {
 }
 
 // encodeSplit marshals a split command.
-func encodeSplit(newPID uint32, splitAt, storeTS uint64) ([]byte, error) {
+func encodeSplit(newPID uint32, splitAt, storeTS uint64, names []*rpc.CatalogName) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
 		Cmd: &rpc.ClusterCommand_Split{
-			Split: &rpc.SplitCommand{NewPid: newPID, SplitAt: splitAt, StoreTs: storeTS},
+			Split: &rpc.SplitCommand{NewPid: newPID, SplitAt: splitAt, StoreTs: storeTS, Names: names},
 		},
 	})
 }
 
 // encodeMerge marshals a merge command.
-func encodeMerge(from uint32, sealIndex, storeTS uint64) ([]byte, error) {
+func encodeMerge(from uint32, sealIndex, storeTS uint64, names []*rpc.CatalogName) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
 		Cmd: &rpc.ClusterCommand_Merge{Merge: &rpc.MergeCommand{
-			FromPid: from, SealIndex: sealIndex, StoreTs: storeTS,
+			FromPid: from, SealIndex: sealIndex, StoreTs: storeTS, Names: names,
 		}},
 	})
 }
@@ -495,4 +496,29 @@ func (n *Node) readAppliedState(pid uint32) (index, newest uint64, err error) {
 func (n *Node) appliedIndex(pid uint32) uint64 {
 	i, _ := n.readAppliedIndex(pid)
 	return i
+}
+
+// catalogNames collects partition pid's catalog entries for a command.
+func (n *Node) catalogNames(pid uint32) ([]*rpc.CatalogName, error) {
+	entries, err := catalog.Entries(n.data, pid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*rpc.CatalogName, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, &rpc.CatalogName{Ns: uint32(e.NS), Id: uint32(e.ID), Name: e.Name})
+	}
+	return out, nil
+}
+
+// carriedOps are the writes that put a command's names in pid's catalog.
+// Only the command is read, never the local catalog: replicas of a
+// partition can hold different catalogs, and an apply that looked at its
+// own would diverge from its peers.
+func carriedOps(pid uint32, names []*rpc.CatalogName) []kv.Op {
+	entries := make([]catalog.Entry, 0, len(names))
+	for _, nm := range names {
+		entries = append(entries, catalog.Entry{NS: uint8(nm.GetNs()), ID: uint16(nm.GetId()), Name: nm.GetName()})
+	}
+	return catalog.EntryOps(pid, entries)
 }

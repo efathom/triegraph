@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -107,8 +109,8 @@ func TestReloadSeesNamesWrittenBehindItsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	open1, _ := Open(s, 1)
-	other, _ := Open(s, 1)
+	open1, _ := openFresh(s, 1)
+	other, _ := openFresh(s, 1)
 	if _, err := other.EnsureProp("a"); err != nil {
 		t.Fatal(err)
 	}
@@ -133,8 +135,8 @@ func TestEnsureNeverReusesAnIDTheStoreHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	stale, _ := Open(s, 1)
-	other, _ := Open(s, 1)
+	stale, _ := openFresh(s, 1)
+	other, _ := openFresh(s, 1)
 	var carried []uint16
 	for _, n := range []string{"a", "b", "c"} {
 		id, err := other.EnsureProp(n)
@@ -156,10 +158,59 @@ func TestEnsureNeverReusesAnIDTheStoreHolds(t *testing.T) {
 	if id, _ := stale.EnsureProp("b"); id != carried[1] {
 		t.Errorf("EnsureProp(b) = %d, want the stored %d", id, carried[1])
 	}
-	check, _ := Open(s, 1)
+	check, _ := openFresh(s, 1)
 	for i, n := range []string{"a", "b", "c"} {
 		if check.PropName(carried[i]) != n {
 			t.Errorf("id %d now names %q, want %q", carried[i], check.PropName(carried[i]), n)
+		}
+	}
+}
+
+// Every caller that opens a partition's catalog on a node gets the same
+// handle, so concurrent allocations are serialised by one lock. Two handles
+// would each hand out the next id and one name would overwrite the other.
+func TestConcurrentOpensNeverShareAnIDBetweenTwoNames(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	const workers, per = 8, 25
+	var (
+		wg  sync.WaitGroup
+		mu  sync.Mutex
+		ids = map[uint16]string{}
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < per; i++ {
+				c, err := Open(s, 1) // a fresh Open per call, as separate subsystems do
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				name := fmt.Sprintf("p-%d-%d", w, i)
+				id, err := c.EnsureProp(name)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				if prev, dup := ids[id]; dup {
+					t.Errorf("id %d handed to both %q and %q", id, prev, name)
+				}
+				ids[id] = name
+				mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	check, _ := openFresh(s, 1)
+	for id, name := range ids {
+		if got := check.PropName(id); got != name {
+			t.Errorf("id %d is stored as %q, want %q", id, got, name)
 		}
 	}
 }

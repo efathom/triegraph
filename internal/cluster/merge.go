@@ -52,11 +52,19 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if err := n.requireUnsealed(into); err != nil {
 		return err
 	}
-	// Before sealing the donor: a refusal here must leave it writable.
-	if _, conflicts, err := catalog.CarryOps(n.data, from, into); err != nil {
+	// Before sealing the donor: a refusal here must leave it writable, and
+	// this is the ONLY place the clash is judged. Apply reads no local
+	// catalog (replicas' catalogs can differ), so it must not decide.
+	conflicts, err := catalog.Conflicts(n.data, from, into)
+	if err != nil {
 		return err
-	} else if len(conflicts) > 0 {
+	}
+	if len(conflicts) > 0 {
 		return fmt.Errorf("%w: merging %d into %d: %s", ErrCatalogClash, from, into, conflicts[0])
+	}
+	names, err := n.catalogNames(from)
+	if err != nil {
+		return err
 	}
 	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
 	// then copies the donor as of that point and not as of whatever its
@@ -66,7 +74,7 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 		return err
 	}
 	return n.proposeFresh(ctx, into, func(ts uint64) ([]byte, error) {
-		return encodeMerge(from, sealIndex, ts)
+		return encodeMerge(from, sealIndex, ts, names)
 	})
 }
 
@@ -245,18 +253,6 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return n.recordApplied(pid, index, c.GetStoreTs())
 		}
 
-		// The same check as Merge makes, as a verdict: a catalog can have
-		// changed between the proposal and here. It moves nothing and
-		// leaves the donor's range record, so the donor stays a partition.
-		names, conflicts, err := catalog.CarryOps(n.data, from, pid)
-		if err != nil {
-			return fmt.Errorf("cluster: merge %d into %d: read catalogs: %w", from, pid, err)
-		}
-		if len(conflicts) > 0 {
-			return n.rejectTxn(pid, index, c.GetStoreTs(),
-				fmt.Errorf("%w: merging %d into %d: %s", ErrCatalogClash, from, pid, conflicts[0]))
-		}
-
 		// The local donor copy must have applied through the seal. Its
 		// group is still running here (the record exists), and applies
 		// from its own loop, so waiting on it from this one is safe.
@@ -290,13 +286,16 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
-		// The moved rows carry the donor's ids: the acceptor names them too
-		// (names, above; no clash, or we would have been rejected).
+		// The moved rows carry the donor's ids: the acceptor names them too,
+		// from the command's names (the proposer found no clash).
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
-		}, names...)); err != nil {
+		}, carriedOps(pid, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
+		}
+		if err := catalog.Refresh(n.data, pid); err != nil {
+			return fmt.Errorf("cluster: merge %d into %d: reload catalog: %w", from, pid, err)
 		}
 		reportMerge = true
 		log.Printf("cluster: node %d: partition %d absorbed partition %d; now holds [%d,%d)",

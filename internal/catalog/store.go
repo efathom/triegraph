@@ -22,8 +22,26 @@ type KV struct {
 	next   map[ns]uint16
 }
 
-// Open loads the catalog for a partition into memory.
+// handleKey keys the shared catalog handle of one partition in a store.
+type handleKey struct{ pid uint32 }
+
+// Open returns the catalog for a partition: ONE handle per (store, pid),
+// shared by every caller on the node. Names are allocated under the
+// handle's lock, so two handles on one partition would each hand out the
+// next id and overwrite each other's name -- every row keyed by that id
+// would change meaning. Sharing the handle is what serialises allocation.
 func Open(s *kv.Store, pid uint32) (*KV, error) {
+	v, err := s.Memo(handleKey{pid}, func() (any, error) { return openFresh(s, pid) })
+	if err != nil {
+		return nil, err
+	}
+	return v.(*KV), nil
+}
+
+// openFresh loads the catalog for a partition into a new handle. Only Open
+// (once per store and partition) and tests that need an independent handle
+// call it.
+func openFresh(s *kv.Store, pid uint32) (*KV, error) {
 	c := &KV{
 		store:  s,
 		pid:    pid,
@@ -184,46 +202,75 @@ var (
 	_ Mutable = (*KV)(nil)
 )
 
-// CarryOps returns the writes that give partition `to` every name entry
-// partition `from` has and `to` lacks, keyed under `to`.
-//
-// A catalog is per partition, but the ids it hands out are baked into the
-// rows: a property key holds the property's id, not its name. A partition
-// created from another's rows (a split) or widened with another's rows (a
-// merge) must therefore carry the names those ids mean, or it holds rows it
-// cannot read -- a vector property would build no feature group and its
-// rows would vanish without an error. Entries `to` already has are left
-// alone, so replaying the batch is harmless.
-//
-// An id that `to` already uses for a DIFFERENT name cannot be carried (the
-// rows would have to be rewritten); it is returned in conflicts rather than
-// dropped, so the caller decides.
-func CarryOps(s *kv.Store, from, to uint32) (ops []kv.Op, conflicts []string, err error) {
-	have := map[[3]byte]string{}
-	scan := func(pid uint32, f func(k, v []byte)) error {
-		return s.ViewAt(0, func(x *kv.Txn) error {
-			return x.ScanPrefix(namePrefix(pid), func(k, v []byte) error {
-				f(append([]byte(nil), k...), append([]byte(nil), v...))
-				return nil
-			})
-		})
+// Refresh makes the shared handle for (s, pid) see names written to the
+// store behind it, as a split or merge does.
+func Refresh(s *kv.Store, pid uint32) error {
+	c, err := Open(s, pid)
+	if err != nil {
+		return err
 	}
-	key := func(k []byte) [3]byte { return [3]byte{k[kv.HdrLen+2], k[kv.HdrLen+3], k[kv.HdrLen+4]} }
-	if err := scan(to, func(k, v []byte) { have[key(k)] = string(v) }); err != nil {
-		return nil, nil, err
-	}
-	err = scan(from, func(k, v []byte) {
-		if len(k) != kv.HdrLen+5 {
-			return
-		}
-		if name, ok := have[key(k)]; ok {
-			if name != string(v) {
-				conflicts = append(conflicts, fmt.Sprintf("ns %d id %d: %q here, %q there",
-					k[kv.HdrLen+2], binary.BigEndian.Uint16(k[kv.HdrLen+3:]), name, v))
+	return c.Reload()
+}
+
+// Entry is one catalog name: namespace, id and the name the id means.
+type Entry struct {
+	NS   uint8
+	ID   uint16
+	Name string
+}
+
+// Entries lists every name partition pid's catalog holds in the store. The
+// proposer of a split or merge collects the names the moved rows need and
+// puts them in the replicated command: catalogs are written node-locally,
+// so replicas of one partition can differ, and an apply that read its own
+// would diverge from its peers.
+func Entries(s *kv.Store, pid uint32) ([]Entry, error) {
+	var out []Entry
+	err := s.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(namePrefix(pid), func(k, v []byte) error {
+			if len(k) != kv.HdrLen+5 {
+				return fmt.Errorf("catalog: malformed name key (%d bytes)", len(k))
 			}
-			return
-		}
-		ops = append(ops, kv.Op{Key: kv.RewritePID(k, to), Val: v})
+			out = append(out, Entry{NS: k[kv.HdrLen+2], ID: binary.BigEndian.Uint16(k[kv.HdrLen+3:]), Name: string(v)})
+			return nil
+		})
 	})
-	return ops, conflicts, err
+	return out, err
+}
+
+// Conflicts lists, as text, each id that both partitions' catalogs hold
+// under different names. Rows hold ids, not names, so absorbing rows
+// across such an id would change what they mean; callers refuse instead.
+func Conflicts(s *kv.Store, from, to uint32) ([]string, error) {
+	src, err := Entries(s, from)
+	if err != nil {
+		return nil, err
+	}
+	dst, err := Entries(s, to)
+	if err != nil {
+		return nil, err
+	}
+	have := map[[2]uint16]string{}
+	for _, e := range dst {
+		have[[2]uint16{uint16(e.NS), e.ID}] = e.Name
+	}
+	var out []string
+	for _, e := range src {
+		if name, ok := have[[2]uint16{uint16(e.NS), e.ID}]; ok && name != e.Name {
+			out = append(out, fmt.Sprintf("ns %d id %d: %q in partition %d, %q in partition %d",
+				e.NS, e.ID, e.Name, from, name, to))
+		}
+	}
+	return out, nil
+}
+
+// EntryOps are the writes that put entries in partition pid's catalog,
+// unconditionally: what to write was decided by the proposer and is the
+// same on every replica.
+func EntryOps(pid uint32, entries []Entry) []kv.Op {
+	ops := make([]kv.Op, 0, len(entries))
+	for _, e := range entries {
+		ops = append(ops, kv.Op{Key: nameKey(pid, ns(e.NS), e.ID), Val: []byte(e.Name)})
+	}
+	return ops
 }

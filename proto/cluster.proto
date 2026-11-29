@@ -125,6 +125,19 @@ message SplitCommand {
   // split_at is the first vertex id that moves. The old partition keeps
   // [lo, split_at); the new one takes [split_at, hi).
   uint64 split_at = 2;
+  // names are the parent's catalog entries, collected by the proposer. Rows
+  // hold property/label/edge-type ids; the child's catalog must name them.
+  // Catalogs are written node-locally, so replicas can differ: the names
+  // travel in the command so every replica writes the same ones.
+  repeated CatalogName names = 4;
+}
+
+// CatalogName is one catalog entry: ns is the namespace (label, edge type,
+// property), id the 16-bit id rows carry, name what it means.
+message CatalogName {
+  uint32 ns = 1;
+  uint32 id = 2;
+  string name = 3;
 }
 
 // MergeCommand absorbs an adjacent partition.
@@ -140,6 +153,9 @@ message MergeCommand {
   // whatever the donor's leader had committed since. Measured as both
   // divergence and lost transfers under the nemesis.
   uint64 seal_index = 3;
+  // names are the donor's catalog entries, as on SplitCommand. The proposer
+  // refused the merge if any id clashes with the acceptor's catalog.
+  repeated CatalogName names = 4;
 }
 
 // SealCommand closes a partition to writes, ahead of a merge.

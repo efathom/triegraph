@@ -43,8 +43,14 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
+	// The parent's catalog names the ids its rows hold; the child gets the
+	// same names, carried in the command (see SplitCommand.names).
+	names, err := n.catalogNames(pid)
+	if err != nil {
+		return err
+	}
 	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
-		return encodeSplit(newPID, splitAt, ts)
+		return encodeSplit(newPID, splitAt, ts, names)
 	})
 }
 
@@ -148,17 +154,18 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 			childL = 0
 		}
 		// The child's rows hold the parent's property, label and edge-type
-		// ids; its catalog must name them. In the same batch as the range
+		// ids; its catalog must name them. The names are the command's, not
+		// this replica's own catalog. In the same batch as the range
 		// record, so a replay that finds the record also finds the names.
-		names, _, err := catalog.CarryOps(n.data, pid, newPID)
-		if err != nil {
-			return fmt.Errorf("cluster: split %d: carry catalog: %w", pid, err)
-		}
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
-		}, names...)); err != nil {
+		}, carriedOps(newPID, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
+		}
+		// A catalog handle opened before the names landed has not seen them.
+		if err := catalog.Refresh(n.data, newPID); err != nil {
+			return fmt.Errorf("cluster: split %d: reload catalog: %w", pid, err)
 		}
 		n.setNewestTS(newPID, childL)
 		// The child is reported here, after its L is set. The parent is

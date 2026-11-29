@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"triegraph/internal/catalog"
-	"triegraph/internal/raftx"
+	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
 
@@ -55,44 +55,95 @@ func TestMergeRefusesACatalogClash(t *testing.T) {
 	}
 }
 
-// The same check at apply: a clashing command that reaches the log anyway
-// (proposed before a catalog changed) is a deterministic verdict that moves
-// nothing.
-func TestApplyingAClashingMergeIsRejected(t *testing.T) {
-	n := openManagedNode(t)
-	clashingNode(t, n)
-	donorBefore := countVertices(t, n, 2)
-	accBefore := countVertices(t, n, 1)
-	r := recordEvents(n)
-	l1, err := n.NewestAppliedTS(1)
-	if err != nil {
-		t.Fatal(err)
+// Apply reads no local catalog. Two replicas of one partition can hold
+// different catalogs (names are written node-locally), so a split applied
+// from the same command must leave the same carried names, rows and ranges
+// on both: the command's names, not whatever each replica happened to have.
+func TestReplicasWithDifferentCatalogsApplyASplitIdentically(t *testing.T) {
+	var carried [2][]catalog.Entry
+	var rows [2][2]int
+	for i, local := range []string{"onlyOnReplicaA", "onlyOnReplicaB"} {
+		n := openManagedNode(t)
+		seedVertices(t, n, 1, 10, 20, 60, 70)
+		cat, _ := catalog.Open(n.Store(), 1)
+		if _, err := cat.EnsureProp(local); err != nil { // id 1, a different name on each
+			t.Fatal(err)
+		}
+		l1, _ := n.NewestAppliedTS(1)
+		idx, _ := n.AppliedIndex(1)
+		c := &rpc.SplitCommand{NewPid: 2, SplitAt: 50, StoreTs: l1 + 1000,
+			Names: []*rpc.CatalogName{{Ns: 3, Id: 1, Name: "emb"}}}
+		if err := n.applySplit(1, idx+1, c); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if carried[i], err = catalog.Entries(n.Store(), 2); err != nil {
+			t.Fatal(err)
+		}
+		rows[i] = [2]int{countVertices(t, n, 1), countVertices(t, n, 2)}
+		if r, _ := n.Range(2); r.Lo != 50 {
+			t.Errorf("replica %d child range = %+v", i, r)
+		}
 	}
-	idx, err := n.AppliedIndex(1)
-	if err != nil {
-		t.Fatal(err)
+	if len(carried[0]) != 1 || carried[0][0] != (catalog.Entry{NS: 3, ID: 1, Name: "emb"}) || len(carried[1]) != 1 || carried[1][0] != carried[0][0] {
+		t.Errorf("carried names differ between replicas: %v vs %v, want only the command's", carried[0], carried[1])
 	}
-	err = n.applyMerge(1, idx+1, &rpc.MergeCommand{FromPid: 2, StoreTs: l1 + 1000})
-	if !raftx.IsRejection(err) || !errors.Is(err, ErrCatalogClash) {
-		t.Fatalf("applyMerge = %v, want a rejection wrapping ErrCatalogClash", err)
+	if rows[0] != rows[1] || rows[0] != [2]int{2, 2} {
+		t.Errorf("rows differ between replicas: %v vs %v", rows[0], rows[1])
 	}
-	if got := countVertices(t, n, 2); got != donorBefore {
-		t.Errorf("donor rows %d -> %d", donorBefore, got)
+}
+
+// The same for a merge: the acceptor ends with the command's names on every
+// replica, whatever its own catalog said about the donor.
+func TestReplicasWithDifferentCatalogsApplyAMergeIdentically(t *testing.T) {
+	var got [2][]catalog.Entry
+	var rows [2]int
+	for i, local := range []string{"A", "B"} {
+		n := openManagedNode(t)
+		seedVertices(t, n, 1, 10, 20, 60, 70)
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := n.Split(sctx, 1, 2, 50); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
+		// Local-only entries on the DONOR, different per replica: a merge
+		// that read the donor's catalog at apply would carry them.
+		donor, _ := catalog.Open(n.Store(), 2)
+		if _, err := donor.EnsureProp("donorLocal" + local); err != nil {
+			t.Fatal(err)
+		}
+		l1, _ := n.NewestAppliedTS(1)
+		idx, _ := n.AppliedIndex(1)
+		cmd := &rpc.MergeCommand{FromPid: 2, StoreTs: l1 + 1000,
+			Names: []*rpc.CatalogName{{Ns: 3, Id: 7, Name: "fromTheCommand"}}}
+		if err := n.applyMerge(1, idx+1, cmd); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if got[i], err = catalog.Entries(n.Store(), 1); err != nil {
+			t.Fatal(err)
+		}
+		rows[i] = countVertices(t, n, 1)
+		if r, _ := n.Range(1); r != kv.FullRange() {
+			t.Errorf("replica %d acceptor range = %+v, want the whole keyspace", i, r)
+		}
 	}
-	if got := countVertices(t, n, 1); got != accBefore {
-		t.Errorf("acceptor rows %d -> %d", accBefore, got)
+	for i := range got {
+		var has bool
+		for _, e := range got[i] {
+			if e.Name == "fromTheCommand" && e.ID == 7 {
+				has = true
+			}
+			if e.Name == "donorLocalA" || e.Name == "donorLocalB" {
+				t.Errorf("replica %d carried %q, which only its local donor catalog had", i, e.Name)
+			}
+		}
+		if !has {
+			t.Errorf("replica %d lacks the command's name: %v", i, got[i])
+		}
 	}
-	if _, err := n.Range(2); err != nil {
-		t.Errorf("the donor's range record is gone: %v", err)
-	}
-	if got := len(r.topologyOf(1)) + len(r.topologyOf(2)); got != 0 {
-		t.Errorf("a rejected merge emitted %d topology events", got)
-	}
-	if applied, _ := n.AppliedIndex(1); applied != idx+1 {
-		t.Errorf("applied index = %d, want the rejected entry recorded (%d)", applied, idx+1)
-	}
-	cat, _ := catalog.Open(n.Store(), 1)
-	if cat.PropName(1) != "acceptorProp" {
-		t.Errorf("acceptor's id 1 now names %q", cat.PropName(1))
+	if rows[0] != rows[1] {
+		t.Errorf("rows differ between replicas: %v", rows)
 	}
 }
