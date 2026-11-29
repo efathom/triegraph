@@ -257,7 +257,7 @@ func (r *mergeRig) addPeer(t *testing.T, node uint64, pids ...uint32) *rigPeer {
 
 // testMergeTimings scales the directory timings down: the test directory
 // has no cache.
-var testMergeTimings = mergeTimings{dirEvery: 100 * time.Millisecond, dirTTL: 50 * time.Millisecond, grace: 200 * time.Millisecond}
+var testMergeTimings = mergeTimings{dirEvery: 100 * time.Millisecond, dirTTL: 50 * time.Millisecond, grace: 200 * time.Millisecond, soloFor: 10 * time.Second}
 
 func newMergeRig(t *testing.T) *mergeRig {
 	t.Helper()
@@ -993,5 +993,129 @@ func TestAnUnreachableDirectoryIsRetriedNotTakenAsGone(t *testing.T) {
 	}
 	if !seen {
 		t.Error("the donor's tail was not read once the directory was back")
+	}
+}
+
+// newTestMerger is a merger driven by hand, for the decisions that are hard
+// to reach through a stream at a chosen moment. It sends into sent.
+func newTestMerger(t *testing.T, timings mergeTimings, sent *[]*rpc.GraphDelta) *merger {
+	t.Helper()
+	svc := NewService(Options{Self: 1})
+	svc.merge = timings
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &merger{
+		s: svc, b: Binding{Local: newHostSet(), Router: newMapRouter(), Deltas: fakeDeltas{hub: deltas.NewHub(0)}},
+		req: &rpc.DeltaSubscription{SinceTs: 100}, ctx: ctx, wg: &sync.WaitGroup{}, t: timings,
+		send: func(d *rpc.GraphDelta) error { *sent = append(*sent, d); return nil },
+		msgs: make(chan mergeMsg, mergeQueue),
+		all:  true, start: time.Now(),
+		parts: map[uint32]*mergePart{}, retired: map[uint32]bool{}, uncovered: map[uint32]time.Time{},
+		listed: map[uint32]bool{}, dirResults: make(chan dirRead, 1), routed: make(chan []routeRes, 1),
+	}
+}
+
+// following gives the merger a live source for pid at cursor, and returns it.
+func following(m *merger, pid uint32, cursor uint64) *mergeSource {
+	m.add(pid, cursor)
+	src := &mergeSource{node: 3, pids: []uint32{pid}, cancel: func() {}}
+	m.parts[pid].src = src
+	return src
+}
+
+// A merge seen only in the directory is re-read from a snapshot only once
+// the acceptor has made a fresh promise: a closed_ts past what it had
+// delivered when the directory showed the merge. Any message from it is
+// not enough -- a lagging replica may still be answering from before the
+// merge.
+func TestADirectoryOnlyMergeWaitsForAFreshPromiseFromTheAcceptor(t *testing.T) {
+	var sent []*rpc.GraphDelta
+	m := newTestMerger(t, testMergeTimings, &sent)
+	acc := following(m, 1, 105)
+	m.add(2, 100)
+	both := []PartitionInfo{{ID: 1, Range: kv.VIDRange{Lo: 0, Hi: 1000}}, {ID: 2, Range: kv.VIDRange{Lo: 1000, Hi: 2000}}}
+	if err := m.applyDirectory(dirRead{infos: both, started: m.start}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.applyDirectory(dirRead{infos: []PartitionInfo{{ID: 1, Range: kv.VIDRange{Lo: 0, Hi: 2000}}}, started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if p := m.parts[2]; !p.mergeKnown || p.acceptor != 1 {
+		t.Fatalf("donor after the directory dropped it: %+v, want its merge into 1 known", p)
+	}
+	time.Sleep(time.Millisecond)
+	// The acceptor speaks, but promises nothing past what it had promised.
+	if err := m.handle(mergeMsg{src: acc, d: &rpc.GraphDelta{PartitionId: 1, ClosedTs: 105}}); err != nil {
+		t.Fatal(err)
+	}
+	if ts, ok := m.loseTS(m.parts[2]); ok {
+		t.Fatalf("loseTS = %d after a stale promise from the acceptor, want to wait for a fresh one", ts)
+	}
+	if err := m.handle(mergeMsg{src: acc, d: &rpc.GraphDelta{PartitionId: 1, ClosedTs: 130}}); err != nil {
+		t.Fatal(err)
+	}
+	if ts, ok := m.loseTS(m.parts[2]); !ok || ts != 130 {
+		t.Fatalf("loseTS = %d, %v after the acceptor promised 130, want 130", ts, ok)
+	}
+}
+
+// A donor whose acceptor has itself gone (merged on and retired) follows
+// whichever listed partition now covers the donor's range; with none, it
+// is re-read at once (snapshot 0: refresh the range's owner).
+func TestALostDonorWhoseAcceptorIsGoneFollowsTheRangesOwner(t *testing.T) {
+	var sent []*rpc.GraphDelta
+	m := newTestMerger(t, testMergeTimings, &sent)
+	m.add(2, 100)
+	p := m.parts[2]
+	p.mergeKnown, p.acceptor, p.knownAt = true, 1, time.Now()
+	p.rng, p.hasRange = kv.VIDRange{Lo: 1000, Hi: 2000}, true
+	m.retired[1] = true
+	// The last directory read lists 3 over the donor's range.
+	if err := m.applyDirectory(dirRead{infos: []PartitionInfo{{ID: 3, Range: kv.VIDRange{Lo: 0, Hi: 3000}}}, started: m.start}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.loseTS(p); ok {
+		t.Fatal("loseTS answered before the range's new owner had promised anything")
+	}
+	if p.acceptor != 3 || m.parts[3] == nil {
+		t.Fatalf("donor's acceptor %d (followed: %v), want 3, followed", p.acceptor, m.parts[3] != nil)
+	}
+	m.parts[3].cursor = 140
+	if ts, ok := m.loseTS(p); !ok || ts != 140 {
+		t.Fatalf("loseTS = %d, %v, want the new owner's 140", ts, ok)
+	}
+	// No partition covers it at all: re-read now, from a refreshed snapshot.
+	m.add(4, 100)
+	q := m.parts[4]
+	q.mergeKnown, q.acceptor, q.knownAt = true, 9, time.Now()
+	q.rng, q.hasRange = kv.VIDRange{Lo: 5000, Hi: 6000}, true
+	m.retired[9] = true
+	if ts, ok := m.loseTS(q); !ok || ts != 0 {
+		t.Fatalf("loseTS = %d, %v for a donor no listed partition covers, want 0 at once", ts, ok)
+	}
+}
+
+// A partition put on a stream of its own (its shared stream was refused)
+// may share again once it has delivered cleanly for soloFor.
+func TestASoloPartitionRegroupsAfterServingCleanly(t *testing.T) {
+	var sent []*rpc.GraphDelta
+	timings := testMergeTimings
+	timings.soloFor = 50 * time.Millisecond
+	m := newTestMerger(t, timings, &sent)
+	src := following(m, 2, 100)
+	p := m.parts[2]
+	p.solo, p.soloAt = true, time.Now()
+	if err := m.handle(mergeMsg{src: src, d: &rpc.GraphDelta{PartitionId: 2, ClosedTs: 101}}); err != nil {
+		t.Fatal(err)
+	}
+	if !p.solo {
+		t.Fatal("solo cleared on its first delivery")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if err := m.handle(mergeMsg{src: src, d: &rpc.GraphDelta{PartitionId: 2, ClosedTs: 102}}); err != nil {
+		t.Fatal(err)
+	}
+	if p.solo {
+		t.Fatal("solo still set after soloFor of clean delivery")
 	}
 }
