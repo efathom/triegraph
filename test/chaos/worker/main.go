@@ -122,7 +122,9 @@ func run(c cfg) error {
 	// reach the partition leader. Without this the gate's PD was a pure
 	// timestamp oracle: nothing was ever split or merged under load, and
 	// the directory never learned who led what.
-	node.StartPDLink(pc, ccfg.HeartbeatInterval)
+	if err := node.StartPDLink(pc, ccfg.HeartbeatInterval); err != nil {
+		return err
+	}
 
 	l, resumeSeq, err := chaos.NewOpLog(c.oplog)
 	if err != nil {

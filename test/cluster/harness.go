@@ -329,7 +329,9 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	c.cfgs[id] = cfg
 	c.nodes[id] = n
 	if c.pd != nil {
-		n.StartPDLink(c.pd.Client(), time.Hour)
+		if err := n.StartPDLink(c.pd.Client(), time.Hour); err != nil {
+			t.Fatalf("link node %d to PD: %v", id, err)
+		}
 	}
 }
 
@@ -362,10 +364,13 @@ func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
 // have to order ACROSS partitions and only PD can say so, which
 // cluster.Node.commitTS refuses to fake. The heartbeat interval is long
 // because these tests want the timestamp source, not the scheduler.
-func (c *Cluster) AttachPD(p *PDCluster) {
+func (c *Cluster) AttachPD(t *testing.T, p *PDCluster) {
+	t.Helper()
 	c.pd = p // and every node opened from here on
-	for _, n := range c.nodes {
-		n.StartPDLink(p.Client(), time.Hour)
+	for id, n := range c.nodes {
+		if err := n.StartPDLink(p.Client(), time.Hour); err != nil {
+			t.Fatalf("link node %d to PD: %v", id, err)
+		}
 	}
 }
 

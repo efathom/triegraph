@@ -274,7 +274,13 @@ func runCluster(opts clusterOptions) int {
 		log.Printf("triegraphd: PD bootstrap: %v", err)
 	}
 	bcancel()
-	node.StartPDLink(c, cfg.HeartbeatInterval)
+	// A refused link is a store whose existing names PD would read
+	// differently: serving it would answer with rows under the wrong
+	// names, so the daemon exits with the error naming them instead.
+	if err := node.StartPDLink(c, cfg.HeartbeatInterval); err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 1
+	}
 	log.Printf("triegraphd: reporting to PD at %v", addrs)
 
 	serving := server.NewServing(node, c, server.ServingOptions{})

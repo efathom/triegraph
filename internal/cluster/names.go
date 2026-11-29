@@ -3,6 +3,10 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -239,4 +243,202 @@ func needsPDNames(cfg Config) bool {
 		}
 	}
 	return false
+}
+
+// ErrCatalogDiverged means names a store already holds cannot be given the
+// ids its rows carry: PD has the name at another id, or the id under
+// another name, or two of the node's own partitions disagree. Rows hold
+// ids, not names, so serving under either reading would silently change
+// what the other one's rows mean. Nothing reconciles this automatically;
+// an operator has to.
+var ErrCatalogDiverged = errors.New("cluster: catalog ids diverge")
+
+// heldName is one name a store holds, with the first partition seen
+// holding it (for the error message).
+type heldName struct {
+	catalog.Entry
+	pid uint32
+}
+
+// registerExisting registers every name held (partition -> its catalog's
+// stored entries) with r at the id its rows already carry.
+//
+// Ids were allocated per partition and locally before PD allocated them,
+// so PD may never have heard of them -- and would then hand them to other
+// names, which every row using one would read as on every other partition.
+// Same id back is agreement. Anything else is ErrCatalogDiverged, and is
+// decided BEFORE registering anything: a registration whose wanted id is
+// taken still registers the name, at a fresh id, and a refused store must
+// not leave names in PD it never used. Any other error is PD failing to
+// answer, which the caller may retry.
+func registerExisting(ctx context.Context, r nameRegistry, held map[uint32][]catalog.Entry) error {
+	pids := make([]uint32, 0, len(held))
+	for pid := range held {
+		pids = append(pids, pid)
+	}
+	slices.Sort(pids)
+	byName := map[nameRef]heldName{}
+	byID := map[idRef]heldName{}
+	var unique []heldName
+	var clash []string
+	for _, pid := range pids {
+		for _, e := range held[pid] {
+			h := heldName{Entry: e, pid: pid}
+			nr, ir := nameRef{e.NS, e.Name}, idRef{e.NS, e.ID}
+			prev, seenName := byName[nr]
+			if seenName && prev.ID != e.ID {
+				clash = append(clash, fmt.Sprintf("partition %d has ns %d %q at id %d, partition %d at id %d",
+					prev.pid, e.NS, e.Name, prev.ID, pid, e.ID))
+			}
+			if other, ok := byID[ir]; ok && other.Name != e.Name {
+				clash = append(clash, fmt.Sprintf("ns %d id %d is %q in partition %d, %q in partition %d",
+					e.NS, e.ID, other.Name, other.pid, e.Name, pid))
+			}
+			if e.ID == 0 || e.ID > maxWantID {
+				clash = append(clash, fmt.Sprintf("partition %d ns %d %q: local id %d is not one PD can register",
+					pid, e.NS, e.Name, e.ID))
+			}
+			if !seenName {
+				byName[nr] = h
+				unique = append(unique, h)
+			}
+			if _, ok := byID[ir]; !ok {
+				byID[ir] = h
+			}
+		}
+	}
+	if len(clash) > 0 {
+		return diverged(clash)
+	}
+
+	reg, err := r.Names(ctx)
+	if err != nil {
+		return fmt.Errorf("cluster: fetch PD's catalog names: %w", err)
+	}
+	pdID := map[nameRef]uint16{}
+	pdName := map[idRef]string{}
+	for _, n := range reg {
+		pdID[nameRef{n.NS, n.Name}] = n.ID
+		pdName[idRef{n.NS, n.ID}] = n.Name
+	}
+	var todo []heldName
+	for _, h := range unique {
+		if id, ok := pdID[nameRef{h.NS, h.Name}]; ok {
+			if id != h.ID {
+				clash = append(clash, fmt.Sprintf("partition %d ns %d %q: local id %d, PD id %d",
+					h.pid, h.NS, h.Name, h.ID, id))
+			}
+			continue
+		}
+		if other, ok := pdName[idRef{h.NS, h.ID}]; ok {
+			clash = append(clash, fmt.Sprintf("partition %d ns %d %q: local id %d, PD id %d is %q",
+				h.pid, h.NS, h.Name, h.ID, h.ID, other))
+			continue
+		}
+		todo = append(todo, h)
+	}
+	if len(clash) > 0 {
+		return diverged(clash)
+	}
+	for _, h := range todo {
+		// Another store may register the name, or take the id, between the
+		// fetch above and this; the id PD returns is the arbiter.
+		id, err := r.RegisterName(ctx, h.NS, h.Name, h.ID)
+		if err != nil {
+			return fmt.Errorf("cluster: register ns %d %q at id %d: %w", h.NS, h.Name, h.ID, err)
+		}
+		if id != h.ID {
+			clash = append(clash, fmt.Sprintf("partition %d ns %d %q: local id %d, PD id %d",
+				h.pid, h.NS, h.Name, h.ID, id))
+		}
+	}
+	if len(clash) > 0 {
+		return diverged(clash)
+	}
+	return nil
+}
+
+// maxWantID is the largest id PD lets a registration ask for (pd's own
+// constant of the same name: the top id is the high-water allocator's).
+const maxWantID = 0xFFFE
+
+// maxClashes bounds the error: a store whose every name clashes would
+// otherwise produce a message nobody reads to the end.
+const maxClashes = 20
+
+func diverged(clash []string) error {
+	more := ""
+	if len(clash) > maxClashes {
+		more = fmt.Sprintf("; and %d more", len(clash)-maxClashes)
+		clash = clash[:maxClashes]
+	}
+	return fmt.Errorf("%w: %s%s", ErrCatalogDiverged, strings.Join(clash, "; "), more)
+}
+
+// heldNames reads every name each partition this node hosts holds in its
+// store.
+func (n *Node) heldNames() (map[uint32][]catalog.Entry, error) {
+	out := map[uint32][]catalog.Entry{}
+	for _, pid := range n.Partitions() {
+		es, err := catalog.Entries(n.data, pid)
+		if err != nil {
+			return nil, fmt.Errorf("cluster: read partition %d's catalog: %w", pid, err)
+		}
+		out[pid] = es
+	}
+	return out, nil
+}
+
+// linkTimeout bounds how long linking waits for PD to answer the
+// registration of a store's existing names. PD may be electing; past
+// this the node gives up rather than hang its startup forever, and its
+// supervisor restarts it.
+const linkTimeout = 60 * time.Second
+
+// registerHeldNames runs registerExisting over this node's partitions
+// until it succeeds, diverges, or linkTimeout passes. It scans again
+// after a pass that registered something: a name that landed during the
+// pass (a local write in flight when local allocation stopped, a name
+// down a partition's log) must be checked too, and a pass that finds
+// nothing new is what says none did.
+func (n *Node) registerHeldNames(r nameRegistry) error {
+	ctx, cancel := context.WithTimeout(context.Background(), linkTimeout)
+	defer cancel()
+	var last map[uint32][]catalog.Entry
+	for {
+		held, err := n.heldNames()
+		if err != nil {
+			return err
+		}
+		if last != nil && sameHeld(last, held) {
+			return nil
+		}
+		err = registerExisting(ctx, r, held)
+		switch {
+		case err == nil:
+			last = held
+			continue
+		case errors.Is(err, ErrCatalogDiverged):
+			return err
+		}
+		log.Printf("cluster: node %d: registering existing catalog names: %v (retrying)", n.cfg.NodeID, err)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster: node %d: PD did not register existing catalog names within %v: %w",
+				n.cfg.NodeID, linkTimeout, err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func sameHeld(a, b map[uint32][]catalog.Entry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for pid, es := range a {
+		if !slices.Equal(es, b[pid]) {
+			return false
+		}
+	}
+	return true
 }

@@ -179,13 +179,29 @@ func (n *Node) ReportToPD(ctx context.Context, c *pd.Client) error {
 	return err
 }
 
-// StartPDLink runs the heartbeat loop until the node closes.
+// StartPDLink registers the names this node's partitions already hold
+// with PD, then runs the heartbeat loop until the node closes.
+//
+// The registration comes first and is the one failure that stops the
+// link: a store loaded before ids came from PD holds ids PD may give other
+// names, so until PD has them at the ids its rows carry, nothing may take
+// an id from PD. A name PD knows at another id, or an id PD gives another
+// name, or two hosted partitions disagreeing, is ErrCatalogDiverged; the
+// node is then left unlinked (new names refused) and the caller must not
+// serve it.
 //
 // Operators arrive in the heartbeat RESPONSE, so PD never dials a store.
 // A failed heartbeat is logged and retried on the next tick: PD being
 // briefly unreachable must not stop a store from serving traffic it already
 // has the data for.
-func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
+func (n *Node) StartPDLink(c *pd.Client, every time.Duration) error {
+	// Local allocation stops first, even on a single store that was
+	// allocating locally: a name allocated during the registration would
+	// be one PD has not heard of.
+	catalog.UseAllocator(n.data, unlinkedNames{})
+	if err := n.registerHeldNames(c); err != nil {
+		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
+	}
 	// Retained, not just used for heartbeats: on a managed store every
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
@@ -230,6 +246,7 @@ func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
 			cancel()
 		}
 	}()
+	return nil
 }
 
 // ErrNoRange means a partition has not adopted its range from PD yet.
