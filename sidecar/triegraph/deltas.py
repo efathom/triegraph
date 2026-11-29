@@ -1,17 +1,30 @@
 """Structural deltas, decoded (design 2026-11-28 §4.3, §5.5).
 
-subscribe() yields Delta objects exactly as the server sent them. Reading
-the proto's GraphDelta comment is the contract; the short version:
+subscribe() yields Delta objects exactly as the server sent them; it keeps
+no state and routes nothing. The proto's GraphDelta comment is the contract;
+the consumer's shape of it:
 
-- Per-partition deltas carry closed_ts. One timestamp may span several
-  deltas; only the last carries a closed_ts >= that timestamp.
-- features: one FeatureRows per group (a group split over several wire
-  FeatureDeltas, because its row shapes differ, is concatenated).
-- watermark (merged stream): everything at or below it, in every
-  subscribed partition, has been delivered.
+- closed_ts is per chunk. One timestamp may span several GraphDeltas of a
+  partition; only the last chunk carries a closed_ts >= that timestamp, so
+  a consumer may advance its clock only on that one.
+- features[group] is a list of FeatureRows, one per (dtype, dims) the
+  group's rows came in; iterate the list to reach every row.
+- feature_deletes[group] holds the group's deleted vids once per group (not
+  per shape). A group may appear there with no entry in features.
+- watermark (merged stream only; None on other deltas): every change with
+  ts <= watermark in every subscribed partition has been delivered.
 - resync: changes after the subscribed since_ts were lost. Re-read `range`
-  (by vid, after refreshing its current owner; the partition may be gone)
-  at a snapshot at or after snapshot_ts. May repeat.
+  by vid (the partition may no longer exist: refresh the range's current
+  owner, not the partition) at a snapshot >= snapshot_ts. May repeat.
+  snapshot_ts 0 is a floorless resync: no floor is known, but the re-read
+  is still owed.
+- topology: (kind, other, at) for a split or merge.
+
+Resuming after a reconnect: feed every Delta to ResumePoint.observe(); call
+resync_done(partition=/range=) when a resync's re-read finishes; subscribe
+again from since_ts() (min of the last watermark and the floors of pending
+resyncs), then redo every resync in pending() -- including floorless ones,
+which since_ts() does not reflect.
 """
 from dataclasses import dataclass, field
 
