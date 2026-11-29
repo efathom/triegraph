@@ -5,7 +5,10 @@ or copied. A block that lies about its size raises rather than truncates.
 """
 import struct
 
+import warnings
+
 import numpy as np
+import torch
 
 EDGE_MAGIC = b"TGEB"
 EDGE_HEADER = 32
@@ -43,3 +46,12 @@ def decode_vids(buf):
     if len(buf) % 8:
         raise ValueError(f"vid column is {len(buf)} bytes, not a multiple of 8")
     return np.frombuffer(buf, dtype="<u8")
+
+
+def as_tensor(arr):
+    """torch.from_numpy without the read-only warning: the arrays here
+    view bytes objects and read-only mappings on purpose, and torch's
+    warning is about writes we never make."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.from_numpy(arr)

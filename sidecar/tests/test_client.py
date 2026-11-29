@@ -66,7 +66,7 @@ def test_refresh_and_features(fake):
     c = Client(addr)
     r = c.refresh(1)
     assert (r.snapshot_ts, r.rebuilt) == (100, True) and servicer.calls[-1] == ("refresh", 1)
-    vids, rows = c.features("emb", [6, 5, 7])
+    vids, rows, _ = c.features("emb", [6, 5, 7])
     assert vids.tolist() == [6, 5] and rows.tolist() == [[6.0, 3.0], [5.0, 2.5]]
 
 
@@ -164,10 +164,6 @@ def test_frontier_vertices_without_a_ref_are_fetched(fake, tmp_path):
     c = Client(addr, features_dir=str(tmp_path))
     fv = c.sample_all([1, 2, 9], [2], groups=["emb"])[0].features["emb"]
     assert fv.copied and fv.vids.tolist() == [1, 2, 9] and fv.tensor[2].tolist() == [9.0, 4.5]
-    # And a vertex on a partition this node does not hold is an error, not a gap.
-    servicer.remote_partitions = {9}
-    with pytest.raises(FeaturesUnavailable):
-        c.sample_all([1, 2, 9], [2], groups=["emb"])
 
 
 def test_empty_ref_and_no_groups(fake, tmp_path):
@@ -260,3 +256,28 @@ def test_a_block_over_grpc_default_4mib_is_received(fake):
     hops = list(c.sample([1], [n], etypes=[3]))
     assert len(hops) == 1 and hops[0].src.shape[0] == n
     c.close()
+
+
+def test_frontier_without_ref_is_pulled_not_refused(fake, tmp_path):
+    servicer, addr = fake
+    servicer.blocks = [block_with_ref(tmp_path, missing=(9,))]
+    servicer.rows["emb"] = {9: np.array([9.0, 4.5], dtype="<f4")}
+    servicer.origins = {9: (7, 250)}  # a partition no ref names, on another node
+    c = Client(addr, features_dir=str(tmp_path))
+    fv = c.sample_all([1, 2, 9], [2], groups=["emb"])[0].features["emb"]
+    assert fv.copied and fv.vids.tolist() == [1, 2, 9] and fv.tensor[2].tolist() == [9.0, 4.5]
+    assert ("features", "emb", [9]) in servicer.calls
+
+
+def test_features_reports_origins(fake):
+    servicer, addr = fake
+    servicer.rows["emb"] = {5: np.array([5.0, 2.5], dtype="<f4"), 6: np.array([6.0, 3.0], dtype="<f4"),
+                            8: np.array([8.0, 4.0], dtype="<f4")}
+    servicer.origins = {5: (1, 100), 6: (2, 140), 8: (1, 100)}
+    c = Client(addr)
+    vids, rows, origins = c.features("emb", [5, 6, 8])
+    # Each origin is a row slice of rows: the vids in it are the ones it served.
+    got = {(p, ts): vids[a:b].tolist() for p, ts, a, b in origins}
+    assert got == {(1, 100): [5, 8], (2, 140): [6]}
+    assert rows.shape[0] == 3 and vids.shape[0] == 3
+    assert c.features("emb", [99])[2] == []
