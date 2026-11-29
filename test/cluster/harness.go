@@ -25,6 +25,11 @@ type Cluster struct {
 	cfgs  map[uint64]cluster.Config
 	nodes map[uint64]*cluster.Node
 	parts []uint32
+	// pd, when set, is linked to every node as it opens -- voters,
+	// learners, coordinator-only nodes and restarts alike. A cluster
+	// member takes its catalog ids from PD and refuses new names until it
+	// links, so a node opened without the link cannot register a schema.
+	pd *PDCluster
 }
 
 // Option customises a cluster before its nodes open.
@@ -213,12 +218,11 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			c.cfgs[id] = cfg
 		}
 	}
+	// Linked as each node opens (see open), before any range is set: see
+	// WithPD.
+	c.pd = o.pd
 	for _, id := range ids {
 		c.open(t, id)
-		if o.pd != nil {
-			// Before any range is set: see WithPD.
-			c.nodes[id].StartPDLink(o.pd.Client(), time.Hour)
-		}
 	}
 	t.Cleanup(c.Stop)
 
@@ -324,6 +328,9 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	cfg.Listener = nil
 	c.cfgs[id] = cfg
 	c.nodes[id] = n
+	if c.pd != nil {
+		n.StartPDLink(c.pd.Client(), time.Hour)
+	}
 }
 
 // reservePort binds a loopback port and KEEPS the socket, returning both
@@ -356,6 +363,7 @@ func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
 // cluster.Node.commitTS refuses to fake. The heartbeat interval is long
 // because these tests want the timestamp source, not the scheduler.
 func (c *Cluster) AttachPD(p *PDCluster) {
+	c.pd = p // and every node opened from here on
 	for _, n := range c.nodes {
 		n.StartPDLink(p.Client(), time.Hour)
 	}

@@ -494,6 +494,9 @@ func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 		}
 		pid, ok := env.Cat.PropID(t.Prop)
 		if !ok {
+			if err := catalogErr(env.Cat); err != nil {
+				return exec.Null(), err // not "unknown": nobody could say
+			}
 			return exec.Null(), nil // unknown property is null, not an error
 		}
 		return env.Props.Prop(vid, pid)
@@ -571,6 +574,9 @@ func evalLabelCheck(t *cypher.LabelCheck, row exec.Row, env Env) (exec.Value, er
 	for _, name := range t.Labels {
 		id, ok := env.Cat.LabelID(name)
 		if !ok {
+			if err := catalogErr(env.Cat); err != nil {
+				return exec.Null(), err
+			}
 			return exec.Bool(false), nil // a label nothing carries
 		}
 		has, err := env.Labels.HasLabel(vid, id)
@@ -770,4 +776,16 @@ func literalValue(a any) exec.Value {
 	default:
 		return exec.Null()
 	}
+}
+
+// catalogErr is the failure a catalog that remembers one (catalog.Reader)
+// hit while resolving names. These lookups run per row, and a Catalog
+// answers only found or not: without this a registry that could not be
+// asked would read as "no such property" on every row -- null where there
+// are values, false where there are labels -- and the query would succeed.
+func catalogErr(c catalog.Catalog) error {
+	if r, ok := c.(interface{ Err() error }); ok {
+		return r.Err()
+	}
+	return nil
 }

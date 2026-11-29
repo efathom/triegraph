@@ -90,6 +90,12 @@ type Node struct {
 type cacheEntry struct {
 	canon string
 	node  plan.Node
+	// misses are the names the plan was built on the absence of. Ids
+	// never change meaning, so a plan built on names that all existed is
+	// good forever; one built while a name was missing (a label, the
+	// external-id property that decides a seek) is good only while it
+	// stays missing.
+	misses []catalog.Miss
 }
 
 // Open opens the store and catalog for a partition.
@@ -390,9 +396,19 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 		n.lru.MoveToFront(el)
 		e := el.Value.(*cacheEntry)
 		n.mu.Unlock()
-		return e.node, params, nil
+		// Checked outside n.mu: a check can reach the registry.
+		if len(e.misses) == 0 || !n.cat.AnyResolves(e.misses) {
+			return e.node, params, nil
+		}
+		n.mu.Lock()
+		if cur, ok := n.cache[canon]; ok && cur == el {
+			n.lru.Remove(el)
+			delete(n.cache, canon)
+		}
+		n.mu.Unlock()
+	} else {
+		n.mu.Unlock()
 	}
-	n.mu.Unlock()
 
 	stats, err := statsOf()
 	if err != nil {
@@ -419,7 +435,7 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 		n.mu.Unlock()
 		return e.node, params, nil
 	}
-	el := n.lru.PushFront(&cacheEntry{canon: canon, node: lp})
+	el := n.lru.PushFront(&cacheEntry{canon: canon, node: lp, misses: rd.Misses()})
 	n.cache[canon] = el
 	for n.lru.Len() > n.cap {
 		back := n.lru.Back()

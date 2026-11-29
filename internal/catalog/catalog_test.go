@@ -445,6 +445,7 @@ func TestAMissIsLookedForInTheStoreBeforeTheAllocator(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	Touch(s, 1) // what the write path does after landing name rows
 	if id, ok := c.PropID("late"); !ok || id != 42 {
 		t.Errorf("PropID(late) = %d, %v; want 42 from the store", id, ok)
 	}
@@ -514,5 +515,53 @@ func TestAReadThatCannotReachTheRegistryFailsFast(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("a read waited %v on the registry, want a short read timeout", d)
+	}
+}
+
+// A repeated miss must not rescan the partition's names each time: the
+// scan is under the handle's exclusive lock, and misses come per row in a
+// query and per batch per delta subscriber. Only a write that landed name
+// rows (NoteWrites, Touch) makes the next miss look again -- and then it
+// finds the name at once.
+func TestRepeatedMissesScanTheStoreOnlyAfterNamesLand(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	c, err := Open(s, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := c.scans.Load()
+	for range 100 {
+		if _, ok := c.PropID("late"); ok {
+			t.Fatal("late resolved before it existed")
+		}
+		if c.PropName(42) != "" {
+			t.Fatal("42 named before it existed")
+		}
+	}
+	if got := c.scans.Load() - before; got > 1 {
+		t.Errorf("200 misses scanned the store %d times, want at most 1", got)
+	}
+	ops := EntryOps(1, []Entry{{NS: uint8(nsProp), ID: 42, Name: "late"}})
+	if err := s.ApplyOps(ops); err != nil {
+		t.Fatal(err)
+	}
+	NoteWrites(s, ops)
+	if id, ok := c.PropID("late"); !ok || id != 42 {
+		t.Errorf("PropID(late) = %d, %v after its row landed; want 42", id, ok)
+	}
+	// Another partition's names landing does not make partition 1 rescan.
+	before = c.scans.Load()
+	other := EntryOps(2, []Entry{{NS: uint8(nsProp), ID: 43, Name: "elsewhere"}})
+	if err := s.ApplyOps(other); err != nil {
+		t.Fatal(err)
+	}
+	NoteWrites(s, other)
+	c.PropID("nope")
+	if got := c.scans.Load() - before; got != 0 {
+		t.Errorf("partition 2's names made partition 1 rescan %d times", got)
 	}
 }

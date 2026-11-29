@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"triegraph/internal/kv"
@@ -27,7 +29,14 @@ type KV struct {
 	pid   uint32
 	sh    *shared
 
-	mu     sync.RWMutex
+	// scans counts store scans, for tests of the miss path's cost.
+	scans atomic.Int64
+
+	mu sync.RWMutex
+	// merged is the partition's name generation (see shared.gens) as of
+	// the last store scan: a miss rescans only when names have landed
+	// since. Guarded by mu.
+	merged uint64
 	toID   map[ns]map[string]uint16
 	toName map[ns]map[uint16]string
 	next   map[ns]uint16
@@ -99,7 +108,12 @@ func (c *KV) load() error { return c.mergeStore() }
 // reserved by an ensure whose write is still in flight) are kept. The
 // caller holds c.mu, or has the catalog to itself (Open).
 func (c *KV) mergeStore() error {
-	return c.store.ViewAt(0, func(x *kv.Txn) error {
+	// The generation is read BEFORE the scan: a name landing during it
+	// bumps past g, so the next miss scans again rather than trusting a
+	// scan that may have missed it.
+	g := c.sh.gen(c.pid)
+	c.scans.Add(1)
+	err := c.store.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(namePrefix(c.pid), func(k, v []byte) error {
 			if len(k) != kv.HdrLen+5 {
 				return fmt.Errorf("catalog: malformed name key (%d bytes)", len(k))
@@ -108,6 +122,22 @@ func (c *KV) mergeStore() error {
 			return nil
 		})
 	})
+	if err == nil {
+		c.merged = g
+	}
+	return err
+}
+
+// mergeIfStale is mergeStore for a miss: only when names have landed on
+// the partition since the last scan. A repeated miss -- a group nobody
+// creates, asked about every batch; a property a query reads per row --
+// is then a generation compare, not a scan under the exclusive lock. The
+// caller holds c.mu.
+func (c *KV) mergeIfStale() error {
+	if c.merged == c.sh.gen(c.pid) {
+		return nil
+	}
+	return c.mergeStore()
 }
 
 // put caches id as name's id, and moves next past it. The caller holds
@@ -202,6 +232,7 @@ func (c *KV) ensure(n ns, name string) (uint16, error) {
 		c.mu.Unlock()
 		return 0, err
 	}
+	Touch(c.store, c.pid) // another handle on the store must look again
 	return id, nil
 }
 
@@ -220,6 +251,18 @@ func (c *KV) ensureShared(a Allocator, n ns, name string) (uint16, error) {
 	c.mu.RLock()
 	id, ok := c.toID[n][name]
 	c.mu.RUnlock()
+	if !ok {
+		// The store first, as for a read: a name that came down the log
+		// (or was registered through it before the node linked to PD) is
+		// this partition's already, and needs no round trip.
+		c.mu.Lock()
+		err := c.mergeIfStale()
+		id, ok = c.toID[n][name]
+		c.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+	}
 	if !ok {
 		ctx, cancel := context.WithTimeout(context.Background(), allocTimeout)
 		got, err := a.ID(ctx, uint8(n), name)
@@ -275,7 +318,7 @@ func (c *KV) getErr(n ns, name string) (uint16, bool, error) {
 		return id, true, nil
 	}
 	c.mu.Lock()
-	err := c.mergeStore()
+	err := c.mergeIfStale()
 	id, ok = c.toID[n][name]
 	c.mu.Unlock()
 	if err != nil {
@@ -318,7 +361,7 @@ func (c *KV) nameErr(n ns, id uint16) (string, bool, error) {
 		return "", false, nil
 	}
 	c.mu.Lock()
-	err := c.mergeStore()
+	err := c.mergeIfStale()
 	name, ok = c.toName[n][id]
 	c.mu.Unlock()
 	if err != nil {
@@ -398,6 +441,16 @@ type Reader struct {
 	c   *KV
 	mu  sync.Mutex
 	err error
+	// misses are the names looked up through r that did not exist. A plan
+	// built on one of them is only right while it stays missing; see
+	// Misses and KV.AnyResolves.
+	misses []Miss
+}
+
+// Miss is a name a Reader looked up that did not exist.
+type Miss struct {
+	NS   uint8
+	Name string
 }
 
 // Reader returns a fresh Reader over c.
@@ -414,6 +467,39 @@ func (r *Reader) note(err error) {
 	}
 }
 
+func (r *Reader) noteID(n ns, name string, ok bool, err error) {
+	r.note(err)
+	if ok || err != nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := Miss{NS: uint8(n), Name: name}
+	if !slices.Contains(r.misses, m) {
+		r.misses = append(r.misses, m)
+	}
+}
+
+// Misses lists the names looked up through r that did not exist.
+func (r *Reader) Misses() []Miss {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.misses)
+}
+
+// AnyResolves reports whether any of misses now names something (or can
+// no longer be checked, which a caller must treat the same way: whatever
+// was built on the miss has to be rebuilt to find out). Each check is a
+// cache and generation compare, or the registry's own negative cache.
+func (c *KV) AnyResolves(misses []Miss) bool {
+	for _, m := range misses {
+		if _, ok, err := c.getErr(ns(m.NS), m.Name); ok || err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Err is the first registry failure any read through r hit, or nil.
 func (r *Reader) Err() error {
 	r.mu.Lock()
@@ -423,19 +509,19 @@ func (r *Reader) Err() error {
 
 func (r *Reader) LabelID(s string) (uint16, bool) {
 	id, ok, err := r.c.LabelIDErr(s)
-	r.note(err)
+	r.noteID(nsLabel, s, ok, err)
 	return id, ok
 }
 
 func (r *Reader) EdgeTypeID(s string) (uint16, bool) {
 	id, ok, err := r.c.EdgeTypeIDErr(s)
-	r.note(err)
+	r.noteID(nsEType, s, ok, err)
 	return id, ok
 }
 
 func (r *Reader) PropID(s string) (uint16, bool) {
 	id, ok, err := r.c.PropIDErr(s)
-	r.note(err)
+	r.noteID(nsProp, s, ok, err)
 	return id, ok
 }
 
@@ -471,6 +557,7 @@ var (
 // Refresh makes the shared handle for (s, pid) see names written to the
 // store behind it, as a split or merge does.
 func Refresh(s *kv.Store, pid uint32) error {
+	Touch(s, pid)
 	c, err := Open(s, pid)
 	if err != nil {
 		return err
@@ -609,13 +696,17 @@ type shared struct {
 	// carry: a prefix, because Unlogged hands out a suffix and the write
 	// path serialises writes per partition.
 	logged map[uint32]int
+	// gens[pid] counts the times name rows have landed on partition pid
+	// (NoteWrites, Touch). A handle that scanned at the current
+	// generation has every name the store holds for pid.
+	gens map[uint32]uint64
 }
 
 type sharedKey struct{}
 
 func sharedOf(s *kv.Store) *shared {
 	v, _ := s.Memo(sharedKey{}, func() (any, error) {
-		return &shared{have: map[Entry]struct{}{}, logged: map[uint32]int{}}, nil
+		return &shared{have: map[Entry]struct{}{}, logged: map[uint32]int{}, gens: map[uint32]uint64{}}, nil
 	})
 	return v.(*shared)
 }
@@ -683,4 +774,46 @@ func Unlogged(s *kv.Store, pid uint32) ([]kv.Op, func()) {
 			sh.logged[pid] = to
 		}
 	}
+}
+
+func (sh *shared) gen(pid uint32) uint64 {
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	return sh.gens[pid]
+}
+
+// Touch records that name rows may have landed on partition pid behind its
+// handle, so the next miss there scans the store. Call it AFTER the rows
+// are durable: a scan that starts before them and records the new
+// generation would miss them for good.
+func Touch(s *kv.Store, pid uint32) {
+	sh := sharedOf(s)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	sh.gens[pid]++
+}
+
+// NoteWrites is Touch for each partition whose name rows ops wrote. The
+// cluster's apply calls it after every batch lands -- carried names, split
+// and merge names -- so a name that came down the log is found by the
+// next lookup, while a lookup that keeps missing costs no scan.
+func NoteWrites(s *kv.Store, ops []kv.Op) {
+	var touched []uint32
+	for _, op := range ops {
+		if pid, ok := nameKeyPID(op.Key); ok && !slices.Contains(touched, pid) {
+			touched = append(touched, pid)
+		}
+	}
+	for _, pid := range touched {
+		Touch(s, pid)
+	}
+}
+
+// nameKeyPID reports the partition of a catalog name key.
+func nameKeyPID(k []byte) (uint32, bool) {
+	if len(k) != kv.HdrLen+5 || k[kv.PIDLen] != byte(kv.TagStats) ||
+		binary.BigEndian.Uint16(k[kv.HdrLen:]) != 3 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(k[:kv.PIDLen]), true
 }

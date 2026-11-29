@@ -18,6 +18,10 @@ type pdNames struct {
 	c nameRegistry
 
 	mu sync.Mutex
+	// unnamed is absent for ids: PD saying no name has (ns, id). A row
+	// carrying an id nobody registered would otherwise cost a fetch per
+	// row per batch per subscriber.
+	unnamed map[idRef]absence
 	// absent is PD saying, at a moment and for a registry of a size, that
 	// one (ns, name) does not exist. Only that answer, for that exact
 	// name, may stand in for asking again: a fetch made for some other
@@ -40,6 +44,11 @@ type pdNames struct {
 type nameRef struct {
 	ns   uint8
 	name string
+}
+
+type idRef struct {
+	ns uint8
+	id uint16
 }
 
 type absence struct {
@@ -107,19 +116,36 @@ func (p *pdNames) Lookup(ctx context.Context, ns uint8, name string) (uint16, bo
 // maxAbsent bounds the negative cache.
 const maxAbsent = 4096
 
-// Name refetches on every miss, unlike Lookup: it is asked about ids that
-// rows carry, and an id in a row was registered before the row was
-// written, so a miss is a stale cache, not a typo, and the fetch is what
-// fixes it.
+// Name is Lookup for an id, with the same negative cache keyed by
+// (ns, id): an id in a row was normally registered before the row was
+// written, so a miss is usually a stale cache that one fetch fixes, but an
+// id nobody named must not cost a fetch every time it is seen.
 func (p *pdNames) Name(ctx context.Context, ns uint8, id uint16) (string, bool, error) {
 	if name, ok := p.c.CachedName(ns, id); ok {
 		return name, true, nil
 	}
-	if _, err := p.fetch(ctx); err != nil {
+	ref := idRef{ns, id}
+	p.mu.Lock()
+	a, ok := p.unnamed[ref]
+	believed := ok && time.Since(a.at) < absentFor && a.size == p.size
+	p.mu.Unlock()
+	if believed {
+		return "", false, nil
+	}
+	size, err := p.fetch(ctx)
+	if err != nil {
 		return "", false, err
 	}
-	name, ok := p.c.CachedName(ns, id)
-	return name, ok, nil
+	if name, ok := p.c.CachedName(ns, id); ok {
+		return name, true, nil
+	}
+	p.mu.Lock()
+	if p.unnamed == nil || len(p.unnamed) >= maxAbsent {
+		p.unnamed = map[idRef]absence{}
+	}
+	p.unnamed[ref] = absence{at: time.Now(), size: size}
+	p.mu.Unlock()
+	return "", false, nil
 }
 
 // fetch refreshes the client's cache from PD and returns the registry's
@@ -180,25 +206,37 @@ const fetchTimeout = 5 * time.Second
 var ErrNotLinked = errors.New("cluster: catalog ids come from PD, and this node has not linked to PD yet")
 
 // unlinkedNames stands in for PD until StartPDLink replaces it, on a node
-// whose cluster has (or needs) PD. Allocating locally in that window would
-// hand out an id PD may give another name, and the rows using it would
-// read as that other name everywhere else. Reads answer from the store
-// alone: nothing it cannot name exists as far as this node can tell yet.
+// that is not a genuinely single store. Allocating locally in that window
+// would hand out an id PD may give another name, and the rows using it
+// would read as that other name everywhere else. Reads the store cannot
+// answer fail too, retryably: PD may hold the name, so "absent" would be a
+// guess.
 type unlinkedNames struct{}
 
 func (unlinkedNames) ID(context.Context, uint8, string) (uint16, error) { return 0, ErrNotLinked }
 func (unlinkedNames) Lookup(context.Context, uint8, string) (uint16, bool, error) {
-	return 0, false, nil
+	return 0, false, ErrNotLinked
 }
 func (unlinkedNames) Name(context.Context, uint8, uint16) (string, bool, error) {
-	return "", false, nil
+	return "", false, ErrNotLinked
 }
 
 // needsPDNames reports whether a node with cfg must take its catalog ids
-// from PD: PD is configured, or the store is managed with more than one
-// partition (which cannot write without PD's timestamps anyway). A lone
-// unmanaged or single-partition node allocates locally, as a single-node
-// store does, because there is no other partition to disagree with.
+// from PD. Only a genuinely single store may allocate locally: no PD, no
+// peer, one partition with this node as its only voter and no learner.
+// Then there is nothing to disagree with. Anything else -- another voter
+// or learner allocating from its own counter, a second partition handing
+// out the same dense ids for other names -- is the divergence PD's
+// registry exists to prevent, so those nodes refuse new names until they
+// link.
 func needsPDNames(cfg Config) bool {
-	return len(cfg.PD) > 0 || (cfg.ManagedStore && len(cfg.Partitions) > 1)
+	if len(cfg.PD) > 0 || len(cfg.Peers) > 1 || len(cfg.Partitions) != 1 {
+		return true
+	}
+	for _, p := range cfg.Partitions {
+		if len(p.Learners) > 0 || len(p.Voters) != 1 || p.Voters[0] != cfg.NodeID {
+			return true
+		}
+	}
+	return false
 }

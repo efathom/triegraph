@@ -134,8 +134,17 @@ func TestPropIDFallsBackToTheStore(t *testing.T) {
 	if _, ok, err := s.PropID(1, "late"); ok || err != nil {
 		t.Fatalf("PropID before the name exists = %v, %v", ok, err)
 	}
-	if err := cn.Store().ApplyOpsAt(uint64(time.Now().UnixNano()),
-		catalog.EntryOps(1, []catalog.Entry{{NS: 3, ID: 9, Name: "late"}})); err != nil {
+	// Through the node's write path, as a name carried with rows arrives.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+		for _, op := range catalog.EntryOps(1, []catalog.Entry{{NS: 3, ID: 9, Name: "late"}}) {
+			if err := x.Set(op.Key, op.Val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if id, ok, err := s.PropID(1, "late"); !ok || err != nil || id != 9 {

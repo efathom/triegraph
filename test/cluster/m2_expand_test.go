@@ -25,14 +25,15 @@ var expCut = ShardBounds(1, 2).Lo
 // route, in the shape of txnCluster.
 func expandCluster(t *testing.T, parts int) (*Cluster, *PDCluster) {
 	t.Helper()
-	c := Start(t, 3, parts)
 	p := StartPD(t, 3)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(parts)); err != nil {
 		t.Fatalf("bootstrap PD: %v", err)
 	}
-	return c, p
+	// Linked to PD: the stores take their catalog ids from it, and a
+	// member that has not linked refuses new names.
+	return Start(t, 3, parts, WithPD(p)), p
 }
 
 // crossGraph is the fixture: vertices split evenly across the partition
@@ -138,9 +139,8 @@ func (g *crossGraph) seed(t *testing.T, c *Cluster) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	// The catalog is written directly rather than through raft — it is not
-	// a replicated structure in this build — so every node gets its own
-	// copy, in the partition its query engine will read it from.
+	// Ids come from PD, so every node gets the same ones; ensuring on each
+	// node is what a loader on that node would do.
 	for _, n := range c.Nodes() {
 		cat, err := catalog.Open(n.Store(), 1)
 		if err != nil {

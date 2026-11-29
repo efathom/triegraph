@@ -243,14 +243,23 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // the command's store_ts). Zero reaches here on a managed store only from
 // a command that never carried one, which is a proposer bug.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
-	if !n.data.Managed() {
-		return n.data.ApplyOps(ops)
-	}
-	if storeTS == 0 {
+	var err error
+	switch {
+	case !n.data.Managed():
+		err = n.data.ApplyOps(ops)
+	case storeTS == 0:
 		return raftx.Reject(fmt.Errorf(
 			"cluster: partition %d: managed apply carries no store timestamp", pid))
+	default:
+		err = n.data.ApplyOpsAt(storeTS, ops)
 	}
-	return n.data.ApplyOpsAt(storeTS, ops)
+	if err == nil {
+		// After the batch is durable: a catalog miss on a partition whose
+		// names just landed (carried with rows, or by a split or merge)
+		// must look at the store again, and only then.
+		catalog.NoteWrites(n.data, ops)
+	}
+	return err
 }
 
 // apply is the state machine: it runs on every replica, including the one

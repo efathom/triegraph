@@ -3,12 +3,15 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"triegraph/internal/catalog"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
+	"triegraph/internal/plan"
 )
 
 // downRegistry is a cluster-wide name registry nobody can reach.
@@ -92,5 +95,103 @@ func TestAQueryThatCannotReachTheRegistryFails(t *testing.T) {
 		if !errors.Is(err, errRegistryDown) {
 			t.Errorf("%s: err = %v, want the registry's error", q, err)
 		}
+	}
+}
+
+// flakyRegistry answers "absent" until down is set, then fails.
+type flakyRegistry struct{ down atomic.Bool }
+
+func (f *flakyRegistry) err() error {
+	if f.down.Load() {
+		return errRegistryDown
+	}
+	return nil
+}
+func (f *flakyRegistry) ID(context.Context, uint8, string) (uint16, error) { return 0, errRegistryDown }
+func (f *flakyRegistry) Lookup(context.Context, uint8, string) (uint16, bool, error) {
+	return 0, false, f.err()
+}
+func (f *flakyRegistry) Name(context.Context, uint8, uint16) (string, bool, error) {
+	return "", false, f.err()
+}
+
+// A property resolved per row while the query runs: when the registry
+// fails then, the query fails, rather than reading the property as null
+// on every row from there on.
+func TestARegistryFailureWhileRowsArePulledFailsTheQuery(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Update(func(x *kv.Txn) error {
+		for _, op := range catalog.EntryOps(1, []catalog.Entry{{NS: 1, ID: 1, Name: "Person"}}) {
+			if err := x.Set(op.Key, op.Val); err != nil {
+				return err
+			}
+		}
+		for v := uint64(1); v <= 3; v++ {
+			if err := x.CreateVertex(1, v, []uint16{1}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &flakyRegistry{}
+	catalog.UseAllocator(s, reg)
+	n, err := Attach(s, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := n.Run(ctx, "MATCH (n:Person) RETURN n.nope", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	reg.down.Store(true)
+	for res.Next() {
+	}
+	if !errors.Is(res.Err(), errRegistryDown) {
+		t.Errorf("draining after the registry went down: err = %v, want the registry's error", res.Err())
+	}
+}
+
+// A plan built while a name did not exist is not served once it does: the
+// external-id seek is chosen only when the "id" property exists, and a
+// plan cached without it would scan forever.
+func TestACachedPlanIsReplannedOnceAMissingNameExists(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	n, err := Attach(s, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Catalog().EnsureLabel("Person"); err != nil {
+		t.Fatal(err)
+	}
+	const q = "MATCH (n:Person) WHERE n.id = 5 RETURN n"
+	lp, _, err := n.plan(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plan.Explain(lp), "SeekByExtID") {
+		t.Fatalf("seek planned before the id property exists:\n%s", plan.Explain(lp))
+	}
+	if _, err := n.Catalog().EnsureProp(catalog.ExternalIDProp); err != nil {
+		t.Fatal(err)
+	}
+	lp, _, err = n.plan(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.Explain(lp), "SeekByExtID") {
+		t.Errorf("the cached plan from before the id property existed was served:\n%s", plan.Explain(lp))
 	}
 }

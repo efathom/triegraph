@@ -2,12 +2,14 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"triegraph/internal/catalog"
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 )
 
@@ -177,5 +179,118 @@ func TestAClusterMemberRefusesNewNamesBeforeLinkingToPD(t *testing.T) {
 	}
 	if id, err := cat.EnsureProp("emb"); err != nil || id != 1 {
 		t.Errorf("a lone node: EnsureProp = %d, %v; want 1", id, err)
+	}
+}
+
+// Before the PD link, a read that cannot find a name locally cannot know
+// it is absent -- PD may hold it -- so it fails, retryably, rather than
+// answering "unknown".
+func TestAnUnlinkedNodeFailsReadsItCannotAnswerLocally(t *testing.T) {
+	n := newNode(t, func(c *Config) { c.PD = map[uint64]string{1: "127.0.0.1:1"} })
+	cat, err := catalog.Open(n.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cat.PropIDErr("x"); !errors.Is(err, ErrNotLinked) {
+		t.Errorf("PropIDErr before the link = %v, want ErrNotLinked", err)
+	}
+	if _, err := cat.PropNameErr(5); !errors.Is(err, ErrNotLinked) {
+		t.Errorf("PropNameErr before the link = %v, want ErrNotLinked", err)
+	}
+}
+
+// An id a row carries but nobody named must not cost a registry fetch
+// every time it is asked about: PD's "no such id" is believed briefly,
+// for that id, until the registry grows.
+func TestANameMissForAnIDIsBelievedBriefly(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeRegistry{}
+	p := &pdNames{c: f}
+	for range 5 {
+		if _, ok, err := p.Name(ctx, 3, 99); ok || err != nil {
+			t.Fatalf("Name(99) = %v, %v before anyone registered it", ok, err)
+		}
+	}
+	if got := f.fetches.Load(); got != 1 {
+		t.Errorf("5 misses on id 99 made %d fetches, want 1", got)
+	}
+	// Another id's miss still asks.
+	f.add(3, "seven", 7)
+	if name, ok, _ := p.Name(ctx, 3, 7); !ok || name != "seven" {
+		t.Fatalf("Name(7) = %q, %v; want seven from PD", name, ok)
+	}
+	// The registry grew since 99's miss, so 99 is asked about again.
+	f.add(3, "late", 99)
+	if _, _, err := p.Lookup(ctx, 3, "fetch-something"); err != nil {
+		t.Fatal(err)
+	}
+	if name, ok, _ := p.Name(ctx, 3, 99); !ok || name != "late" {
+		t.Errorf("Name(99) = %q, %v after a newer registry; want late", name, ok)
+	}
+}
+
+// Local allocation is for a store that is genuinely one node: one voter,
+// no peers, one partition, no PD. Anything else -- several voters, a
+// learner, several partitions, PD configured -- would let two nodes or
+// two partitions hand one id to two names.
+func TestOnlyAGenuinelySingleNodeStoreAllocatesLocally(t *testing.T) {
+	lone := func() Config {
+		return Config{NodeID: 1, Peers: map[uint64]string{1: "a"},
+			Partitions: map[uint32]Partition{1: {Voters: []uint64{1}}}}
+	}
+	if needsPDNames(lone()) {
+		t.Error("a lone node may allocate locally")
+	}
+	managed := lone()
+	managed.ManagedStore = true
+	if needsPDNames(managed) {
+		t.Error("a lone managed node may allocate locally")
+	}
+	for what, tweak := range map[string]func(*Config){
+		"three voters": func(c *Config) {
+			c.Peers = map[uint64]string{1: "a", 2: "b", 3: "c"}
+			c.Partitions[1] = Partition{Voters: []uint64{1, 2, 3}}
+		},
+		"a learner": func(c *Config) {
+			c.Peers = map[uint64]string{1: "a", 2: "b"}
+			c.Partitions[1] = Partition{Voters: []uint64{1}, Learners: []uint64{2}}
+		},
+		"two partitions": func(c *Config) { c.Partitions[2] = Partition{Voters: []uint64{1}} },
+		"a peer":         func(c *Config) { c.Peers = map[uint64]string{1: "a", 2: "b"} },
+		"PD configured":  func(c *Config) { c.PD = map[uint64]string{1: "p"} },
+	} {
+		c := lone()
+		tweak(&c)
+		if !needsPDNames(c) {
+			t.Errorf("%s: allowed to allocate locally", what)
+		}
+	}
+}
+
+// A name that came down the log after a miss is found on the next lookup:
+// the apply that landed it tells the catalog its names changed.
+func TestANameAppliedThroughTheLogIsFoundAfterAMiss(t *testing.T) {
+	n := singleNode(t)
+	cat, err := catalog.Open(n.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cat.PropID("late"); ok {
+		t.Fatal("late resolved before it existed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
+		for _, op := range catalog.EntryOps(1, []catalog.Entry{{NS: 3, ID: 42, Name: "late"}}) {
+			if err := x.Set(op.Key, op.Val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := cat.PropID("late"); !ok || id != 42 {
+		t.Errorf("PropID(late) = %d, %v after its row was applied; want 42", id, ok)
 	}
 }
