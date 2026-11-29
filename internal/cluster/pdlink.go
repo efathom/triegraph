@@ -189,8 +189,9 @@ func (n *Node) ReportToPD(ctx context.Context, c *pd.Client) error {
 // is ErrCatalogDiverged; the node is then left unlinked (new names
 // refused) and the caller must not serve it.
 //
-// PD not answering is NOT a failure: registration retries, with capped
-// backoff, until it succeeds, ctx ends or the node closes. Raft keeps
+// PD not answering, or names still landing on the store while they are
+// registered, is NOT a failure: registration retries, with capped backoff,
+// until it succeeds, ctx ends or the node closes. Raft keeps
 // running throughout, so the node's replicas keep their partitions'
 // quorum. It sends no heartbeats meanwhile, which is acceptable because
 // heartbeats carry nothing a node that cannot reach PD could deliver

@@ -389,11 +389,12 @@ func (n *Node) heldNames() (map[uint32][]catalog.Entry, error) {
 	return out, nil
 }
 
-// ErrNamesKeepLanding means every registration pass found names the last
-// one had not: linking cannot say it has registered everything the store
-// holds, so it does not link. Names land at startup only from a write in
-// flight when local allocation stopped or down a partition's log, so a
-// steady stream of them is something to look at, not to wait out.
+// ErrNamesKeepLanding means every registration pass in a round found
+// names the last one had not, so linking cannot yet say it has registered
+// everything the store holds. It is logged and retried with backoff, never
+// returned: names land at startup only from a write in flight when local
+// allocation stopped or down a partition's log, both of which settle, and
+// ending the link would take the node's replicas out of Raft.
 var ErrNamesKeepLanding = errors.New("cluster: catalog names kept landing while they were being registered")
 
 // ErrNodeClosed means the node closed while it was waiting to link.
@@ -424,7 +425,8 @@ func (n *Node) registerHeldNames(ctx context.Context, r nameRegistry) error {
 
 // registerUntilStable runs registerExisting over what scan returns until
 // it succeeds, finds divergence, scan fails, ctx ends or closed closes.
-// PD failing to answer is retried, indefinitely.
+// PD failing to answer, and names that keep landing, are retried with
+// capped backoff, indefinitely.
 //
 // It scans again after a pass that registered: a name that landed during
 // the pass (a local write in flight when local allocation stopped, a name
@@ -444,11 +446,17 @@ func registerUntilStable(ctx context.Context, r nameRegistry, scan func() (map[u
 			return nil
 		}
 		if passes == maxLinkPasses {
-			return fmt.Errorf("%w: %d passes, each found names the one before had not", ErrNamesKeepLanding, passes)
+			// Not an end: what landed is registered on the next round
+			// like anything else, and the node keeps its Raft replicas
+			// meanwhile. Loud, because a stream of names at startup is
+			// something to look at.
+			err = fmt.Errorf("%w: %d passes, each found names the one before had not", ErrNamesKeepLanding, passes)
+			passes = 0
+		} else {
+			pctx, cancel := context.WithTimeout(ctx, linkPassTimeout)
+			err = registerExisting(pctx, r, held)
+			cancel()
 		}
-		pctx, cancel := context.WithTimeout(ctx, linkPassTimeout)
-		err = registerExisting(pctx, r, held)
-		cancel()
 		switch {
 		case err == nil:
 			last, backoff = held, linkBackoffMin
@@ -459,7 +467,7 @@ func registerUntilStable(ctx context.Context, r nameRegistry, scan func() (map[u
 		case ctx.Err() != nil:
 			return ctx.Err()
 		}
-		logf("registering existing catalog names with PD: %v (retrying in %v)", err, backoff)
+		logf("NOT LINKED: registering existing catalog names with PD: %v (retrying in %v)", err, backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -306,21 +307,32 @@ func (r *okRegistry) Names(context.Context) ([]pd.Name, error) { return nil, nil
 func (r *okRegistry) CachedName(uint8, uint16) (string, bool)  { return "", false }
 func (r *okRegistry) CachedID(uint8, string) (uint16, bool)    { return 0, false }
 
-// A store whose names keep changing under the registration cannot be said
-// to have registered everything: linking stops after a bounded number of
-// passes and says why, rather than looping or reporting PD as the cause.
-func TestRegistrationStopsWhenNamesKeepLanding(t *testing.T) {
+// Names that keep landing under the registration are not a reason to
+// end the link (that would take the node out of Raft over a transient):
+// after a bounded number of passes registration says so loudly, backs
+// off, and tries again -- and links once the store settles.
+func TestRegistrationRetriesWhenNamesKeepLanding(t *testing.T) {
 	calls := 0
 	scan := func() (map[uint32][]catalog.Entry, error) {
 		calls++
-		return map[uint32][]catalog.Entry{1: {{NS: 1, ID: uint16(calls), Name: fmt.Sprint("n", calls)}}}, nil
+		n := min(calls, maxLinkPasses+3) // grows past the cap, then settles
+		return map[uint32][]catalog.Entry{1: {{NS: 1, ID: uint16(n), Name: fmt.Sprint("n", n)}}}, nil
 	}
-	err := registerUntilStable(context.Background(), &okRegistry{}, scan, nil, func(string, ...any) {})
-	if !errors.Is(err, ErrNamesKeepLanding) {
-		t.Fatalf("err = %v, want ErrNamesKeepLanding", err)
+	var logged []string
+	logf := func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := registerUntilStable(ctx, &okRegistry{}, scan, nil, logf); err != nil {
+		t.Fatalf("err = %v, want the link to succeed once names settle", err)
 	}
-	if calls > maxLinkPasses+1 {
-		t.Errorf("scanned %d times, want at most %d", calls, maxLinkPasses+1)
+	found := false
+	for _, l := range logged {
+		if strings.Contains(l, ErrNamesKeepLanding.Error()) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no log line said names kept landing; logged %q", logged)
 	}
 }
 
