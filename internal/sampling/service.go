@@ -1134,9 +1134,15 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	// the property the group is waiting for prompt -- its first sight is an
 	// id this subscription has not refreshed for, so it refreshes at once --
 	// while the same unnameable id is retried only after deltaRefreshEvery.
-	// The trade-off: a name that reaches the store just after a refresh for
-	// that id waits up to deltaRefreshEvery (PropID's own store fallback,
-	// at the same period, bounds it likewise).
+	// The trade-off: a batch filtered while its group is unresolved is
+	// consumed (the cursor moves past it), so a change in that window is
+	// LOST on this subscription, not delayed. That is acceptable because
+	// on one node a property's name is always in the store before its rows
+	// (the writer's Ensure* precedes the row; a split or merge carries the
+	// names in the same command). A name arriving after its rows happens
+	// only under the node-local catalog gap
+	// (internal_docs/2026-11-28-catalog-id-divergence.md), where the change
+	// is unnameable anyway.
 	refreshedAt := map[propRef]time.Time{}
 	resolve := func(pid uint32, es []deltas.Entry) (map[uint16]string, error) {
 		groups := map[uint16]string{}
