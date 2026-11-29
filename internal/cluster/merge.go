@@ -23,6 +23,12 @@ var ErrNotAdjacent = errors.New("cluster: partitions are not adjacent")
 //
 // The command replicates in the ACCEPTOR's log, so the acceptor's replicas
 // agree on when the absorbed rows appeared.
+//
+// A failure after the seal is recovered (recoverSeal) with MergeAbort and
+// Unseal commands, and the seal now names its acceptor. Every replica must
+// run a binary that knows them: an older one fails to decode the new
+// commands and ignores SealCommand.acceptor, so no mixed-version rolling
+// upgrade across this change.
 func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if into == from {
 		return fmt.Errorf("%w: cannot merge partition %d into itself", ErrBadSplit, into)
@@ -151,8 +157,31 @@ var ErrNotSealedAt = errors.New("cluster: partition is not sealed at that index"
 // recovery, both get their abort accepted (a repeat is a no-op) and one of
 // their unseals; the other's finds the seal gone, which is success here.
 // ErrAlreadyMerged means the merge won and nothing must be undone.
+//
+// The acceptor may be gone: merged away itself and retired, with no log
+// left to abort in. Then the unseal is proposed directly, but only if this
+// node's own tombstone for the acceptor attests that it applied the
+// acceptor's log through the acceptor's seal (see retiredThroughSeal) and
+// the donor still holds its range record here. That is enough: every
+// entry before the acceptor's seal applied here, and a merge of the donor
+// among them would have deleted the donor's range record here; every
+// entry after it is rejected, on every replica, because the acceptor is
+// sealed. The acceptor's log is the same on every replica, so the merge
+// did not happen anywhere and never can. PD's view of what has retired is
+// NOT enough: a node behind on the acceptor's log may still hold a
+// committed, unapplied merge of the donor.
 func (n *Node) recoverSeal(ctx context.Context, into, from uint32, sealIndex uint64) error {
-	if err := n.abortMerge(ctx, into, from, sealIndex); err != nil {
+	if err := n.abortMerge(ctx, into, from, sealIndex); errors.Is(err, ErrNotHosted) {
+		gone, gerr := n.acceptorRetiredWithoutMerging(into, from)
+		if gerr != nil {
+			return gerr
+		}
+		if !gone {
+			return err
+		}
+		log.Printf("cluster: node %d: partition %d: acceptor %d retired without absorbing it; "+
+			"unsealing (seal %d)", n.cfg.NodeID, from, into, sealIndex)
+	} else if err != nil {
 		return err
 	}
 	err := n.unseal(ctx, from, sealIndex)
@@ -160,6 +189,17 @@ func (n *Node) recoverSeal(ctx context.Context, into, from uint32, sealIndex uin
 		return nil
 	}
 	return err
+}
+
+// acceptorRetiredWithoutMerging reports whether this node retired `into`
+// after applying its log through its own seal, while `from` still holds its
+// range record here. See recoverSeal for why that settles the merge.
+func (n *Node) acceptorRetiredWithoutMerging(into, from uint32) (bool, error) {
+	attested, err := n.retiredThroughSeal(into)
+	if err != nil || !attested {
+		return false, err
+	}
+	return n.hasRangeRecord(from)
 }
 
 // abortMerge proposes, in the acceptor's log, that the merge of `from`
@@ -665,7 +705,22 @@ func (n *Node) retireDonor(from uint32) error {
 	if has, err := n.hasRangeRecord(from); err != nil || has {
 		return err
 	}
-	if err := n.markRetired(from); err != nil {
+	// What the tombstone attests: this replica applied the partition's log
+	// through its seal. Read before the group stops; anything it applies
+	// after the seal is a rejection (it is sealed), so this is enough.
+	var through uint64
+	if idx, _, sealed, err := n.sealRecord(from); err != nil {
+		return err
+	} else if sealed {
+		applied, err := n.readAppliedIndex(from)
+		if err != nil {
+			return err
+		}
+		if applied >= idx {
+			through = idx
+		}
+	}
+	if err := n.markRetired(from, through); err != nil {
 		return fmt.Errorf("mark retired: %w", err)
 	}
 	n.stopGroup(from)
@@ -683,8 +738,36 @@ func (n *Node) retireDonor(from uint32) error {
 // markRetired writes the durable retirement tombstone for pid. Written
 // with SetAuto so it lands whether or not the store is managed; it is a
 // blind single-key write under the meta partition, not a graph mutation.
-func (n *Node) markRetired(pid uint32) error {
-	return n.data.SetAuto(kv.RetiredKey(pid), nil)
+//
+// throughSeal, when non-zero, is pid's seal index, and records that this
+// replica applied pid's log through it before retiring: the evidence a
+// donor sealed for pid needs to be unsealed once pid is gone (see
+// recoverSeal). Zero -- never sealed here, or not caught up to the seal,
+// or a tombstone written before this was recorded -- attests nothing.
+func (n *Node) markRetired(pid uint32, throughSeal uint64) error {
+	var v []byte
+	if throughSeal > 0 {
+		v = binary.BigEndian.AppendUint64(nil, throughSeal)
+	}
+	return n.data.SetAuto(kv.RetiredKey(pid), v)
+}
+
+// retiredThroughSeal reports whether this node's tombstone for pid attests
+// that it applied pid's log through pid's seal. See markRetired.
+func (n *Node) retiredThroughSeal(pid uint32) (bool, error) {
+	var ok bool
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		v, err := x.Get(kv.RetiredKey(pid))
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ok = len(v) == 8 && binary.BigEndian.Uint64(v) > 0
+		return nil
+	})
+	return ok, err
 }
 
 // isRetired reports whether this node has a retirement tombstone for pid.

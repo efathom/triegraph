@@ -263,3 +263,79 @@ func TestAbortAndUnsealObeyTheStaleTimestampRule(t *testing.T) {
 		t.Errorf("applied index = %d, want 2", got)
 	}
 }
+
+// threeWay gives a node C = [0,50), A = [50,100), D = [100,inf), with a
+// short donor retention and the given seal timeout.
+func threeWay(t *testing.T, sealTimeout time.Duration) *Node {
+	t.Helper()
+	n := newNode(t, func(c *Config) {
+		c.SealTimeout = sealTimeout
+		c.DonorRetention = 100 * time.Millisecond
+	})
+	seedVertices(t, n, 1, 10, 60, 110, 120)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := n.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "partition 2 to lead", func() bool { return n.LeaderID(2) != 0 })
+	if err := n.Split(ctx, 2, 3, 100); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "partition 3 to lead", func() bool { return n.LeaderID(3) != 0 })
+	return n
+}
+
+// D is sealed for a merge into A that never comes, and A is then merged
+// into C and retired. A's log no longer exists to abort in, but this node
+// applied all of it through A's own seal: the merge of D into A never
+// happened and never can, so the sweeper unseals D directly.
+func TestTheDonorOfARetiredAcceptorIsUnsealed(t *testing.T) {
+	n := threeWay(t, 600*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := n.seal(ctx, 3, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the acceptor to retire", func() bool {
+		r, err := n.isRetired(2)
+		return err == nil && r
+	})
+	waitFor(t, "the sweeper to unseal the donor", func() bool {
+		_, sealed, err := n.sealIndex(3)
+		return err == nil && !sealed
+	})
+	if err := writeDonor(n, 3, 130); err != nil {
+		t.Errorf("the recovered donor refused a write: %v", err)
+	}
+	if got := countVertices(t, n, 3); got != 3 {
+		t.Errorf("the donor holds %d vertices, want 3", got)
+	}
+}
+
+// A tombstone that does not attest the acceptor's log was applied through
+// its seal here -- written before tombstones did, or for an acceptor this
+// node never hosted -- proves nothing about the merge, so the donor stays
+// sealed.
+func TestAnUnattestedTombstoneLeavesTheDonorSealed(t *testing.T) {
+	n := newNode(t, func(c *Config) { c.SealTimeout = 100 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := n.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "partition 2 to lead", func() bool { return n.LeaderID(2) != 0 })
+	if err := n.data.SetAuto(kv.RetiredKey(9), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.seal(ctx, 2, 9); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, sealed, err := n.sealIndex(2); err != nil || !sealed {
+		t.Errorf("a donor whose acceptor's log was never applied here was unsealed (sealed=%v, err=%v)", sealed, err)
+	}
+}

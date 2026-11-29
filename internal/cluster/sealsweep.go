@@ -37,6 +37,14 @@ const sealSweepProposalWait = 10 * time.Second
 // runs in its own goroutine under its own deadline, and a partition whose
 // recovery is still in flight is skipped rather than stacked. A sweeper on
 // a stale leader is harmless: its proposals are refused or idempotent.
+//
+// Recovery proposes through this node's own groups, so it needs the
+// acceptor's group here (or this node's attested tombstone for it). A
+// donor leader that does not host its acceptor logs that once per seal
+// and keeps waiting: recovery resumes when the scheduler colocates the
+// two or moves the donor's leadership to a node that hosts both. This
+// sweeper does not transfer leadership itself.
+//
 // Off for a negative timeout.
 func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 	if timeout < 0 {
@@ -53,8 +61,9 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 	go func() {
 		t := time.NewTicker(every)
 		defer t.Stop()
-		var mu sync.Mutex // guards inflight
+		var mu sync.Mutex // guards inflight and unhosted
 		inflight := map[uint32]bool{}
+		unhosted := map[sealID]bool{} // seals whose unhosted acceptor was logged
 		seen := map[sealID]time.Time{}
 		warned := map[sealID]bool{}
 		for {
@@ -119,6 +128,16 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 							"(merge into %d aborted, donor unsealed)", n.cfg.NodeID, pid, idx, acceptor)
 					case errors.Is(err, ErrAlreadyMerged):
 						// The merge won the race: the donor retires.
+					case errors.Is(err, ErrNotHosted):
+						mu.Lock()
+						first := !unhosted[sealID{pid, idx}]
+						unhosted[sealID{pid, idx}] = true
+						mu.Unlock()
+						if first {
+							log.Printf("cluster: node %d: partition %d: seal at %d is for acceptor %d, which "+
+								"this node does not host; waiting for the two to be colocated: %v",
+								n.cfg.NodeID, pid, idx, acceptor, err)
+						}
 					case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
 						errors.Is(err, raftx.ErrStopped):
 						// No quorum, or shutting down: the next tick retries.
@@ -128,12 +147,15 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 					}
 				}(pid, acceptor, idx)
 			}
+			mu.Lock()
 			for id := range seen {
 				if !live[id] {
 					delete(seen, id)
 					delete(warned, id)
+					delete(unhosted, id)
 				}
 			}
+			mu.Unlock()
 		}
 	}()
 }

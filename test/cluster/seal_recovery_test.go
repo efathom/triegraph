@@ -118,3 +118,64 @@ func TestALateMergeRacingTheSweeperHappensExactlyOnce(t *testing.T) {
 	}
 	t.Logf("outcomes: %d merged, %d aborted", outcomes[true], outcomes[false])
 }
+
+// GATE: a donor sealed for an acceptor that is then merged away and
+// retired is not stranded. Its abort cannot be decided in a log that no
+// longer exists, but each replica that applied the acceptor's whole log
+// through the acceptor's own seal knows the donor's merge never happened.
+func TestTheDonorOfARetiredAcceptorRecoversOnEveryReplica(t *testing.T) {
+	c := Start(t, 3, 1, WithSealTimeout(1500*time.Millisecond), WithDonorRetention(200*time.Millisecond))
+	const a, d = uint64(1 << 61), uint64(1 << 62)
+	c.SplitPartition(t, 1, 2, a)
+	c.WaitForLeader(t, 2)
+	c.SplitPartition(t, 2, 3, d)
+	c.WaitForLeader(t, 3)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var vids []uint64
+	for i := uint64(1); i <= 10; i++ {
+		vid := d + i
+		if err := c.Leader(3).Write(ctx, 3, func(x *kv.Txn) error {
+			return x.CreateVertex(3, vid, []uint16{7})
+		}); err != nil {
+			t.Fatalf("seed %d: %v", vid, err)
+		}
+		vids = append(vids, vid)
+	}
+	if _, err := c.Leader(2).SealForTest(ctx, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Leader(1).Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	Eventually(t, "the recovered donor to take writes", func() bool {
+		l := c.Leader(3)
+		if l == nil {
+			return false
+		}
+		wctx, wcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer wcancel()
+		return l.Write(wctx, 3, func(x *kv.Txn) error {
+			return x.CreateVertex(3, d+100, []uint16{7})
+		}) == nil
+	})
+	vids = append(vids, d+100)
+	Eventually(t, "every replica of the donor to agree", func() bool { return converged(t, c, 3) })
+	for _, n := range c.Nodes() {
+		if err := n.Read(3, func(x *kv.Txn) error {
+			for _, vid := range vids {
+				ok, err := x.VertexExists(3, vid)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					t.Errorf("a replica of the donor is missing %d", vid)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

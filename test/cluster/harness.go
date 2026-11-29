@@ -45,7 +45,10 @@ type startOptions struct {
 	// sealTimeout overrides cluster.Config.SealTimeout; 0 keeps the
 	// node's default.
 	sealTimeout time.Duration
-	pd          *PDCluster
+	// donorRetention overrides cluster.Config.DonorRetention; 0 keeps the
+	// node's default.
+	donorRetention time.Duration
+	pd             *PDCluster
 	// nonHosting is how many extra stores to bring up that host NO
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
@@ -111,6 +114,12 @@ func WithCloseInterval(d time.Duration) Option {
 // (cluster.Config.SealTimeout).
 func WithSealTimeout(d time.Duration) Option {
 	return func(o *startOptions) { o.sealTimeout = d }
+}
+
+// WithDonorRetention sets how long a merged-away donor is kept before it
+// retires (cluster.Config.DonorRetention).
+func WithDonorRetention(d time.Duration) Option {
+	return func(o *startOptions) { o.donorRetention = d }
 }
 
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
@@ -202,15 +211,16 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			}
 		}
 		c.cfgs[id] = cluster.Config{
-			NodeID:        id,
-			Addr:          peers[id],
-			Listener:      lis[id],
-			Peers:         peers,
-			Partitions:    partitions,
-			RaftDir:       t.TempDir(),
-			DataDir:       t.TempDir(),
-			CloseInterval: o.closeInterval,
-			SealTimeout:   o.sealTimeout,
+			NodeID:         id,
+			Addr:           peers[id],
+			Listener:       lis[id],
+			Peers:          peers,
+			Partitions:     partitions,
+			RaftDir:        t.TempDir(),
+			DataDir:        t.TempDir(),
+			CloseInterval:  o.closeInterval,
+			SealTimeout:    o.sealTimeout,
+			DonorRetention: o.donorRetention,
 			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
 			//
 			// NOT lower. At 20ms the timeout is 200ms, and a cluster running

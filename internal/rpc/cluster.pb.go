@@ -989,6 +989,9 @@ type SealCommand struct {
 	// (MergeAbortCommand), the only log in which that decision is ordered
 	// against the merge itself, so the seal must name it. Zero on a seal
 	// written before it was recorded: such a seal cannot be recovered.
+	//
+	// Requires every replica on a binary that knows MergeAbortCommand and
+	// UnsealCommand: no mixed-version rolling upgrade across this change.
 	Acceptor      uint32 `protobuf:"varint,2,opt,name=acceptor,proto3" json:"acceptor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1048,6 +1051,9 @@ func (x *SealCommand) GetAcceptor() uint32 {
 // once an abort is ACCEPTED may the donor be unsealed (UnsealCommand);
 // unsealing first would let a merge still in flight copy a donor that has
 // taken writes since its seal.
+//
+// Every replica must run a binary that knows this command (an older one
+// fails to decode it): no mixed-version rolling upgrade across this change.
 type MergeAbortCommand struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	FromPid   uint32                 `protobuf:"varint,1,opt,name=from_pid,json=fromPid,proto3" json:"from_pid,omitempty"`
@@ -1113,6 +1119,9 @@ func (x *MergeAbortCommand) GetStoreTs() uint64 {
 //
 // In the DONOR's log. It names the seal it undoes: a partition sealed at
 // any other index -- a newer seal for a different merge -- is left sealed.
+//
+// Every replica must run a binary that knows this command (an older one
+// fails to decode it): no mixed-version rolling upgrade across this change.
 type UnsealCommand struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SealIndex uint64                 `protobuf:"varint,1,opt,name=seal_index,json=sealIndex,proto3" json:"seal_index,omitempty"`
