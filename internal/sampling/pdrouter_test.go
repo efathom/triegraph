@@ -2,6 +2,7 @@ package sampling
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestPDRouterPrefersLearnerThenLeaderThenLowestVoter(t *testing.T) {
 			t.Errorf("Serve(%d) = %d, %v; want %d", pid, got, err, want)
 		}
 	}
-	if _, err := r.Serve(ctx, 4); err == nil {
-		t.Error("an unknown partition was served")
+	if _, err := r.Serve(ctx, 4); !errors.Is(err, ErrUnknownPartition) {
+		t.Errorf("an unknown partition: %v, want ErrUnknownPartition", err)
 	}
 	if pid, err := r.Route(ctx, 150); err != nil || pid != 2 {
 		t.Errorf("Route(150) = %d, %v", pid, err)

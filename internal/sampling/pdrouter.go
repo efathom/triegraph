@@ -48,7 +48,7 @@ func (r *pdRouter) Serve(ctx context.Context, pid uint32) (uint64, error) {
 	}
 	p, ok := d.Partitions[pid]
 	if !ok {
-		return 0, fmt.Errorf("sampling: partition %d is not in the directory", pid)
+		return 0, fmt.Errorf("%w: %d", ErrUnknownPartition, pid)
 	}
 	return serveFrom(p), nil
 }

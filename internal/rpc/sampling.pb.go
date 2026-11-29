@@ -1234,10 +1234,11 @@ type GraphDelta struct {
 	// stream the watermark may pass snapshot_ts before the consumer has
 	// re-read -- the server cannot know when it finishes -- so a consumer that
 	// reconnects before finishing a resync's re-read must resume from
-	// min(watermark, that resync's snapshot_ts) and redo it. A resync for a
-	// partition merged away while its stream was down names the donor's
-	// former range and the merge's ts as snapshot_ts: re-read that range
-	// (now held by the acceptor) from a snapshot at or after it.
+	// min(watermark, that resync's snapshot_ts) and redo it. A resync may name
+	// a partition that no longer exists: one merged away while its stream
+	// was down. Do not refresh that partition: re-read its RANGE -- route by
+	// vid; the rows are now on the acceptor -- at any refreshed snapshot at
+	// or after snapshot_ts.
 	Resync     bool            `protobuf:"varint,5,opt,name=resync,proto3" json:"resync,omitempty"`
 	SnapshotTs uint64          `protobuf:"fixed64,6,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
 	Features   []*FeatureDelta `protobuf:"bytes,7,rep,name=features,proto3" json:"features,omitempty"` // feature changes, for subscribed groups

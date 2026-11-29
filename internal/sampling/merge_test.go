@@ -3,6 +3,7 @@ package sampling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,13 @@ type mapRouter struct {
 	ranges      map[uint32]kv.VIDRange // listed partitions
 	invalidated int
 	serves      map[uint32]int // Serve calls per partition
+	unreachable bool           // Serve fails as a directory that cannot be read
+}
+
+func (r *mapRouter) setUnreachable(on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unreachable = on
 }
 
 func newMapRouter() *mapRouter {
@@ -83,9 +91,12 @@ func (r *mapRouter) Serve(_ context.Context, pid uint32) (uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.serves[pid]++
+	if r.unreachable {
+		return 0, errors.New("directory unreachable")
+	}
 	n, ok := r.serve[pid]
 	if !ok {
-		return 0, errors.New("not in the directory")
+		return 0, fmt.Errorf("%w: %d", ErrUnknownPartition, pid)
 	}
 	return n, nil
 }
@@ -886,5 +897,101 @@ func TestAnExplicitPartitionTheDirectoryNeverListedEndsTheStream(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a partition no directory read lists held the stream open")
+	}
+}
+
+// A merge the merger learns of only from the directory -- the donor gone,
+// its range now inside the acceptor's, no MERGED_FROM seen -- still finds
+// the donor's tail on an acceptor replica's retained ring.
+func TestAMergeSeenOnlyInTheDirectoryFindsTheRetainedRing(t *testing.T) {
+	r := newMergeRig(t)
+	r.peer.setRefuse(true)
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	r.router.place(1, 3, 0, 1000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	rd.within(t, 300*time.Millisecond)
+	n3.hub.Ring(2).Append(edgeAt(101, 101))
+	n3.hub.Apply(deltas.Batch{PID: 2, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedInto, Other: 1}})
+	// The acceptor's ring says nothing of the merge (it lapped past it).
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	seen := false
+	for _, d := range got {
+		seen = seen || slices.Contains(srcs(t, d), 101)
+		if d.GetResync() {
+			t.Errorf("a resync although the donor's ring was there: %v", d)
+		}
+	}
+	if !seen {
+		t.Error("the donor's pre-seal write was not read from the retained ring")
+	}
+}
+
+// As above with no ring anywhere and no merge ts: the donor's range is
+// re-read from what the acceptor has delivered since, and the watermark
+// moves on rather than waiting forever.
+func TestAMergeSeenOnlyInTheDirectoryWithNoRingResyncsAndMovesOn(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(2, false)
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	r.router.place(1, 3, 0, 1000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	rd.within(t, 300*time.Millisecond)
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	rd.within(t, 300*time.Millisecond) // the directory has shown the widened acceptor
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	resynced := false
+	for _, d := range got {
+		if d.GetResync() && d.GetPartitionId() == 2 {
+			if rg := d.GetRange(); rg.GetLo() != 1000 || rg.GetHi() != 2000 || d.GetSnapshotTs() < 120 {
+				t.Errorf("donor resync %v, want range [1000,2000) from what the acceptor had delivered (120)", d)
+			}
+			resynced = true
+		}
+	}
+	if !resynced {
+		t.Errorf("no resync for a donor merged away with no ring left: %v", got)
+	}
+}
+
+// A directory that cannot be read is not an answer: a donor whose acceptor
+// is known keeps looking for its tail rather than giving up on it.
+func TestAnUnreachableDirectoryIsRetriedNotTakenAsGone(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(2, false) // its old node refuses it
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	r.router.place(1, 3, 0, 1000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	rd.within(t, 300*time.Millisecond)
+	r.router.setUnreachable(true)
+	n3.hub.Ring(2).Append(edgeAt(101, 101))
+	n3.hub.Apply(deltas.Batch{PID: 2, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedInto, Other: 1}})
+	n3.hub.Apply(deltas.Batch{PID: 1, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedFrom, Other: 2}})
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	got := rd.within(t, 700*time.Millisecond)
+	r.router.setUnreachable(false)
+	got = append(got, rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })...)
+	seen := false
+	for _, d := range got {
+		seen = seen || slices.Contains(srcs(t, d), 101)
+		if d.GetResync() {
+			t.Errorf("an unreachable directory was taken as the donor being gone: %v", d)
+		}
+	}
+	if !seen {
+		t.Error("the donor's tail was not read once the directory was back")
 	}
 }

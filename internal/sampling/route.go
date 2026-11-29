@@ -14,7 +14,9 @@ type Router interface {
 	// Route returns the partition holding vid.
 	Route(ctx context.Context, vid uint64) (uint32, error)
 	// Serve returns the node id to ask for pid: a learner if one exists,
-	// else the leader, else the lowest voter.
+	// else the leader, else the lowest voter. A partition the directory
+	// does not list is an error wrapping ErrUnknownPartition; any other
+	// error is the directory failing, to retry.
 	Serve(ctx context.Context, pid uint32) (uint64, error)
 	// Invalidate drops any cached directory, after a stale route.
 	Invalidate()
@@ -25,6 +27,10 @@ type Router interface {
 	// re-read them.
 	Partitions(ctx context.Context) ([]PartitionInfo, error)
 }
+
+// ErrUnknownPartition is Serve's answer for a partition the directory does
+// not list -- an answer, unlike the directory being unreachable.
+var ErrUnknownPartition = errors.New("sampling: partition is not in the directory")
 
 // PartitionInfo is one partition as the directory lists it.
 type PartitionInfo struct {

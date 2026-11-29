@@ -46,6 +46,10 @@ const (
 	// partitions (and their rings) rather than sending them to a replica
 	// whose ring may have been born later.
 	mergeStickyFailures = 3
+	// mergeSoloFor is how long a partition split onto a stream of its own
+	// (after a shared stream was refused) must deliver cleanly before it
+	// may share a stream again at its next reopen.
+	mergeSoloFor = 10 * time.Second
 	// mergeCallTimeout bounds one directory call, so a stuck PD cannot
 	// stall routing.
 	mergeCallTimeout = 2 * time.Second
@@ -89,6 +93,8 @@ type mergePart struct {
 	unavail int
 	avoid   map[uint64]bool // nodes that refused it since it last delivered
 	solo    bool            // opened on a stream of its own
+	soloAt  time.Time       // when it went solo
+	lastAt  time.Time       // its last delivery
 
 	// merged: its own stream delivered MERGED_INTO at mergedAt, into
 	// acceptor. Nothing later can arrive; it retires once the acceptor has
@@ -99,6 +105,7 @@ type mergePart struct {
 	mergeKnown bool
 	mergedAt   uint64
 	acceptor   uint32
+	knownAt    time.Time // when the merge became known
 
 	explicit bool        // named in partition_ids
 	rng      kv.VIDRange // the range the directory last listed it with
@@ -411,7 +418,10 @@ func (m *merger) route(a routeAsk) (node uint64, exhausted bool, err error) {
 	}
 	n, err := m.b.Router.Serve(ctx, a.pid)
 	if err != nil {
-		return 0, true, err
+		// Only the directory's answer that it has no such partition
+		// rules the last place out; a directory that could not be read
+		// is retried.
+		return 0, errors.Is(err, ErrUnknownPartition), err
 	}
 	if !ok(n) || (n == self && !hasRing()) {
 		return 0, true, status.Errorf(codes.NotFound,
@@ -452,8 +462,8 @@ func (m *merger) handleRouted(res []routeRes) error {
 		}
 		if r.err != nil {
 			if r.exhausted {
-				if p.mergeKnown && p.mergedAt > 0 {
-					if err := m.lose(r.pid, p); err != nil {
+				if ts, ok := m.loseTS(p); ok {
+					if err := m.lose(r.pid, p, ts); err != nil {
 						return err
 					}
 					continue
@@ -477,14 +487,32 @@ func (m *merger) handleRouted(res []routeRes) error {
 	return nil
 }
 
+// loseTS is the snapshot a merged-away donor's range can be re-read from
+// when its tail cannot be: the merge's ts when the acceptor reported it;
+// otherwise (the merge was seen only in the directory) the closed_ts the
+// acceptor has delivered since the directory showed the merge -- it has
+// applied the merge by then, so a snapshot at it holds the donor's rows.
+// ok is false while neither is known: the acceptor has said nothing since.
+func (m *merger) loseTS(p *mergePart) (uint64, bool) {
+	if !p.mergeKnown {
+		return 0, false
+	}
+	if p.mergedAt > 0 {
+		return p.mergedAt, true
+	}
+	if a := m.parts[p.acceptor]; a != nil && a.lastAt.After(p.knownAt) {
+		return a.cursor, true
+	}
+	return 0, false
+}
+
 // lose gives up on reading a merged-away donor's tail -- no node holds its
 // ring any more, or the ring that does has lapped -- and tells the
 // subscriber to re-read the donor's former range instead, from a snapshot
-// at or after the merge: by then the rows are the acceptor's, and every
-// change to them after the merge arrives on the acceptor's stream. The
-// donor then retires; the acceptor, which is followed, holds the
-// watermark.
-func (m *merger) lose(pid uint32, p *mergePart) error {
+// at or after ts (loseTS): by then the rows are the acceptor's, and every
+// change to them after it arrives on the acceptor's stream. The donor then
+// retires; the acceptor, which is followed, holds the watermark.
+func (m *merger) lose(pid uint32, p *mergePart, ts uint64) error {
 	rg := &rpc.VidRange{}
 	if p.hasRange {
 		hi := p.rng.Hi
@@ -493,10 +521,10 @@ func (m *merger) lose(pid uint32, p *mergePart) error {
 		}
 		rg = &rpc.VidRange{Lo: p.rng.Lo, Hi: hi}
 	}
-	log.Printf("sampling: merged deltas: partition %d merged into %d at %d and its tail after %d is unreadable; "+
-		"telling the subscriber to re-read [%d,%d)", pid, p.acceptor, p.mergedAt, p.cursor, rg.GetLo(), rg.GetHi())
+	log.Printf("sampling: merged deltas: partition %d merged into %d and its tail after %d is unreadable; "+
+		"telling the subscriber to re-read [%d,%d) from %d", pid, p.acceptor, p.cursor, rg.GetLo(), rg.GetHi(), ts)
 	if err := m.emit(&rpc.GraphDelta{
-		Ts: p.mergedAt, PartitionId: pid, Resync: true, SnapshotTs: p.mergedAt, ClosedTs: p.mergedAt, Range: rg,
+		Ts: ts, PartitionId: pid, Resync: true, SnapshotTs: ts, ClosedTs: ts, Range: rg,
 	}); err != nil {
 		return err
 	}
@@ -595,14 +623,18 @@ func (m *merger) handle(msg mergeMsg) error {
 		return nil
 	}
 	p.fails, p.unavail, p.avoid = 0, 0, nil
-	if d.GetResync() && p.mergeKnown && p.mergedAt > 0 && !p.merged {
+	p.lastAt = time.Now()
+	if p.solo && p.lastAt.Sub(p.soloAt) >= mergeSoloFor {
+		p.solo = false // served cleanly: it may share a stream at its next reopen
+	}
+	if ts, ok := m.loseTS(p); ok && d.GetResync() && !p.merged {
 		// The donor's retained ring lapped (or was reset) before its tail
 		// was read: what it would re-read is the donor's range, now on the
 		// acceptor, which lose names.
 		src.done = true
 		src.cancel()
 		m.requeue(src, pid)
-		return m.lose(pid, p)
+		return m.lose(pid, p, ts)
 	}
 	content := d.GetResync() || d.GetTopology() != nil ||
 		len(d.GetInserted())+len(d.GetDeleted())+len(d.GetFeatures()) > 0
@@ -659,7 +691,7 @@ func (m *merger) broken(src *mergeSource, err error) {
 		}
 		switch {
 		case refused && len(live) > 1:
-			p.solo = true
+			p.solo, p.soloAt = true, time.Now()
 			p.due = time.Now()
 		case refused:
 			if p.avoid == nil {
@@ -698,13 +730,13 @@ func (m *merger) follow(pid uint32, p *mergePart, ts uint64, tp *rpc.TopologyEve
 			m.add(other, ts)
 		}
 	case rpc.TopologyEvent_MERGED_INTO:
-		p.merged, p.mergeKnown, p.mergedAt, p.acceptor = true, true, ts, other
+		p.merged, p.mergeKnown, p.mergedAt, p.acceptor, p.knownAt = true, true, ts, other, time.Now()
 		if m.parts[other] == nil && !m.retired[other] {
 			m.add(other, m.req.GetSinceTs())
 		}
 	case rpc.TopologyEvent_MERGED_FROM:
 		if dp := m.parts[other]; dp != nil && !dp.merged {
-			dp.mergeKnown, dp.acceptor, dp.mergedAt = true, pid, ts
+			dp.mergeKnown, dp.acceptor, dp.mergedAt, dp.knownAt = true, pid, ts, time.Now()
 			if dp.src == nil {
 				// Its own node is not answering: go to the acceptor's
 				// replicas now, rather than after the backoff.
@@ -825,7 +857,7 @@ func (m *merger) applyDirectory(r dirRead) error {
 		}
 		for _, in := range r.infos {
 			if in.ID != pid && covers(in.Range, p.rng) {
-				p.mergeKnown, p.acceptor = true, in.ID
+				p.mergeKnown, p.acceptor, p.knownAt = true, in.ID, now
 				if m.parts[in.ID] == nil && !m.retired[in.ID] {
 					m.add(in.ID, m.req.GetSinceTs())
 					m.parts[in.ID].rng, m.parts[in.ID].hasRange = in.Range, true
