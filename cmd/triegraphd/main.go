@@ -261,8 +261,11 @@ func runCluster(opts clusterOptions) int {
 		return 1
 	}
 	defer adm.shutdown()
-	// SIGTERM during bootstrap or the link ends the wait promptly; the
-	// deferred closes then shut the node down cleanly.
+	// One registration from here to shutdown: SIGTERM during bootstrap or
+	// the link ends the wait promptly, and one during the setup between
+	// the link and serving (or while serving) is the same clean shutdown.
+	// Dropping it at any point would leave a gap where the signal kills
+	// the process with the store open.
 	sctx, sstop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer sstop()
 
@@ -304,8 +307,6 @@ func runCluster(opts clusterOptions) int {
 		log.Printf("triegraphd: %v", err)
 		return 1
 	}
-	// The wait is over; from here SIGTERM is serveUntilSignal's.
-	sstop()
 	log.Printf("triegraphd: reporting to PD at %v", addrs)
 
 	serving := server.NewServing(node, c, server.ServingOptions{})
@@ -343,7 +344,12 @@ func runCluster(opts clusterOptions) int {
 	log.Printf("triegraphd: Bolt listening on %s (UNAUTHENTICATED; batched expansion=%v)",
 		bsrv.Addr(), opts.batched)
 
-	return adm.serveUntilSignal(bsrv)
+	if sctx.Err() != nil {
+		// Signalled during setup: Bolt never serves.
+		log.Printf("triegraphd: signalled while starting; shutting down")
+		return 0
+	}
+	return adm.serveUntilSignal(sctx, bsrv)
 }
 
 // parsePDAddrs turns the --pd flag into the id-to-address map the client
@@ -496,8 +502,8 @@ func startAdmin(httpAddr string, pprof bool) (*admin, error) {
 
 func (a *admin) addr() string { return a.ln.Addr().String() }
 
-// setReady flips /readyz to 200.
-func (a *admin) setReady() { a.ready.Store(true) }
+// setReady sets what /readyz answers: 200 when ready, 503 otherwise.
+func (a *admin) setReady(ready bool) { a.ready.Store(ready) }
 
 func (a *admin) shutdown() {
 	a.ready.Store(false)
@@ -517,13 +523,17 @@ func serveUntilSignal(httpAddr string, pprof bool) int {
 		return 1
 	}
 	defer a.shutdown()
-	return a.serveUntilSignal(nil)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return a.serveUntilSignal(ctx, nil)
 }
 
 // serveUntilSignal serves bsrv (if any) alongside the running admin
-// surface, marks the node ready, and blocks until SIGTERM. The caller
-// shuts the admin surface down.
-func (a *admin) serveUntilSignal(bsrv *bolt.Server) int {
+// surface, marks the node ready, and blocks until ctx ends -- the signal
+// context the caller registered at startup, so a SIGTERM at any moment
+// from then on is a clean shutdown rather than the default kill. The
+// caller shuts the admin surface down.
+func (a *admin) serveUntilSignal(ctx context.Context, bsrv *bolt.Server) int {
 	boltCtx, boltCancel := context.WithCancel(context.Background())
 	defer boltCancel()
 	if bsrv != nil {
@@ -533,11 +543,12 @@ func (a *admin) serveUntilSignal(bsrv *bolt.Server) int {
 			}
 		}()
 	}
-	a.setReady()
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	a.setReady(true)
+	<-ctx.Done()
+	// Not ready the moment the signal lands, before anything closes: a
+	// load balancer polling /readyz stops sending work to a node that is
+	// about to stop serving it.
+	a.setReady(false)
 
 	// Bolt goes first. Cancelling closes the listener and every live
 	// session, so no query is still reading the store when the caller's

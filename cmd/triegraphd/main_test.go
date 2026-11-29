@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 )
 
 // The --pd flag decides which address the client believes each PD node is
@@ -79,11 +81,24 @@ func TestAdminIsLiveBeforeReady(t *testing.T) {
 	if got := get("/readyz"); got != http.StatusServiceUnavailable {
 		t.Errorf("/readyz before ready = %d, want 503", got)
 	}
-	a.setReady()
-	if got := get("/readyz"); got != http.StatusOK {
-		t.Errorf("/readyz after ready = %d, want 200", got)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- a.serveUntilSignal(ctx, nil) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for get("/readyz") != http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatal("/readyz never became 200 once serving")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if got := get("/livez"); got != http.StatusOK {
 		t.Errorf("/livez after ready = %d, want 200", got)
+	}
+	// The signal: readiness drops before anything closes, so a load
+	// balancer stops sending work to a node that is about to stop.
+	cancel()
+	<-done
+	if got := get("/readyz"); got != http.StatusServiceUnavailable {
+		t.Errorf("/readyz after the signal = %d, want 503", got)
 	}
 }
