@@ -116,6 +116,61 @@ func (DType) EnumDescriptor() ([]byte, []int) {
 	return file_proto_sampling_proto_rawDescGZIP(), []int{1}
 }
 
+type TopologyEvent_Kind int32
+
+const (
+	TopologyEvent_KIND_UNSPECIFIED TopologyEvent_Kind = 0
+	TopologyEvent_SPLIT            TopologyEvent_Kind = 1
+	TopologyEvent_BORN             TopologyEvent_Kind = 2
+	TopologyEvent_MERGED_FROM      TopologyEvent_Kind = 3
+	TopologyEvent_MERGED_INTO      TopologyEvent_Kind = 4
+)
+
+// Enum value maps for TopologyEvent_Kind.
+var (
+	TopologyEvent_Kind_name = map[int32]string{
+		0: "KIND_UNSPECIFIED",
+		1: "SPLIT",
+		2: "BORN",
+		3: "MERGED_FROM",
+		4: "MERGED_INTO",
+	}
+	TopologyEvent_Kind_value = map[string]int32{
+		"KIND_UNSPECIFIED": 0,
+		"SPLIT":            1,
+		"BORN":             2,
+		"MERGED_FROM":      3,
+		"MERGED_INTO":      4,
+	}
+)
+
+func (x TopologyEvent_Kind) Enum() *TopologyEvent_Kind {
+	p := new(TopologyEvent_Kind)
+	*p = x
+	return p
+}
+
+func (x TopologyEvent_Kind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TopologyEvent_Kind) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_sampling_proto_enumTypes[2].Descriptor()
+}
+
+func (TopologyEvent_Kind) Type() protoreflect.EnumType {
+	return &file_proto_sampling_proto_enumTypes[2]
+}
+
+func (x TopologyEvent_Kind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TopologyEvent_Kind.Descriptor instead.
+func (TopologyEvent_Kind) EnumDescriptor() ([]byte, []int) {
+	return file_proto_sampling_proto_rawDescGZIP(), []int{12, 0}
+}
+
 type SampleRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Ts              uint64                 `protobuf:"fixed64,1,opt,name=ts,proto3" json:"ts,omitempty"` // advisory: refuse if a Ring is older; 0 on unmanaged stores
@@ -725,9 +780,13 @@ func (x *RefreshResponse) GetReason() string {
 }
 
 type FeatureRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Group         string                 `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`
-	Vids          []byte                 `protobuf:"bytes,2,opt,name=vids,proto3" json:"vids,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Group string                 `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`
+	Vids  []byte                 `protobuf:"bytes,2,opt,name=vids,proto3" json:"vids,omitempty"`
+	// peer: set by a node reading on behalf of another node. A vid this node
+	// does not host is answered OUT_OF_RANGE (the caller's map is stale:
+	// re-resolve and retry), not UNAVAILABLE (this node is down).
+	Peer          bool `protobuf:"varint,3,opt,name=peer,proto3" json:"peer,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -776,13 +835,25 @@ func (x *FeatureRequest) GetVids() []byte {
 	return nil
 }
 
+func (x *FeatureRequest) GetPeer() bool {
+	if x != nil {
+		return x.Peer
+	}
+	return false
+}
+
 type FeatureBlock struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tensor        []byte                 `protobuf:"bytes,1,opt,name=tensor,proto3" json:"tensor,omitempty"`
-	Dtype         DType                  `protobuf:"varint,2,opt,name=dtype,proto3,enum=triegraph.sampling.v1.DType" json:"dtype,omitempty"`
-	Rows          uint32                 `protobuf:"varint,3,opt,name=rows,proto3" json:"rows,omitempty"`
-	Dims          uint32                 `protobuf:"varint,4,opt,name=dims,proto3" json:"dims,omitempty"`
-	Vids          []byte                 `protobuf:"bytes,5,opt,name=vids,proto3" json:"vids,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Tensor []byte                 `protobuf:"bytes,1,opt,name=tensor,proto3" json:"tensor,omitempty"`
+	Dtype  DType                  `protobuf:"varint,2,opt,name=dtype,proto3,enum=triegraph.sampling.v1.DType" json:"dtype,omitempty"`
+	Rows   uint32                 `protobuf:"varint,3,opt,name=rows,proto3" json:"rows,omitempty"`
+	Dims   uint32                 `protobuf:"varint,4,opt,name=dims,proto3" json:"dims,omitempty"`
+	Vids   []byte                 `protobuf:"bytes,5,opt,name=vids,proto3" json:"vids,omitempty"`
+	// partition_id: the partition the rows were read from.
+	PartitionId uint32 `protobuf:"varint,6,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	// snapshot_ts: the timestamp of the snapshot the rows were read at, so a
+	// consumer can tell which deltas already apply to them.
+	SnapshotTs    uint64 `protobuf:"fixed64,7,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -852,10 +923,30 @@ func (x *FeatureBlock) GetVids() []byte {
 	return nil
 }
 
+func (x *FeatureBlock) GetPartitionId() uint32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *FeatureBlock) GetSnapshotTs() uint64 {
+	if x != nil {
+		return x.SnapshotTs
+	}
+	return 0
+}
+
 type DeltaSubscription struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SinceTs       uint64                 `protobuf:"fixed64,1,opt,name=since_ts,json=sinceTs,proto3" json:"since_ts,omitempty"`
-	PartitionIds  []uint32               `protobuf:"varint,2,rep,packed,name=partition_ids,json=partitionIds,proto3" json:"partition_ids,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	SinceTs      uint64                 `protobuf:"fixed64,1,opt,name=since_ts,json=sinceTs,proto3" json:"since_ts,omitempty"`
+	PartitionIds []uint32               `protobuf:"varint,2,rep,packed,name=partition_ids,json=partitionIds,proto3" json:"partition_ids,omitempty"`
+	// feature_groups: feature groups whose changes are streamed as
+	// GraphDelta.features; empty = topology only.
+	FeatureGroups []string `protobuf:"bytes,3,rep,name=feature_groups,json=featureGroups,proto3" json:"feature_groups,omitempty"`
+	// local: a peer call. Stream only the partitions this node hosts, with no
+	// merging of other nodes' streams; partition_ids is required.
+	Local         bool `protobuf:"varint,4,opt,name=local,proto3" json:"local,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -904,6 +995,220 @@ func (x *DeltaSubscription) GetPartitionIds() []uint32 {
 	return nil
 }
 
+func (x *DeltaSubscription) GetFeatureGroups() []string {
+	if x != nil {
+		return x.FeatureGroups
+	}
+	return nil
+}
+
+func (x *DeltaSubscription) GetLocal() bool {
+	if x != nil {
+		return x.Local
+	}
+	return false
+}
+
+// FeatureDelta: changes to one feature group in a partition.
+type FeatureDelta struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Group         string                 `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`
+	Dtype         DType                  `protobuf:"varint,2,opt,name=dtype,proto3,enum=triegraph.sampling.v1.DType" json:"dtype,omitempty"`
+	Dims          uint32                 `protobuf:"varint,3,opt,name=dims,proto3" json:"dims,omitempty"`
+	Vids          []byte                 `protobuf:"bytes,4,opt,name=vids,proto3" json:"vids,omitempty"`       // vids whose row was set or replaced
+	Rows          []byte                 `protobuf:"bytes,5,opt,name=rows,proto3" json:"rows,omitempty"`       // their new rows, in vids order
+	Deleted       []byte                 `protobuf:"bytes,6,opt,name=deleted,proto3" json:"deleted,omitempty"` // vids whose row was removed
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FeatureDelta) Reset() {
+	*x = FeatureDelta{}
+	mi := &file_proto_sampling_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FeatureDelta) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FeatureDelta) ProtoMessage() {}
+
+func (x *FeatureDelta) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sampling_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FeatureDelta.ProtoReflect.Descriptor instead.
+func (*FeatureDelta) Descriptor() ([]byte, []int) {
+	return file_proto_sampling_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *FeatureDelta) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+func (x *FeatureDelta) GetDtype() DType {
+	if x != nil {
+		return x.Dtype
+	}
+	return DType_FP32
+}
+
+func (x *FeatureDelta) GetDims() uint32 {
+	if x != nil {
+		return x.Dims
+	}
+	return 0
+}
+
+func (x *FeatureDelta) GetVids() []byte {
+	if x != nil {
+		return x.Vids
+	}
+	return nil
+}
+
+func (x *FeatureDelta) GetRows() []byte {
+	if x != nil {
+		return x.Rows
+	}
+	return nil
+}
+
+func (x *FeatureDelta) GetDeleted() []byte {
+	if x != nil {
+		return x.Deleted
+	}
+	return nil
+}
+
+// TopologyEvent: a partition split or merge, so a consumer can follow a
+// vid range to the partition that now holds it.
+type TopologyEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Kind          TopologyEvent_Kind     `protobuf:"varint,1,opt,name=kind,proto3,enum=triegraph.sampling.v1.TopologyEvent_Kind" json:"kind,omitempty"`
+	Other         uint32                 `protobuf:"varint,2,opt,name=other,proto3" json:"other,omitempty"` // the partition on the other side of the event
+	At            uint64                 `protobuf:"fixed64,3,opt,name=at,proto3" json:"at,omitempty"`      // timestamp of the event
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TopologyEvent) Reset() {
+	*x = TopologyEvent{}
+	mi := &file_proto_sampling_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TopologyEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TopologyEvent) ProtoMessage() {}
+
+func (x *TopologyEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sampling_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TopologyEvent.ProtoReflect.Descriptor instead.
+func (*TopologyEvent) Descriptor() ([]byte, []int) {
+	return file_proto_sampling_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TopologyEvent) GetKind() TopologyEvent_Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return TopologyEvent_KIND_UNSPECIFIED
+}
+
+func (x *TopologyEvent) GetOther() uint32 {
+	if x != nil {
+		return x.Other
+	}
+	return 0
+}
+
+func (x *TopologyEvent) GetAt() uint64 {
+	if x != nil {
+		return x.At
+	}
+	return 0
+}
+
+// VidRange: [lo, hi); hi = 0 means unbounded.
+type VidRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Lo            uint64                 `protobuf:"fixed64,1,opt,name=lo,proto3" json:"lo,omitempty"`
+	Hi            uint64                 `protobuf:"fixed64,2,opt,name=hi,proto3" json:"hi,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VidRange) Reset() {
+	*x = VidRange{}
+	mi := &file_proto_sampling_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VidRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VidRange) ProtoMessage() {}
+
+func (x *VidRange) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sampling_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VidRange.ProtoReflect.Descriptor instead.
+func (*VidRange) Descriptor() ([]byte, []int) {
+	return file_proto_sampling_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *VidRange) GetLo() uint64 {
+	if x != nil {
+		return x.Lo
+	}
+	return 0
+}
+
+func (x *VidRange) GetHi() uint64 {
+	if x != nil {
+		return x.Hi
+	}
+	return 0
+}
+
 type GraphDelta struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Ts          uint64                 `protobuf:"fixed64,1,opt,name=ts,proto3" json:"ts,omitempty"`
@@ -915,16 +1220,28 @@ type GraphDelta struct {
 	// ts is recoverable from the stream: call RefreshSnapshot, re-read the
 	// partition from the snapshot it reports, and subscribe again from that
 	// timestamp. snapshot_ts is the snapshot the node holds now, which may
-	// itself predate the loss.
-	Resync        bool   `protobuf:"varint,5,opt,name=resync,proto3" json:"resync,omitempty"`
-	SnapshotTs    uint64 `protobuf:"fixed64,6,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
+	// itself predate the loss. A resync may repeat: a partition whose loss
+	// could not be dated when it happened reports a resync with no entries,
+	// then a second resync carrying entries once the loss is dated. A
+	// consumer that resyncs again on each one is correct.
+	Resync     bool            `protobuf:"varint,5,opt,name=resync,proto3" json:"resync,omitempty"`
+	SnapshotTs uint64          `protobuf:"fixed64,6,opt,name=snapshot_ts,json=snapshotTs,proto3" json:"snapshot_ts,omitempty"`
+	Features   []*FeatureDelta `protobuf:"bytes,7,rep,name=features,proto3" json:"features,omitempty"` // feature changes, for subscribed groups
+	Topology   *TopologyEvent  `protobuf:"bytes,8,opt,name=topology,proto3" json:"topology,omitempty"` // set when this delta reports a split or merge
+	// closed_ts: the partition's L when read: no later change has
+	// ts <= closed_ts, so the consumer may advance its clock to it.
+	ClosedTs uint64    `protobuf:"fixed64,9,opt,name=closed_ts,json=closedTs,proto3" json:"closed_ts,omitempty"`
+	Range    *VidRange `protobuf:"bytes,10,opt,name=range,proto3" json:"range,omitempty"` // set with resync: the vids to re-read
+	// watermark: merged stream only. Every change with ts <= watermark, in
+	// every subscribed partition, has been delivered.
+	Watermark     uint64 `protobuf:"fixed64,11,opt,name=watermark,proto3" json:"watermark,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GraphDelta) Reset() {
 	*x = GraphDelta{}
-	mi := &file_proto_sampling_proto_msgTypes[11]
+	mi := &file_proto_sampling_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -936,7 +1253,7 @@ func (x *GraphDelta) String() string {
 func (*GraphDelta) ProtoMessage() {}
 
 func (x *GraphDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sampling_proto_msgTypes[11]
+	mi := &file_proto_sampling_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -949,7 +1266,7 @@ func (x *GraphDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GraphDelta.ProtoReflect.Descriptor instead.
 func (*GraphDelta) Descriptor() ([]byte, []int) {
-	return file_proto_sampling_proto_rawDescGZIP(), []int{11}
+	return file_proto_sampling_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *GraphDelta) GetTs() uint64 {
@@ -990,6 +1307,41 @@ func (x *GraphDelta) GetResync() bool {
 func (x *GraphDelta) GetSnapshotTs() uint64 {
 	if x != nil {
 		return x.SnapshotTs
+	}
+	return 0
+}
+
+func (x *GraphDelta) GetFeatures() []*FeatureDelta {
+	if x != nil {
+		return x.Features
+	}
+	return nil
+}
+
+func (x *GraphDelta) GetTopology() *TopologyEvent {
+	if x != nil {
+		return x.Topology
+	}
+	return nil
+}
+
+func (x *GraphDelta) GetClosedTs() uint64 {
+	if x != nil {
+		return x.ClosedTs
+	}
+	return 0
+}
+
+func (x *GraphDelta) GetRange() *VidRange {
+	if x != nil {
+		return x.Range
+	}
+	return nil
+}
+
+func (x *GraphDelta) GetWatermark() uint64 {
+	if x != nil {
+		return x.Watermark
 	}
 	return 0
 }
@@ -1053,19 +1405,45 @@ const file_proto_sampling_proto_rawDesc = "" +
 	"\vsnapshot_ts\x18\x01 \x01(\x06R\n" +
 	"snapshotTs\x12\x18\n" +
 	"\arebuilt\x18\x02 \x01(\bR\arebuilt\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\":\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"N\n" +
 	"\x0eFeatureRequest\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\tR\x05group\x12\x12\n" +
-	"\x04vids\x18\x02 \x01(\fR\x04vids\"\x96\x01\n" +
+	"\x04vids\x18\x02 \x01(\fR\x04vids\x12\x12\n" +
+	"\x04peer\x18\x03 \x01(\bR\x04peer\"\xda\x01\n" +
 	"\fFeatureBlock\x12\x16\n" +
 	"\x06tensor\x18\x01 \x01(\fR\x06tensor\x122\n" +
 	"\x05dtype\x18\x02 \x01(\x0e2\x1c.triegraph.sampling.v1.DTypeR\x05dtype\x12\x12\n" +
 	"\x04rows\x18\x03 \x01(\rR\x04rows\x12\x12\n" +
 	"\x04dims\x18\x04 \x01(\rR\x04dims\x12\x12\n" +
-	"\x04vids\x18\x05 \x01(\fR\x04vids\"S\n" +
+	"\x04vids\x18\x05 \x01(\fR\x04vids\x12!\n" +
+	"\fpartition_id\x18\x06 \x01(\rR\vpartitionId\x12\x1f\n" +
+	"\vsnapshot_ts\x18\a \x01(\x06R\n" +
+	"snapshotTs\"\x90\x01\n" +
 	"\x11DeltaSubscription\x12\x19\n" +
 	"\bsince_ts\x18\x01 \x01(\x06R\asinceTs\x12#\n" +
-	"\rpartition_ids\x18\x02 \x03(\rR\fpartitionIds\"\xae\x01\n" +
+	"\rpartition_ids\x18\x02 \x03(\rR\fpartitionIds\x12%\n" +
+	"\x0efeature_groups\x18\x03 \x03(\tR\rfeatureGroups\x12\x14\n" +
+	"\x05local\x18\x04 \x01(\bR\x05local\"\xae\x01\n" +
+	"\fFeatureDelta\x12\x14\n" +
+	"\x05group\x18\x01 \x01(\tR\x05group\x122\n" +
+	"\x05dtype\x18\x02 \x01(\x0e2\x1c.triegraph.sampling.v1.DTypeR\x05dtype\x12\x12\n" +
+	"\x04dims\x18\x03 \x01(\rR\x04dims\x12\x12\n" +
+	"\x04vids\x18\x04 \x01(\fR\x04vids\x12\x12\n" +
+	"\x04rows\x18\x05 \x01(\fR\x04rows\x12\x18\n" +
+	"\adeleted\x18\x06 \x01(\fR\adeleted\"\xc9\x01\n" +
+	"\rTopologyEvent\x12=\n" +
+	"\x04kind\x18\x01 \x01(\x0e2).triegraph.sampling.v1.TopologyEvent.KindR\x04kind\x12\x14\n" +
+	"\x05other\x18\x02 \x01(\rR\x05other\x12\x0e\n" +
+	"\x02at\x18\x03 \x01(\x06R\x02at\"S\n" +
+	"\x04Kind\x12\x14\n" +
+	"\x10KIND_UNSPECIFIED\x10\x00\x12\t\n" +
+	"\x05SPLIT\x10\x01\x12\b\n" +
+	"\x04BORN\x10\x02\x12\x0f\n" +
+	"\vMERGED_FROM\x10\x03\x12\x0f\n" +
+	"\vMERGED_INTO\x10\x04\"*\n" +
+	"\bVidRange\x12\x0e\n" +
+	"\x02lo\x18\x01 \x01(\x06R\x02lo\x12\x0e\n" +
+	"\x02hi\x18\x02 \x01(\x06R\x02hi\"\xa3\x03\n" +
 	"\n" +
 	"GraphDelta\x12\x0e\n" +
 	"\x02ts\x18\x01 \x01(\x06R\x02ts\x12!\n" +
@@ -1074,7 +1452,13 @@ const file_proto_sampling_proto_rawDesc = "" +
 	"\adeleted\x18\x04 \x01(\fR\adeleted\x12\x16\n" +
 	"\x06resync\x18\x05 \x01(\bR\x06resync\x12\x1f\n" +
 	"\vsnapshot_ts\x18\x06 \x01(\x06R\n" +
-	"snapshotTs*6\n" +
+	"snapshotTs\x12?\n" +
+	"\bfeatures\x18\a \x03(\v2#.triegraph.sampling.v1.FeatureDeltaR\bfeatures\x12@\n" +
+	"\btopology\x18\b \x01(\v2$.triegraph.sampling.v1.TopologyEventR\btopology\x12\x1b\n" +
+	"\tclosed_ts\x18\t \x01(\x06R\bclosedTs\x125\n" +
+	"\x05range\x18\n" +
+	" \x01(\v2\x1f.triegraph.sampling.v1.VidRangeR\x05range\x12\x1c\n" +
+	"\twatermark\x18\v \x01(\x06R\twatermark*6\n" +
 	"\x06Policy\x12\v\n" +
 	"\aUNIFORM\x10\x00\x12\x0f\n" +
 	"\vEDGE_WEIGHT\x10\x01\x12\x0e\n" +
@@ -1102,46 +1486,55 @@ func file_proto_sampling_proto_rawDescGZIP() []byte {
 	return file_proto_sampling_proto_rawDescData
 }
 
-var file_proto_sampling_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_sampling_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_proto_sampling_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_sampling_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_proto_sampling_proto_goTypes = []any{
 	(Policy)(0),               // 0: triegraph.sampling.v1.Policy
 	(DType)(0),                // 1: triegraph.sampling.v1.DType
-	(*SampleRequest)(nil),     // 2: triegraph.sampling.v1.SampleRequest
-	(*PartitionSnapshot)(nil), // 3: triegraph.sampling.v1.PartitionSnapshot
-	(*FeatureRef)(nil),        // 4: triegraph.sampling.v1.FeatureRef
-	(*SampleBlock)(nil),       // 5: triegraph.sampling.v1.SampleBlock
-	(*HopRequest)(nil),        // 6: triegraph.sampling.v1.HopRequest
-	(*HopResponse)(nil),       // 7: triegraph.sampling.v1.HopResponse
-	(*RefreshRequest)(nil),    // 8: triegraph.sampling.v1.RefreshRequest
-	(*RefreshResponse)(nil),   // 9: triegraph.sampling.v1.RefreshResponse
-	(*FeatureRequest)(nil),    // 10: triegraph.sampling.v1.FeatureRequest
-	(*FeatureBlock)(nil),      // 11: triegraph.sampling.v1.FeatureBlock
-	(*DeltaSubscription)(nil), // 12: triegraph.sampling.v1.DeltaSubscription
-	(*GraphDelta)(nil),        // 13: triegraph.sampling.v1.GraphDelta
+	(TopologyEvent_Kind)(0),   // 2: triegraph.sampling.v1.TopologyEvent.Kind
+	(*SampleRequest)(nil),     // 3: triegraph.sampling.v1.SampleRequest
+	(*PartitionSnapshot)(nil), // 4: triegraph.sampling.v1.PartitionSnapshot
+	(*FeatureRef)(nil),        // 5: triegraph.sampling.v1.FeatureRef
+	(*SampleBlock)(nil),       // 6: triegraph.sampling.v1.SampleBlock
+	(*HopRequest)(nil),        // 7: triegraph.sampling.v1.HopRequest
+	(*HopResponse)(nil),       // 8: triegraph.sampling.v1.HopResponse
+	(*RefreshRequest)(nil),    // 9: triegraph.sampling.v1.RefreshRequest
+	(*RefreshResponse)(nil),   // 10: triegraph.sampling.v1.RefreshResponse
+	(*FeatureRequest)(nil),    // 11: triegraph.sampling.v1.FeatureRequest
+	(*FeatureBlock)(nil),      // 12: triegraph.sampling.v1.FeatureBlock
+	(*DeltaSubscription)(nil), // 13: triegraph.sampling.v1.DeltaSubscription
+	(*FeatureDelta)(nil),      // 14: triegraph.sampling.v1.FeatureDelta
+	(*TopologyEvent)(nil),     // 15: triegraph.sampling.v1.TopologyEvent
+	(*VidRange)(nil),          // 16: triegraph.sampling.v1.VidRange
+	(*GraphDelta)(nil),        // 17: triegraph.sampling.v1.GraphDelta
 }
 var file_proto_sampling_proto_depIdxs = []int32{
 	0,  // 0: triegraph.sampling.v1.SampleRequest.policy:type_name -> triegraph.sampling.v1.Policy
 	1,  // 1: triegraph.sampling.v1.FeatureRef.dtype:type_name -> triegraph.sampling.v1.DType
-	3,  // 2: triegraph.sampling.v1.SampleBlock.snapshots:type_name -> triegraph.sampling.v1.PartitionSnapshot
-	4,  // 3: triegraph.sampling.v1.SampleBlock.features:type_name -> triegraph.sampling.v1.FeatureRef
+	4,  // 2: triegraph.sampling.v1.SampleBlock.snapshots:type_name -> triegraph.sampling.v1.PartitionSnapshot
+	5,  // 3: triegraph.sampling.v1.SampleBlock.features:type_name -> triegraph.sampling.v1.FeatureRef
 	0,  // 4: triegraph.sampling.v1.HopRequest.policy:type_name -> triegraph.sampling.v1.Policy
 	1,  // 5: triegraph.sampling.v1.FeatureBlock.dtype:type_name -> triegraph.sampling.v1.DType
-	2,  // 6: triegraph.sampling.v1.Sampling.SampleNeighbors:input_type -> triegraph.sampling.v1.SampleRequest
-	6,  // 7: triegraph.sampling.v1.Sampling.SampleHop:input_type -> triegraph.sampling.v1.HopRequest
-	10, // 8: triegraph.sampling.v1.Sampling.GetFeatures:input_type -> triegraph.sampling.v1.FeatureRequest
-	12, // 9: triegraph.sampling.v1.Sampling.SubscribeDeltas:input_type -> triegraph.sampling.v1.DeltaSubscription
-	8,  // 10: triegraph.sampling.v1.Sampling.RefreshSnapshot:input_type -> triegraph.sampling.v1.RefreshRequest
-	5,  // 11: triegraph.sampling.v1.Sampling.SampleNeighbors:output_type -> triegraph.sampling.v1.SampleBlock
-	7,  // 12: triegraph.sampling.v1.Sampling.SampleHop:output_type -> triegraph.sampling.v1.HopResponse
-	11, // 13: triegraph.sampling.v1.Sampling.GetFeatures:output_type -> triegraph.sampling.v1.FeatureBlock
-	13, // 14: triegraph.sampling.v1.Sampling.SubscribeDeltas:output_type -> triegraph.sampling.v1.GraphDelta
-	9,  // 15: triegraph.sampling.v1.Sampling.RefreshSnapshot:output_type -> triegraph.sampling.v1.RefreshResponse
-	11, // [11:16] is the sub-list for method output_type
-	6,  // [6:11] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	1,  // 6: triegraph.sampling.v1.FeatureDelta.dtype:type_name -> triegraph.sampling.v1.DType
+	2,  // 7: triegraph.sampling.v1.TopologyEvent.kind:type_name -> triegraph.sampling.v1.TopologyEvent.Kind
+	14, // 8: triegraph.sampling.v1.GraphDelta.features:type_name -> triegraph.sampling.v1.FeatureDelta
+	15, // 9: triegraph.sampling.v1.GraphDelta.topology:type_name -> triegraph.sampling.v1.TopologyEvent
+	16, // 10: triegraph.sampling.v1.GraphDelta.range:type_name -> triegraph.sampling.v1.VidRange
+	3,  // 11: triegraph.sampling.v1.Sampling.SampleNeighbors:input_type -> triegraph.sampling.v1.SampleRequest
+	7,  // 12: triegraph.sampling.v1.Sampling.SampleHop:input_type -> triegraph.sampling.v1.HopRequest
+	11, // 13: triegraph.sampling.v1.Sampling.GetFeatures:input_type -> triegraph.sampling.v1.FeatureRequest
+	13, // 14: triegraph.sampling.v1.Sampling.SubscribeDeltas:input_type -> triegraph.sampling.v1.DeltaSubscription
+	9,  // 15: triegraph.sampling.v1.Sampling.RefreshSnapshot:input_type -> triegraph.sampling.v1.RefreshRequest
+	6,  // 16: triegraph.sampling.v1.Sampling.SampleNeighbors:output_type -> triegraph.sampling.v1.SampleBlock
+	8,  // 17: triegraph.sampling.v1.Sampling.SampleHop:output_type -> triegraph.sampling.v1.HopResponse
+	12, // 18: triegraph.sampling.v1.Sampling.GetFeatures:output_type -> triegraph.sampling.v1.FeatureBlock
+	17, // 19: triegraph.sampling.v1.Sampling.SubscribeDeltas:output_type -> triegraph.sampling.v1.GraphDelta
+	10, // 20: triegraph.sampling.v1.Sampling.RefreshSnapshot:output_type -> triegraph.sampling.v1.RefreshResponse
+	16, // [16:21] is the sub-list for method output_type
+	11, // [11:16] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_proto_sampling_proto_init() }
@@ -1154,8 +1547,8 @@ func file_proto_sampling_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_sampling_proto_rawDesc), len(file_proto_sampling_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   12,
+			NumEnums:      3,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
