@@ -2,6 +2,7 @@ package sampling
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -44,6 +45,9 @@ func TestPDRouterPrefersLearnerThenLeaderThenLowestVoter(t *testing.T) {
 	}
 	if _, err := r.Route(ctx, 1000); err == nil {
 		t.Error("an uncovered vid routed")
+	}
+	if pids, err := r.Partitions(ctx); err != nil || !slices.Equal(pids, []uint32{1, 2, 3}) {
+		t.Errorf("Partitions = %v, %v; want every partition in the directory, ascending", pids, err)
 	}
 	r.Invalidate()
 	if src.invalidated != 1 {

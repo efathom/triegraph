@@ -68,3 +68,16 @@ func serveFrom(p pd.PartitionMeta) uint64 {
 }
 
 func (r *pdRouter) Invalidate() { r.pc.InvalidateDirectory() }
+
+func (r *pdRouter) Partitions(ctx context.Context) ([]uint32, error) {
+	d, err := r.pc.Directory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]uint32, 0, len(d.Partitions))
+	for pid := range d.Partitions {
+		out = append(out, pid)
+	}
+	slices.Sort(out)
+	return out, nil
+}

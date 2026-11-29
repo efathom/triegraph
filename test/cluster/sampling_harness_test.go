@@ -96,6 +96,20 @@ func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 	})
 }
 
+// Restart reopens a killed node the way the daemon boots one: linked to PD
+// (a managed store's writes and closes need its timestamps) and with a
+// fresh Serving bound to the sampling service its new gRPC server
+// registered. Cluster.Restart alone would leave that service unbound.
+func (sc *SamplingCluster) Restart(t *testing.T, id uint64) {
+	t.Helper()
+	if s := sc.servings[id]; s != nil {
+		s.Close()
+	}
+	sc.Cluster.Restart(t, id)
+	sc.nodes[id].StartPDLink(sc.PD.Client(), time.Hour)
+	sc.bind(id, sc.nodes[id])
+}
+
 // Addr is the gRPC address of a node.
 func (sc *SamplingCluster) Addr(id uint64) string { return sc.cfgs[id].Addr }
 

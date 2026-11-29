@@ -261,7 +261,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	// The ring was born after the harness's own writes (the range records),
 	// so a subscriber from 0 is behind it and must be told so; one from a
 	// timestamp taken after the birth is not.
-	early, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	early, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	// Partition 2's ring is born at the split: a cursor from the split's
 	// timestamp is not behind it, so no resync, and the edge that moved
 	// is not reported as an insert -- the first insert is a new write.
-	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: splitAt, PartitionIds: []uint32{2}})
+	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: splitAt, PartitionIds: []uint32{2}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}

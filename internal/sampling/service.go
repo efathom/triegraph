@@ -1084,16 +1084,15 @@ func deltaMessages(pid uint32, es []deltas.Entry, groups map[uint16]string, prev
 	return out
 }
 
-// SubscribeDeltas streams a partition's changes since a timestamp -- edges,
-// the subscribed feature groups' rows, split and merge events -- and stays
-// open until the client goes away. Every GraphDelta carries closed_ts, the
-// partition's time through which everything has been delivered, so an idle
-// partition still lets a consumer's clock move. A subscriber whose since_ts
-// predates a ring gets one delta with resync set, the vid range to re-read
-// and the snapshot timestamp to re-read it from, then continues.
+// SubscribeDeltas streams changes since a timestamp -- edges, the
+// subscribed feature groups' rows, split and merge events -- and stays open
+// until the client goes away. local = false (a trainer) is the merged
+// stream over every subscribed partition in the cluster, wherever it lives,
+// with a watermark (mergedDeltas); local = true (a merger asking a peer) is
+// this node's own partitions only (nodeDeltas).
 //
-// Until the merged stream exists both values of local get this per-node
-// form.
+// Either way every send gets deltaSendTimeout: a subscriber that stops
+// reading is dropped rather than left holding the stream's memory.
 func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Sampling_SubscribeDeltasServer) error {
 	b, err := s.bound()
 	if err != nil {
@@ -1107,12 +1106,48 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			"sampling: deltas need a managed store (managed_store: true), whose changes carry commit timestamps")
 	}
 	ctx := stream.Context()
+	send := func(m *rpc.GraphDelta) error {
+		return sendWithin(ctx, deltaSendTimeout, func() error { return stream.Send(m) })
+	}
+	if req.GetLocal() {
+		return s.nodeDeltas(ctx, b, req, send)
+	}
+	return s.mergedDeltas(ctx, b, req, send)
+}
+
+// nodeGoneGrace is how long nodeDeltas keeps serving a partition this node
+// has stopped hosting before it says NOT_FOUND. A merge marks the donor
+// retiring an instant before the donor's ring records the merge event, so
+// refusing at once would end the stream just short of the one event that
+// tells a merger to stop asking for the donor.
+const nodeGoneGrace = time.Second
+
+// nodeHostCheckEvery bounds how long nodeDeltas waits on the rings before
+// looking again at which partitions it still hosts: a partition that moved
+// away goes quiet rather than waking anyone.
+const nodeHostCheckEvery = time.Second
+
+// nodeDeltas is the per-node stream: the partitions this node holds (all of
+// them when partition_ids is empty). Every GraphDelta carries closed_ts,
+// the partition's time through which everything has been delivered, so an
+// idle partition still lets a consumer's clock move. A subscriber whose
+// since_ts predates a ring gets one delta with resync set, the vid range to
+// re-read and the snapshot timestamp to re-read it from, then continues.
+//
+// A partition that leaves this node (moved, merged away) is served until
+// its ring is drained and nodeGoneGrace has passed, then the stream ends
+// NOT_FOUND, so a merger re-routes it instead of waiting on a ring that
+// will never move again.
+func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubscription, sendMsg func(*rpc.GraphDelta) error) error {
 	pids := req.GetPartitionIds()
 	if len(pids) == 0 {
 		pids = b.Local.Hosted()
 	}
+	rings := b.Deltas.Partitions()
 	for _, pid := range pids {
-		if !b.Local.Hosts(pid) {
+		// A ring outlives its partition's departure by a moment: one
+		// that is still here may hold the event saying where it went.
+		if !b.Local.Hosts(pid) && !slices.Contains(rings, pid) {
 			return status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
 		}
 	}
@@ -1214,7 +1249,7 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			}
 		}
 		for _, m := range msgs {
-			if err := sendWithin(ctx, deltaSendTimeout, func() error { return stream.Send(m) }); err != nil {
+			if err := sendMsg(m); err != nil {
 				return err
 			}
 		}
@@ -1223,6 +1258,8 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	// undatedSent marks a partition whose undated loss has been reported,
 	// so it is not reported again on every pass.
 	undatedSent := map[uint32]bool{}
+	// goneSince is when each partition was first seen no longer hosted.
+	goneSince := map[uint32]time.Time{}
 	for {
 		progressed := false
 		for _, pid := range pids {
@@ -1266,7 +1303,25 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 		if progressed {
 			continue
 		}
-		if err := b.Deltas.Wait(ctx, cursors); err != nil {
+		// Drained: a partition no longer hosted here has said all it will.
+		for _, pid := range pids {
+			if b.Local.Hosts(pid) {
+				delete(goneSince, pid)
+				continue
+			}
+			if t, ok := goneSince[pid]; !ok {
+				goneSince[pid] = time.Now()
+			} else if time.Since(t) >= nodeGoneGrace {
+				return status.Errorf(codes.NotFound, "sampling: partition %d is no longer hosted on node %d", pid, s.opts.Self)
+			}
+		}
+		wctx, cancel := context.WithTimeout(ctx, nodeHostCheckEvery)
+		err := b.Deltas.Wait(wctx, cursors)
+		cancel()
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			return status.FromContextError(err).Err()
 		}
 	}

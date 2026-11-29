@@ -96,7 +96,10 @@ message DeltaSubscription {
   // GraphDelta.features; empty = topology only.
   repeated string feature_groups = 3;
   // local: a peer call. Stream only the partitions this node hosts, with no
-  // merging of other nodes' streams; partition_ids is required.
+  // merging of other nodes' streams and no watermark; partition_ids empty =
+  // every partition this node hosts. false (a trainer): one merged stream
+  // over the subscribed partitions wherever they live -- partition_ids empty
+  // = every partition in the cluster -- with a watermark.
   bool local = 4;
 }
 
@@ -116,7 +119,9 @@ message TopologyEvent {
   enum Kind { KIND_UNSPECIFIED = 0; SPLIT = 1; BORN = 2; MERGED_FROM = 3; MERGED_INTO = 4; }
   Kind kind = 1;
   uint32 other = 2;                // the partition on the other side of the event
-  fixed64 at = 3;                  // timestamp of the event
+  // at: a split's vid, where the child's range starts (0 for a merge). The
+  // event's timestamp is the GraphDelta's ts.
+  fixed64 at = 3;
 }
 
 // VidRange: [lo, hi); hi = 0 means unbounded.

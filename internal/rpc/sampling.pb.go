@@ -945,7 +945,10 @@ type DeltaSubscription struct {
 	// GraphDelta.features; empty = topology only.
 	FeatureGroups []string `protobuf:"bytes,3,rep,name=feature_groups,json=featureGroups,proto3" json:"feature_groups,omitempty"`
 	// local: a peer call. Stream only the partitions this node hosts, with no
-	// merging of other nodes' streams; partition_ids is required.
+	// merging of other nodes' streams and no watermark; partition_ids empty =
+	// every partition this node hosts. false (a trainer): one merged stream
+	// over the subscribed partitions wherever they live -- partition_ids empty
+	// = every partition in the cluster -- with a watermark.
 	Local         bool `protobuf:"varint,4,opt,name=local,proto3" json:"local,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1099,10 +1102,12 @@ func (x *FeatureDelta) GetDeleted() []byte {
 // TopologyEvent: a partition split or merge, so a consumer can follow a
 // vid range to the partition that now holds it.
 type TopologyEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kind          TopologyEvent_Kind     `protobuf:"varint,1,opt,name=kind,proto3,enum=triegraph.sampling.v1.TopologyEvent_Kind" json:"kind,omitempty"`
-	Other         uint32                 `protobuf:"varint,2,opt,name=other,proto3" json:"other,omitempty"` // the partition on the other side of the event
-	At            uint64                 `protobuf:"fixed64,3,opt,name=at,proto3" json:"at,omitempty"`      // timestamp of the event
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Kind  TopologyEvent_Kind     `protobuf:"varint,1,opt,name=kind,proto3,enum=triegraph.sampling.v1.TopologyEvent_Kind" json:"kind,omitempty"`
+	Other uint32                 `protobuf:"varint,2,opt,name=other,proto3" json:"other,omitempty"` // the partition on the other side of the event
+	// at: a split's vid, where the child's range starts (0 for a merge). The
+	// event's timestamp is the GraphDelta's ts.
+	At            uint64 `protobuf:"fixed64,3,opt,name=at,proto3" json:"at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

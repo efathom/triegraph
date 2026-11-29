@@ -47,6 +47,7 @@ type oneRouter struct{}
 func (oneRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil }
 func (oneRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
 func (oneRouter) Invalidate()                                   {}
+func (oneRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1}, nil }
 
 // newService is a bound service for tests.
 func newService(local Local, router Router, opts Options, bind ...func(*Binding)) *Service {
@@ -181,6 +182,7 @@ type twoRouter struct{}
 func (twoRouter) Route(_ context.Context, vid uint64) (uint32, error) { return uint32(1 + vid%2), nil }
 func (twoRouter) Serve(context.Context, uint32) (uint64, error)       { return 2, nil }
 func (twoRouter) Invalidate()                                         {}
+func (twoRouter) Partitions(context.Context) ([]uint32, error)        { return []uint32{1, 2}, nil }
 
 func TestRemotePartitionWithoutFanOutIsUnavailable(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1, 2: 1}}}, twoRouter{}, Options{Self: 1})
@@ -480,7 +482,7 @@ func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +511,7 @@ func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 	for ts := uint64(103); ts < 110; ts++ {
 		hub.Ring(1).Append([]deltas.Entry{{TS: ts, Src: ts}})
 	}
-	late, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 101})
+	late, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 101, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +520,7 @@ func TestSubscribeDeltasStreamsChangesAndResyncs(t *testing.T) {
 		t.Fatalf("a subscriber behind the ring: %v, %v; want resync from snapshot 100", d, err)
 	}
 	// A partition this node does not hold is refused.
-	bad, _ := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{PartitionIds: []uint32{9}})
+	bad, _ := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{PartitionIds: []uint32{9}, Local: true})
 	if _, err := bad.Recv(); status.Code(err) != codes.NotFound {
 		t.Errorf("unhosted partition: %v, want NOT_FOUND", err)
 	}
@@ -535,7 +537,7 @@ func TestSubscribeDeltasReportsEveryLoss(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +566,7 @@ func TestSubscribeDeltasRefusesAnUnmanagedStore(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4 * deltas.EntryBytes), unmanagedTS: true} })
 	cl := startService(t, svc)
-	stream, _ := cl.SubscribeDeltas(context.Background(), &rpc.DeltaSubscription{PartitionIds: []uint32{1}})
+	stream, _ := cl.SubscribeDeltas(context.Background(), &rpc.DeltaSubscription{PartitionIds: []uint32{1}, Local: true})
 	if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("got %v, want FAILED_PRECONDITION", err)
 	}
@@ -605,6 +607,7 @@ func (r *staleRouter) Route(_ context.Context, vid uint64) (uint32, error) {
 }
 func (r *staleRouter) Serve(context.Context, uint32) (uint64, error) { return 2, nil }
 func (r *staleRouter) Invalidate()                                   { r.invalidated++ }
+func (r *staleRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1, 2}, nil }
 
 // A partition asked for vertices its range no longer holds says so, and
 // the coordinator re-routes them through a fresh directory: the block
@@ -667,6 +670,7 @@ func (r failingRouter) Route(_ context.Context, vid uint64) (uint32, error) {
 }
 func (failingRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
 func (failingRouter) Invalidate()                                   {}
+func (failingRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1}, nil }
 
 func TestUnroutableVerticesAreCountedButDirectoryFailuresFail(t *testing.T) {
 	deg := map[uint64]int{1: 1, 99: 1}
@@ -732,7 +736,7 @@ func TestSubscribeDeltasRidesOverACloseWithABareClosedTS(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -825,7 +829,7 @@ func TestFeatureWritesArriveWithTheirRows(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -866,7 +870,7 @@ func TestFeatureChangesAreFilteredByGroup(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -897,7 +901,7 @@ func TestAResyncNamesTheRange(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +921,7 @@ func TestATopologyEventIsItsOwnDelta(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -952,7 +956,7 @@ func TestSubscribeDeltasRecoversFromAnUndatedBirth(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 10, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -988,7 +992,7 @@ func TestAGroupCreatedAfterTheSubscribeStreams(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1},
-		FeatureGroups: []string{"emb", "never"}})
+		FeatureGroups: []string{"emb", "never"}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1032,7 +1036,7 @@ func TestAHugeTimestampIsChunkedOnTheWire(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1080,7 +1084,7 @@ func TestEdgesAreLastOpWinsWithinAMessage(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1110,7 +1114,7 @@ func TestUnnameablePropsRefreshTheCatalogOncePerInterval(t *testing.T) {
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"never"}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"never"}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
