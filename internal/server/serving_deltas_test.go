@@ -118,3 +118,35 @@ func TestDeltaBatchKeepsTheTopologyKind(t *testing.T) {
 		}
 	}
 }
+
+// A catalog name can reach the store without passing through the shared
+// handle (a loader registering it on this node, names a split carries). A
+// group resolved through a handle opened before that must still be found,
+// and a group nobody creates must not reload the catalog on every ask.
+func TestPropIDFallsBackToTheStoreAndIsRateLimited(t *testing.T) {
+	cn := managedClusterNode(t)
+	if _, err := catalog.Open(cn.Store(), 1); err != nil { // the handle, before the name exists
+		t.Fatal(err)
+	}
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Hour, FeaturesDir: t.TempDir()})
+	defer s.Close()
+	s.propRefreshEvery = 50 * time.Millisecond
+	if _, ok, err := s.PropID(1, "late"); ok || err != nil {
+		t.Fatalf("PropID before the name exists = %v, %v", ok, err)
+	}
+	if err := cn.Store().ApplyOpsAt(uint64(time.Now().UnixNano()),
+		catalog.EntryOps(1, []catalog.Entry{{NS: 3, ID: 9, Name: "late"}})); err != nil {
+		t.Fatal(err)
+	}
+	// Inside the interval the miss is not re-checked against the store.
+	if _, ok, _ := s.PropID(1, "late"); ok {
+		t.Fatal("a repeated miss went to the store inside the rate limit")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if id, ok, err := s.PropID(1, "late"); !ok || err != nil || id != 9 {
+		t.Fatalf("PropID after the name reached the store = %d, %v, %v; want 9", id, ok, err)
+	}
+	if s.PropName(1, 9) != "late" {
+		t.Fatal("the handle was not updated")
+	}
+}

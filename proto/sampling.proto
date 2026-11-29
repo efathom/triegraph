@@ -100,7 +100,9 @@ message DeltaSubscription {
   bool local = 4;
 }
 
-// FeatureDelta: changes to one feature group in a partition.
+// FeatureDelta: changes to one feature group in a partition. One group may
+// appear in several FeatureDeltas of one GraphDelta when its rows differ in
+// dtype or dims (a FeatureDelta has one shape); `deleted` rides the first.
 message FeatureDelta {
   string group = 1; DType dtype = 2; uint32 dims = 3;
   bytes vids = 4;                  // vids whose row was set or replaced

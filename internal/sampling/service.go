@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -112,7 +113,13 @@ type DeltaSource interface {
 	// PropID resolves a feature group's name to its property id in pid's
 	// catalog. ok is false while the partition has no such property: a
 	// group named before anything has written it streams nothing yet.
-	PropID(pid uint32, name string) (id uint16, ok bool)
+	// The lookup may consult the store behind a stale catalog handle,
+	// rate-limited. err is the catalog failing to open.
+	PropID(pid uint32, name string) (id uint16, ok bool, err error)
+	// PropName is "" when pid's catalog cannot name the property.
+	PropName(pid uint32, id uint16) string
+	// RefreshCatalog re-reads pid's names from the store, unconditionally.
+	RefreshCatalog(pid uint32) error
 }
 
 // Service implements rpc.SamplingServer.
@@ -872,7 +879,13 @@ func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
 // deltaAcc collects the data entries between two topology events into one
 // GraphDelta.
 type deltaAcc struct {
-	ins, del []Edge
+	// edges is the newest op on each edge, order its first appearance:
+	// like a feature row, a delete then a re-insert in one message is an
+	// insert only (and an insert then a delete a delete), or a consumer
+	// applying inserts before deletes would end up without the edge.
+	edges map[Edge]bool // value: deleted
+	order []Edge
+	size  int // estimated wire bytes
 	// feats is, per property, the newest entry for each vid: a later write
 	// or delete of a vid supersedes an earlier one in the same message.
 	feats map[uint16]map[uint64]deltas.Entry
@@ -880,15 +893,33 @@ type deltaAcc struct {
 	any   bool
 }
 
+// deltaFraming is headroom under the wire bound for protobuf framing, which
+// the size estimate does not count.
+const deltaFraming = 4096
+
+func entryWireBytes(e deltas.Entry) int {
+	if e.Kind == deltas.KindEdge {
+		return edgeWireBytes
+	}
+	return 8 + len(e.Row)
+}
+
+// edgeWireBytes over-estimates an edge on the wire (EncodeEdges), for
+// chunking only.
+const edgeWireBytes = 24
+
 func (a *deltaAcc) add(e deltas.Entry, groups map[uint16]string) {
 	switch e.Kind {
 	case deltas.KindEdge:
 		edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
-		if e.Del {
-			a.del = append(a.del, edge)
-		} else {
-			a.ins = append(a.ins, edge)
+		if a.edges == nil {
+			a.edges = map[Edge]bool{}
 		}
+		if _, seen := a.edges[edge]; !seen {
+			a.order = append(a.order, edge)
+			a.size += edgeWireBytes
+		}
+		a.edges[edge] = e.Del
 	case deltas.KindFeature:
 		// The ring records every property delete and every non-vector
 		// write, whatever the property, so the subscription's groups
@@ -903,6 +934,7 @@ func (a *deltaAcc) add(e deltas.Entry, groups map[uint16]string) {
 			a.feats[e.Prop] = map[uint64]deltas.Entry{}
 		}
 		a.feats[e.Prop][e.VID] = e
+		a.size += 8 + len(e.Row)
 	default:
 		return
 	}
@@ -976,37 +1008,66 @@ func topologyKind(k deltas.TopologyKind) rpc.TopologyEvent_Kind {
 // deltaMessages turns one Since result into GraphDeltas: the data entries
 // between topology events in one, each topology event in its own, in
 // timestamp order, so a consumer sees a split exactly between the changes
-// before it and after it. closed is where Since says everything through is
-// delivered; it rides the last message, and an earlier one carries its own
-// last timestamp, the most it can promise. With nothing to carry the result
-// is one bare message that only advances closed_ts.
-func deltaMessages(pid uint32, es []deltas.Entry, groups map[uint16]string, closed uint64) []*rpc.GraphDelta {
+// before it and after it. prev is the closed timestamp already delivered
+// and closed where Since says everything through is delivered.
+//
+// Ring.Since never splits a timestamp, but the wire has a bound
+// (deltaBatchBytes), so a message that outgrows it is cut, even inside one
+// timestamp. A cut between timestamps promises the last one in the chunk; a
+// cut inside one keeps the previous promise, which is below it. Only the
+// last message carries closed. A topology event's timestamp is unique on
+// its partition (a split or merge is a Raft command of its own, nothing
+// else applies at it), so an event is never part of such a cut.
+//
+// With nothing to carry the result is one bare message that only advances
+// closed_ts.
+func deltaMessages(pid uint32, es []deltas.Entry, groups map[uint16]string, prev, closed uint64) []*rpc.GraphDelta {
 	var out []*rpc.GraphDelta
 	var acc deltaAcc
-	flush := func() {
+	lastClosed := prev
+	emit := func(m *rpc.GraphDelta) {
+		out = append(out, m)
+		lastClosed = m.ClosedTs
+	}
+	flush := func(promise uint64) {
 		if !acc.any {
 			acc = deltaAcc{}
 			return
 		}
-		out = append(out, &rpc.GraphDelta{
-			Ts: acc.ts, PartitionId: pid, ClosedTs: acc.ts,
-			Inserted: EncodeEdges(acc.ins, false), Deleted: EncodeEdges(acc.del, false),
+		var ins, del []Edge
+		for _, e := range acc.order {
+			if acc.edges[e] {
+				del = append(del, e)
+			} else {
+				ins = append(ins, e)
+			}
+		}
+		emit(&rpc.GraphDelta{
+			Ts: acc.ts, PartitionId: pid, ClosedTs: promise,
+			Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
 			Features: acc.featureDeltas(groups),
 		})
 		acc = deltaAcc{}
 	}
 	for _, e := range es {
 		if e.Kind != deltas.KindTopology {
+			if acc.any && acc.size+entryWireBytes(e) > deltaBatchBytes-deltaFraming {
+				if e.TS != acc.ts {
+					flush(acc.ts)
+				} else {
+					flush(lastClosed)
+				}
+			}
 			acc.add(e, groups)
 			continue
 		}
-		flush()
-		out = append(out, &rpc.GraphDelta{
+		flush(acc.ts)
+		emit(&rpc.GraphDelta{
 			Ts: e.TS, PartitionId: pid, ClosedTs: e.TS,
 			Topology: &rpc.TopologyEvent{Kind: topologyKind(e.Topo), Other: e.Other, At: e.At},
 		})
 	}
-	flush()
+	flush(acc.ts)
 	if len(out) == 0 {
 		return []*rpc.GraphDelta{{PartitionId: pid, ClosedTs: closed}}
 	}
@@ -1050,16 +1111,62 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	for _, pid := range pids {
 		cursors[pid] = req.GetSinceTs()
 	}
-	send := func(pid uint32, es []deltas.Entry, resync bool, closed uint64) error {
-		// Resolved on every send: a group's property may be created after
-		// the subscription began, and the catalog is a shared map lookup.
+	// warned is the (partition, group) pairs already reported unknown, so
+	// a group nobody creates is one log line, not one per pass.
+	warned := map[string]bool{}
+	// resolve maps pid's requested groups to property ids. A group the
+	// catalog cannot name is looked for in the store (PropID does, rate
+	// limited); a feature entry whose property the handle cannot name is
+	// proof a name has reached the store, so that refreshes at once.
+	resolve := func(pid uint32, es []deltas.Entry) (map[uint16]string, error) {
 		groups := map[uint16]string{}
-		for _, g := range req.GetFeatureGroups() {
-			if id, ok := b.Deltas.PropID(pid, g); ok {
-				groups[id] = g
+		if len(req.GetFeatureGroups()) == 0 {
+			return groups, nil
+		}
+		lookup := func() ([]string, error) {
+			var missing []string
+			for _, g := range req.GetFeatureGroups() {
+				id, ok, err := b.Deltas.PropID(pid, g)
+				if err != nil {
+					return nil, status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
+				}
+				if ok {
+					groups[id] = g
+				} else {
+					missing = append(missing, g)
+				}
+			}
+			return missing, nil
+		}
+		missing, err := lookup()
+		if err != nil || len(missing) == 0 {
+			return groups, err
+		}
+		for _, e := range es {
+			if e.Kind == deltas.KindFeature && b.Deltas.PropName(pid, e.Prop) == "" {
+				if err := b.Deltas.RefreshCatalog(pid); err != nil {
+					return nil, status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
+				}
+				if missing, err = lookup(); err != nil {
+					return nil, err
+				}
+				break
 			}
 		}
-		msgs := deltaMessages(pid, es, groups, closed)
+		for _, g := range missing {
+			if k := fmt.Sprintf("%d/%s", pid, g); !warned[k] {
+				warned[k] = true
+				log.Printf("sampling: feature group %q unknown on partition %d: its changes are not streamed", g, pid)
+			}
+		}
+		return groups, nil
+	}
+	send := func(pid uint32, es []deltas.Entry, resync bool, prev, closed uint64) error {
+		groups, err := resolve(pid, es)
+		if err != nil {
+			return err
+		}
+		msgs := deltaMessages(pid, es, groups, prev, closed)
 		for _, m := range msgs {
 			m.SnapshotTs = b.Deltas.SnapshotTS(pid)
 		}
@@ -1097,7 +1204,7 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 				// consumer, and take the new cursor, or Wait, which wakes
 				// on L, would wake at once.
 				if next > cursors[pid] {
-					if err := send(pid, nil, false, next); err != nil {
+					if err := send(pid, nil, false, cursors[pid], next); err != nil {
 						return err
 					}
 					cursors[pid] = next
@@ -1108,7 +1215,7 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			if undated && undatedSent[pid] {
 				continue // already told; nothing more until a batch dates the loss
 			}
-			if err := send(pid, es, resync, next); err != nil {
+			if err := send(pid, es, resync, cursors[pid], next); err != nil {
 				return err
 			}
 			undatedSent[pid] = undated

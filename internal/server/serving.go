@@ -48,6 +48,9 @@ type Serving struct {
 
 	mu    sync.Mutex
 	parts map[uint32]*servedPartition
+	// propMisses is when each (pid, group) last went to the store on a miss.
+	propMisses       map[propMiss]time.Time
+	propRefreshEvery time.Duration
 }
 
 type servedPartition struct {
@@ -79,7 +82,7 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		opts.DeltaRingBytes = deltas.DefaultCapacityBytes
 	}
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
-		hub: deltas.NewHub(opts.DeltaRingBytes)}
+		hub: deltas.NewHub(opts.DeltaRingBytes), propRefreshEvery: defaultPropRefresh}
 	// Every batch from here on feeds the rings. Changes applied before
 	// this point are not in them, so each hosted partition's ring is born
 	// with its history through now marked lost: a subscriber from an older
@@ -209,15 +212,68 @@ func (s *Serving) SnapshotTS(pid uint32) uint64 {
 	return p.node.SnapshotTS()
 }
 
+// defaultPropRefresh bounds how often a miss on one (partition, group) goes
+// to the store: a group nobody ever creates is asked about on every batch,
+// and a reload scans the partition's catalog keys.
+const defaultPropRefresh = time.Second
+
 // PropID implements sampling.DeltaSource: a feature group is named by its
 // property, which each partition's catalog resolves for itself.
-func (s *Serving) PropID(pid uint32, name string) (uint16, bool) {
+//
+// The shared catalog handle is a memo of the store, and names reach the
+// store without passing through it (catalog writes are node-local: a loader
+// registers on every node, a split or merge carries names), so a miss falls
+// back to the store before it is believed -- at most once per
+// defaultPropRefresh for one (pid, name). An error is the catalog failing to
+// open, not a missing name.
+func (s *Serving) PropID(pid uint32, name string) (uint16, bool, error) {
 	cat, err := catalog.Open(s.cn.Store(), pid)
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
-	return cat.PropID(name)
+	if id, ok := cat.PropID(name); ok {
+		return id, true, nil
+	}
+	k := propMiss{pid, name}
+	s.mu.Lock()
+	last, seen := s.propMisses[k]
+	due := !seen || time.Since(last) >= s.propRefreshEvery
+	if due {
+		if s.propMisses == nil {
+			s.propMisses = map[propMiss]time.Time{}
+		}
+		s.propMisses[k] = time.Now()
+	}
+	s.mu.Unlock()
+	if !due {
+		return 0, false, nil
+	}
+	if err := cat.Reload(); err != nil {
+		return 0, false, err
+	}
+	id, ok := cat.PropID(name)
+	return id, ok, nil
 }
+
+type propMiss struct {
+	pid  uint32
+	name string
+}
+
+// PropName implements sampling.DeltaSource: "" when pid's catalog cannot
+// name the property.
+func (s *Serving) PropName(pid uint32, id uint16) string {
+	cat, err := catalog.Open(s.cn.Store(), pid)
+	if err != nil {
+		return ""
+	}
+	return cat.PropName(id)
+}
+
+// RefreshCatalog implements sampling.DeltaSource: re-read pid's names from
+// the store now. A feature entry whose property the handle cannot name is
+// proof that a name has reached the store since the handle last looked.
+func (s *Serving) RefreshCatalog(pid uint32) error { return catalog.Refresh(s.cn.Store(), pid) }
 
 // Partition returns the served node for pid, attaching it on first use.
 func (s *Serving) Partition(pid uint32) (*Node, error) {

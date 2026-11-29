@@ -34,7 +34,10 @@ type startOptions struct {
 	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
 	learners int
 	managed  bool
-	pd       *PDCluster
+	// closeInterval overrides how often an idle partition's time is
+	// closed; 0 keeps the node's default.
+	closeInterval time.Duration
+	pd            *PDCluster
 	// nonHosting is how many extra stores to bring up that host NO
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
@@ -87,6 +90,12 @@ func WithPD(p *PDCluster) Option {
 // name one.
 func WithManagedStore() Option {
 	return func(o *startOptions) { o.managed = true }
+}
+
+// WithCloseInterval sets how often a partition leader closes an idle
+// partition's time (cluster.Config.CloseInterval).
+func WithCloseInterval(d time.Duration) Option {
+	return func(o *startOptions) { o.closeInterval = d }
 }
 
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
@@ -178,13 +187,14 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			}
 		}
 		c.cfgs[id] = cluster.Config{
-			NodeID:     id,
-			Addr:       peers[id],
-			Listener:   lis[id],
-			Peers:      peers,
-			Partitions: partitions,
-			RaftDir:    t.TempDir(),
-			DataDir:    t.TempDir(),
+			NodeID:        id,
+			Addr:          peers[id],
+			Listener:      lis[id],
+			Peers:         peers,
+			Partitions:    partitions,
+			RaftDir:       t.TempDir(),
+			DataDir:       t.TempDir(),
+			CloseInterval: o.closeInterval,
 			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
 			//
 			// NOT lower. At 20ms the timeout is 200ms, and a cluster running

@@ -1009,7 +1009,9 @@ func (x *DeltaSubscription) GetLocal() bool {
 	return false
 }
 
-// FeatureDelta: changes to one feature group in a partition.
+// FeatureDelta: changes to one feature group in a partition. One group may
+// appear in several FeatureDeltas of one GraphDelta when its rows differ in
+// dtype or dims (a FeatureDelta has one shape); `deleted` rides the first.
 type FeatureDelta struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Group         string                 `protobuf:"bytes,1,opt,name=group,proto3" json:"group,omitempty"`

@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
+	"os"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -403,6 +407,7 @@ func TestFeatureGroupsWithoutASourceAreUnimplemented(t *testing.T) {
 // fakeDeltas is a Hub over fakeLocal's partition 1 at snapshot 100.
 type fakeDeltas struct {
 	hub         *deltas.Hub
+	props       *propSet // nil: the one "emb" group, always known
 	unmanagedTS bool
 	waits       *atomic.Int64 // counts Wait calls when set
 }
@@ -410,11 +415,51 @@ type fakeDeltas struct {
 // embProp is the property id fakeDeltas gives the "emb" group.
 const embProp = 5
 
-func (f fakeDeltas) PropID(_ uint32, name string) (uint16, bool) {
-	if name == "emb" {
-		return embProp, true
+// propSet is a catalog whose names appear in the store (pending) before the
+// handle sees them (known): RefreshCatalog is what moves one to the other.
+type propSet struct {
+	mu        sync.Mutex
+	known     map[string]uint16
+	pending   map[string]uint16
+	refreshes int
+}
+
+func (f fakeDeltas) PropID(_ uint32, name string) (uint16, bool, error) {
+	if f.props == nil {
+		return embProp, name == "emb", nil
 	}
-	return 0, false
+	f.props.mu.Lock()
+	defer f.props.mu.Unlock()
+	id, ok := f.props.known[name]
+	return id, ok, nil
+}
+
+func (f fakeDeltas) PropName(_ uint32, id uint16) string {
+	if f.props == nil {
+		return "emb"
+	}
+	f.props.mu.Lock()
+	defer f.props.mu.Unlock()
+	for n, i := range f.props.known {
+		if i == id {
+			return n
+		}
+	}
+	return ""
+}
+
+func (f fakeDeltas) RefreshCatalog(uint32) error {
+	if f.props == nil {
+		return nil
+	}
+	f.props.mu.Lock()
+	defer f.props.mu.Unlock()
+	f.props.refreshes++
+	for n, i := range f.props.pending {
+		f.props.known[n] = i
+	}
+	f.props.pending = nil
+	return nil
 }
 
 func (f fakeDeltas) Partitions() []uint32         { return f.hub.Partitions() }
@@ -924,5 +969,132 @@ func TestSubscribeDeltasRecoversFromAnUndatedBirth(t *testing.T) {
 		if ins, _ := DecodeEdges(d.GetInserted()); len(ins) == 1 && d.GetTs() == 51 {
 			return
 		}
+	}
+}
+
+// The group's property is created after the subscribe, and the catalog
+// handle was opened before: the name is in the store, not yet in the handle.
+// The first feature write proves it, and the stream picks the group up.
+func TestAGroupCreatedAfterTheSubscribeStreams(t *testing.T) {
+	var logs strings.Builder
+	var logMu sync.Mutex
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { logMu.Lock(); defer logMu.Unlock(); return logs.Write(p) }))
+	defer log.SetOutput(os.Stderr)
+	hub := deltas.NewHub(0)
+	props := &propSet{known: map[string]uint16{}, pending: map[string]uint16{"emb": embProp}}
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub, props: props} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1},
+		FeatureGroups: []string{"emb", "never"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two idle closes: the unknown groups are reported once, not per pass.
+	hub.Apply(deltas.Batch{PID: 1, TS: 101, NewestTS: 101})
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	hub.Apply(deltas.Batch{PID: 1, TS: 102, NewestTS: 102})
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{featEntry(103, 4, embProp)})
+	for {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("the group created after the subscribe never streamed: %v", err)
+		}
+		if len(d.GetFeatures()) == 1 && d.GetFeatures()[0].GetGroup() == "emb" {
+			break
+		}
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if n := strings.Count(logs.String(), `feature group "never" unknown on partition 1`); n != 1 {
+		t.Fatalf("the unknown group was logged %d times, want once:\n%s", n, logs.String())
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// One timestamp's entries are never split in the ring, but the wire has a
+// bound: a timestamp with more than 4 MiB of rows goes out in several
+// messages. Every one but the last holds closed_ts below the timestamp.
+func TestAHugeTimestampIsChunkedOnTheWire(t *testing.T) {
+	hub := deltas.NewHub(64 << 20)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"emb"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rowBytes, n = 4096, 3000 // ~12 MiB of rows at one timestamp
+	es := make([]deltas.Entry, n)
+	for i := range es {
+		es[i] = deltas.Entry{TS: 101, Kind: deltas.KindFeature, VID: uint64(i), Prop: embProp, Dims: rowBytes / 4, Row: make([]byte, rowBytes)}
+	}
+	hub.Ring(1).Append(es)
+	var msgs, rows int
+	var lastClosed uint64
+	for rows < n {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetClosedTs() < lastClosed {
+			t.Fatalf("closed_ts went back: %d after %d", d.GetClosedTs(), lastClosed)
+		}
+		lastClosed = d.GetClosedTs()
+		size := 0
+		for _, f := range d.GetFeatures() {
+			size += len(f.GetRows()) + len(f.GetVids())
+			rows += len(f.GetVids()) / 8
+		}
+		if size > deltaBatchBytes {
+			t.Fatalf("a message carries %d bytes, over the wire bound", size)
+		}
+		if rows < n && d.GetClosedTs() >= 101 {
+			t.Fatalf("closed_ts %d reached the timestamp before its last chunk", d.GetClosedTs())
+		}
+		msgs++
+	}
+	if msgs < 3 || lastClosed != 101 {
+		t.Fatalf("%d messages, final closed_ts %d; want >= 3 and 101", msgs, lastClosed)
+	}
+}
+
+// Within one message the newest op on an edge wins, as for a feature row:
+// delete then re-insert is an insert, insert then delete is a delete.
+func TestEdgesAreLastOpWinsWithinAMessage(t *testing.T) {
+	hub := deltas.NewHub(0)
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{
+		{TS: 101, Src: 1, Dst: 2, EType: 3, Del: true}, {TS: 102, Src: 1, Dst: 2, EType: 3},
+		{TS: 103, Src: 5, Dst: 6, EType: 3}, {TS: 104, Src: 5, Dst: 6, EType: 3, Del: true},
+	})
+	d, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, _ := DecodeEdges(d.GetInserted())
+	del, _ := DecodeEdges(d.GetDeleted())
+	if len(ins) != 1 || ins[0].Src != 1 || len(del) != 1 || del[0].Src != 5 {
+		t.Fatalf("inserted %v deleted %v, want insert 1->2 and delete 5->6 only", ins, del)
 	}
 }

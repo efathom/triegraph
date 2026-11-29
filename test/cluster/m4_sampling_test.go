@@ -384,6 +384,47 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	}
 }
 
+// An idle partition still moves its subscribers' clocks: with no writes the
+// leader's closes arrive as bare deltas whose closed_ts only rises.
+func TestAnIdlePartitionStreamsAdvancingClosedTs(t *testing.T) {
+	c := StartWithSampling(t, 3, 1, WithManagedStore(), WithCloseInterval(100*time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	since, err := c.PD.Client().Timestamp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := rpc.NewSamplingClient(conn).SubscribeDeltas(ctx,
+		&rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last uint64
+	for seen := 0; seen < 3; {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetResync() {
+			continue // the ring's own birth, if it postdates since
+		}
+		if len(d.GetInserted())+len(d.GetDeleted())+len(d.GetFeatures()) != 0 || d.GetTopology() != nil {
+			t.Fatalf("an idle partition sent %v", d)
+		}
+		if d.GetClosedTs() <= last {
+			t.Fatalf("closed_ts %d after %d", d.GetClosedTs(), last)
+		}
+		last = d.GetClosedTs()
+		seen++
+	}
+}
+
 // GATE: a partition that splits between a coordinator reading the
 // directory and asking for a hop refuses the vertices it no longer holds;
 // the coordinator re-routes them through a fresh directory, so the block
