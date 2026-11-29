@@ -1098,3 +1098,30 @@ func TestEdgesAreLastOpWinsWithinAMessage(t *testing.T) {
 		t.Fatalf("inserted %v deleted %v, want insert 1->2 and delete 5->6 only", ins, del)
 	}
 }
+
+// A property that is written but never named, beside a group nobody
+// creates, must not reload the catalog on every batch: once per property id
+// per interval. A different unnameable id is news and refreshes at once.
+func TestUnnameablePropsRefreshTheCatalogOncePerInterval(t *testing.T) {
+	hub := deltas.NewHub(0)
+	props := &propSet{known: map[string]uint16{}}
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub, props: props} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1}, FeatureGroups: []string{"never"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshes := func() int { props.mu.Lock(); defer props.mu.Unlock(); return props.refreshes }
+	for ts, prop := range []uint16{77, 77, 77, 78} {
+		hub.Ring(1).Append([]deltas.Entry{featEntry(uint64(101+ts), 1, prop)})
+		if _, err := stream.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[int]int{0: 1, 1: 1, 2: 1, 3: 2}[ts]; refreshes() != want {
+			t.Fatalf("after batch %d: %d refreshes, want %d", ts, refreshes(), want)
+		}
+	}
+}

@@ -406,6 +406,7 @@ func TestAnIdlePartitionStreamsAdvancingClosedTs(t *testing.T) {
 		t.Fatal(err)
 	}
 	var last uint64
+	var firstAt time.Time
 	for seen := 0; seen < 3; {
 		d, err := stream.Recv()
 		if err != nil {
@@ -421,7 +422,16 @@ func TestAnIdlePartitionStreamsAdvancingClosedTs(t *testing.T) {
 			t.Fatalf("closed_ts %d after %d", d.GetClosedTs(), last)
 		}
 		last = d.GetClosedTs()
+		if seen == 0 {
+			firstAt = time.Now()
+		}
 		seen++
+	}
+	// Three closes at 100 ms take 200 ms after the first; at the 1 s
+	// default they would take 2 s. 1 s is generous for CI and fails the
+	// default.
+	if took := time.Since(firstAt); took > time.Second {
+		t.Fatalf("two more closes took %s with a 100 ms close interval", took)
 	}
 }
 

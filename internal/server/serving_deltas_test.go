@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -130,7 +131,11 @@ func TestPropIDFallsBackToTheStoreAndIsRateLimited(t *testing.T) {
 	}
 	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Hour, FeaturesDir: t.TempDir()})
 	defer s.Close()
-	s.propRefreshEvery = 50 * time.Millisecond
+	// A fake clock: the rate limit is about elapsed time, which a loaded
+	// runner must not be able to change.
+	clock := time.Unix(1000, 0)
+	s.now = func() time.Time { return clock }
+	s.propRefreshEvery = time.Minute
 	if _, ok, err := s.PropID(1, "late"); ok || err != nil {
 		t.Fatalf("PropID before the name exists = %v, %v", ok, err)
 	}
@@ -142,11 +147,25 @@ func TestPropIDFallsBackToTheStoreAndIsRateLimited(t *testing.T) {
 	if _, ok, _ := s.PropID(1, "late"); ok {
 		t.Fatal("a repeated miss went to the store inside the rate limit")
 	}
-	time.Sleep(60 * time.Millisecond)
+	clock = clock.Add(time.Minute)
 	if id, ok, err := s.PropID(1, "late"); !ok || err != nil || id != 9 {
 		t.Fatalf("PropID after the name reached the store = %d, %v, %v; want 9", id, ok, err)
 	}
 	if s.PropName(1, 9) != "late" {
 		t.Fatal("the handle was not updated")
+	}
+}
+
+func TestPropMissesStayBounded(t *testing.T) {
+	cn := managedClusterNode(t)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Hour, FeaturesDir: t.TempDir()})
+	defer s.Close()
+	for i := range 3 * maxPropMisses {
+		if _, _, err := s.PropID(1, fmt.Sprintf("g%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(s.propMisses); n > maxPropMisses {
+			t.Fatalf("%d misses remembered, cap %d", n, maxPropMisses)
+		}
 	}
 }

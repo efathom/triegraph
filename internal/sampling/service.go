@@ -893,6 +893,15 @@ type deltaAcc struct {
 	any   bool
 }
 
+// deltaRefreshEvery is how often one subscription reloads a partition's
+// catalog for the same unnameable property.
+const deltaRefreshEvery = time.Second
+
+type propRef struct {
+	pid  uint32
+	prop uint16
+}
+
 // deltaFraming is headroom under the wire bound for protobuf framing, which
 // the size estimate does not count.
 const deltaFraming = 4096
@@ -1118,6 +1127,17 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	// catalog cannot name is looked for in the store (PropID does, rate
 	// limited); a feature entry whose property the handle cannot name is
 	// proof a name has reached the store, so that refreshes at once.
+	//
+	// The refresh is rate-limited per (partition, property id): an
+	// unresolvable group beside a property that is written but never named
+	// would otherwise reload the catalog on every batch. Keying by id keeps
+	// the property the group is waiting for prompt -- its first sight is an
+	// id this subscription has not refreshed for, so it refreshes at once --
+	// while the same unnameable id is retried only after deltaRefreshEvery.
+	// The trade-off: a name that reaches the store just after a refresh for
+	// that id waits up to deltaRefreshEvery (PropID's own store fallback,
+	// at the same period, bounds it likewise).
+	refreshedAt := map[propRef]time.Time{}
 	resolve := func(pid uint32, es []deltas.Entry) (map[uint16]string, error) {
 		groups := map[uint16]string{}
 		if len(req.GetFeatureGroups()) == 0 {
@@ -1144,6 +1164,11 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 		}
 		for _, e := range es {
 			if e.Kind == deltas.KindFeature && b.Deltas.PropName(pid, e.Prop) == "" {
+				k := propRef{pid, e.Prop}
+				if t, ok := refreshedAt[k]; ok && time.Since(t) < deltaRefreshEvery {
+					continue
+				}
+				refreshedAt[k] = time.Now()
 				if err := b.Deltas.RefreshCatalog(pid); err != nil {
 					return nil, status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
 				}
