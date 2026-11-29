@@ -155,3 +155,47 @@ var (
 	_ Catalog = (*KV)(nil)
 	_ Mutable = (*KV)(nil)
 )
+
+// CarryOps returns the writes that give partition `to` every name entry
+// partition `from` has and `to` lacks, keyed under `to`.
+//
+// A catalog is per partition, but the ids it hands out are baked into the
+// rows: a property key holds the property's id, not its name. A partition
+// created from another's rows (a split) or widened with another's rows (a
+// merge) must therefore carry the names those ids mean, or it holds rows it
+// cannot read -- a vector property would build no feature group and its
+// rows would vanish without an error. Entries `to` already has are left
+// alone, so replaying the batch is harmless.
+//
+// An id that `to` already uses for a DIFFERENT name cannot be carried (the
+// rows would have to be rewritten); it is returned in conflicts rather than
+// dropped, so the caller decides.
+func CarryOps(s *kv.Store, from, to uint32) (ops []kv.Op, conflicts []string, err error) {
+	have := map[[3]byte]string{}
+	scan := func(pid uint32, f func(k, v []byte)) error {
+		return s.ViewAt(0, func(x *kv.Txn) error {
+			return x.ScanPrefix(namePrefix(pid), func(k, v []byte) error {
+				f(append([]byte(nil), k...), append([]byte(nil), v...))
+				return nil
+			})
+		})
+	}
+	key := func(k []byte) [3]byte { return [3]byte{k[kv.HdrLen+2], k[kv.HdrLen+3], k[kv.HdrLen+4]} }
+	if err := scan(to, func(k, v []byte) { have[key(k)] = string(v) }); err != nil {
+		return nil, nil, err
+	}
+	err = scan(from, func(k, v []byte) {
+		if len(k) != kv.HdrLen+5 {
+			return
+		}
+		if name, ok := have[key(k)]; ok {
+			if name != string(v) {
+				conflicts = append(conflicts, fmt.Sprintf("ns %d id %d: %q here, %q there",
+					k[kv.HdrLen+2], binary.BigEndian.Uint16(k[kv.HdrLen+3:]), name, v))
+			}
+			return
+		}
+		ops = append(ops, kv.Op{Key: kv.RewritePID(k, to), Val: v})
+	})
+	return ops, conflicts, err
+}

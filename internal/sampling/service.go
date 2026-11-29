@@ -681,7 +681,8 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 // re-resolves. Any other call is the relay: each vid is routed to its
 // partition, local partitions are read here and remote ones are pulled
 // from their owner as a peer, so the caller sees one complete stream
-// whichever node it asked. Blocks come in ascending partition order.
+// whichever node it asked. Blocks come in ascending partition order per
+// attempt, not across a re-route (every block names its partition).
 // It charges no quota: a feature row costs a read, not a sampling draw,
 // and a relayed read is no more expensive than a local one.
 func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFeaturesServer) error {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"triegraph/internal/catalog"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -146,10 +147,17 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if !n.data.Managed() {
 			childL = 0
 		}
-		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		// The child's rows hold the parent's property, label and edge-type
+		// ids; its catalog must name them. In the same batch as the range
+		// record, so a replay that finds the record also finds the names.
+		names, _, err := catalog.CarryOps(n.data, pid, newPID)
+		if err != nil {
+			return fmt.Errorf("cluster: split %d: carry catalog: %w", pid, err)
+		}
+		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
-		}); err != nil {
+		}, names...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
 		n.setNewestTS(newPID, childL)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"time"
+	"triegraph/internal/catalog"
 
 	"go.etcd.io/raft/v3"
 
@@ -264,10 +265,21 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
-		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		// The moved rows carry the donor's ids: the acceptor must name
+		// them too. A name the acceptor gave a different meaning to cannot
+		// be carried; it is logged, not hidden.
+		names, conflicts, err := catalog.CarryOps(n.data, from, pid)
+		if err != nil {
+			return fmt.Errorf("cluster: merge %d into %d: carry catalog: %w", from, pid, err)
+		}
+		for _, cf := range conflicts {
+			log.Printf("cluster: node %d: merge %d into %d: catalog id clash, rows keep the acceptor's meaning: %s",
+				n.cfg.NodeID, from, pid, cf)
+		}
+		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
-		}); err != nil {
+		}, names...)); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 		}
 		reportMerge = true

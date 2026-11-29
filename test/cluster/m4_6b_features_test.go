@@ -164,19 +164,8 @@ func TestARemotePullFollowsASplit(t *testing.T) {
 		t.Fatalf("before the split: %v", err)
 	}
 	c.SplitPartition(t, 2, 3, cut+20) // cut+30 moves to partition 3
-	// The catalog is per partition and a split does not copy it, so the
-	// child names no property until told; the vertex rows moved with their
-	// property ids (a fresh catalog hands out the same ones). Then rebuild:
-	// the child's feature groups come from its snapshot.
-	for _, n := range c.Nodes() {
-		cat, err := catalog.Open(n.Store(), 3)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if id, err := cat.EnsureProp("emb"); err != nil || id != 1 {
-			t.Fatalf("partition 3's emb property = %d, %v, want the id the rows carry", id, err)
-		}
-	}
+	// The split carried the catalog to the child, so its rows have names;
+	// rebuild so its feature groups come from a snapshot that has them.
 	c.RefreshAllSnapshots(t)
 	Eventually(t, "the pull to complete across the split", func() bool {
 		// Tell PD; its directory adopts the split from the reported ranges.
