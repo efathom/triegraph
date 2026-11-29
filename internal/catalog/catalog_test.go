@@ -214,3 +214,54 @@ func TestConcurrentOpensNeverShareAnIDBetweenTwoNames(t *testing.T) {
 		}
 	}
 }
+
+// The cache must mirror the store. When the store holds id N under a new
+// name, the old name must stop resolving to N: otherwise EnsureProp(old)
+// keeps writing rows under N, which now read as the new name.
+func TestRefreshDropsANameWhoseIDWasRewritten(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	c, _ := openFresh(s, 1)
+	n, err := c.EnsureProp("Y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The store is rewritten behind the cache: id n now means X.
+	if err := s.SetAuto(nameKey(1, nsProp, n), []byte("X")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.PropName(n); got != "X" {
+		t.Fatalf("id %d resolves to %q, want X", n, got)
+	}
+	again, err := c.EnsureProp("Y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again == n {
+		t.Errorf("EnsureProp(Y) reused id %d, which the store now gives to X", n)
+	}
+	if got := c.PropName(n); got != "X" {
+		t.Errorf("id %d now resolves to %q after the re-ensure, want X", n, got)
+	}
+}
+
+// Reserve advances the allocator in memory so a node about to absorb
+// another partition's ids cannot allocate one of them first.
+func TestReservePushesTheAllocatorPastTheGivenIDs(t *testing.T) {
+	c := open(t)
+	c.Reserve([]Entry{{NS: uint8(nsProp), ID: 9, Name: "far"}, {NS: uint8(nsLabel), ID: 3, Name: "l"}})
+	p, _ := c.EnsureProp("new")
+	l, _ := c.EnsureLabel("newl")
+	if p <= 9 || l <= 3 {
+		t.Errorf("allocated prop %d, label %d: want above the reserved 9 and 3", p, l)
+	}
+	if c.PropName(9) != "" {
+		t.Error("Reserve must not invent a name for the reserved id")
+	}
+}

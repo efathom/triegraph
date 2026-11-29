@@ -66,6 +66,17 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if err != nil {
 		return err
 	}
+	// From here until the merge applies, this node must not allocate an id
+	// the donor's rows already use on the acceptor.
+	entries := make([]catalog.Entry, 0, len(names))
+	for _, nm := range names {
+		entries = append(entries, catalog.Entry{NS: uint8(nm.GetNs()), ID: uint16(nm.GetId())})
+	}
+	acc, err := catalog.Open(n.data, into)
+	if err != nil {
+		return err
+	}
+	acc.Reserve(entries)
 	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
 	// then copies the donor as of that point and not as of whatever its
 	// local donor copy happened to have applied -- see MergeCommand.
@@ -291,7 +302,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
-		}, carriedOps(pid, c.GetNames())...)); err != nil {
+		}, n.carriedOps(pid, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 		}
 		if err := catalog.Refresh(n.data, pid); err != nil {

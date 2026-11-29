@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 
 	"google.golang.org/protobuf/proto"
 
@@ -515,10 +516,20 @@ func (n *Node) catalogNames(pid uint32) ([]*rpc.CatalogName, error) {
 // Only the command is read, never the local catalog: replicas of a
 // partition can hold different catalogs, and an apply that looked at its
 // own would diverge from its peers.
-func carriedOps(pid uint32, names []*rpc.CatalogName) []kv.Op {
+func (n *Node) carriedOps(pid uint32, names []*rpc.CatalogName) []kv.Op {
 	entries := make([]catalog.Entry, 0, len(names))
 	for _, nm := range names {
 		entries = append(entries, catalog.Entry{NS: uint8(nm.GetNs()), ID: uint16(nm.GetId()), Name: nm.GetName()})
+	}
+	// Loud, but only a log: the command is what every replica applies, so
+	// reading the local catalog here must not change a byte written. An
+	// overwrite means the proposer's clash check missed something.
+	if lines, err := catalog.Overwrites(n.data, pid, entries); err != nil {
+		log.Printf("cluster: partition %d: check carried catalog names: %v", pid, err)
+	} else {
+		for _, l := range lines {
+			log.Print(l)
+		}
 	}
 	return catalog.EntryOps(pid, entries)
 }

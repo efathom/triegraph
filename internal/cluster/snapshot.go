@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
@@ -136,8 +137,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
 			return err
 		}
-		n.notifyInstalled(pid, index)
-		return nil
+		return n.installed(pid, index)
 	}
 	// Each row at the version it had on the sender, so this replica's
 	// history matches its peers'.
@@ -150,6 +150,15 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	// unconditional set overrides whatever a concurrent NewestAppliedTS
 	// cached from the store while the prefix was dropped.
 	n.setNewestTS(pid, newest)
-	n.notifyInstalled(pid, top)
+	return n.installed(pid, top)
+}
+
+// installed finishes an install: the partition's catalog rows were replaced
+// under the shared handle, which must re-read them, and listeners are told.
+func (n *Node) installed(pid uint32, ts uint64) error {
+	if err := catalog.Refresh(n.data, pid); err != nil {
+		return fmt.Errorf("cluster: partition %d: reload catalog after install: %w", pid, err)
+	}
+	n.notifyInstalled(pid, ts)
 	return nil
 }

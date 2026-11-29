@@ -1,8 +1,12 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +149,105 @@ func TestReplicasWithDifferentCatalogsApplyAMergeIdentically(t *testing.T) {
 	}
 	if rows[0] != rows[1] {
 		t.Errorf("rows differ between replicas: %v", rows)
+	}
+}
+
+// An overwritten catalog id is loud: the carried name replaces a different
+// local one, which can only happen if the proposer's clash check missed it.
+// The log must not change what is written.
+func TestAnOverwrittenCatalogIDIsLoggedAndStillWritten(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	n := openManagedNode(t)
+	seedVertices(t, n, 1, 10, 20, 60, 70)
+	cat, _ := catalog.Open(n.Store(), 1)
+	if _, err := cat.EnsureProp("local"); err != nil { // id 1
+		t.Fatal(err)
+	}
+	l1, _ := n.NewestAppliedTS(1)
+	idx, _ := n.AppliedIndex(1)
+	c := &rpc.SplitCommand{NewPid: 2, SplitAt: 50, StoreTs: l1 + 1000}
+	if err := n.applySplit(1, idx+1, c); err != nil {
+		t.Fatal(err)
+	}
+	// Now a merge whose command names id 1 differently than the acceptor.
+	l1, _ = n.NewestAppliedTS(1)
+	idx, _ = n.AppliedIndex(1)
+	m := &rpc.MergeCommand{FromPid: 2, StoreTs: l1 + 1000,
+		Names: []*rpc.CatalogName{{Ns: 3, Id: 1, Name: "carried"}}}
+	if err := n.applyMerge(1, idx+1, m); err != nil {
+		t.Fatal(err)
+	}
+	want := `catalog id overwritten: pid 1 ns 3 id 1: "local" -> "carried"`
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, buf.String())
+	}
+	got, _ := catalog.Entries(n.Store(), 1)
+	var name string
+	for _, e := range got {
+		if e.NS == 3 && e.ID == 1 {
+			name = e.Name
+		}
+	}
+	if name != "carried" {
+		t.Errorf("id 1 stored as %q, want the command's name (the log must not change the outcome)", name)
+	}
+}
+
+// A snapshot install replaces the partition's catalog rows; the shared
+// handle must be told.
+func TestInstallSnapshotRefreshesTheCatalogHandle(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	seedVertices(t, src, 1, 10) // a snapshot of an empty partition names no partition
+	sc, _ := catalog.Open(src.Store(), 1)
+	if _, err := sc.EnsureProp("fromSource"); err != nil {
+		t.Fatal(err)
+	}
+	dc, _ := catalog.Open(dst.Store(), 1)
+	if _, err := dc.EnsureProp("local"); err != nil {
+		t.Fatal(err)
+	}
+	idx, data, err := src.GenerateSnapshot(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.InstallSnapshot(1, idx, data); err != nil {
+		t.Fatal(err)
+	}
+	if got := dc.PropName(1); got != "fromSource" {
+		t.Errorf("after the install the open handle names id 1 %q, want fromSource", got)
+	}
+}
+
+// Merge reserves the donor's ids on the acceptor's handle BEFORE sealing, so
+// this node cannot allocate a clashing id while the merge is in flight. A
+// cancelled context stops the merge at the seal, after the reservation.
+func TestMergeReservesTheDonorsIDsBeforeSealing(t *testing.T) {
+	n := singleNode(t)
+	seedVertices(t, n, 1, 10, 20, 60, 70)
+	sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer scancel()
+	if err := n.Split(sctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
+	donor, _ := catalog.Open(n.Store(), 2)
+	var top uint16
+	for i := 0; i < 5; i++ {
+		top, _ = donor.EnsureProp(fmt.Sprintf("d%d", i))
+	}
+	acc, _ := catalog.Open(n.Store(), 1)
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := n.Merge(cctx, 1, 2); err == nil {
+		t.Fatal("a merge with a cancelled context succeeded")
+	}
+	fresh, err := acc.EnsureProp("acceptor-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh <= top {
+		t.Errorf("the acceptor allocated id %d during the window; the donor's ids go up to %d", fresh, top)
 	}
 }

@@ -160,7 +160,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
-		}, carriedOps(newPID, c.GetNames())...)); err != nil {
+		}, n.carriedOps(newPID, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
 		// A catalog handle opened before the names landed has not seen them.

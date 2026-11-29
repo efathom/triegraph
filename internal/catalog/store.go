@@ -90,6 +90,15 @@ func (c *KV) mergeStore() error {
 			n := ns(k[kv.HdrLen+2])
 			id := binary.BigEndian.Uint16(k[kv.HdrLen+3:])
 			name := string(v)
+			// Mirror the store: an id the store gives a different name
+			// stops answering to the old one, or EnsureProp(old) would keep
+			// writing rows under an id that now reads as the new name.
+			if old, ok := c.toName[n][id]; ok && old != name && c.toID[n][old] == id {
+				delete(c.toID[n], old)
+			}
+			if prev, ok := c.toID[n][name]; ok && prev != id && c.toName[n][prev] == name {
+				delete(c.toName[n], prev)
+			}
 			c.toID[n][name] = id
 			c.toName[n][id] = name
 			if id >= c.next[n] {
@@ -273,4 +282,41 @@ func EntryOps(pid uint32, entries []Entry) []kv.Op {
 		ops = append(ops, kv.Op{Key: nameKey(pid, ns(e.NS), e.ID), Val: []byte(e.Name)})
 	}
 	return ops
+}
+
+// Reserve moves the allocator past the given ids, in memory only: a node
+// about to absorb another partition's rows must not hand out one of that
+// partition's ids to a new name while the merge is in flight. Nothing is
+// named by it; the names arrive with the merge.
+func (c *KV) Reserve(entries []Entry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range entries {
+		n := ns(e.NS)
+		if _, ok := c.next[n]; ok && e.ID >= c.next[n] && e.ID != 0xFFFF {
+			c.next[n] = e.ID + 1
+		}
+	}
+}
+
+// Overwrites lists, as text, each of entries whose id partition pid's
+// stored catalog names differently. For logging: a carried name replacing
+// a different local one means the proposer's clash check missed it.
+func Overwrites(s *kv.Store, pid uint32, entries []Entry) ([]string, error) {
+	have, err := Entries(s, pid)
+	if err != nil {
+		return nil, err
+	}
+	cur := map[[2]uint16]string{}
+	for _, e := range have {
+		cur[[2]uint16{uint16(e.NS), e.ID}] = e.Name
+	}
+	var out []string
+	for _, e := range entries {
+		if old, ok := cur[[2]uint16{uint16(e.NS), e.ID}]; ok && old != e.Name {
+			out = append(out, fmt.Sprintf("catalog id overwritten: pid %d ns %d id %d: %q -> %q",
+				pid, e.NS, e.ID, old, e.Name))
+		}
+	}
+	return out, nil
 }
