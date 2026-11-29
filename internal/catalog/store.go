@@ -57,7 +57,13 @@ func namePrefix(pid uint32) []byte {
 	return k
 }
 
-func (c *KV) load() error {
+func (c *KV) load() error { return c.mergeStore() }
+
+// mergeStore folds every name entry the store holds into the cache and
+// moves next past every stored id. Entries only the cache has (an id
+// reserved by an ensure whose write is still in flight) are kept. The
+// caller holds c.mu, or has the catalog to itself (Open).
+func (c *KV) mergeStore() error {
 	return c.store.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(namePrefix(c.pid), func(k, v []byte) error {
 			if len(k) != kv.HdrLen+5 {
@@ -74,6 +80,17 @@ func (c *KV) load() error {
 			return nil
 		})
 	})
+}
+
+// Reload re-reads the names and next ids from the store. Names reach a
+// partition's catalog without passing through this handle -- a split or a
+// merge writes the ones the moved rows use -- so a handle opened before
+// that must be told. The ensure path re-checks the store as well, but a
+// lookup (PropName for a carried id) never reaches it.
+func (c *KV) Reload() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mergeStore()
 }
 
 var errIDSpaceExhausted = errors.New("catalog: 16-bit id space exhausted")
@@ -96,6 +113,17 @@ func (c *KV) ensure(n ns, name string) (uint16, error) {
 
 	c.mu.Lock()
 	if id, ok := c.toID[n][name]; ok { // lost the race
+		c.mu.Unlock()
+		return id, nil
+	}
+	// Re-check the store before allocating: a name or an id may have been
+	// written behind this handle (carried by a split or merge), and
+	// allocating from a stale next would overwrite it with SetAuto.
+	if err := c.mergeStore(); err != nil {
+		c.mu.Unlock()
+		return 0, err
+	}
+	if id, ok := c.toID[n][name]; ok {
 		c.mu.Unlock()
 		return id, nil
 	}

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"triegraph/internal/catalog"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )

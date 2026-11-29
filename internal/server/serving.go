@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -90,7 +91,10 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	// between is then either in the ring (newer than the birth, kept by
 	// Reset) or covered by the birth's loss. The other order would drop a
 	// batch newer than the birth without a word.
-	cn.OnApply(func(e cluster.ApplyEvent) { s.hub.Apply(deltaBatch(e)) })
+	cn.OnApply(func(e cluster.ApplyEvent) {
+		s.hub.Apply(deltaBatch(e))
+		s.reloadCatalog(e)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, pid := range cn.Partitions() {
@@ -105,6 +109,34 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	}
 	cn.OnSnapshotInstall(s.hub.Reset)
 	return s
+}
+
+// catalogChanged reports whether e is a topology event after which e.PID
+// holds rows whose names a split or merge wrote into its catalog: the
+// acceptor of a merge, and the child of a split.
+func catalogChanged(e cluster.ApplyEvent) bool {
+	return e.Topology != nil &&
+		(e.Topology.Kind == cluster.TopologyMergedFrom || e.Topology.Kind == cluster.TopologyBorn)
+}
+
+// reloadCatalog re-reads the catalog of an attached partition whose rows
+// just gained names from another partition's. The catalog handle was opened
+// when the partition was first served; without this a feature group over
+// a carried property would resolve to no name and the rows would vanish.
+// A partition not yet attached opens its catalog fresh, after the names.
+func (s *Serving) reloadCatalog(e cluster.ApplyEvent) {
+	if !catalogChanged(e) {
+		return
+	}
+	s.mu.Lock()
+	p := s.parts[e.PID]
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	if err := p.node.Catalog().Reload(); err != nil {
+		log.Printf("server: reload partition %d's catalog: %v", e.PID, err)
+	}
 }
 
 // deltaBatch converts an apply event for the hub. deltas sits below

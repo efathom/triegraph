@@ -46,7 +46,13 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 	p := StartPD(t, nodes)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if _, err := p.Client().Bootstrap(ctx, bootstrapRanges(ranges, nil)); err != nil {
+	req := bootstrapRanges(ranges, nil)
+	for _, part := range req.Partitions {
+		if v, ok := o.placement[part.Id]; ok {
+			part.Voters = v // PD's directory must agree with where the groups are
+		}
+	}
+	if _, err := p.Client().Bootstrap(ctx, req); err != nil {
 		t.Fatalf("bootstrap PD: %v", err)
 	}
 	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{}}

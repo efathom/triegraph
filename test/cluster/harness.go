@@ -39,6 +39,9 @@ type startOptions struct {
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
 	nonHosting int
+	// placement overrides which voters hold each partition. See
+	// WithPlacement.
+	placement map[uint32][]uint64
 	// ranges overrides ShardBounds, one per partition. See WithRanges.
 	ranges []kv.VIDRange
 }
@@ -50,6 +53,15 @@ type startOptions struct {
 // The ranges must tile the keyspace, as ShardBounds does.
 func WithRanges(ranges []kv.VIDRange) Option {
 	return func(o *startOptions) { o.ranges = ranges }
+}
+
+// WithPlacement puts each partition on only the listed voters instead of
+// on every node, so a node can hold some partitions and not others -- what
+// a request that mixes local and remote partitions needs. A node listed
+// nowhere hosts nothing. Not combined with learners: they join every
+// partition.
+func WithPlacement(placement map[uint32][]uint64) Option {
+	return func(o *startOptions) { o.placement = placement }
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -137,7 +149,11 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
-		pmap[uint32(p)] = cluster.Partition{Voters: ids, Learners: learnerIDs}
+		voters := ids
+		if v, ok := o.placement[uint32(p)]; ok {
+			voters = v
+		}
+		pmap[uint32(p)] = cluster.Partition{Voters: voters, Learners: learnerIDs}
 		pids = append(pids, uint32(p))
 	}
 
@@ -148,6 +164,14 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
 		partitions := pmap
+		if o.placement != nil {
+			partitions = map[uint32]cluster.Partition{}
+			for pid, part := range pmap {
+				if slices.Contains(part.Voters, id) {
+					partitions[pid] = part
+				}
+			}
+		}
 		for _, obs := range observerIDs {
 			if id == obs {
 				partitions = map[uint32]cluster.Partition{}
@@ -225,6 +249,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		cancel()
 		Eventually(t, fmt.Sprintf("partition %d's range to replicate", pid), func() bool {
 			for _, n := range c.Nodes() {
+				if !slices.Contains(n.Partitions(), pid) {
+					continue // placed elsewhere (WithPlacement)
+				}
 				got, err := n.Range(pid)
 				if err != nil || got != r {
 					return false

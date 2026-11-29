@@ -240,3 +240,83 @@ func outDegree(smp sampling.LocalSampler, v uint64) int {
 	smp.Run(v, func(n int, _ func(int) (uint64, uint16)) { d = n })
 	return d
 }
+
+// A merge widens a partition with rows that name properties only the
+// donor's catalog knew. A Serving that already served the acceptor holds
+// the catalog it opened with; it must pick up the carried names, build the
+// donor's vector group from them, and never hand a carried id to a new name.
+func TestAMergeReachesALiveServingsCatalog(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cat1, err := catalog.Open(cn.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat1.EnsureProp("name"); err != nil {
+		t.Fatal(err)
+	}
+	write := func(pid uint32, vid uint64, prop uint16, val exec.Value) {
+		t.Helper()
+		if err := cn.Write(ctx, pid, func(x *kv.Txn) error {
+			if err := x.CreateVertex(pid, vid, []uint16{7}); err != nil {
+				return err
+			}
+			return x.Set(kv.VertexPropKey(pid, vid, prop), exec.EncodeValue(val))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1, 10, 1, exec.Str("a"))
+	write(1, 60, 1, exec.Str("b"))
+	if err := cn.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	for cn.LeaderID(2) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: t.TempDir()})
+	defer s.Close()
+	// Serve the acceptor now: its catalog is opened here, before the merge.
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// The donor creates a vector property the acceptor has never heard of.
+	cat2, _ := catalog.Open(cn.Store(), 2)
+	emb, err := cat2.EnsureProp("emb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(2, 70, emb, exec.Vector32([]float32{7, 7}))
+	write(2, 80, emb, exec.Vector32([]float32{8, 8}))
+
+	if err := cn.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.Bytes(ctx, "emb", []uint64{70, 80}, false, func(b *rpc.FeatureBlock) error {
+		rows += int(b.GetRows())
+		return nil
+	}); err != nil || rows != 2 {
+		t.Fatalf("after the merge GetFeatures returned %d rows, %v; want the donor's 2", rows, err)
+	}
+
+	node, err := s.Partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := node.Catalog().EnsureProp("brand-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh <= emb {
+		t.Errorf("a new property got id %d, at or below the carried id %d", fresh, emb)
+	}
+	if got := node.Catalog().PropName(emb); got != "emb" {
+		t.Errorf("the donor's id %d now names %q", emb, got)
+	}
+}

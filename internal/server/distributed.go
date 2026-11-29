@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"time"
@@ -250,6 +251,15 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	if opts.StatsTTL <= 0 {
 		opts.StatsTTL = 30 * time.Second
 	}
+	// The base catalog was opened now; a merge into (or a split out of) the
+	// base partition writes names into its store. Same rule as Serving.
+	cn.OnApply(func(e cluster.ApplyEvent) {
+		if catalogChanged(e) && e.PID == base.PID() {
+			if err := base.Catalog().Reload(); err != nil {
+				log.Printf("server: reload partition %d's catalog: %v", e.PID, err)
+			}
+		}
+	})
 	return &Distributed{
 		cn: cn, pc: pc, base: base, opts: opts,
 		// The TTL bounds how long a crashed query can pin the store. It

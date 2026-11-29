@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"log"
 	"time"
-	"triegraph/internal/catalog"
 
 	"go.etcd.io/raft/v3"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
@@ -52,6 +52,12 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	if err := n.requireUnsealed(into); err != nil {
 		return err
 	}
+	// Before sealing the donor: a refusal here must leave it writable.
+	if _, conflicts, err := catalog.CarryOps(n.data, from, into); err != nil {
+		return err
+	} else if len(conflicts) > 0 {
+		return fmt.Errorf("%w: merging %d into %d: %s", ErrCatalogClash, from, into, conflicts[0])
+	}
 	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
 	// then copies the donor as of that point and not as of whatever its
 	// local donor copy happened to have applied -- see MergeCommand.
@@ -63,6 +69,13 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 		return encodeMerge(from, sealIndex, ts)
 	})
 }
+
+// ErrCatalogClash means the two partitions' catalogs give the same id
+// different names. Rows hold ids, not names, so absorbing the donor's rows
+// would make them read as whatever the acceptor calls that id: a property
+// silently becoming another one. Merging them would need every moved row
+// rewritten, which a merge does not do, so it is refused.
+var ErrCatalogClash = errors.New("cluster: the partitions' catalogs name the same id differently")
 
 // ErrSealed means the partition is closed to writes: it is being merged
 // away. The text is what pd.IsStaleRoute keys on, so a client re-routes.
@@ -232,6 +245,18 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return n.recordApplied(pid, index, c.GetStoreTs())
 		}
 
+		// The same check as Merge makes, as a verdict: a catalog can have
+		// changed between the proposal and here. It moves nothing and
+		// leaves the donor's range record, so the donor stays a partition.
+		names, conflicts, err := catalog.CarryOps(n.data, from, pid)
+		if err != nil {
+			return fmt.Errorf("cluster: merge %d into %d: read catalogs: %w", from, pid, err)
+		}
+		if len(conflicts) > 0 {
+			return n.rejectTxn(pid, index, c.GetStoreTs(),
+				fmt.Errorf("%w: merging %d into %d: %s", ErrCatalogClash, from, pid, conflicts[0]))
+		}
+
 		// The local donor copy must have applied through the seal. Its
 		// group is still running here (the record exists), and applies
 		// from its own loop, so waiting on it from this one is safe.
@@ -265,17 +290,8 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
-		// The moved rows carry the donor's ids: the acceptor must name
-		// them too. A name the acceptor gave a different meaning to cannot
-		// be carried; it is logged, not hidden.
-		names, conflicts, err := catalog.CarryOps(n.data, from, pid)
-		if err != nil {
-			return fmt.Errorf("cluster: merge %d into %d: carry catalog: %w", from, pid, err)
-		}
-		for _, cf := range conflicts {
-			log.Printf("cluster: node %d: merge %d into %d: catalog id clash, rows keep the acceptor's meaning: %s",
-				n.cfg.NodeID, from, pid, cf)
-		}
+		// The moved rows carry the donor's ids: the acceptor names them too
+		// (names, above; no clash, or we would have been rejected).
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},

@@ -29,7 +29,21 @@ var embVIDs = []uint64{1, 2, cut + 10, cut + 30}
 // test makes every row remote.
 func featureCluster(t *testing.T) *SamplingCluster {
 	t.Helper()
-	c := StartWithSampling(t, 3, 2, WithManagedStore(), WithNonHostingNode(), WithRanges(twoPartitionRanges))
+	return featureClusterWith(t, WithNonHostingNode())
+}
+
+// featureClusterWith is featureCluster over the given topology options.
+func featureClusterWith(t *testing.T, opts ...Option) *SamplingCluster {
+	t.Helper()
+	nodes := 3
+	for _, o := range opts {
+		var so startOptions
+		o(&so)
+		if so.placement != nil {
+			nodes = 2
+		}
+	}
+	c := StartWithSampling(t, nodes, 2, append([]Option{WithManagedStore(), WithRanges(twoPartitionRanges)}, opts...)...)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	// The catalog is per partition: each names "emb" for itself.
@@ -111,6 +125,24 @@ func rowsOf(t *testing.T, blocks []*rpc.FeatureBlock) map[uint64]uint32 {
 	return got
 }
 
+// servedBy is the node whose replica produced a block for pid when `asked`
+// was asked: itself if it hosts pid, else whichever node its router sends
+// a peer read to. Replicas build their snapshots independently, so a
+// block's timestamp is only comparable to that replica's.
+func servedBy(t *testing.T, c *SamplingCluster, asked uint64, pid uint32) uint64 {
+	t.Helper()
+	if c.Serving(asked).Hosts(pid) {
+		return asked
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	node, err := sampling.NewPDRouter(c.PD.Client(), asked).Serve(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node
+}
+
 // GATE: a node asked for rows in partitions it does not hold pulls them
 // from the owners and returns every row, each block naming the partition
 // it came from and the snapshot it was read at.
@@ -143,7 +175,7 @@ func TestGetFeaturesReachesAPartitionOnAnotherNode(t *testing.T) {
 				t.Errorf("node %d: blocks not in ascending partition order", asked)
 			}
 			last = b.GetPartitionId()
-			if want := c.Serving(1).SnapshotTS(b.GetPartitionId()); b.GetSnapshotTs() != want || want == 0 {
+			if want := c.Serving(servedBy(t, c, asked, b.GetPartitionId())).SnapshotTS(b.GetPartitionId()); b.GetSnapshotTs() != want || want == 0 {
 				t.Errorf("node %d: partition %d block at ts %d, want the partition's snapshot %d",
 					asked, b.GetPartitionId(), b.GetSnapshotTs(), want)
 			}
@@ -198,5 +230,36 @@ func TestARemotePullWithThePeerDownIsUnavailable(t *testing.T) {
 	blocks, err := pullFeatures(ctx, c.Addr(4), embVIDs)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("with every owner down: %d blocks, %v, want UNAVAILABLE", len(blocks), err)
+	}
+}
+
+// One call mixing a partition this node holds with one it does not: the
+// local rows come from its own Serving, the rest from the owner, in
+// ascending partition order, each block naming where it came from.
+func TestGetFeaturesMixesLocalAndRemotePartitions(t *testing.T) {
+	c := featureClusterWith(t, WithPlacement(map[uint32][]uint64{1: {1}, 2: {2}}))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if !c.Serving(1).Hosts(1) || c.Serving(1).Hosts(2) {
+		t.Fatalf("placement: node 1 hosts 1=%v 2=%v, want only partition 1", c.Serving(1).Hosts(1), c.Serving(1).Hosts(2))
+	}
+	blocks, err := pullFeatures(ctx, c.Addr(1), embVIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rowsOf(t, blocks)
+	if len(got) != len(embVIDs) {
+		t.Fatalf("returned rows for %v, want %v", got, embVIDs)
+	}
+	var pids []uint32
+	for _, b := range blocks {
+		pids = append(pids, b.GetPartitionId())
+		owner := b.GetPartitionId() // partition p lives on node p
+		if want := c.Serving(uint64(owner)).SnapshotTS(b.GetPartitionId()); b.GetSnapshotTs() != want || want == 0 {
+			t.Errorf("partition %d block at ts %d, want its owner's snapshot %d", b.GetPartitionId(), b.GetSnapshotTs(), want)
+		}
+	}
+	if len(pids) != 2 || pids[0] != 1 || pids[1] != 2 {
+		t.Errorf("blocks for partitions %v, want [1 2]", pids)
 	}
 }
