@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/raftdb"
@@ -634,14 +635,29 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
+	// The names this node has learned and pid's log may not carry yet go
+	// in the same batch as the rows, so no replica can apply a row whose
+	// id it cannot name: the name row and the row land together, through
+	// the log, on every replica. Only once the entry commits are they
+	// marked carried; a failed or conflicting batch landed neither.
+	names, carried := catalog.Unlogged(n.data, pid)
+	if len(names) > 0 {
+		ops = append(names, ops...)
+	}
 	// A stale refusal re-proposes the SAME ops and reads at a fresh
 	// timestamp, without re-running fn: the refused entry applied nothing
 	// and checked nothing, and the reads are checked again, at apply, for
 	// the new entry. A conflict is a different verdict, returned to Write,
 	// which re-runs fn.
-	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+	if err := n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
 		return encodeCheckedBatch(pid, ops, reads, ts)
-	})
+	}); err != nil {
+		return err
+	}
+	if carried != nil {
+		carried()
+	}
+	return nil
 }
 
 // WriteTxn replicates a transactional step as a COMMAND rather than as its

@@ -9,6 +9,7 @@ import (
 
 	"go.etcd.io/raft/v3/raftpb"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
@@ -189,6 +190,10 @@ func (n *Node) StartPDLink(c *pd.Client, every time.Duration) {
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
 	n.pd.Store(c)
+	// Catalog ids from here on are PD's, cluster-wide, and a name reaches
+	// a partition through that partition's log (see writeOnce), not
+	// through a local write that only this node would hold.
+	catalog.UseAllocator(n.data, &pdNames{c: c})
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}

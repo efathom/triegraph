@@ -616,6 +616,16 @@ func (c *Client) CachedName(ns uint8, id uint16) (string, bool) {
 	return name, ok
 }
 
+// CachedID returns the id this client has seen for (ns, name), without
+// going to PD and without registering anything. A miss means only that
+// this client has not seen it: call Names to fetch the registry.
+func (c *Client) CachedID(ns uint8, name string) (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id, ok := c.nameIDs[nameKey{ns, name}]
+	return id, ok
+}
+
 func (c *Client) cacheName(n Name) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
