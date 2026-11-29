@@ -67,7 +67,12 @@ message HopRequest {
 
 message HopResponse { bytes edges = 1; fixed64 snapshot_ts = 2; }
 
-message RefreshRequest { uint32 partition_id = 1; }
+message RefreshRequest {
+  uint32 partition_id = 1;
+  // peer: set by a node refreshing on behalf of another. A partition this
+  // node does not host is NOT_FOUND, never relayed again.
+  bool peer = 2;
+}
 message RefreshResponse {
   fixed64 snapshot_ts = 1;         // the partition's snapshot after this call
   bool rebuilt = 2;                // false: inside the rate limit, snapshot_ts is the existing one

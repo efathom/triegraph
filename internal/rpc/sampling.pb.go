@@ -676,8 +676,11 @@ func (x *HopResponse) GetSnapshotTs() uint64 {
 }
 
 type RefreshRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PartitionId   uint32                 `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	PartitionId uint32                 `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	// peer: set by a node refreshing on behalf of another. A partition this
+	// node does not host is NOT_FOUND, never relayed again.
+	Peer          bool `protobuf:"varint,2,opt,name=peer,proto3" json:"peer,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -717,6 +720,13 @@ func (x *RefreshRequest) GetPartitionId() uint32 {
 		return x.PartitionId
 	}
 	return 0
+}
+
+func (x *RefreshRequest) GetPeer() bool {
+	if x != nil {
+		return x.Peer
+	}
+	return false
 }
 
 type RefreshResponse struct {
@@ -1415,9 +1425,10 @@ const file_proto_sampling_proto_rawDesc = "" +
 	"\vHopResponse\x12\x14\n" +
 	"\x05edges\x18\x01 \x01(\fR\x05edges\x12\x1f\n" +
 	"\vsnapshot_ts\x18\x02 \x01(\x06R\n" +
-	"snapshotTs\"3\n" +
+	"snapshotTs\"G\n" +
 	"\x0eRefreshRequest\x12!\n" +
-	"\fpartition_id\x18\x01 \x01(\rR\vpartitionId\"d\n" +
+	"\fpartition_id\x18\x01 \x01(\rR\vpartitionId\x12\x12\n" +
+	"\x04peer\x18\x02 \x01(\bR\x04peer\"d\n" +
 	"\x0fRefreshResponse\x12\x1f\n" +
 	"\vsnapshot_ts\x18\x01 \x01(\x06R\n" +
 	"snapshotTs\x12\x18\n" +

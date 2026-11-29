@@ -263,3 +263,35 @@ func TestGetFeaturesMixesLocalAndRemotePartitions(t *testing.T) {
 		t.Errorf("blocks for partitions %v, want [1 2]", pids)
 	}
 }
+
+// A resync can name a partition the trainer's node does not hold, and the
+// re-read must be at a snapshot newer than the loss: the node it is attached
+// to relays RefreshSnapshot to the partition's owner, as it relays feature
+// pulls, instead of answering NOT_FOUND to a consumer that has no other node
+// to ask. A peer call for a partition the peer does not hold is still
+// NOT_FOUND, so a stale directory cannot bounce a refresh between nodes.
+func TestRefreshSnapshotReachesAPartitionOnAnotherNode(t *testing.T) {
+	c := featureClusterWith(t, WithPlacement(map[uint32][]uint64{1: {1}, 2: {2}}))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(c.Addr(1), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	client := rpc.NewSamplingClient(conn)
+	before := c.Serving(2).SnapshotTS(2)
+	resp, err := client.RefreshSnapshot(ctx, &rpc.RefreshRequest{PartitionId: 2})
+	if err != nil {
+		t.Fatalf("refresh partition 2 through node 1: %v", err)
+	}
+	if after := c.Serving(2).SnapshotTS(2); !resp.GetRebuilt() || resp.GetSnapshotTs() != after || after <= before {
+		t.Errorf("refresh through node 1: rebuilt=%v at %d; the owner's snapshot went %d -> %d",
+			resp.GetRebuilt(), resp.GetSnapshotTs(), before, after)
+	}
+	_, err = client.RefreshSnapshot(ctx, &rpc.RefreshRequest{PartitionId: 2, Peer: true})
+	if status.Code(err) != codes.NotFound {
+		t.Errorf("a peer refresh of a partition node 1 does not hold: %v, want NOT_FOUND", err)
+	}
+}

@@ -667,13 +667,16 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 		return nil, err
 	}
 	local := b.Local
+	if !local.Hosts(req.GetPartitionId()) {
+		if req.GetPeer() {
+			return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d",
+				req.GetPartitionId(), s.opts.Self)
+		}
+		return s.refreshRemote(ctx, b, req.GetPartitionId())
+	}
 	r, ok := local.(Refresher)
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "sampling: this node cannot rebuild snapshots")
-	}
-	if !local.Hosts(req.GetPartitionId()) {
-		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d",
-			req.GetPartitionId(), s.opts.Self)
 	}
 	ts, err := r.Refresh(ctx, req.GetPartitionId())
 	if errors.Is(err, ErrRefreshTooSoon) {
@@ -687,6 +690,44 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	return &rpc.RefreshResponse{SnapshotTs: ts, Rebuilt: true}, nil
+}
+
+// refreshRemote relays RefreshSnapshot to the node serving pid. A trainer
+// talks to one node, and a resync may name a partition that node does not
+// hold -- whose re-read must still be at a snapshot newer than the loss --
+// so the attached node asks the owner, the same node a sample or feature
+// pull of pid is routed to. The peer is asked as a peer: one that no longer
+// holds pid says NOT_FOUND rather than relaying again, the directory is
+// re-read, and the owner it names now is asked once more.
+func (s *Service) refreshRemote(ctx context.Context, b Binding, pid uint32) (*rpc.RefreshResponse, error) {
+	if b.Peer == nil {
+		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
+	}
+	var last error
+	for attempt := 0; attempt < 2; attempt++ {
+		node, err := b.Router.Serve(ctx, pid)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		if node == s.opts.Self {
+			return nil, status.Errorf(codes.Unavailable,
+				"sampling: partition %d is routed to this node but not open here yet", pid)
+		}
+		cl, err := b.Peer(node)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		resp, err := cl.RefreshSnapshot(ctx, &rpc.RefreshRequest{PartitionId: pid, Peer: true})
+		if err == nil {
+			return resp, nil
+		}
+		last = remoteStatus(err)
+		if status.Code(err) != codes.NotFound {
+			return nil, last
+		}
+		b.Router.Invalidate()
+	}
+	return nil, last
 }
 
 // GetFeatures streams the rows of the requested vids in one group.
