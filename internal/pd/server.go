@@ -363,3 +363,52 @@ func toStatus(err error) error {
 	}
 	return status.Error(codes.Internal, fmt.Sprintf("pd: %v", err))
 }
+
+// RegisterName returns the cluster-wide id for a catalog name, allocating
+// one on first use.
+//
+// The applied registry is checked first, so a known name costs no Raft
+// write -- every node asks once per name it meets. Otherwise the command is
+// proposed and the id is read back after THIS replica applied it: the apply
+// chose it from replicated state, so the answer is the one every replica
+// holds, including when a concurrent registration of the same name
+// committed first. A proposal lost to a leader change ends only with ctx;
+// the client's retry against the new leader is safe for the same reason.
+func (s *Server) RegisterName(ctx context.Context, req *rpc.RegisterNameRequest) (*rpc.RegisterNameResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	if err := validName(req.GetNs(), req.GetName(), req.GetWantId()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	ns, name := uint8(req.GetNs()), req.GetName()
+	if id, ok := s.n.State().NameID(ns, name); ok {
+		return &rpc.RegisterNameResponse{Id: uint32(id)}, nil
+	}
+	b, err := EncodeRegisterName(ns, name, uint16(req.GetWantId()))
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := s.n.Propose(ctx, b); err != nil {
+		if errors.Is(err, ErrNamespaceFull) {
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		}
+		return nil, toStatus(err)
+	}
+	id, ok := s.n.State().NameID(ns, name)
+	if !ok {
+		// Propose returned nil, so this replica applied the command, and an
+		// applied register_name always leaves the name registered.
+		return nil, status.Errorf(codes.Internal, "pd: %q in ns %d not registered after its apply", name, ns)
+	}
+	return &rpc.RegisterNameResponse{Id: uint32(id)}, nil
+}
+
+// GetNames returns the whole registry. Leader-only like GetDirectory: a
+// lagging follower could omit a name a RegisterName has already answered.
+func (s *Server) GetNames(_ context.Context, _ *rpc.GetNamesRequest) (*rpc.GetNamesResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	return &rpc.GetNamesResponse{Names: namesToPb(s.n.State().Names())}, nil
+}

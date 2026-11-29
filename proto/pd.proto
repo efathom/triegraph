@@ -31,7 +31,32 @@ message PdCommand {
     // where the directory has two homes for every vertex above the cut.
     ApplySplit apply_split = 6;
     ApplyMerge apply_merge = 7;
+    // register_name gives a catalog name its cluster-wide id. The id is
+    // chosen by the APPLY, from replicated state only, so every PD replica
+    // assigns the same one; and an apply that finds the name already
+    // registered keeps the existing id, so a retry or a concurrent first
+    // registration can never give one name two ids.
+    RegisterName register_name = 8;
   }
+}
+
+message RegisterName {
+  // ns is the catalog namespace, numbered as internal/catalog numbers
+  // them (1 labels, 2 edge types, 3 properties), so a catalog maps 1:1.
+  uint32 ns = 1;
+  string name = 2;
+  // want_id is honoured when non-zero and free in ns; otherwise the apply
+  // picks. It exists so a store that allocated ids before PD did (Task C3's
+  // migration) can keep them.
+  uint32 want_id = 3;
+}
+
+// Name is one registered catalog name: (ns, name) means id on every
+// partition, forever.
+message Name {
+  uint32 ns = 1;
+  string name = 2;
+  uint32 id = 3;
 }
 
 message ApplySplit {
@@ -114,6 +139,34 @@ service Pd {
   // the partition's leader, and is subject to the one-operator-per-
   // partition rule. Leader-only, like every other write.
   rpc RequestOperator(RequestOperatorRequest) returns (RequestOperatorResponse);
+
+  // RegisterName returns the cluster-wide id of a catalog name, allocating
+  // one on first use. Leader-only. Catalog ids used to be allocated per
+  // partition, so partitions -- and replicas of one partition -- disagreed
+  // on what an id meant; PD is the one allocator every partition can share.
+  rpc RegisterName(RegisterNameRequest) returns (RegisterNameResponse);
+
+  // GetNames returns every registered name. Leader-only, so it is never
+  // older than a RegisterName that has already answered.
+  rpc GetNames(GetNamesRequest) returns (GetNamesResponse);
+}
+
+message RegisterNameRequest {
+  uint32 ns = 1;
+  string name = 2;
+  // want_id: see RegisterName.want_id. The response's id says whether it
+  // was honoured.
+  uint32 want_id = 3;
+}
+
+message RegisterNameResponse {
+  uint32 id = 1;
+}
+
+message GetNamesRequest {}
+
+message GetNamesResponse {
+  repeated Name names = 1;
 }
 
 message RequestOperatorRequest {
@@ -224,6 +277,9 @@ message PdSnapshot {
   // heartbeat reporting one is a replica that has not applied the merge --
   // never a new partition -- and PD ignores it rather than resurrect it.
   repeated uint32 retired = 5;
+  // names is the catalog name registry. A restored PD without it would
+  // hand a known name a new id, or a new name a known one.
+  repeated Name names = 6;
 }
 
 message GetDirectoryRequest {}

@@ -29,9 +29,13 @@ type State struct {
 	nextPID uint32
 	// retired is every partition merged away. See PdSnapshot.retired.
 	retired map[uint32]struct{}
+	// names is the cluster-wide catalog name registry. See names.go.
+	names names
 }
 
-func NewState() *State { return &State{dir: NewDirectory(), retired: map[uint32]struct{}{}} }
+func NewState() *State {
+	return &State{dir: NewDirectory(), retired: map[uint32]struct{}{}, names: names{}}
+}
 
 // Retired reports whether pid was merged away.
 func (s *State) Retired(pid uint32) bool {
@@ -88,6 +92,17 @@ func (s *State) Apply(index uint64, data []byte) error {
 		}
 	case *rpc.PdCommand_RemoveStore:
 		delete(s.dir.Stores, c.RemoveStore)
+	case *rpc.PdCommand_RegisterName:
+		r := c.RegisterName
+		if err := validName(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
+			return raftx.Reject(err)
+		}
+		// The id is not returned: the proposer reads it back from the
+		// registry once its own replica has applied this, which is the
+		// same answer every replica holds.
+		if _, err := s.names.register(uint8(r.GetNs()), r.GetName(), uint16(r.GetWantId())); err != nil {
+			return raftx.Reject(err)
+		}
 	default:
 		return raftx.Reject(fmt.Errorf("pd: unrecognised command at index %d", index))
 	}
@@ -200,6 +215,7 @@ func (s *State) SnapshotAt() (uint64, []byte, error) {
 		Applied:   s.applied,
 		NextPid:   s.nextPID,
 		Retired:   retired,
+		Names:     namesToPb(s.names.list()),
 	})
 	return s.applied, b, err
 }
@@ -229,10 +245,21 @@ func (s *State) Restore(data []byte) error {
 	for _, pid := range snap.GetRetired() {
 		retired[pid] = struct{}{}
 	}
+	reg := names{}
+	for _, n := range snap.GetNames() {
+		// A snapshot is this build's own output, but it crosses the
+		// network; one that does not decode to a valid registry would
+		// install ids nothing can resolve.
+		if err := validName(n.GetNs(), n.GetName(), n.GetId()); err != nil || n.GetId() == 0 {
+			return fmt.Errorf("pd: snapshot holds an invalid catalog name %v: %v", n, err)
+		}
+		reg.put(uint8(n.GetNs()), n.GetName(), uint16(n.GetId()))
+	}
 	s.mu.Lock()
 	s.dir, s.watermark, s.applied = dir, snap.GetWatermark(), snap.GetApplied()
 	s.nextPID = snap.GetNextPid()
 	s.retired = retired
+	s.names = reg
 	s.mu.Unlock()
 	return nil
 }
