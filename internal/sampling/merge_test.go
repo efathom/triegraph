@@ -65,18 +65,24 @@ func (h *hostSet) Open(context.Context, uint32, []uint16) (LocalSampler, uint64,
 }
 
 // mapRouter serves each partition from the node the test names, and lists
-// the partitions the test says the directory holds.
+// the partitions (with their ranges) the test says the directory holds.
 type mapRouter struct {
 	mu          sync.Mutex
 	serve       map[uint32]uint64
-	parts       []uint32
+	ranges      map[uint32]kv.VIDRange // listed partitions
 	invalidated int
+	serves      map[uint32]int // Serve calls per partition
+}
+
+func newMapRouter() *mapRouter {
+	return &mapRouter{serve: map[uint32]uint64{}, ranges: map[uint32]kv.VIDRange{}, serves: map[uint32]int{}}
 }
 
 func (r *mapRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil }
 func (r *mapRouter) Serve(_ context.Context, pid uint32) (uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.serves[pid]++
 	n, ok := r.serve[pid]
 	if !ok {
 		return 0, errors.New("not in the directory")
@@ -88,19 +94,37 @@ func (r *mapRouter) Invalidate() {
 	defer r.mu.Unlock()
 	r.invalidated++
 }
-func (r *mapRouter) Partitions(context.Context) ([]uint32, error) {
+func (r *mapRouter) Partitions(context.Context) ([]PartitionInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.parts), nil
+	var out []PartitionInfo
+	for pid, rg := range r.ranges {
+		out = append(out, PartitionInfo{ID: pid, Range: rg})
+	}
+	slices.SortFunc(out, func(a, b PartitionInfo) int { return int(a.ID) - int(b.ID) })
+	return out, nil
 }
-func (r *mapRouter) place(pid uint32, node uint64) {
+
+// place lists pid on node with range [lo, hi).
+func (r *mapRouter) place(pid uint32, node uint64, lo, hi uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.serve[pid] = node
-	if !slices.Contains(r.parts, pid) {
-		r.parts = append(r.parts, pid)
-		slices.Sort(r.parts)
-	}
+	r.ranges[pid] = kv.VIDRange{Lo: lo, Hi: hi}
+}
+
+// drop removes pid from the directory, as a merge does.
+func (r *mapRouter) drop(pid uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.serve, pid)
+	delete(r.ranges, pid)
+}
+
+func (r *mapRouter) serveCalls(pid uint32) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.serves[pid]
 }
 
 // probe wraps a peer's client: it records every SubscribeDeltas the merger
@@ -195,15 +219,49 @@ type mergeRig struct {
 	peerHosts *hostSet
 	peer      *probe
 	router    *mapRouter
+
+	mu    sync.Mutex
+	extra map[uint64]*rigPeer // more peers, by node
 }
 
+// rigPeer is one more peer node, behind its own probe.
+type rigPeer struct {
+	hub   *deltas.Hub
+	hosts *hostSet
+	probe *probe
+}
+
+// addPeer starts another peer node hosting pids.
+func (r *mergeRig) addPeer(t *testing.T, node uint64, pids ...uint32) *rigPeer {
+	t.Helper()
+	p := &rigPeer{hub: deltas.NewHub(0), hosts: newHostSet(pids...)}
+	svc := newService(p.hosts, r.router, Options{Self: node},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: p.hub} })
+	p.probe = &probe{SamplingClient: startService(t, svc)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.extra[node] = p
+	return p
+}
+
+// testMergeTimings scales the directory timings down: the test directory
+// has no cache.
+var testMergeTimings = mergeTimings{dirEvery: 100 * time.Millisecond, dirTTL: 50 * time.Millisecond, grace: 200 * time.Millisecond}
+
 func newMergeRig(t *testing.T) *mergeRig {
+	t.Helper()
+	return newMergeRigTimed(t, testMergeTimings)
+}
+
+func newMergeRigTimed(t *testing.T, timings mergeTimings) *mergeRig {
 	t.Helper()
 	r := &mergeRig{
 		selfHub: deltas.NewHub(0), selfHosts: newHostSet(1),
 		peerHub: deltas.NewHub(0), peerHosts: newHostSet(2),
-		router: &mapRouter{serve: map[uint32]uint64{1: 1, 2: 2}, parts: []uint32{1, 2}},
+		router: newMapRouter(), extra: map[uint64]*rigPeer{},
 	}
+	r.router.place(1, 1, 0, 1000)
+	r.router.place(2, 2, 1000, 2000)
 	peerSvc := newService(r.peerHosts, r.router, Options{Self: 2},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: r.peerHub} })
 	r.peer = &probe{SamplingClient: startService(t, peerSvc)}
@@ -213,9 +271,15 @@ func newMergeRig(t *testing.T) *mergeRig {
 			if node == 2 {
 				return r.peer, nil
 			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if p := r.extra[node]; p != nil {
+				return p.probe, nil
+			}
 			return nil, status.Errorf(codes.Unavailable, "no node %d", node)
 		}
 	})
+	r.svc.merge = timings
 	r.cl = startService(t, r.svc)
 	return r
 }
@@ -401,7 +465,7 @@ func TestASplitOpensTheChildAtTheSplitTimestamp(t *testing.T) {
 	// Partition 2 splits at ts 105; its child 3 lives on the same peer and
 	// its ring is born there at the split.
 	r.peerHosts.set(3, true)
-	r.router.place(3, 2)
+	r.router.place(3, 2, 1500, 2000)
 	r.peerHub.Apply(deltas.Batch{PID: 3, TS: 105, NewestTS: 105, Topology: &deltas.Topology{Kind: deltas.TopologyBorn, Other: 2, At: 5000}})
 	r.peerHub.Apply(deltas.Batch{PID: 2, TS: 105, NewestTS: 105, Topology: &deltas.Topology{Kind: deltas.TopologySplit, Other: 3, At: 5000}})
 	rd.until(t, "the split", 5*time.Second, func(d *rpc.GraphDelta) bool {
@@ -591,7 +655,7 @@ func TestASlowSubscriberIsDroppedAndResumesLossless(t *testing.T) {
 func TestAPartitionThatLeavesEndsTheLocalStreamAfterItsLastEvent(t *testing.T) {
 	hub := deltas.NewHub(0)
 	hosts := newHostSet(2)
-	svc := newService(hosts, &mapRouter{serve: map[uint32]uint64{}}, Options{Self: 2},
+	svc := newService(hosts, newMapRouter(), Options{Self: 2},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
 	cl := startService(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -622,5 +686,205 @@ func TestAPartitionThatLeavesEndsTheLocalStreamAfterItsLastEvent(t *testing.T) {
 	}
 	if !sawMerge {
 		t.Error("the stream ended before delivering the merge recorded just after the partition left")
+	}
+}
+
+// The donor's serving peer is down across the whole merge, so its source
+// never sees MERGED_INTO. The acceptor's MERGED_FROM says where the donor
+// went; an acceptor replica (node 3) still holds the donor's ring for its
+// retention window, and the merger reads the donor's tail from there:
+// every pre-seal donor write arrives before the watermark passes it.
+func TestAMergeMissedWhileTheDonorWasDownIsCaughtUpFromTheRetainedRing(t *testing.T) {
+	r := newMergeRig(t)
+	r.peer.setRefuse(true)
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	r.router.place(1, 3, 0, 1000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	rd.within(t, 300*time.Millisecond) // the subscription has read the directory with the donor in it
+	// Node 3 applied the merge: the donor's ring keeps its tail through
+	// the event, and node 3 no longer hosts the donor.
+	n3.hub.Ring(2).Append(edgeAt(101, 101))
+	n3.hub.Ring(2).Append(edgeAt(102, 102))
+	n3.hub.Apply(deltas.Batch{PID: 2, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedInto, Other: 1}})
+	n3.hub.Apply(deltas.Batch{PID: 1, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedFrom, Other: 2}})
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	var w uint64
+	seen := map[uint64]bool{}
+	for _, d := range got {
+		w = max(w, d.GetWatermark())
+		for _, src := range srcs(t, d) {
+			if src <= w {
+				t.Errorf("the write at %d arrived after the watermark passed it (%d)", src, w)
+			}
+			seen[src] = true
+		}
+	}
+	if !seen[101] || !seen[102] {
+		t.Errorf("pre-seal donor writes seen %v, want 101 and 102 from the retained ring", seen)
+	}
+}
+
+// As above, but no node still has the donor's ring: the merger tells the
+// trainer to re-read the donor's former range from the merge on, then
+// lets the donor go.
+func TestAMergeWhoseRetainedRingIsGoneResyncsTheDonorsRange(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(2, false) // the donor is gone from its peer, ring and all
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	r.router.place(1, 3, 0, 1000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	rd.within(t, 300*time.Millisecond) // the directory has recorded the donor's range
+	n3.hub.Apply(deltas.Batch{PID: 1, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedFrom, Other: 2}})
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	var w uint64
+	resynced := false
+	for _, d := range got {
+		if d.GetResync() && d.GetPartitionId() == 2 {
+			if w > 110 {
+				t.Errorf("the donor's resync came after the watermark passed the merge (%d)", w)
+			}
+			if rg := d.GetRange(); rg.GetLo() != 1000 || rg.GetHi() != 2000 || d.GetSnapshotTs() < 110 {
+				t.Errorf("donor resync %v, want range [1000,2000) from a snapshot at or after the merge at 110", d)
+			}
+			resynced = true
+		}
+		w = max(w, d.GetWatermark())
+	}
+	if !resynced {
+		t.Errorf("no resync for the donor whose tail no node holds: %v", got)
+	}
+}
+
+// A partition the directory starts listing mid-stream counts toward the
+// watermark from the moment it is listed, at the cursor it will open
+// from, not only once its source is up.
+func TestAPartitionTheDirectoryListsHoldsTheWatermarkUntilItIsOpened(t *testing.T) {
+	timings := testMergeTimings
+	timings.grace = time.Second // listed, read, and still not opened for a while
+	r := newMergeRigTimed(t, timings)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	r.selfHub.Ring(1).Append(edgeAt(110, 110))
+	r.peerHub.Ring(2).Append(edgeAt(110, 1110))
+	got := rd.until(t, "watermark 110", 5*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 110 })
+	r.peerHosts.set(3, true)
+	r.peerHub.Ring(3).Append(edgeAt(130, 1530))
+	r.peerHub.Apply(deltas.Batch{PID: 3, TS: 150, NewestTS: 150})
+	r.router.place(3, 2, 1500, 2000)
+	time.Sleep(3 * timings.dirEvery) // read, listed, inside the grace
+	r.selfHub.Ring(1).Append(edgeAt(150, 150))
+	r.peerHub.Ring(2).Append(edgeAt(150, 1150))
+	got = append(got, rd.until(t, "watermark 150", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 150 })...)
+	seen := false
+	for _, d := range got {
+		seen = seen || slices.Contains(srcs(t, d), 1530)
+		if w := d.GetWatermark(); w >= 130 && !seen {
+			t.Fatalf("the watermark reached %d before the listed partition's write at 130 arrived", w)
+		}
+	}
+}
+
+// Until a directory read that began a cache TTL after the subscription,
+// the watermark does not pass since_ts: an earlier read may predate a
+// partition PD has only just adopted.
+func TestTheWatermarkWaitsForADirectoryReadPastTheCacheTTL(t *testing.T) {
+	timings := testMergeTimings
+	timings.dirTTL = 600 * time.Millisecond
+	r := newMergeRigTimed(t, timings)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	r.selfHub.Ring(1).Append(edgeAt(150, 150))
+	r.peerHub.Ring(2).Append(edgeAt(150, 1150))
+	rd.until(t, "watermark 150", 5*time.Second, func(d *rpc.GraphDelta) bool {
+		if w := d.GetWatermark(); w > 100 && time.Since(start) < timings.dirTTL {
+			t.Fatalf("watermark %d %s into the subscription, before a read past the %s TTL", w, time.Since(start), timings.dirTTL)
+		}
+		return d.GetWatermark() >= 150
+	})
+}
+
+// One partition leaving a node ends that node's grouped stream; its
+// neighbour stays on the node it was streaming from -- the directory is
+// not asked about it, and it does not resync -- while the departed one is
+// found on its new node.
+func TestAPartitionLeavingANodeKeepsItsNeighbourOnThatNode(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(3, true)
+	r.router.place(2, 2, 1000, 1500)
+	r.router.place(3, 2, 1500, 2000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{2, 3}})
+	r.peerHub.Ring(2).Append(edgeAt(101, 1101))
+	r.peerHub.Ring(3).Append(edgeAt(102, 1502))
+	got := rd.until(t, "both partitions", 5*time.Second, hasSrc(t, 1502))
+	if reqs := r.peer.requests(); len(reqs) != 1 || !slices.Equal(reqs[0].GetPartitionIds(), []uint32{2, 3}) {
+		t.Fatalf("peer subscriptions %v, want one covering both", reqs)
+	}
+	serves := r.router.serveCalls(2)
+	// 3 moves to this node; the directory now names a dead node for 2, so
+	// a re-route of 2 through it would stall.
+	r.selfHosts.set(3, true)
+	r.selfHub.Ring(3).Append(edgeAt(103, 1503))
+	r.router.place(3, 1, 1500, 2000)
+	r.router.place(2, 7, 1000, 1500)
+	r.peerHosts.set(3, false)
+	r.peerHub.Ring(2).Append(edgeAt(104, 1104))
+	r.selfHub.Ring(3).Append(edgeAt(105, 1505))
+	got = append(got, rd.until(t, "the moved partition on its new node", 10*time.Second, hasSrc(t, 1505))...)
+	// The neighbour, still streaming, moves the watermark past both.
+	r.peerHub.Ring(2).Append(edgeAt(106, 1106))
+	got = append(got, rd.until(t, "watermark 105", 10*time.Second, func(d *rpc.GraphDelta) bool {
+		return d.GetWatermark() >= 105
+	})...)
+	seen := map[uint64]bool{}
+	for _, d := range got {
+		if d.GetResync() {
+			t.Errorf("a resync after the move: %v", d)
+		}
+		for _, src := range srcs(t, d) {
+			seen[src] = true
+		}
+	}
+	for _, src := range []uint64{1101, 1502, 1503, 1104, 1505, 1106} {
+		if !seen[src] {
+			t.Errorf("write %d lost (seen %v)", src, seen)
+		}
+	}
+	if n := r.router.serveCalls(2); n != serves {
+		t.Errorf("the neighbour was re-routed through the directory (%d Serve calls after the move)", n-serves)
+	}
+}
+
+// An explicitly named partition the directory has never listed ends the
+// stream NOT_FOUND once a directory read confirms it, rather than holding
+// the watermark forever.
+func TestAnExplicitPartitionTheDirectoryNeverListedEndsTheStream(t *testing.T) {
+	r := newMergeRig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{9}})
+	select {
+	case err := <-rd.err:
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("stream ended %v, want NOT_FOUND", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a partition no directory read lists held the stream open")
 	}
 }

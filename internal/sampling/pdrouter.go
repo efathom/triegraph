@@ -1,6 +1,7 @@
 package sampling
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -69,15 +70,15 @@ func serveFrom(p pd.PartitionMeta) uint64 {
 
 func (r *pdRouter) Invalidate() { r.pc.InvalidateDirectory() }
 
-func (r *pdRouter) Partitions(ctx context.Context) ([]uint32, error) {
+func (r *pdRouter) Partitions(ctx context.Context) ([]PartitionInfo, error) {
 	d, err := r.pc.Directory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]uint32, 0, len(d.Partitions))
-	for pid := range d.Partitions {
-		out = append(out, pid)
+	out := make([]PartitionInfo, 0, len(d.Partitions))
+	for pid, p := range d.Partitions {
+		out = append(out, PartitionInfo{ID: pid, Range: p.Range})
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b PartitionInfo) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
 }

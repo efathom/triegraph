@@ -17,6 +17,12 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// DefaultDirectoryTTL is DirectoryTTL when none is given: the store
+// heartbeat interval, the rate at which PD's own picture can change. A
+// reader that must not act on a directory older than its own start (the
+// merged delta stream) waits this long for a read it can trust.
+const DefaultDirectoryTTL = 5 * time.Second
+
 // ClientOptions tunes the client.
 type ClientOptions struct {
 	// Timeout bounds each individual RPC. Every call needs one — spec §11.4
@@ -66,7 +72,7 @@ func (o ClientOptions) withDefaults() ClientOptions {
 		o.Timeout = 3 * time.Second
 	}
 	if o.DirectoryTTL == 0 {
-		o.DirectoryTTL = 5 * time.Second
+		o.DirectoryTTL = DefaultDirectoryTTL
 	}
 	if o.DirectoryRetryInterval == 0 {
 		o.DirectoryRetryInterval = time.Second

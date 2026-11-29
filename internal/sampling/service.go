@@ -133,6 +133,7 @@ type Service struct {
 	rpc.UnimplementedSamplingServer
 	opts  Options
 	quota *Quota
+	merge mergeTimings // the merged delta stream's directory timings
 
 	mu sync.RWMutex
 	b  Binding
@@ -142,7 +143,7 @@ func NewService(opts Options) *Service {
 	if opts.MaxDraws <= 0 {
 		opts.MaxDraws = DefaultMaxDraws
 	}
-	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws)}
+	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws), merge: defaultMergeTimings}
 }
 
 // Bind attaches what the service samples from. May be called again to

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 )
 
@@ -17,9 +18,18 @@ type Router interface {
 	Serve(ctx context.Context, pid uint32) (uint64, error)
 	// Invalidate drops any cached directory, after a stale route.
 	Invalidate()
-	// Partitions lists every partition in the cluster, ascending: what a
-	// subscription with no partition_ids covers, wherever they live.
-	Partitions(ctx context.Context) ([]uint32, error)
+	// Partitions lists every partition in the cluster with its vid range,
+	// ascending by id: what a subscription with no partition_ids covers,
+	// wherever they live. The ranges let the merged delta stream name the
+	// vids a merged-away partition held when it must tell a trainer to
+	// re-read them.
+	Partitions(ctx context.Context) ([]PartitionInfo, error)
+}
+
+// PartitionInfo is one partition as the directory lists it.
+type PartitionInfo struct {
+	ID    uint32
+	Range kv.VIDRange
 }
 
 // bucket is one partition's share of a frontier, each vertex with the

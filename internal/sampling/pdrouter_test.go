@@ -46,8 +46,9 @@ func TestPDRouterPrefersLearnerThenLeaderThenLowestVoter(t *testing.T) {
 	if _, err := r.Route(ctx, 1000); err == nil {
 		t.Error("an uncovered vid routed")
 	}
-	if pids, err := r.Partitions(ctx); err != nil || !slices.Equal(pids, []uint32{1, 2, 3}) {
-		t.Errorf("Partitions = %v, %v; want every partition in the directory, ascending", pids, err)
+	want := []PartitionInfo{{1, kv.VIDRange{Lo: 0, Hi: 100}}, {2, kv.VIDRange{Lo: 100, Hi: 200}}, {3, kv.VIDRange{Lo: 200, Hi: 300}}}
+	if parts, err := r.Partitions(ctx); err != nil || !slices.Equal(parts, want) {
+		t.Errorf("Partitions = %v, %v; want every partition in the directory with its range, ascending", parts, err)
 	}
 	r.Invalidate()
 	if src.invalidated != 1 {

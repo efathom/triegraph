@@ -26,7 +26,9 @@ type oneRouter struct{}
 func (oneRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil }
 func (oneRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
 func (oneRouter) Invalidate()                                   {}
-func (oneRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1}, nil }
+func (oneRouter) Partitions(context.Context) ([]sampling.PartitionInfo, error) {
+	return []sampling.PartitionInfo{{ID: 1, Range: kv.VIDRange{Hi: ^uint64(0)}}}, nil
+}
 
 // The Python sidecar, against a real node: features it reads through the
 // mapped group file equal what this test wrote, its tensors point into the

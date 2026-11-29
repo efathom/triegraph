@@ -49,7 +49,9 @@ type benchRouter struct{ pid uint32 }
 func (r benchRouter) Route(context.Context, uint64) (uint32, error) { return r.pid, nil }
 func (r benchRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
 func (r benchRouter) Invalidate()                                   {}
-func (r benchRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{r.pid}, nil }
+func (r benchRouter) Partitions(context.Context) ([]sampling.PartitionInfo, error) {
+	return []sampling.PartitionInfo{{ID: r.pid, Range: kv.VIDRange{Hi: ^uint64(0)}}}, nil
+}
 
 // sample is the NFR-7 measurement (design 2026-09-12): mini-batches of
 // GraphSAGE-style neighbour samples through the real service over a

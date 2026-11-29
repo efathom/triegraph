@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/kv"
+	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 )
 
@@ -25,30 +28,47 @@ const (
 	mergeBackoffMax = 5 * time.Second
 	// mergeDirectoryEvery is the directory re-read: the directory cache's
 	// own TTL, so a re-read sooner would mostly see the same cache.
-	mergeDirectoryEvery = 5 * time.Second
+	mergeDirectoryEvery = pd.DefaultDirectoryTTL
 	// mergeWatermarkEvery is the idle watermark: a trainer whose stream is
 	// quiet still hears, once a second, that it has missed nothing.
 	mergeWatermarkEvery = time.Second
 	// mergeNewPartitionGrace is how long a partition the directory shows
-	// must stay uncovered before it is opened from since_ts. A split child
-	// usually reaches the directory after the parent's stream reports the
-	// split (PD learns it from a heartbeat), but not always: opened from
-	// the directory first, the child would resync -- a full re-read of its
-	// range -- instead of starting at the split, which costs nothing.
+	// must stay uncovered before it is opened from since_ts; a directory
+	// read is scheduled for when it expires. A split child usually reaches
+	// the directory after the parent's stream reports the split (PD learns
+	// it from a heartbeat), but not always: opened from the directory
+	// first, the child would resync -- a full re-read of its range --
+	// instead of starting at the split, which costs nothing.
 	mergeNewPartitionGrace = time.Second
-	// mergeGoneReads is how many directory reads in a row a partition that
-	// was listed and has no source must be missing from before the merger
-	// stops waiting for it.
-	mergeGoneReads = 3
+	// mergeStickyFailures is how many failures in a row, other than a
+	// refusal, a partition's node may have before the partition is
+	// re-routed: a node that is merely slow to come back keeps its
+	// partitions (and their rings) rather than sending them to a replica
+	// whose ring may have been born later.
+	mergeStickyFailures = 3
 	// mergeCallTimeout bounds one directory call, so a stuck PD cannot
-	// stall the stream it serves.
+	// stall routing.
 	mergeCallTimeout = 2 * time.Second
+	// mergeRouteParallel bounds the directory lookups in flight at once.
+	mergeRouteParallel = 8
 	// mergeQueue is how many deltas the sources may have read ahead of the
 	// subscriber; past it they block, which is the backpressure.
 	mergeQueue = 64
 )
 
-// mergePart is the merger's state for one subscribed partition.
+// mergeTimings are the merged stream's directory timings, on the Service so
+// a test with an uncached directory can shrink them.
+type mergeTimings struct {
+	dirEvery time.Duration // the periodic directory re-read
+	// dirTTL is the directory cache's TTL: a read that began this long
+	// after the subscription cannot predate anything PD knew when it began.
+	dirTTL time.Duration
+	grace  time.Duration // mergeNewPartitionGrace
+}
+
+var defaultMergeTimings = mergeTimings{dirEvery: mergeDirectoryEvery, dirTTL: pd.DefaultDirectoryTTL, grace: mergeNewPartitionGrace}
+
+// mergePart is the merger's state for one followed partition.
 type mergePart struct {
 	// cursor is the closed_ts delivered: everything at or before it has
 	// gone to the subscriber. A source is (re)opened from here.
@@ -56,18 +76,33 @@ type mergePart struct {
 	// held is the partition's contribution to the watermark: cursor,
 	// except just after a resync, which holds it at the snapshot the
 	// subscriber re-reads from.
-	held  uint64
-	src   *mergeSource // nil while waiting to be opened
-	due   time.Time    // when to open, while src is nil
-	fails int          // consecutive failures, for the backoff
-	// merged: a MERGED_INTO was seen at mergedAt, into acceptor. Nothing
-	// later can arrive on this partition; it retires once the acceptor
-	// has delivered past mergedAt.
-	merged   bool
-	mergedAt uint64
-	acceptor uint32
-	listed   bool // seen in the directory
-	absent   int  // directory reads in a row it was missing from
+	held    uint64
+	src     *mergeSource // nil while waiting to be opened
+	due     time.Time    // when to open, while src is nil
+	routing bool         // a route lookup for it is in flight
+	fails   int          // consecutive failures, for the backoff
+
+	// Routing is sticky: node is where its last source ran, and it is
+	// opened there again while that node neither refuses it nor fails
+	// mergeStickyFailures times in a row.
+	node    uint64
+	unavail int
+	avoid   map[uint64]bool // nodes that refused it since it last delivered
+	solo    bool            // opened on a stream of its own
+
+	// merged: its own stream delivered MERGED_INTO at mergedAt, into
+	// acceptor. Nothing later can arrive; it retires once the acceptor has
+	// delivered past mergedAt. mergeKnown without merged: the acceptor
+	// (MERGED_FROM, at mergedAt) or the directory (mergedAt 0) said so
+	// first, and the donor's tail is still to be read.
+	merged     bool
+	mergeKnown bool
+	mergedAt   uint64
+	acceptor   uint32
+
+	explicit bool        // named in partition_ids
+	rng      kv.VIDRange // the range the directory last listed it with
+	hasRange bool
 }
 
 // mergeSource is one stream feeding the merger: this node's own rings, or
@@ -86,6 +121,29 @@ type mergeMsg struct {
 	err error // the source ended; d is nil
 }
 
+// routeAsk is what a route lookup needs to know about a partition, copied
+// out of the loop's state.
+type routeAsk struct {
+	pid      uint32
+	sticky   uint64 // 0: none, or not to be trusted any more
+	avoid    map[uint64]bool
+	acceptor uint32 // set for a donor whose acceptor is known
+}
+
+type routeRes struct {
+	pid  uint32
+	node uint64
+	err  error
+	// exhausted: every place the partition could be read from refused it
+	// or is unknown to the directory.
+	exhausted bool
+}
+
+type dirRead struct {
+	infos   []PartitionInfo // nil: the read failed
+	started time.Time
+}
+
 type merger struct {
 	s    *Service
 	b    Binding
@@ -94,17 +152,30 @@ type merger struct {
 	ctx  context.Context
 	wg   *sync.WaitGroup
 	msgs chan mergeMsg
+	t    mergeTimings
 
 	all     bool // no partition_ids: follow the directory
+	start   time.Time
 	parts   map[uint32]*mergePart
 	retired map[uint32]bool
 	// uncovered is when the directory first showed each partition that no
-	// source covers.
+	// source covers; such a partition counts toward the watermark at
+	// since_ts, where it will be opened.
 	uncovered map[uint32]time.Time
+	listed    map[uint32]bool // ever seen in the directory
+	// confirmed: a directory read that began a cache TTL after the
+	// subscription has come back. Before it, the set of partitions may
+	// lack one PD had only just adopted, so the watermark stays at
+	// since_ts.
+	confirmed bool
 
-	dirResults chan []uint32
+	dirResults chan dirRead
 	dirBusy    bool
-	dirAgain   bool // a topology event arrived while a read was in flight
+	dirAgain   bool      // another read is wanted once the one in flight is back
+	extraRead  time.Time // an extra directory read is due then (zero: none)
+
+	routed      chan []routeRes
+	routingBusy bool
 
 	sentW    uint64
 	lastSent time.Time
@@ -114,8 +185,8 @@ type merger struct {
 // partition (the local ring if this node hosts it, else the serving peer's
 // own stream), each partition's deltas forwarded in that partition's
 // order, split children and merge acceptors followed as their events
-// arrive, and a watermark -- the least closed_ts any subscribed partition
-// has delivered -- sent whenever it rises and every second while idle.
+// arrive, and a watermark -- the least closed_ts any followed partition has
+// delivered -- sent whenever it rises and every second while idle.
 //
 // Delivery is at least once after the watermark: a source that breaks is
 // reopened at the partition's cursor, so the subscriber may see a change
@@ -125,48 +196,62 @@ type merger struct {
 // One goroutine (this one) owns every piece of state; sources only read
 // and hand messages over, so a slow subscriber backs up into the bounded
 // queue and stops them, and dropping it (send failing) cancels every
-// source before this returns.
+// source before this returns. Directory reads and route lookups run off
+// this goroutine and hand their answers back the same way.
 func (s *Service) mergedDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubscription, send func(*rpc.GraphDelta) error) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	m := &merger{
-		s: s, b: b, req: req, send: send, ctx: ctx, wg: &wg,
+		s: s, b: b, req: req, send: send, ctx: ctx, wg: &wg, t: s.merge,
 		msgs:       make(chan mergeMsg, mergeQueue),
 		all:        len(req.GetPartitionIds()) == 0,
+		start:      time.Now(),
 		parts:      map[uint32]*mergePart{},
 		retired:    map[uint32]bool{},
 		uncovered:  map[uint32]time.Time{},
-		dirResults: make(chan []uint32, 1),
+		listed:     map[uint32]bool{},
+		dirResults: make(chan dirRead, 1),
+		routed:     make(chan []routeRes, 1),
 		sentW:      req.GetSinceTs(),
 		lastSent:   time.Now(),
 	}
-	pids := req.GetPartitionIds()
+	dctx, dcancel := context.WithTimeout(ctx, mergeCallTimeout)
+	infos, err := b.Router.Partitions(dctx)
+	dcancel()
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "sampling: list the cluster's partitions: %v", err)
+	}
 	if m.all {
-		dctx, dcancel := context.WithTimeout(ctx, mergeCallTimeout)
-		var err error
-		pids, err = b.Router.Partitions(dctx)
-		dcancel()
-		if err != nil {
-			return status.Errorf(codes.Unavailable, "sampling: list the cluster's partitions: %v", err)
+		for _, in := range infos {
+			m.add(in.ID, req.GetSinceTs())
+		}
+	} else {
+		for _, pid := range req.GetPartitionIds() {
+			if m.parts[pid] == nil {
+				m.add(pid, req.GetSinceTs())
+				m.parts[pid].explicit = true
+			}
 		}
 	}
-	for _, pid := range pids {
-		if m.parts[pid] == nil {
-			m.add(pid, req.GetSinceTs())
-			m.parts[pid].listed = m.all
-		}
+	if err := m.applyDirectory(dirRead{infos: infos, started: m.start}); err != nil {
+		return err
 	}
-	dirTick := time.NewTicker(mergeDirectoryEvery)
+	// The read that can confirm the set: one that begins a TTL from now.
+	m.wantRead(m.start.Add(m.t.dirTTL))
+	dirTick := time.NewTicker(m.t.dirEvery)
 	defer dirTick.Stop()
 	wmTick := time.NewTicker(mergeWatermarkEvery)
 	defer wmTick.Stop()
-	openTimer := time.NewTimer(0)
-	defer openTimer.Stop()
+	wake := time.NewTimer(0)
+	defer wake.Stop()
 	for {
 		next := m.openDue()
-		openTimer.Reset(time.Until(next))
+		if !m.extraRead.IsZero() && m.extraRead.Before(next) {
+			next = m.extraRead
+		}
+		wake.Reset(time.Until(next))
 		select {
 		case <-ctx.Done():
 			return status.FromContextError(ctx.Err()).Err()
@@ -174,17 +259,31 @@ func (s *Service) mergedDeltas(ctx context.Context, b Binding, req *rpc.DeltaSub
 			if err := m.handle(msg); err != nil {
 				return err
 			}
-		case <-openTimer.C:
+		case res := <-m.routed:
+			if err := m.handleRouted(res); err != nil {
+				return err
+			}
+		case <-wake.C:
 		case <-dirTick.C:
 			m.readDirectory()
-		case ids := <-m.dirResults:
-			m.applyDirectory(ids)
+		case r := <-m.dirResults:
+			m.dirBusy = false
+			if err := m.applyDirectory(r); err != nil {
+				return err
+			}
+			if m.dirAgain {
+				m.readDirectory()
+			}
 		case <-wmTick.C:
 			if time.Since(m.lastSent) >= mergeWatermarkEvery && m.sentW > 0 {
 				if err := m.emit(&rpc.GraphDelta{Watermark: m.sentW}); err != nil {
 					return err
 				}
 			}
+		}
+		if !m.extraRead.IsZero() && !time.Now().Before(m.extraRead) {
+			m.extraRead = time.Time{}
+			m.readDirectory()
 		}
 		if err := m.advanceWatermark(); err != nil {
 			return err
@@ -203,40 +302,68 @@ func (m *merger) emit(d *rpc.GraphDelta) error {
 	return m.send(d)
 }
 
-// openDue opens a source for every partition due one, grouped so each
-// node gets one stream per cursor, and returns when the next waiting
-// partition is due (far off when none is). Partitions sharing a stream
-// must share a cursor: a stream opened at the lowest of several would
-// report a resync for a partition whose own cursor its ring still covers.
+// wantRead asks for a directory read at t (the earliest asked wins).
+func (m *merger) wantRead(t time.Time) {
+	if m.extraRead.IsZero() || t.Before(m.extraRead) {
+		m.extraRead = t
+	}
+}
+
+// openDue hands every partition due a source to one batch of route
+// lookups, and returns when the next waiting partition is due (far off
+// when none is). A batch already in flight makes the rest wait for it: its
+// answer comes back through m.routed and the loop calls this again.
 func (m *merger) openDue() time.Time {
 	now := time.Now()
 	next := now.Add(time.Hour)
-	type key struct {
-		node   uint64
-		cursor uint64
+	if m.routingBusy {
+		return next
 	}
-	groups := map[key][]uint32{}
+	var asks []routeAsk
 	for pid, p := range m.parts {
-		if p.src != nil || p.merged {
+		if p.src != nil || p.merged || p.routing {
 			continue
 		}
 		if p.due.After(now) {
 			next = minTime(next, p.due)
 			continue
 		}
-		node, err := m.route(pid)
-		if err != nil {
-			m.backoff(pid, p, err)
-			next = minTime(next, p.due)
-			continue
+		a := routeAsk{pid: pid, avoid: maps.Clone(p.avoid)}
+		if p.unavail < mergeStickyFailures {
+			a.sticky = p.node
 		}
-		k := key{node, p.cursor}
-		groups[k] = append(groups[k], pid)
+		if p.mergeKnown {
+			a.acceptor = p.acceptor
+		}
+		p.routing = true
+		asks = append(asks, a)
 	}
-	for k, pids := range groups {
-		slices.Sort(pids)
-		m.open(k.node, k.cursor, pids)
+	if len(asks) == 0 {
+		return next
 	}
+	m.routingBusy = true
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		res := make([]routeRes, len(asks))
+		sem := make(chan struct{}, mergeRouteParallel)
+		var wg sync.WaitGroup
+		for i, a := range asks {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				node, exhausted, err := m.route(a)
+				res[i] = routeRes{pid: a.pid, node: node, err: err, exhausted: exhausted}
+			}()
+		}
+		wg.Wait()
+		select {
+		case m.routed <- res:
+		case <-m.ctx.Done():
+		}
+	}()
 	return next
 }
 
@@ -247,31 +374,134 @@ func minTime(a, b time.Time) time.Time {
 	return a
 }
 
-// route is the node to stream pid from: this one when it hosts pid (its
-// ring is as good as any replica's and costs no network), else the one
-// the directory serves pid from.
-func (m *merger) route(pid uint32) (uint64, error) {
+// route is the node to stream a partition from, in order of preference:
+//
+//  1. the node it last streamed from (sticky: its ring is the one the
+//     cursor came from, and a neighbour's departure is no reason to move);
+//  2. this node, when it hosts the partition (no network);
+//  3. for a donor whose acceptor is known, where the acceptor is served:
+//     an acceptor replica keeps the donor's group and ring for its
+//     retention window, so the donor's tail is still there;
+//  4. this node, when it still has the partition's ring (a partition that
+//     left, or a retained donor);
+//  5. where the directory serves it.
+//
+// A node that refused the partition since it last delivered is skipped.
+// exhausted reports that nowhere is left. Runs off the merge loop: it may
+// wait on the directory.
+func (m *merger) route(a routeAsk) (node uint64, exhausted bool, err error) {
 	self := m.s.opts.Self
-	if m.b.Local.Hosts(pid) {
-		return self, nil
+	ok := func(n uint64) bool { return n != 0 && !a.avoid[n] }
+	hasRing := func() bool { return slices.Contains(m.b.Deltas.Partitions(), a.pid) }
+	if ok(a.sticky) {
+		return a.sticky, false, nil
+	}
+	if ok(self) && m.b.Local.Hosts(a.pid) {
+		return self, false, nil
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, mergeCallTimeout)
 	defer cancel()
-	node, err := m.b.Router.Serve(ctx, pid)
+	if a.acceptor != 0 {
+		if n, err := m.b.Router.Serve(ctx, a.acceptor); err == nil && ok(n) && (n != self || hasRing()) {
+			return m.peerOK(n)
+		}
+	}
+	if ok(self) && hasRing() {
+		return self, false, nil
+	}
+	n, err := m.b.Router.Serve(ctx, a.pid)
 	if err != nil {
-		m.b.Router.Invalidate()
-		return 0, err
+		return 0, true, err
 	}
-	if node == self || node == 0 {
-		// The directory says here (or nowhere), but this node does not
-		// host it: the directory is behind.
-		m.b.Router.Invalidate()
-		return 0, status.Errorf(codes.NotFound, "sampling: the directory serves partition %d from node %d, which does not host it", pid, node)
+	if !ok(n) || (n == self && !hasRing()) {
+		return 0, true, status.Errorf(codes.NotFound,
+			"sampling: partition %d: every node it could be read from refused it", a.pid)
 	}
-	if m.b.Peer == nil {
-		return 0, status.Errorf(codes.Unavailable, "sampling: partition %d is on node %d and this node has no peers", pid, node)
+	return m.peerOK(n)
+}
+
+func (m *merger) peerOK(n uint64) (uint64, bool, error) {
+	if n != m.s.opts.Self && m.b.Peer == nil {
+		return 0, false, status.Errorf(codes.Unavailable, "sampling: node %d is a peer and this node has no peers", n)
 	}
-	return node, nil
+	return n, false, nil
+}
+
+// handleRouted opens sources for a batch of route answers, grouped so each
+// node gets one stream per cursor. Partitions sharing a stream must share
+// a cursor: a stream opened at the lowest of several would report a
+// resync for a partition whose own cursor its ring still covers. A solo
+// partition (one whose shared stream was refused) gets a stream of its
+// own, so a refusal names it.
+func (m *merger) handleRouted(res []routeRes) error {
+	m.routingBusy = false
+	type key struct {
+		node   uint64
+		cursor uint64
+		solo   uint32
+	}
+	groups := map[key][]uint32{}
+	for _, r := range res {
+		p := m.parts[r.pid]
+		if p == nil {
+			continue
+		}
+		p.routing = false
+		if p.src != nil || p.merged {
+			continue
+		}
+		if r.err != nil {
+			if r.exhausted {
+				if p.mergeKnown && p.mergedAt > 0 {
+					if err := m.lose(r.pid, p); err != nil {
+						return err
+					}
+					continue
+				}
+				// Start over: a node that refused may have it by now.
+				p.avoid = nil
+			}
+			m.backoff(r.pid, p, r.err)
+			continue
+		}
+		k := key{node: r.node, cursor: p.cursor}
+		if p.solo {
+			k.solo = r.pid
+		}
+		groups[k] = append(groups[k], r.pid)
+	}
+	for k, pids := range groups {
+		slices.Sort(pids)
+		m.open(k.node, k.cursor, pids)
+	}
+	return nil
+}
+
+// lose gives up on reading a merged-away donor's tail -- no node holds its
+// ring any more, or the ring that does has lapped -- and tells the
+// subscriber to re-read the donor's former range instead, from a snapshot
+// at or after the merge: by then the rows are the acceptor's, and every
+// change to them after the merge arrives on the acceptor's stream. The
+// donor then retires; the acceptor, which is followed, holds the
+// watermark.
+func (m *merger) lose(pid uint32, p *mergePart) error {
+	rg := &rpc.VidRange{}
+	if p.hasRange {
+		hi := p.rng.Hi
+		if hi == ^uint64(0) {
+			hi = 0 // the wire's "unbounded"
+		}
+		rg = &rpc.VidRange{Lo: p.rng.Lo, Hi: hi}
+	}
+	log.Printf("sampling: merged deltas: partition %d merged into %d at %d and its tail after %d is unreadable; "+
+		"telling the subscriber to re-read [%d,%d)", pid, p.acceptor, p.mergedAt, p.cursor, rg.GetLo(), rg.GetHi())
+	if err := m.emit(&rpc.GraphDelta{
+		Ts: p.mergedAt, PartitionId: pid, Resync: true, SnapshotTs: p.mergedAt, ClosedTs: p.mergedAt, Range: rg,
+	}); err != nil {
+		return err
+	}
+	m.retire(pid)
+	return nil
 }
 
 func (m *merger) backoff(pid uint32, p *mergePart, err error) {
@@ -289,7 +519,11 @@ func (m *merger) open(node uint64, cursor uint64, pids []uint32) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	src := &mergeSource{node: node, pids: pids, cancel: cancel}
 	for _, pid := range pids {
-		m.parts[pid].src = src
+		p := m.parts[pid]
+		p.src = src
+		if p.node != node {
+			p.node, p.unavail = node, 0
+		}
 	}
 	sub := &rpc.DeltaSubscription{
 		SinceTs: cursor, PartitionIds: pids, FeatureGroups: m.req.GetFeatureGroups(), Local: true,
@@ -351,22 +585,7 @@ func (m *merger) handle(msg mergeMsg) error {
 		return nil // cancelled: its partitions moved on
 	}
 	if msg.err != nil {
-		src.done = true
-		src.cancel()
-		code := status.Code(msg.err)
-		if code == codes.NotFound || code == codes.OutOfRange {
-			m.b.Router.Invalidate()
-		}
-		for _, pid := range src.pids {
-			p := m.parts[pid]
-			if p == nil || p.src != src {
-				continue
-			}
-			p.src = nil
-			if !p.merged {
-				m.backoff(pid, p, msg.err)
-			}
-		}
+		m.broken(src, msg.err)
 		return nil
 	}
 	d := msg.d
@@ -375,7 +594,16 @@ func (m *merger) handle(msg mergeMsg) error {
 	if p == nil || p.src != src {
 		return nil
 	}
-	p.fails = 0
+	p.fails, p.unavail, p.avoid = 0, 0, nil
+	if d.GetResync() && p.mergeKnown && p.mergedAt > 0 && !p.merged {
+		// The donor's retained ring lapped (or was reset) before its tail
+		// was read: what it would re-read is the donor's range, now on the
+		// acceptor, which lose names.
+		src.done = true
+		src.cancel()
+		m.requeue(src, pid)
+		return m.lose(pid, p)
+	}
 	content := d.GetResync() || d.GetTopology() != nil ||
 		len(d.GetInserted())+len(d.GetDeleted())+len(d.GetFeatures()) > 0
 	// A delta at or before the cursor was delivered before the source
@@ -393,18 +621,75 @@ func (m *merger) handle(msg mergeMsg) error {
 	p.cursor = max(p.cursor, d.GetClosedTs())
 	p.held = p.cursor
 	if d.GetResync() {
-		// The subscriber re-reads the partition at snapshot_ts: until
-		// then, that is as far as it can be said to have the partition.
+		// What the subscriber has of the partition is the re-read at
+		// snapshot_ts. (A subscriber that disconnects before finishing the
+		// re-read resumes from min(watermark, snapshot_ts): see the
+		// resync field's contract.)
 		p.held = min(p.cursor, d.GetSnapshotTs())
 	}
 	m.retireMerged()
 	return nil
 }
 
+// broken handles a source that ended. A refusal (NOT_FOUND, OUT_OF_RANGE)
+// of a stream shared by several partitions does not say which one left,
+// so each is reopened alone on the same node, where the one that left is
+// refused again by name; a refusal of a solo stream rules that node out
+// for its partition. Anything else is the node failing, retried there
+// with backoff until mergeStickyFailures.
+func (m *merger) broken(src *mergeSource, err error) {
+	src.done = true
+	src.cancel()
+	code := status.Code(err)
+	refused := code == codes.NotFound || code == codes.OutOfRange
+	if refused {
+		m.b.Router.Invalidate()
+	}
+	var live []uint32
+	for _, pid := range src.pids {
+		if p := m.parts[pid]; p != nil && p.src == src {
+			live = append(live, pid)
+		}
+	}
+	for _, pid := range live {
+		p := m.parts[pid]
+		p.src = nil
+		if p.merged {
+			continue // its tail is read: nothing more will come
+		}
+		switch {
+		case refused && len(live) > 1:
+			p.solo = true
+			p.due = time.Now()
+		case refused:
+			if p.avoid == nil {
+				p.avoid = map[uint64]bool{}
+			}
+			p.avoid[src.node] = true
+			p.due = time.Now()
+		default:
+			p.unavail++
+			m.backoff(pid, p, err)
+		}
+	}
+}
+
+// requeue puts the partitions of a cancelled source, other than except,
+// back to be opened on the same node.
+func (m *merger) requeue(src *mergeSource, except uint32) {
+	for _, pid := range src.pids {
+		if p := m.parts[pid]; pid != except && p != nil && p.src == src {
+			p.src, p.due = nil, time.Now()
+		}
+	}
+}
+
 // follow acts on a topology event: a split's child is followed from the
 // split itself, which the subscriber has seen every row of under the
 // parent; a merge's acceptor is followed (from since_ts, if it was not
-// subscribed: its own rows are new to the subscriber) and the donor ends.
+// subscribed: its own rows are new to the subscriber) and the donor ends
+// once its tail is read. The acceptor's side of a merge also says where a
+// donor whose source is down can still be read.
 func (m *merger) follow(pid uint32, p *mergePart, ts uint64, tp *rpc.TopologyEvent) {
 	other := tp.GetOther()
 	switch tp.GetKind() {
@@ -413,19 +698,28 @@ func (m *merger) follow(pid uint32, p *mergePart, ts uint64, tp *rpc.TopologyEve
 			m.add(other, ts)
 		}
 	case rpc.TopologyEvent_MERGED_INTO:
-		p.merged, p.mergedAt, p.acceptor = true, ts, other
+		p.merged, p.mergeKnown, p.mergedAt, p.acceptor = true, true, ts, other
 		if m.parts[other] == nil && !m.retired[other] {
 			m.add(other, m.req.GetSinceTs())
 		}
+	case rpc.TopologyEvent_MERGED_FROM:
+		if dp := m.parts[other]; dp != nil && !dp.merged {
+			dp.mergeKnown, dp.acceptor, dp.mergedAt = true, pid, ts
+			if dp.src == nil {
+				// Its own node is not answering: go to the acceptor's
+				// replicas now, rather than after the backoff.
+				dp.unavail = mergeStickyFailures
+				dp.due = time.Now()
+			}
+		}
 	}
-	m.dirAgain = true
 	m.readDirectory()
 }
 
-// retireMerged drops every donor whose acceptor has delivered past the
-// merge: from there the donor's rows' changes arrive on the acceptor, and
-// the donor, which will never deliver again, must stop holding the
-// watermark.
+// retireMerged drops every donor whose tail is read and whose acceptor has
+// delivered past the merge: from there the donor's rows' changes arrive on
+// the acceptor, and the donor, which will never deliver again, must stop
+// holding the watermark.
 func (m *merger) retireMerged() {
 	for pid, p := range m.parts {
 		if !p.merged {
@@ -450,95 +744,129 @@ func (m *merger) retire(pid uint32) {
 	}
 }
 
-// readDirectory starts a directory read, unless one is in flight (then a
-// topology event asks for another after it).
+// readDirectory starts a directory read, or, with one in flight, asks for
+// another once it is back -- so a read wanted now always begins now or
+// later, never earlier.
 func (m *merger) readDirectory() {
-	if !m.all {
-		return
-	}
 	if m.dirBusy {
+		m.dirAgain = true
 		return
 	}
 	m.dirBusy, m.dirAgain = true, false
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		started := time.Now()
 		ctx, cancel := context.WithTimeout(m.ctx, mergeCallTimeout)
 		defer cancel()
-		ids, err := m.b.Router.Partitions(ctx)
+		infos, err := m.b.Router.Partitions(ctx)
 		if err != nil {
 			log.Printf("sampling: merged deltas: read the directory: %v", err)
-			ids = nil
+			infos = nil
+		} else if infos == nil {
+			infos = []PartitionInfo{}
 		}
 		select {
-		case m.dirResults <- ids:
+		case m.dirResults <- dirRead{infos: infos, started: started}:
 		case <-m.ctx.Done():
 		}
 	}()
 }
 
-// applyDirectory reconciles the subscribed set with a directory read: a
-// partition no source covers is opened from since_ts once it has stayed
-// uncovered for mergeNewPartitionGrace, and one that was listed, is now
-// gone and has no source is let go after mergeGoneReads reads -- it was
-// merged away while its source was down, and waiting for it would hold
-// the watermark forever. nil is a failed read: nothing is concluded.
-func (m *merger) applyDirectory(ids []uint32) {
-	m.dirBusy = false
-	if ids == nil {
-		return
+// applyDirectory reconciles the followed set with a directory read:
+//
+//   - every followed partition's range is recorded, for the resync that
+//     names a merged-away donor's vids;
+//   - with no partition_ids, a partition no source covers is opened from
+//     since_ts once it has stayed uncovered for the grace;
+//   - a followed partition the directory has dropped, whose range a listed
+//     one now covers, was merged into it: that acceptor is followed, and
+//     the donor's tail read from wherever its ring survives;
+//   - an explicitly named partition no read has ever listed ends the
+//     stream NOT_FOUND once a confirming read (one begun a cache TTL after
+//     the subscription) still does not list it.
+//
+// infos nil is a failed read: nothing is concluded.
+func (m *merger) applyDirectory(r dirRead) error {
+	if r.infos == nil {
+		return nil
 	}
 	now := time.Now()
-	for _, pid := range ids {
-		if p := m.parts[pid]; p != nil {
-			p.listed, p.absent = true, 0
+	byID := map[uint32]PartitionInfo{}
+	for _, in := range r.infos {
+		byID[in.ID] = in
+		m.listed[in.ID] = true
+		if p := m.parts[in.ID]; p != nil {
+			p.rng, p.hasRange = in.Range, true
 			continue
 		}
-		if m.retired[pid] {
+		if !m.all || m.retired[in.ID] {
 			continue
 		}
-		first, ok := m.uncovered[pid]
-		if !ok {
-			m.uncovered[pid] = now
+		first, seen := m.uncovered[in.ID]
+		if !seen {
+			m.uncovered[in.ID] = now
+			m.wantRead(now.Add(m.t.grace))
 			continue
 		}
-		if now.Sub(first) >= mergeNewPartitionGrace {
-			m.add(pid, m.req.GetSinceTs())
-			m.parts[pid].listed = true
+		if now.Sub(first) >= m.t.grace {
+			m.add(in.ID, m.req.GetSinceTs())
+			m.parts[in.ID].rng, m.parts[in.ID].hasRange = in.Range, true
 		}
 	}
 	for pid := range m.uncovered {
-		if !slices.Contains(ids, pid) {
+		if _, ok := byID[pid]; !ok {
 			delete(m.uncovered, pid)
 		}
 	}
 	for pid, p := range m.parts {
-		if slices.Contains(ids, pid) || !p.listed || p.src != nil || p.merged {
+		if _, ok := byID[pid]; ok || p.mergeKnown || !p.hasRange {
 			continue
 		}
-		if p.absent++; p.absent >= mergeGoneReads {
-			log.Printf("sampling: merged deltas: partition %d left the directory while its source was down; "+
-				"changes to it after %d that were not delivered before it went are not in this stream", pid, p.cursor)
-			m.retire(pid)
+		for _, in := range r.infos {
+			if in.ID != pid && covers(in.Range, p.rng) {
+				p.mergeKnown, p.acceptor = true, in.ID
+				if m.parts[in.ID] == nil && !m.retired[in.ID] {
+					m.add(in.ID, m.req.GetSinceTs())
+					m.parts[in.ID].rng, m.parts[in.ID].hasRange = in.Range, true
+				}
+				break
+			}
 		}
 	}
-	if m.dirAgain {
-		m.readDirectory()
+	if r.started.Sub(m.start) >= m.t.dirTTL {
+		m.confirmed = true
+		for pid, p := range m.parts {
+			if p.explicit && !m.listed[pid] {
+				return status.Errorf(codes.NotFound, "sampling: partition %d is not in the cluster's directory", pid)
+			}
+		}
 	}
+	return nil
+}
+
+// covers reports whether outer holds all of inner.
+func covers(outer, inner kv.VIDRange) bool {
+	return outer.Lo <= inner.Lo && inner.Hi <= outer.Hi
 }
 
 // advanceWatermark sends the watermark when it rises: the least
-// contribution over every followed partition, a partition waiting for a
-// source included. It never goes down: a partition added later (a merge's
-// acceptor followed from since_ts) holds it where it is rather than
-// unsaying what was said.
+// contribution over every followed partition -- one waiting for a source
+// included -- and every partition the directory lists that is not yet
+// followed, at since_ts, where it will be opened. With no partition_ids it
+// does not pass since_ts until a directory read has confirmed the set. It
+// never goes down: a partition added later holds it where it is rather
+// than unsaying what was said.
 func (m *merger) advanceWatermark() error {
-	if len(m.parts) == 0 {
+	if len(m.parts) == 0 || (m.all && !m.confirmed) {
 		return nil
 	}
 	w := ^uint64(0)
 	for _, p := range m.parts {
 		w = min(w, p.held)
+	}
+	if len(m.uncovered) > 0 {
+		w = min(w, m.req.GetSinceTs())
 	}
 	if w <= m.sentW {
 		return nil

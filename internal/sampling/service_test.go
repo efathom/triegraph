@@ -44,10 +44,10 @@ func (f fakeLocal) Open(_ context.Context, pid uint32, _ []uint16) (LocalSampler
 
 type oneRouter struct{}
 
-func (oneRouter) Route(context.Context, uint64) (uint32, error) { return 1, nil }
-func (oneRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
-func (oneRouter) Invalidate()                                   {}
-func (oneRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1}, nil }
+func (oneRouter) Route(context.Context, uint64) (uint32, error)       { return 1, nil }
+func (oneRouter) Serve(context.Context, uint32) (uint64, error)       { return 1, nil }
+func (oneRouter) Invalidate()                                         {}
+func (oneRouter) Partitions(context.Context) ([]PartitionInfo, error) { return infos(1), nil }
 
 // newService is a bound service for tests.
 func newService(local Local, router Router, opts Options, bind ...func(*Binding)) *Service {
@@ -182,7 +182,7 @@ type twoRouter struct{}
 func (twoRouter) Route(_ context.Context, vid uint64) (uint32, error) { return uint32(1 + vid%2), nil }
 func (twoRouter) Serve(context.Context, uint32) (uint64, error)       { return 2, nil }
 func (twoRouter) Invalidate()                                         {}
-func (twoRouter) Partitions(context.Context) ([]uint32, error)        { return []uint32{1, 2}, nil }
+func (twoRouter) Partitions(context.Context) ([]PartitionInfo, error) { return infos(1, 2), nil }
 
 func TestRemotePartitionWithoutFanOutIsUnavailable(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{1: 1, 2: 1}}}, twoRouter{}, Options{Self: 1})
@@ -605,9 +605,9 @@ func (r *staleRouter) Route(_ context.Context, vid uint64) (uint32, error) {
 	}
 	return 1, nil
 }
-func (r *staleRouter) Serve(context.Context, uint32) (uint64, error) { return 2, nil }
-func (r *staleRouter) Invalidate()                                   { r.invalidated++ }
-func (r *staleRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1, 2}, nil }
+func (r *staleRouter) Serve(context.Context, uint32) (uint64, error)       { return 2, nil }
+func (r *staleRouter) Invalidate()                                         { r.invalidated++ }
+func (r *staleRouter) Partitions(context.Context) ([]PartitionInfo, error) { return infos(1, 2), nil }
 
 // A partition asked for vertices its range no longer holds says so, and
 // the coordinator re-routes them through a fresh directory: the block
@@ -668,9 +668,9 @@ func (r failingRouter) Route(_ context.Context, vid uint64) (uint32, error) {
 	}
 	return 1, nil
 }
-func (failingRouter) Serve(context.Context, uint32) (uint64, error) { return 1, nil }
-func (failingRouter) Invalidate()                                   {}
-func (failingRouter) Partitions(context.Context) ([]uint32, error)  { return []uint32{1}, nil }
+func (failingRouter) Serve(context.Context, uint32) (uint64, error)       { return 1, nil }
+func (failingRouter) Invalidate()                                         {}
+func (failingRouter) Partitions(context.Context) ([]PartitionInfo, error) { return infos(1), nil }
 
 func TestUnroutableVerticesAreCountedButDirectoryFailuresFail(t *testing.T) {
 	deg := map[uint64]int{1: 1, 99: 1}
@@ -1128,4 +1128,13 @@ func TestUnnameablePropsRefreshTheCatalogOncePerInterval(t *testing.T) {
 			t.Fatalf("after batch %d: %d refreshes, want %d", ts, refreshes(), want)
 		}
 	}
+}
+
+// infos lists pids as the directory would, each with an unbounded range.
+func infos(pids ...uint32) []PartitionInfo {
+	out := make([]PartitionInfo, len(pids))
+	for i, p := range pids {
+		out[i] = PartitionInfo{ID: p, Range: kv.VIDRange{Hi: ^uint64(0)}}
+	}
+	return out
 }
