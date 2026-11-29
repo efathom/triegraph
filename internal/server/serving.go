@@ -52,8 +52,8 @@ type Serving struct {
 
 type servedPartition struct {
 	node      *Node
-	building  sync.Mutex // one rebuild at a time per partition
-	lastBuild time.Time  // guarded by building
+	building  buildLock // one rebuild at a time per partition
+	lastBuild time.Time // guarded by building
 	// built is set once the first rebuild has published a Ring. Open
 	// checks it without the lock: a rebuild swaps the Ring atomically and
 	// the old one serves until then, so sampling must not queue behind a
@@ -67,6 +67,24 @@ type servedPartition struct {
 	// never come from different generations.
 	groupsTS uint64
 }
+
+// buildLock is a mutex whose wait ends with the waiter's context. A
+// rebuild holds it across Settle -- a raft round trip, or as long as a
+// partition without quorum makes it -- and every sampler, feature pull
+// and refresh of the partition that finds no snapshot waits behind it; a
+// sync.Mutex would hold each of them past its own deadline.
+type buildLock chan struct{}
+
+func (l buildLock) lock(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l buildLock) unlock() { <-l }
 
 func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	if opts.MinRebuildInterval <= 0 {
@@ -261,7 +279,7 @@ func (s *Serving) partition(pid uint32) (*servedPartition, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &servedPartition{node: n}
+	p := &servedPartition{node: n, building: make(buildLock, 1)}
 	s.parts[pid] = p
 	return p, nil
 }
@@ -309,8 +327,10 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 	if p.built.Load() {
 		return p.node, nil
 	}
-	p.building.Lock()
-	defer p.building.Unlock()
+	if err := p.building.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer p.building.unlock()
 	if p.built.Load() {
 		return p.node, nil
 	}
@@ -341,8 +361,10 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	p.building.Lock()
-	defer p.building.Unlock()
+	if err := p.building.lock(ctx); err != nil {
+		return 0, err
+	}
+	defer p.building.unlock()
 	if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
 		return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
 			sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),

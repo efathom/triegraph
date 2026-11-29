@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"net"
 	"os"
@@ -318,5 +319,36 @@ func TestAMergeReachesALiveServingsCatalog(t *testing.T) {
 	}
 	if got := node.Catalog().PropName(emb); got != "emb" {
 		t.Errorf("the donor's id %d now names %q", emb, got)
+	}
+}
+
+// A caller waiting behind another's rebuild of the same partition gives up
+// when its own context ends: a rebuild can wait on Settle (a raft round
+// trip, or a partition without quorum) and must not hold every sampler,
+// feature pull and refresh of that partition past their deadlines.
+func TestAWaitForARebuildInProgressHonoursTheContext(t *testing.T) {
+	cn := singleClusterNode(t)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond})
+	defer s.Close()
+	p, err := s.partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.building.lock(ctx); err != nil { // a rebuild in progress
+		t.Fatal(err)
+	}
+	defer p.building.unlock()
+	for name, call := range map[string]func(context.Context) error{
+		"open":    func(ctx context.Context) error { _, _, err := s.Open(ctx, 1, nil); return err },
+		"refresh": func(ctx context.Context) error { _, err := s.Refresh(ctx, 1); return err },
+	} {
+		wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		start := time.Now()
+		err := call(wctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+			t.Errorf("%s behind a rebuild in progress: %v after %s, want its deadline", name, err, time.Since(start))
+		}
 	}
 }
