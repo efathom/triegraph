@@ -182,24 +182,31 @@ func (n *Node) ReportToPD(ctx context.Context, c *pd.Client) error {
 // StartPDLink registers the names this node's partitions already hold
 // with PD, then runs the heartbeat loop until the node closes.
 //
-// The registration comes first and is the one failure that stops the
-// link: a store loaded before ids came from PD holds ids PD may give other
-// names, so until PD has them at the ids its rows carry, nothing may take
-// an id from PD. A name PD knows at another id, or an id PD gives another
-// name, or two hosted partitions disagreeing, is ErrCatalogDiverged; the
-// node is then left unlinked (new names refused) and the caller must not
-// serve it.
+// The registration comes first: a store loaded before ids came from PD
+// holds ids PD may give other names, so until PD has them at the ids its
+// rows carry, nothing may take an id from PD. A name PD knows at another
+// id, an id PD gives another name, or two hosted partitions disagreeing,
+// is ErrCatalogDiverged; the node is then left unlinked (new names
+// refused) and the caller must not serve it.
+//
+// PD not answering is NOT a failure: registration retries, with capped
+// backoff, until it succeeds, ctx ends or the node closes. Raft keeps
+// running throughout, so the node's replicas keep their partitions'
+// quorum. It sends no heartbeats meanwhile, which is acceptable because
+// heartbeats carry nothing a node that cannot reach PD could deliver
+// anyway, and an unlinked node takes no PD operator, allocates no name
+// and gets no PD timestamp -- it serves nothing that needs PD to agree.
 //
 // Operators arrive in the heartbeat RESPONSE, so PD never dials a store.
 // A failed heartbeat is logged and retried on the next tick: PD being
 // briefly unreachable must not stop a store from serving traffic it already
 // has the data for.
-func (n *Node) StartPDLink(c *pd.Client, every time.Duration) error {
+func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duration) error {
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
 	catalog.UseAllocator(n.data, unlinkedNames{})
-	if err := n.registerHeldNames(c); err != nil {
+	if err := n.registerHeldNames(ctx, c); err != nil {
 		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
 	}
 	// Retained, not just used for heartbeats: on a managed store every

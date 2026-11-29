@@ -389,45 +389,85 @@ func (n *Node) heldNames() (map[uint32][]catalog.Entry, error) {
 	return out, nil
 }
 
-// linkTimeout bounds how long linking waits for PD to answer the
-// registration of a store's existing names. PD may be electing; past
-// this the node gives up rather than hang its startup forever, and its
-// supervisor restarts it.
-const linkTimeout = 60 * time.Second
+// ErrNamesKeepLanding means every registration pass found names the last
+// one had not: linking cannot say it has registered everything the store
+// holds, so it does not link. Names land at startup only from a write in
+// flight when local allocation stopped or down a partition's log, so a
+// steady stream of them is something to look at, not to wait out.
+var ErrNamesKeepLanding = errors.New("cluster: catalog names kept landing while they were being registered")
 
-// registerHeldNames runs registerExisting over this node's partitions
-// until it succeeds, diverges, or linkTimeout passes. It scans again
-// after a pass that registered something: a name that landed during the
-// pass (a local write in flight when local allocation stopped, a name
+// ErrNodeClosed means the node closed while it was waiting to link.
+var ErrNodeClosed = errors.New("cluster: node closed")
+
+// Retry shape for PD failing to answer a registration: capped, and never
+// a reason to give up. Exiting would take this node's replica of every
+// partition it hosts out of Raft, so PD's liveness alone could cost those
+// partitions quorum across a restart; waiting unlinked costs only new
+// names (refused) and PD timestamps (managed writes wait for them anyway).
+const (
+	linkBackoffMin = 500 * time.Millisecond
+	linkBackoffMax = 10 * time.Second
+	// linkPassTimeout bounds one registration pass, so a PD that accepts
+	// a connection and never answers is retried like one that is down.
+	linkPassTimeout = 30 * time.Second
+	// maxLinkPasses bounds the rescans; see ErrNamesKeepLanding.
+	maxLinkPasses = 5
+)
+
+// registerHeldNames links this node's catalogs: registerUntilStable over
+// the partitions it hosts, stopping if the node closes.
+func (n *Node) registerHeldNames(ctx context.Context, r nameRegistry) error {
+	return registerUntilStable(ctx, r, n.heldNames, n.gcOff, func(format string, args ...any) {
+		log.Printf("cluster: node %d: "+format, append([]any{n.cfg.NodeID}, args...)...)
+	})
+}
+
+// registerUntilStable runs registerExisting over what scan returns until
+// it succeeds, finds divergence, scan fails, ctx ends or closed closes.
+// PD failing to answer is retried, indefinitely.
+//
+// It scans again after a pass that registered: a name that landed during
+// the pass (a local write in flight when local allocation stopped, a name
 // down a partition's log) must be checked too, and a pass that finds
 // nothing new is what says none did.
-func (n *Node) registerHeldNames(r nameRegistry) error {
-	ctx, cancel := context.WithTimeout(context.Background(), linkTimeout)
-	defer cancel()
+func registerUntilStable(ctx context.Context, r nameRegistry, scan func() (map[uint32][]catalog.Entry, error),
+	closed <-chan struct{}, logf func(string, ...any)) error {
 	var last map[uint32][]catalog.Entry
+	passes := 0
+	backoff := linkBackoffMin
 	for {
-		held, err := n.heldNames()
+		held, err := scan()
 		if err != nil {
 			return err
 		}
 		if last != nil && sameHeld(last, held) {
 			return nil
 		}
-		err = registerExisting(ctx, r, held)
+		if passes == maxLinkPasses {
+			return fmt.Errorf("%w: %d passes, each found names the one before had not", ErrNamesKeepLanding, passes)
+		}
+		pctx, cancel := context.WithTimeout(ctx, linkPassTimeout)
+		err = registerExisting(pctx, r, held)
+		cancel()
 		switch {
 		case err == nil:
-			last = held
+			last, backoff = held, linkBackoffMin
+			passes++
 			continue
 		case errors.Is(err, ErrCatalogDiverged):
 			return err
+		case ctx.Err() != nil:
+			return ctx.Err()
 		}
-		log.Printf("cluster: node %d: registering existing catalog names: %v (retrying)", n.cfg.NodeID, err)
+		logf("registering existing catalog names with PD: %v (retrying in %v)", err, backoff)
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("cluster: node %d: PD did not register existing catalog names within %v: %w",
-				n.cfg.NodeID, linkTimeout, err)
-		case <-time.After(500 * time.Millisecond):
+			return ctx.Err()
+		case <-closed:
+			return ErrNodeClosed
+		case <-time.After(backoff):
 		}
+		backoff = min(2*backoff, linkBackoffMax)
 	}
 }
 

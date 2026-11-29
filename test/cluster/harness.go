@@ -329,10 +329,18 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	c.cfgs[id] = cfg
 	c.nodes[id] = n
 	if c.pd != nil {
-		if err := n.StartPDLink(c.pd.Client(), time.Hour); err != nil {
+		if err := linkPD(n, c.pd); err != nil {
 			t.Fatalf("link node %d to PD: %v", id, err)
 		}
 	}
+}
+
+// linkPD links n to p, bounded: a link waits for PD indefinitely, and a
+// test whose PD never answers should fail, not hang.
+func linkPD(n *cluster.Node, p *PDCluster) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return n.StartPDLink(ctx, p.Client(), time.Hour)
 }
 
 // reservePort binds a loopback port and KEEPS the socket, returning both
@@ -368,7 +376,7 @@ func (c *Cluster) AttachPD(t *testing.T, p *PDCluster) {
 	t.Helper()
 	c.pd = p // and every node opened from here on
 	for id, n := range c.nodes {
-		if err := n.StartPDLink(p.Client(), time.Hour); err != nil {
+		if err := linkPD(n, p); err != nil {
 			t.Fatalf("link node %d to PD: %v", id, err)
 		}
 	}

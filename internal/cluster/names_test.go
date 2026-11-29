@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -292,5 +293,49 @@ func TestANameAppliedThroughTheLogIsFoundAfterAMiss(t *testing.T) {
 	}
 	if id, ok := cat.PropID("late"); !ok || id != 42 {
 		t.Errorf("PropID(late) = %d, %v after its row was applied; want 42", id, ok)
+	}
+}
+
+// okRegistry registers anything at the id asked for.
+type okRegistry struct{}
+
+func (r *okRegistry) RegisterName(_ context.Context, _ uint8, _ string, want uint16) (uint16, error) {
+	return want, nil
+}
+func (r *okRegistry) Names(context.Context) ([]pd.Name, error) { return nil, nil }
+func (r *okRegistry) CachedName(uint8, uint16) (string, bool)  { return "", false }
+func (r *okRegistry) CachedID(uint8, string) (uint16, bool)    { return 0, false }
+
+// A store whose names keep changing under the registration cannot be said
+// to have registered everything: linking stops after a bounded number of
+// passes and says why, rather than looping or reporting PD as the cause.
+func TestRegistrationStopsWhenNamesKeepLanding(t *testing.T) {
+	calls := 0
+	scan := func() (map[uint32][]catalog.Entry, error) {
+		calls++
+		return map[uint32][]catalog.Entry{1: {{NS: 1, ID: uint16(calls), Name: fmt.Sprint("n", calls)}}}, nil
+	}
+	err := registerUntilStable(context.Background(), &okRegistry{}, scan, nil, func(string, ...any) {})
+	if !errors.Is(err, ErrNamesKeepLanding) {
+		t.Fatalf("err = %v, want ErrNamesKeepLanding", err)
+	}
+	if calls > maxLinkPasses+1 {
+		t.Errorf("scanned %d times, want at most %d", calls, maxLinkPasses+1)
+	}
+}
+
+// A stable store registers in two scans: one to register, one to see
+// nothing landed meanwhile.
+func TestRegistrationEndsOnAStableScan(t *testing.T) {
+	calls := 0
+	scan := func() (map[uint32][]catalog.Entry, error) {
+		calls++
+		return map[uint32][]catalog.Entry{1: {{NS: 1, ID: 1, Name: "Person"}}}, nil
+	}
+	if err := registerUntilStable(context.Background(), &okRegistry{}, scan, nil, func(string, ...any) {}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Errorf("scanned %d times, want 2", calls)
 	}
 }

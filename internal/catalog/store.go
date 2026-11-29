@@ -487,10 +487,7 @@ func (r *Reader) noteID(n ns, name string, ok bool, err error) {
 	if ok || err != nil {
 		return
 	}
-	m := Miss{NS: uint8(n), Name: name}
-	if _, seen := r.misses.Load(m); !seen {
-		r.misses.Store(m, struct{}{})
-	}
+	r.misses.LoadOrStore(Miss{NS: uint8(n), Name: name}, struct{}{})
 }
 
 // Misses lists, in no particular order, the names looked up through r

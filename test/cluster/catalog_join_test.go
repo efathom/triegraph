@@ -83,7 +83,7 @@ func TestExistingNamesRegisterAtTheirIDs(t *testing.T) {
 		t.Fatalf("pre-register Person: id %d, err %v", id, err)
 	}
 
-	if err := c.Node(1).StartPDLink(p.Client(), time.Hour); err != nil {
+	if err := c.Node(1).StartPDLink(ctx, p.Client(), time.Hour); err != nil {
 		t.Fatalf("StartPDLink: %v", err)
 	}
 
@@ -174,7 +174,7 @@ func TestDivergedCatalogsRefuseToStart(t *testing.T) {
 				}
 			}
 
-			err := c.Node(1).StartPDLink(p.Client(), time.Hour)
+			err := c.Node(1).StartPDLink(ctx, p.Client(), time.Hour)
 			if !errors.Is(err, cluster.ErrCatalogDiverged) {
 				t.Fatalf("StartPDLink = %v, want ErrCatalogDiverged", err)
 			}
@@ -199,5 +199,75 @@ func TestDivergedCatalogsRefuseToStart(t *testing.T) {
 				t.Errorf("EnsureLabel after a refused link = %v, want ErrNotLinked", err)
 			}
 		})
+	}
+}
+
+// PD being down when a node starts must not end the node: it hosts Raft
+// replicas of every partition it holds, and exiting would cost quorum on
+// PD liveness alone. Linking waits -- unlinked, refusing new names -- until
+// PD answers, and then links.
+func TestLinkingWaitsForPDAndStaysUnlinkedMeanwhile(t *testing.T) {
+	c := preC2Store(t, map[uint32][]catalog.Entry{
+		1: {{NS: nsLabel, ID: 1, Name: "Person"}},
+	})
+	p := StartPD(t, 1)
+	p.Kill(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Node(1).StartPDLink(ctx, p.Client(), time.Hour) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("StartPDLink returned %v with PD down, want it to wait", err)
+	case <-time.After(3 * time.Second):
+	}
+	cat, err := catalog.Open(c.Node(1).Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.EnsureLabel("New"); !errors.Is(err, cluster.ErrNotLinked) {
+		t.Errorf("EnsureLabel while waiting for PD = %v, want ErrNotLinked", err)
+	}
+
+	p.Restart(t, 1)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("StartPDLink after PD came back: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("StartPDLink never linked after PD came back")
+	}
+	if id, ok := registered(registry(t, p.Client()), nsLabel, "Person"); !ok || id != 1 {
+		t.Errorf("PD has Person at %d (registered %v), want 1", id, ok)
+	}
+	if id, err := cat.EnsureLabel("New"); err != nil || id == 1 {
+		t.Errorf("EnsureLabel after linking = %d, %v; want a fresh id", id, err)
+	}
+}
+
+// A cancelled link (the daemon told to stop while PD is down) returns the
+// context's error and leaves the node unlinked.
+func TestACancelledLinkLeavesTheNodeUnlinked(t *testing.T) {
+	c := preC2Store(t, nil)
+	p := StartPD(t, 1)
+	p.Kill(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := c.Node(1).StartPDLink(ctx, p.Client(), time.Hour); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartPDLink with PD down and a 2s context = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Errorf("StartPDLink took %v to notice its context ended", d)
+	}
+	cat, err := catalog.Open(c.Node(1).Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.EnsureLabel("New"); !errors.Is(err, cluster.ErrNotLinked) {
+		t.Errorf("EnsureLabel after a cancelled link = %v, want ErrNotLinked", err)
 	}
 }

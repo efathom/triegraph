@@ -274,10 +274,22 @@ func runCluster(opts clusterOptions) int {
 		log.Printf("triegraphd: PD bootstrap: %v", err)
 	}
 	bcancel()
-	// A refused link is a store whose existing names PD would read
-	// differently: serving it would answer with rows under the wrong
-	// names, so the daemon exits with the error naming them instead.
-	if err := node.StartPDLink(c, cfg.HeartbeatInterval); err != nil {
+	// Linking waits for PD as long as it takes, with Raft running: the
+	// node's replicas must not leave their partitions over PD's liveness.
+	// SIGTERM still ends the wait, closing the node cleanly. A refused
+	// link is a store whose existing names PD would read differently:
+	// serving it would answer with rows under the wrong names, so the
+	// daemon exits with the error naming them instead. Serving and Bolt
+	// start only after the link.
+	lctx, lstop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err = node.StartPDLink(lctx, c, cfg.HeartbeatInterval)
+	stopped := lctx.Err() != nil
+	lstop()
+	if stopped {
+		log.Printf("triegraphd: signalled while waiting to link to PD; shutting down")
+		return 0
+	}
+	if err != nil {
 		log.Printf("triegraphd: %v", err)
 		return 1
 	}
