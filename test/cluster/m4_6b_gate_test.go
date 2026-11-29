@@ -1,6 +1,7 @@
 package clustertest
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -148,6 +149,7 @@ type replicaOut struct {
 	Starts       int               `json:"starts"`
 	Watermark    uint64            `json:"watermark"`
 	ResyncLog    []json.RawMessage `json:"resync_log"`
+	OutOfOrder   []json.RawMessage `json:"out_of_order"`
 }
 
 // replicaProc runs `python -m triegraph.replica` from the sidecar's venv.
@@ -420,8 +422,9 @@ func (g *gateWorkload) one(ctx context.Context, id uint64, rng *rand.Rand, hosts
 	}
 }
 
-// burst writes batches of edge changes into partition 1 from node id,
-// each batch one commit of many rows: bytes into the small ring, fast.
+// burst writes batches of edge and feature changes into partition 1 from
+// node id, each batch one commit of many rows: bytes into the small ring,
+// fast, and feature changes that do not wait on the slow single-op path.
 func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, batches int) {
 	lo, hi := gateUniverse(true)
 	for b := 0; b < batches && ctx.Err() == nil; b++ {
@@ -429,6 +432,15 @@ func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, bat
 		srcs := make([]uint64, per)
 		dsts := make([]uint64, per)
 		ins := make([]bool, per)
+		const perRow = 4
+		rowVIDs := make([]uint64, perRow)
+		rowVals := make([][]byte, perRow)
+		for i := range rowVIDs {
+			rowVIDs[i] = lo + rng.Uint64N(hi-lo)
+			if rng.IntN(10) < 7 {
+				rowVals[i] = gateRow(rng)
+			}
+		}
 		for i := range srcs {
 			srcs[i] = lo + rng.Uint64N(hi-lo)
 			dlo, _ := gateUniverse(rng.IntN(2) == 0)
@@ -447,9 +459,22 @@ func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, bat
 					return err
 				}
 			}
+			for i, vid := range rowVIDs {
+				key := kv.VertexPropKey(pid, vid, g.emb)
+				var err error
+				if rowVals[i] != nil {
+					err = x.Set(key, rowVals[i])
+				} else {
+					err = x.Delete(key)
+				}
+				if err != nil {
+					return err
+				}
+			}
 			return nil
 		}) {
 			g.edgeOps.Add(per)
+			g.featOps.Add(perRow)
 		}
 	}
 }
@@ -552,6 +577,11 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	t.Logf("replica snapshot read; subscribed from %d", ck.Watermark)
 
 	// The writers: one per node, each changing the partitions it hosts.
+	// StaleRetries is process-wide and counts every proposal refused for a
+	// stale timestamp -- writes, closes, Settle's closes alike. Any of them
+	// is the §5.0 ordering rule refusing an entry that raced past a newer
+	// one, which is what the gate needs to have happened; it does not say
+	// the writers' own writes raced.
 	staleBefore := cluster.StaleRetries()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -571,9 +601,23 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 			}
 		}(id)
 	}
+	// Waits for write counts poll against the test's whole budget, not
+	// Eventually's 20 s: under -race on a small runner the writers are
+	// several times slower, and a count is a matter of time, not a hang.
+	started := time.Now()
+	awaitWrites := func(what string, done func() bool) {
+		t.Helper()
+		for !done() {
+			if ctx.Err() != nil {
+				t.Fatalf("waiting for %s: %v; %d edge and %d feature changes in %s",
+					what, ctx.Err(), g.edgeOps.Load(), g.featOps.Load(), time.Since(started).Round(time.Second))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	progress := func(n int64) {
 		t.Helper()
-		Eventually(t, fmt.Sprintf("%d writes", n), func() bool { return g.edgeOps.Load()+g.featOps.Load() >= n })
+		awaitWrites(fmt.Sprintf("%d writes", n), func() bool { return g.edgeOps.Load()+g.featOps.Load() >= n })
 	}
 
 	// A split of partition 2, then a merge of the child back into it.
@@ -616,11 +660,13 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	// buffering between the ring and a stopped process is large and not
 	// fixed -- the merger queues 64 deltas, each up to a whole ring read,
 	// plus gRPC's windows -- so a stall that did not lap is repeated, larger.
+	var lapFrom uint64 // the start of the stall that lapped, 0: none did
 	for attempt := 1; ; attempt++ {
 		resyncs := rp.checkpoint().Resyncs
 		rp.signal(syscall.SIGSTOP)
 		stalled := time.Now()
-		t.Logf("stall %d from ts %d", attempt, c.now(t))
+		stallTS := c.now(t)
+		t.Logf("stall %d from ts %d", attempt, stallTS)
 		var bw sync.WaitGroup
 		for id := uint64(1); id <= 3; id++ {
 			bw.Add(1)
@@ -638,16 +684,27 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 		rp.signal(syscall.SIGCONT)
 		ck := rp.awaitCheckpoint("catch-up after the stall", time.Minute, func(ck *replicaOut) bool { return ck.Watermark >= after })
 		t.Logf("stall %d of %s: replica resyncs %d -> %d", attempt, time.Since(stalled).Round(time.Millisecond), resyncs, ck.Resyncs)
-		if ck.Resyncs > resyncs || attempt == 3 {
+		if ck.Resyncs > resyncs {
+			lapFrom = stallTS
+			break
+		}
+		if attempt == 3 {
 			break
 		}
 	}
+	// Not node 2's restart resync standing in for the lap: a stall must
+	// itself have produced one.
+	if lapFrom == 0 {
+		t.Fatalf("three stalls never lapped the attached node's ring: no resync\n%s", rp.logTail())
+	}
 
 	// Enough writes, then stop.
-	progress(gateEdgeOps + gateFeatureOps)
-	Eventually(t, "the edge and feature write counts", func() bool {
+	awaitWrites("the edge and feature write counts", func() bool {
 		return g.edgeOps.Load() >= gateEdgeOps && g.featOps.Load() >= gateFeatureOps
 	})
+	elapsed := time.Since(started).Seconds()
+	t.Logf("write rates: %.0f edge changes/s, %.0f feature changes/s over %.1fs",
+		float64(g.edgeOps.Load())/elapsed, float64(g.featOps.Load())/elapsed, elapsed)
 	close(stop)
 	wg.Wait()
 	stale := cluster.StaleRetries() - staleBefore
@@ -713,6 +770,29 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	}
 	if got.Resyncs == 0 || got.Redone == 0 {
 		t.Errorf("the replica saw %d resyncs and re-read %d: the ring lap was not exercised", got.Resyncs, got.Redone)
+	}
+	// The lap's resync was acted on: partition 1's range re-read at a floor
+	// from inside the stall that lapped it.
+	var lapRedone bool
+	for _, raw := range got.ResyncLog {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var e []any
+		if dec.Decode(&e) != nil || len(e) < 3 {
+			continue
+		}
+		pid, _ := e[0].(json.Number)
+		floor, _ := e[2].(json.Number)
+		f, _ := strconv.ParseUint(string(floor), 10, 64)
+		lapRedone = lapRedone || (string(pid) == "1" && f >= lapFrom)
+	}
+	if !lapRedone {
+		t.Errorf("no re-read of partition 1 from after the lapping stall began (ts %d): resyncs %s", lapFrom, got.ResyncLog)
+	}
+	// Last-writer-wins would absorb a stream that went back in time within
+	// a partition; the replica counts that separately.
+	if len(got.OutOfOrder) != 0 {
+		t.Errorf("the stream went back in time within a partition [partition, after, ts]: %s", got.OutOfOrder)
 	}
 	if got.Starts < 2 {
 		t.Errorf("the replica started %d times; the resume from its checkpoint was not exercised", got.Starts)

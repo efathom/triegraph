@@ -238,6 +238,12 @@ def reread(client, vids, min_ts, groups):
                             agreed = False
                             min_ts = max(min_ts, ts, owner.get(v, (0, 0))[1])
                         got[v] = ft[i].tobytes()
+        # A vid with no row here is tombstoned at its vertex's snapshot by
+        # load_snapshot. That converges: the rows that did come back are
+        # checked to be from that same snapshot (one rebuild makes the
+        # ring and the group files), so "absent" is true at that ts; a set
+        # the stream delivers from after it is newer and wins, one from
+        # before it is older and loses.
         if agreed:
             return at, edges, rows
     raise SamplingError("re-read: the edge and feature snapshots never agreed")
@@ -261,6 +267,38 @@ def _in_range(vids, rng):
     return [v for v in vids if v >= lo and (hi == 0 or v < hi)]
 
 
+class OrderGuard:
+    """Counts deltas that go back in time within one partition.
+
+    Last-writer-wins would silently absorb a stream that delivered a
+    partition's changes out of order -- the very bug the per-partition
+    timestamp rule exists to prevent -- so the gate checks for it
+    separately. Within one subscription a partition's content deltas must
+    not decrease in ts. Equal is allowed: one commit's changes may span
+    several chunks at one ts. Exempt are deltas at or below the
+    subscription's since_ts (a resumed stream re-delivers those by design)
+    and resyncs (the merger dates a lost donor's resync at the loss).
+    """
+
+    def __init__(self):
+        self.violations = []
+        self.begin(0)
+
+    def begin(self, since):
+        """A new subscription from since."""
+        self._since, self._last = since, {}
+
+    def see(self, d):
+        content = (d.inserted is not None or d.deleted is not None or d.features or d.feature_deletes
+                   or d.topology is not None)
+        if d.resync or not content or d.ts <= self._since:
+            return
+        last = self._last.get(d.partition, 0)
+        if d.ts < last:
+            self.violations.append([d.partition, last, d.ts])
+        self._last[d.partition] = max(last, d.ts)
+
+
 class Driver:
     """The replica process: a Replica fed by one merged subscription,
     checkpointed to since_file."""
@@ -269,6 +307,7 @@ class Driver:
         self.client, self.groups, self.universe, self.since_file = client, groups, universe, since_file
         self.stats = {"resyncs": 0, "resyncs_redone": 0, "topology": [], "deltas": 0, "starts": 0, "watermark": 0}
         self._saved_at = 0.0
+        self.order = OrderGuard()
 
     def _retry(self, what, fn, deadline=180.0):
         end = time.monotonic() + deadline
@@ -324,6 +363,10 @@ class Driver:
     def handle(self, d):
         self.resume.observe(d)
         self.stats["deltas"] += 1
+        n = len(self.order.violations)
+        self.order.see(d)
+        if len(self.order.violations) > n:
+            self.stats.setdefault("out_of_order", []).append(self.order.violations[-1])
         self.replica.apply(d)
         if d.topology is not None:
             kind, other, at = d.topology
@@ -343,7 +386,9 @@ class Driver:
         known yet) with nothing left to redo."""
         while True:
             try:
-                for d in self.client.subscribe(self.resume.since_ts(), groups=self.groups):
+                since = self.resume.since_ts()
+                self.order.begin(since)
+                for d in self.client.subscribe(since, groups=self.groups):
                     self.handle(d)
                     t = until()
                     if t is not None and self.resume.since_ts() >= t and not self.resume.pending():

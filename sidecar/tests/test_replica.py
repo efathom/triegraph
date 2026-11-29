@@ -1,7 +1,7 @@
 import torch
 
 from triegraph.deltas import Delta, Edges, FeatureRows
-from triegraph.replica import Replica
+from triegraph.replica import OrderGuard, Replica
 
 
 def _edges(src, dst, etype=3):
@@ -90,3 +90,23 @@ def test_checkpoint_round_trips():
     # Tombstones survive too: an old re-delivered insert stays dead.
     back.apply(_delta(10, inserted=_edges([3], [7])))
     assert back.digest() == r.digest()
+
+
+def test_order_guard_flags_a_partition_going_back_in_time():
+    g = OrderGuard()
+    g.begin(5)
+    ins = _edges([1], [2])
+    for d in [_delta(4, inserted=ins),               # re-delivered: at or below since
+              _delta(10, inserted=ins), _delta(10, inserted=ins),  # one commit in two chunks
+              _delta(8, inserted=ins, partition=2),  # another partition's clock
+              Delta(ts=9, partition=1, closed_ts=9, inserted=None, deleted=None),  # no content
+              _delta(12, inserted=ins)]:
+        g.see(d)
+    assert g.violations == []
+    g.see(_delta(11, inserted=ins))
+    assert g.violations == [[1, 12, 11]]
+    # A new subscription starts a new window.
+    g.begin(20)
+    g.see(_delta(15, inserted=ins))
+    g.see(_delta(21, inserted=ins))
+    assert g.violations == [[1, 12, 11]]
