@@ -194,12 +194,12 @@ func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
 	if ref, _, err := s.Refs(ctx, 1, "name", []uint64{1}); err != nil || ref.GetRows() != 0 || ref.GetLength() != 0 {
 		t.Errorf("a string property served as a feature group: %v, %v", ref, err)
 	}
-	if err := s.Bytes(ctx, "name", []uint64{1}, func(*rpc.FeatureBlock) error { return nil }); err == nil {
+	if err := s.Bytes(ctx, "name", []uint64{1}, false, func(*rpc.FeatureBlock) error { return nil }); err == nil {
 		t.Error("Bytes for a group no partition has succeeded")
 	}
 
 	var blocks []*rpc.FeatureBlock
-	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, func(b *rpc.FeatureBlock) error {
+	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, false, func(b *rpc.FeatureBlock) error {
 		blocks = append(blocks, b)
 		return nil
 	}); err != nil {
@@ -207,6 +207,10 @@ func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
 	}
 	if len(blocks) != 1 || blocks[0].GetRows() != 2 || len(blocks[0].GetTensor()) != 16 {
 		t.Fatalf("blocks = %v", blocks)
+	}
+	if blocks[0].GetPartitionId() != 1 || blocks[0].GetSnapshotTs() != s.SnapshotTS(1) {
+		t.Errorf("block names partition %d at ts %d, want partition 1 at its snapshot %d",
+			blocks[0].GetPartitionId(), blocks[0].GetSnapshotTs(), s.SnapshotTS(1))
 	}
 	if f := math.Float32frombits(binary.LittleEndian.Uint32(blocks[0].GetTensor()[8:12])); f != 3 {
 		t.Errorf("Bytes row 1 = %v, want 3", f)

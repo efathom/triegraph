@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"time"
@@ -52,18 +53,25 @@ type FeatureSource interface {
 	// the group's arena and describes it; release frees the span. Vids
 	// without a row are left out of the ref's vid list.
 	Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error)
-	// Bytes streams the rows of vids in group, in blocks. An error
-	// wrapping ErrFeaturesRemote means a vid lives on another node.
-	Bytes(ctx context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error
+	// Bytes streams the rows of vids in group, in blocks, each naming its
+	// partition and snapshot. It serves only what this node holds: a vid
+	// in a partition it does not host, or outside the partition's current
+	// range, is an error wrapping ErrFeaturesMoved when peer is set (the
+	// caller read another node's directory and must re-resolve) and
+	// ErrFeaturesRemote otherwise. Crossing nodes is Service.GetFeatures's
+	// job, not the source's.
+	Bytes(ctx context.Context, group string, vids []uint64, peer bool, emit func(*rpc.FeatureBlock) error) error
 }
 
 // Errors a FeatureSource wraps so the service can answer with the right
-// status: a remote partition (feature refs are arena offsets on one host,
-// so its rows are the sidecar's business, not a hop) is UNIMPLEMENTED; a
+// status: a vid this node does not hold is a stale route -- OUT_OF_RANGE
+// for a peer, which re-resolves, and for anyone else a failed relay,
+// UNAVAILABLE (never UNIMPLEMENTED: the node relays rows it lacks); a
 // group no partition has is NOT_FOUND; a gather region full of spans other
 // streams still hold is RESOURCE_EXHAUSTED, to retry.
 var (
 	ErrFeaturesRemote = errors.New("sampling: features for a partition this node does not hold")
+	ErrFeaturesMoved  = errors.New("sampling: the vertex is no longer in a partition this node holds")
 	ErrNoFeatureGroup = errors.New("sampling: no such feature group")
 	ErrFeaturesBusy   = errors.New("sampling: feature gather region is full")
 )
@@ -73,8 +81,10 @@ func featureStatus(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrFeaturesMoved):
+		return status.Error(codes.OutOfRange, err.Error())
 	case errors.Is(err, ErrFeaturesRemote):
-		return status.Error(codes.Unimplemented, err.Error())
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, ErrNoFeatureGroup):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, ErrFeaturesBusy):
@@ -665,6 +675,15 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 }
 
 // GetFeatures streams the rows of the requested vids in one group.
+//
+// A peer call (a node reading for another) is answered from this node's
+// partitions only: a vid it does not hold is OUT_OF_RANGE so the caller
+// re-resolves. Any other call is the relay: each vid is routed to its
+// partition, local partitions are read here and remote ones are pulled
+// from their owner as a peer, so the caller sees one complete stream
+// whichever node it asked. Blocks come in ascending partition order.
+// It charges no quota: a feature row costs a read, not a sampling draw,
+// and a relayed read is no more expensive than a local one.
 func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFeaturesServer) error {
 	b, err := s.bound()
 	if err != nil {
@@ -680,7 +699,135 @@ func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFe
 	if req.GetGroup() == "" || len(vids) == 0 {
 		return status.Error(codes.InvalidArgument, "sampling: group and vids are required")
 	}
-	return featureStatus(b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send))
+	ctx, group := stream.Context(), req.GetGroup()
+	if req.GetPeer() {
+		return featureStatus(b.Features.Bytes(ctx, group, vids, true, stream.Send))
+	}
+	return s.relayFeatures(ctx, b, group, vids, stream.Send)
+}
+
+// relayFeatures reads vids' rows from wherever they live. A refusal that
+// says the route was stale (the owner no longer holds a vid) invalidates
+// the directory and re-routes what is left once; a second refusal is
+// UNAVAILABLE, because a directory that was just refreshed and still
+// disagrees with the nodes is a cluster mid-change, not a client error.
+func (s *Service) relayFeatures(ctx context.Context, b Binding, group string, vids []uint64,
+	emit func(*rpc.FeatureBlock) error) error {
+	pending := vids
+	var found bool
+attempts:
+	for attempt := 0; ; attempt++ {
+		byPID, err := routeVIDs(ctx, b.Router, pending)
+		if err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+		pids := make([]uint32, 0, len(byPID))
+		for pid := range byPID {
+			pids = append(pids, pid)
+		}
+		slices.Sort(pids)
+		for i, pid := range pids {
+			var err error
+			if b.Local.Hosts(pid) {
+				err = b.Features.Bytes(ctx, group, byPID[pid], false, emit)
+			} else {
+				err = s.featuresRemote(ctx, b, pid, group, byPID[pid], emit)
+			}
+			switch {
+			case err == nil:
+				found = true
+			case errors.Is(err, ErrNoFeatureGroup) || status.Code(err) == codes.NotFound:
+				// This partition has no such group; another may.
+			case errors.Is(err, ErrFeaturesRemote) || errors.Is(err, ErrFeaturesMoved) ||
+				status.Code(err) == codes.OutOfRange:
+				if attempt == 1 {
+					return status.Errorf(codes.Unavailable,
+						"sampling: partition %d still refuses its vertices after a directory refresh: %v", pid, err)
+				}
+				// Everything from this partition on is unserved: the
+				// earlier partitions' rows are already out.
+				pending = pending[:0:0]
+				for _, p := range pids[i:] {
+					pending = append(pending, byPID[p]...)
+				}
+				b.Router.Invalidate()
+				continue attempts
+			default:
+				return featureStatus(err)
+			}
+		}
+		if !found {
+			return status.Errorf(codes.NotFound, "%v: no partition has %q", ErrNoFeatureGroup, group)
+		}
+		return nil
+	}
+}
+
+// routeVIDs buckets vids by the partition the directory says holds them.
+// A vid in no partition's range fails the call, as does an unreachable
+// directory: leaving it out would be a silently missing row.
+func routeVIDs(ctx context.Context, r Router, vids []uint64) (map[uint32][]uint64, error) {
+	out := map[uint32][]uint64{}
+	for _, v := range vids {
+		pid, err := r.Route(ctx, v)
+		if err != nil {
+			return nil, err
+		}
+		out[pid] = append(out[pid], v)
+	}
+	return out, nil
+}
+
+// featuresRemote pulls vids' rows of pid from the node serving it, as a
+// peer, and passes each block to emit. A failure to reach the node is
+// UNAVAILABLE; the owner's own refusal (OUT_OF_RANGE: it no longer holds
+// a vid) comes back as is for the caller to re-route.
+func (s *Service) featuresRemote(ctx context.Context, b Binding, pid uint32, group string, vids []uint64,
+	emit func(*rpc.FeatureBlock) error) error {
+	if b.Peer == nil {
+		return status.Errorf(codes.Unavailable,
+			"sampling: partition %d is not hosted on node %d and no fan-out is configured", pid, s.opts.Self)
+	}
+	node, err := b.Router.Serve(ctx, pid)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	if node == s.opts.Self {
+		return status.Errorf(codes.Unavailable,
+			"sampling: partition %d is routed to this node but not open here yet", pid)
+	}
+	cl, err := b.Peer(node)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	rs, err := cl.GetFeatures(ctx, &rpc.FeatureRequest{Group: group, Vids: EncodeVIDs(vids), Peer: true})
+	if err != nil {
+		return remoteStatus(err)
+	}
+	for {
+		blk, err := rs.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return remoteStatus(err)
+		}
+		if err := emit(blk); err != nil {
+			return err
+		}
+	}
+}
+
+// remoteStatus keeps a peer's refusals the relay acts on and turns any
+// other failure -- a dead connection included -- into UNAVAILABLE rather
+// than leaking a transport error as UNKNOWN.
+func remoteStatus(err error) error {
+	switch status.Code(err) {
+	case codes.OutOfRange, codes.NotFound, codes.ResourceExhausted, codes.InvalidArgument, codes.Canceled,
+		codes.DeadlineExceeded, codes.Unavailable:
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }
 
 // deltaBatchBytes bounds what one Ring.Since call returns, in ring bytes

@@ -60,6 +60,10 @@ type servedPartition struct {
 	// groups is the current generation of feature groups, by name. Guarded
 	// by Serving.mu; replaced wholesale by buildGroups.
 	groups map[string]*features.Group
+	// groupsTS is the snapshot timestamp groups were read at, replaced
+	// with them under Serving.mu so a block's rows and its timestamp
+	// never come from different generations.
+	groupsTS uint64
 }
 
 func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {

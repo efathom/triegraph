@@ -277,8 +277,11 @@ func (f *fakeFeatures) Refs(_ context.Context, pid uint32, group string, vids []
 		Vids: EncodeVIDs(vids)}, func() {}, nil
 }
 
-func (f *fakeFeatures) Bytes(_ context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error {
+func (f *fakeFeatures) Bytes(_ context.Context, group string, vids []uint64, peer bool, emit func(*rpc.FeatureBlock) error) error {
 	if group == "remote" {
+		if peer {
+			return ErrFeaturesMoved
+		}
 		return ErrFeaturesRemote
 	}
 	return emit(&rpc.FeatureBlock{Rows: uint32(len(vids)), Dims: 2, Vids: EncodeVIDs(vids), Tensor: make([]byte, 8*len(vids))})
@@ -325,7 +328,7 @@ func TestBlocksCarryOneRefPerGroupAndPartition(t *testing.T) {
 	}
 }
 
-func TestGetFeaturesStreamsBlocksAndMapsRemoteToUnimplemented(t *testing.T) {
+func TestGetFeaturesStreamsBlocksAndInvalidVectorColumnIsRefused(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Features = &fakeFeatures{} })
 	cl := startService(t, svc)
@@ -340,13 +343,45 @@ func TestGetFeaturesStreamsBlocksAndMapsRemoteToUnimplemented(t *testing.T) {
 	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
 		t.Errorf("after the last block: %v", err)
 	}
-	stream, _ = cl.GetFeatures(context.Background(), &rpc.FeatureRequest{Group: "remote", Vids: EncodeVIDs([]uint64{3})})
-	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
-		t.Errorf("a remote partition's features: %v, want UNIMPLEMENTED", err)
-	}
 	stream, _ = cl.GetFeatures(context.Background(), &rpc.FeatureRequest{Group: "emb", Vids: []byte{1, 2, 3}})
 	if _, err := stream.Recv(); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("a malformed vid column: %v, want INVALID_ARGUMENT", err)
+	}
+}
+
+// A peer asks for rows on behalf of a node whose map of the cluster may be
+// stale. A vid this node does not host is that node's cue to re-resolve,
+// OUT_OF_RANGE -- not UNAVAILABLE, which would say this node is down.
+func TestAPeerFeatureCallForAnUnhostedVidIsOutOfRange(t *testing.T) {
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Features = &fakeFeatures{} })
+	cl := startService(t, svc)
+	stream, err := cl.GetFeatures(context.Background(), &rpc.FeatureRequest{
+		Group: "remote", Vids: EncodeVIDs([]uint64{3}), Peer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.OutOfRange {
+		t.Errorf("a peer asking for an unhosted vid: %v, want OUT_OF_RANGE", err)
+	}
+}
+
+// An external caller is never told UNIMPLEMENTED for a vid that lives
+// elsewhere: the node relays it. When it cannot -- here the source keeps
+// saying the partition is not its own, and no peer is configured -- the
+// honest answer is UNAVAILABLE.
+func TestAnExternalCallStillNeverSaysUnimplementedForARemoteVid(t *testing.T) {
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Features = &fakeFeatures{} })
+	cl := startService(t, svc)
+	stream, err := cl.GetFeatures(context.Background(), &rpc.FeatureRequest{
+		Group: "remote", Vids: EncodeVIDs([]uint64{3})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stream.Recv()
+	if c := status.Code(err); c != codes.Unavailable {
+		t.Errorf("an external call for a remote vid: %v, want UNAVAILABLE (never UNIMPLEMENTED)", err)
 	}
 }
 

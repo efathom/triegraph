@@ -159,8 +159,7 @@ func TestSampleAcrossTwoPartitionsMatchesTheOracle(t *testing.T) {
 
 // Feature refs ride in the blocks: a hosting coordinator gets a ref into
 // its own arena for the partition it holds, a non-hosting one gets none
-// and pulls rows through GetFeatures instead -- which for a partition off
-// that node is UNIMPLEMENTED, honestly, rather than a copy.
+// and pulls rows through GetFeatures instead, which relays them.
 func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 	c := StartWithSampling(t, 3, 2, WithNonHostingNode(), WithRanges(twoPartitionRanges))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -220,12 +219,14 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
+	// The non-hosting node relays the row from a holder rather than
+	// refusing: Task 6 retired UNIMPLEMENTED for a remote vid.
 	stream, err := rpc.NewSamplingClient(conn).GetFeatures(ctx, &rpc.FeatureRequest{Group: "emb", Vids: sampling.EncodeVIDs([]uint64{1})})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetFeatures on a node without the partition: %v, want UNIMPLEMENTED", err)
+	if relayed, err := stream.Recv(); err != nil || relayed.GetRows() != 1 || relayed.GetPartitionId() != 1 {
+		t.Errorf("GetFeatures on a node without the partition: %v, %v, want the relayed row", relayed, err)
 	}
 	conn2, _ := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	defer func() { _ = conn2.Close() }()
