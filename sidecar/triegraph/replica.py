@@ -277,7 +277,9 @@ class OrderGuard:
     not decrease in ts. Equal is allowed: one commit's changes may span
     several chunks at one ts. Exempt are deltas at or below the
     subscription's since_ts (a resumed stream re-delivers those by design)
-    and resyncs (the merger dates a lost donor's resync at the loss).
+    and resyncs (the merger dates a lost donor's resync at the loss); a
+    resync also restarts its partition's clock, since what follows it may
+    re-send older changes.
     """
 
     def __init__(self):
@@ -291,7 +293,12 @@ class OrderGuard:
     def see(self, d):
         content = (d.inserted is not None or d.deleted is not None or d.features or d.feature_deletes
                    or d.topology is not None)
-        if d.resync or not content or d.ts <= self._since:
+        if d.resync:
+            # The stream may re-send the partition's older changes after a
+            # resync, within this same subscription: its clock restarts.
+            self._last.pop(d.partition, None)
+            return
+        if not content or d.ts <= self._since:
             return
         last = self._last.get(d.partition, 0)
         if d.ts < last:

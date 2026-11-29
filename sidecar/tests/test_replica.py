@@ -110,3 +110,18 @@ def test_order_guard_flags_a_partition_going_back_in_time():
     g.see(_delta(15, inserted=ins))
     g.see(_delta(21, inserted=ins))
     assert g.violations == [[1, 12, 11]]
+
+
+def test_order_guard_restarts_a_partition_clock_at_a_resync():
+    g = OrderGuard()
+    g.begin(0)
+    ins = _edges([1], [2])
+    g.see(_delta(30, inserted=ins))
+    resync = _delta(25, partition=1)
+    resync.resync = True
+    g.see(resync)
+    # After a resync the stream may re-send the partition's older changes.
+    g.see(_delta(20, inserted=ins))
+    assert g.violations == []
+    g.see(_delta(19, inserted=ins))
+    assert g.violations == [[1, 20, 19]]
