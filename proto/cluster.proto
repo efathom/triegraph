@@ -90,6 +90,8 @@ message ClusterCommand {
     GCCommand gc = 5;
     SealCommand seal = 6;
     CloseCommand close = 7;
+    MergeAbortCommand merge_abort = 8;
+    UnsealCommand unseal = 9;
   }
 }
 
@@ -169,6 +171,39 @@ message MergeCommand {
 message SealCommand {
   // As on WriteBatch.commit_ts.
   uint64 store_ts = 1;
+  // acceptor is the partition this seal is for. A seal whose merge never
+  // applies is recovered by aborting the merge in THIS partition's log
+  // (MergeAbortCommand), the only log in which that decision is ordered
+  // against the merge itself, so the seal must name it. Zero on a seal
+  // written before it was recorded: such a seal cannot be recovered.
+  uint32 acceptor = 2;
+}
+
+// MergeAbortCommand decides, in the ACCEPTOR's log, that the merge of
+// from_pid sealed at seal_index will not happen.
+//
+// applyMerge runs in the same log, so log order settles a late merge
+// racing its abort identically on every replica: an abort after the merge
+// is rejected (the rows have moved; the donor must stay sealed and
+// retire), and a merge after the abort is rejected and moves nothing. Only
+// once an abort is ACCEPTED may the donor be unsealed (UnsealCommand);
+// unsealing first would let a merge still in flight copy a donor that has
+// taken writes since its seal.
+message MergeAbortCommand {
+  uint32 from_pid = 1;
+  uint64 seal_index = 2;
+  // As on WriteBatch.commit_ts.
+  uint64 store_ts = 3;
+}
+
+// UnsealCommand reopens a donor to writes after its merge was aborted.
+//
+// In the DONOR's log. It names the seal it undoes: a partition sealed at
+// any other index -- a newer seal for a different merge -- is left sealed.
+message UnsealCommand {
+  uint64 seal_index = 1;
+  // As on WriteBatch.commit_ts.
+  uint64 store_ts = 2;
 }
 
 // TxnCommand is a transactional step replicated as the COMMAND, not as its

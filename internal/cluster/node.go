@@ -39,6 +39,10 @@ type Node struct {
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
+	// afterSealHook, when set (tests only), runs in Merge between the
+	// donor's seal and the merge proposal: the window in which a merge can
+	// become invalid after it has sealed.
+	afterSealHook func()
 
 	// serveErr records how the gRPC server exited. Serve returns non-nil on
 	// Stop (called by Close) as well as on real failures, so this is
@@ -237,6 +241,7 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
 	n.runCloser(n.gcOff, cfg.CloseInterval)
+	n.runSealSweeper(n.gcOff, cfg.SealTimeout)
 	// The value-log janitor was written but never started: nothing called
 	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
 	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.

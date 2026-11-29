@@ -44,7 +44,7 @@ func TestTxnRouterReportsASealedDonorAsMoved(t *testing.T) {
 		[]txn.Mutation{{Key: key, Value: []byte("v"), Kind: txn.KindPut}}, key, 100, 60_000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.seal(ctx, 2); err != nil {
+	if _, err := n.seal(ctx, 2, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Commit(ctx, 2, [][]byte{key}, 100, 150); !errors.Is(err, txn.ErrMoved) {
@@ -78,7 +78,7 @@ func TestReadFromASealedDonorIsRefused(t *testing.T) {
 		t.Fatalf("read before the seal = %q,%v,%v; want old", got, found, err)
 	}
 
-	if _, err := n.seal(ctx, 2); err != nil {
+	if _, err := n.seal(ctx, 2, 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := r.getFrom(ctx, 2, key, commitTS); !errors.Is(err, txn.ErrMoved) {

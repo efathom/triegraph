@@ -99,6 +99,12 @@ type Config struct {
 	// that is behind can still bring its own copy of the donor up to the
 	// seal from peers. 0 means five minutes. See applyMerge.
 	DonorRetention time.Duration `json:"donor_retention,omitempty"`
+	// SealTimeout is how long a donor may stay sealed for a merge that has
+	// not applied before its leader aborts the merge in the acceptor's log
+	// and unseals it. A merge's proposer that dies after sealing would
+	// otherwise leave the donor's range unwritable forever. 0 means two
+	// minutes; negative disables the sweeper. See runSealSweeper.
+	SealTimeout time.Duration `json:"seal_timeout,omitempty"`
 
 	// PD maps PD node ids to addresses. Empty means no control plane: the
 	// static Partitions map above is the whole topology, which is plan 1's

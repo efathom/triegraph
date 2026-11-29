@@ -67,9 +67,9 @@ func encodeMerge(from uint32, sealIndex, storeTS uint64, names []*rpc.CatalogNam
 	})
 }
 
-func encodeSeal(storeTS uint64) ([]byte, error) {
+func encodeSeal(storeTS uint64, acceptor uint32) ([]byte, error) {
 	return proto.Marshal(&rpc.ClusterCommand{
-		Cmd: &rpc.ClusterCommand_Seal{Seal: &rpc.SealCommand{StoreTs: storeTS}},
+		Cmd: &rpc.ClusterCommand_Seal{Seal: &rpc.SealCommand{StoreTs: storeTS, Acceptor: acceptor}},
 	})
 }
 
@@ -291,6 +291,10 @@ func (n *Node) apply(pid uint32, index uint64, data []byte) error {
 		return n.applySeal(pid, index, c.Seal)
 	case *rpc.ClusterCommand_Close:
 		return n.applyClose(pid, index, c.Close)
+	case *rpc.ClusterCommand_MergeAbort:
+		return n.applyMergeAbort(pid, index, c.MergeAbort)
+	case *rpc.ClusterCommand_Unseal:
+		return n.applyUnseal(pid, index, c.Unseal)
 	}
 	return raftx.Reject(fmt.Errorf(
 		"cluster: partition %d: unrecognised command at index %d", pid, index))

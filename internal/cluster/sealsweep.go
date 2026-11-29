@@ -1,0 +1,139 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"log"
+	"sync"
+	"time"
+
+	"triegraph/internal/raftx"
+)
+
+// DefaultSealTimeout is Config.SealTimeout's default. A merge's seal and
+// its merge entry are proposed back to back and the acceptor's wait for its
+// donor copy is bounded by mergeDonorWait (30s), so a seal two minutes old
+// with its donor still holding its range is one whose merge is not coming.
+const DefaultSealTimeout = 2 * time.Minute
+
+// sealSweepProposalWait bounds one recovery (an abort, then an unseal).
+const sealSweepProposalWait = 10 * time.Second
+
+// runSealSweeper recovers seals whose merge never applied -- the proposer
+// died after sealing, or its own recovery (Merge's) failed. On each tick,
+// for every partition this node leads that is sealed and still holds its
+// range record (a donor that has been absorbed has none, and retires
+// instead), once the seal has been seen for `timeout` it aborts the merge
+// in the acceptor's log and, if that is accepted, unseals the donor. See
+// recoverSeal for why the order makes it safe to race a late merge.
+//
+// The age is measured from when THIS node first saw the seal while
+// leading, not from the seal's timestamp: the decision to propose is the
+// proposer's, not the state machine's, and nothing at apply depends on it.
+// A leader change restarts the clock, which delays recovery by at most one
+// timeout; it never hastens it.
+//
+// Leader-only and concurrent per partition, as runCloser: each recovery
+// runs in its own goroutine under its own deadline, and a partition whose
+// recovery is still in flight is skipped rather than stacked. A sweeper on
+// a stale leader is harmless: its proposals are refused or idempotent.
+// Off for a negative timeout.
+func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
+	if timeout < 0 {
+		return
+	}
+	if timeout == 0 {
+		timeout = DefaultSealTimeout
+	}
+	every := min(max(timeout/4, 10*time.Millisecond), 5*time.Second)
+	type sealID struct {
+		pid   uint32
+		index uint64
+	}
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		var mu sync.Mutex // guards inflight
+		inflight := map[uint32]bool{}
+		seen := map[sealID]time.Time{}
+		warned := map[sealID]bool{}
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+			}
+			now := time.Now()
+			live := map[sealID]bool{}
+			for _, pid := range n.Partitions() {
+				if !n.IsLeader(pid) {
+					continue
+				}
+				idx, acceptor, sealed, err := n.sealRecord(pid)
+				if err != nil || !sealed {
+					continue
+				}
+				if has, err := n.hasRangeRecord(pid); err != nil || !has {
+					continue
+				}
+				id := sealID{pid, idx}
+				live[id] = true
+				first, known := seen[id]
+				if !known {
+					seen[id] = now
+					continue
+				}
+				if now.Sub(first) < timeout {
+					continue
+				}
+				if acceptor == 0 {
+					// Written before seals named their acceptor: there is
+					// no log in which to decide its abort, so it is left
+					// sealed rather than guessed at.
+					if !warned[id] {
+						warned[id] = true
+						log.Printf("cluster: node %d: partition %d has been sealed at %d for %s with no "+
+							"recorded acceptor; it cannot be recovered automatically", n.cfg.NodeID, pid, idx, now.Sub(first))
+					}
+					continue
+				}
+				mu.Lock()
+				busy := inflight[pid]
+				inflight[pid] = true
+				mu.Unlock()
+				if busy {
+					continue
+				}
+				go func(pid, acceptor uint32, idx uint64) {
+					defer func() {
+						mu.Lock()
+						delete(inflight, pid)
+						mu.Unlock()
+					}()
+					ctx, cancel := context.WithTimeout(context.Background(), sealSweepProposalWait)
+					err := n.recoverSeal(ctx, acceptor, pid, idx)
+					cancel()
+					switch {
+					case err == nil:
+						log.Printf("cluster: node %d: partition %d: stranded seal at %d recovered "+
+							"(merge into %d aborted, donor unsealed)", n.cfg.NodeID, pid, idx, acceptor)
+					case errors.Is(err, ErrAlreadyMerged):
+						// The merge won the race: the donor retires.
+					case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled),
+						errors.Is(err, raftx.ErrStopped):
+						// No quorum, or shutting down: the next tick retries.
+					default:
+						log.Printf("cluster: node %d: partition %d: recover seal at %d (acceptor %d): %v",
+							n.cfg.NodeID, pid, idx, acceptor, err)
+					}
+				}(pid, acceptor, idx)
+			}
+			for id := range seen {
+				if !live[id] {
+					delete(seen, id)
+					delete(warned, id)
+				}
+			}
+		}
+	}()
+}

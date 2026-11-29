@@ -42,7 +42,10 @@ type startOptions struct {
 	// closeInterval overrides how often an idle partition's time is
 	// closed; 0 keeps the node's default.
 	closeInterval time.Duration
-	pd            *PDCluster
+	// sealTimeout overrides cluster.Config.SealTimeout; 0 keeps the
+	// node's default.
+	sealTimeout time.Duration
+	pd          *PDCluster
 	// nonHosting is how many extra stores to bring up that host NO
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
@@ -101,6 +104,13 @@ func WithManagedStore() Option {
 // partition's time (cluster.Config.CloseInterval).
 func WithCloseInterval(d time.Duration) Option {
 	return func(o *startOptions) { o.closeInterval = d }
+}
+
+// WithSealTimeout sets how long a donor stays sealed for a merge that has
+// not applied before its leader's sweeper aborts it
+// (cluster.Config.SealTimeout).
+func WithSealTimeout(d time.Duration) Option {
+	return func(o *startOptions) { o.sealTimeout = d }
 }
 
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
@@ -200,6 +210,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			RaftDir:       t.TempDir(),
 			DataDir:       t.TempDir(),
 			CloseInterval: o.closeInterval,
+			SealTimeout:   o.sealTimeout,
 			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
 			//
 			// NOT lower. At 20ms the timeout is 200ms, and a cluster running

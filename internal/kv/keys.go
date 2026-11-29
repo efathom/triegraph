@@ -78,7 +78,31 @@ const (
 	// (which keys on TagPartitionRange under real pids) never mistakes it
 	// for one.
 	TagRetired Tag = 0x12
+
+	// TagMergeOutcome records, under the ACCEPTOR's prefix, how a sealed
+	// merge ended: absorbed, or aborted before it applied. Its key body is
+	// the donor's id and the seal's index. A replicated record in the
+	// acceptor's own log state, because that log is where a late merge and
+	// its abort are ordered -- each consults it to reject the other. Not a
+	// vid-keyed tag, so ExtractRange never moves it.
+	TagMergeOutcome Tag = 0x13
 )
+
+// Merge outcome values (see TagMergeOutcome).
+const (
+	MergeOutcomeMerged  byte = 'm'
+	MergeOutcomeAborted byte = 'a'
+)
+
+// MergeOutcomeKey is where acceptor records how the merge of `from` sealed
+// at sealIndex ended.
+func MergeOutcomeKey(acceptor, from uint32, sealIndex uint64) []byte {
+	k := make([]byte, HdrLen+PIDLen+8)
+	putHdr(k, acceptor, TagMergeOutcome)
+	binary.BigEndian.PutUint32(k[HdrLen:], from)
+	binary.BigEndian.PutUint64(k[HdrLen+PIDLen:], sealIndex)
+	return k
+}
 
 // MetaPID is the reserved partition id under which node-wide meta records
 // (retirement tombstones) live. Never a real partition on a storage node.

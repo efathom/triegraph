@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.etcd.io/raft/v3"
+	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
@@ -80,7 +81,245 @@ func (n *Node) Merge(ctx context.Context, into, from uint32) error {
 	// Seal the donor FIRST, in the donor's own log. Every acceptor replica
 	// then copies the donor as of that point and not as of whatever its
 	// local donor copy happened to have applied -- see MergeCommand.
-	sealIndex, err := n.seal(ctx, from)
+	sealIndex, err := n.seal(ctx, from, into)
+	if err != nil {
+		return err
+	}
+	if n.afterSealHook != nil {
+		n.afterSealHook()
+	}
+	merr := n.proposeFresh(ctx, into, func(ts uint64) ([]byte, error) {
+		return encodeMerge(from, sealIndex, ts, names)
+	})
+	if merr == nil {
+		return nil
+	}
+	// The donor is sealed and the merge did not (visibly) apply: rejected
+	// at apply, or its outcome unknown to us (a deadline, a lost leader).
+	// Left alone, the donor's range would refuse writes forever. Recovery
+	// is safe whichever it was -- the abort is ordered against the merge in
+	// the acceptor's log -- and it gets its own context, because the
+	// caller's may be exactly what just ran out.
+	rctx, cancel := context.WithTimeout(context.Background(), sealRecoveryWait)
+	defer cancel()
+	rerr := n.recoverSeal(rctx, into, from, sealIndex)
+	switch {
+	case rerr == nil:
+		return merr
+	case errors.Is(rerr, ErrAlreadyMerged):
+		// The acceptor's log says the merge applied: merr was this
+		// proposer's view (it stopped waiting), not the log's verdict.
+		return nil
+	default:
+		log.Printf("cluster: node %d: merge %d into %d failed after sealing at %d (%v); "+
+			"recovery failed too, the seal sweeper will retry: %v", n.cfg.NodeID, from, into, sealIndex, merr, rerr)
+		return fmt.Errorf("%w (donor %d left sealed at %d for the sweeper: %v)", merr, from, sealIndex, rerr)
+	}
+}
+
+// sealRecoveryWait bounds Merge's own abort-and-unseal after a merge that
+// failed past its seal. Two proposals; generous, because giving up only
+// hands the seal to the sweeper.
+const sealRecoveryWait = 30 * time.Second
+
+// ErrMergeAborted is the acceptor's verdict on a merge whose abort its log
+// applied first: the merge moves nothing, and the donor is (or will be)
+// unsealed.
+var ErrMergeAborted = errors.New("cluster: the merge was aborted in the acceptor's log")
+
+// ErrAlreadyMerged is the acceptor's verdict on an abort of a merge its
+// log has already applied: the donor's rows have moved, so it must stay
+// sealed and retire, never be unsealed.
+var ErrAlreadyMerged = errors.New("cluster: the merge has already applied in the acceptor's log")
+
+// ErrNotSealedAt is the donor's verdict on an unseal naming a seal it does
+// not hold: unsealed already, or sealed again since, for another merge.
+var ErrNotSealedAt = errors.New("cluster: partition is not sealed at that index")
+
+// recoverSeal undoes the seal of `from` at sealIndex for a merge into
+// `into` that has not applied: the abort first, in the ACCEPTOR's log,
+// and only once it is accepted the unseal, in the donor's.
+//
+// The order is the safety argument. applyMerge runs in the acceptor's log
+// too, so the abort and any late merge entry are ordered there, the same
+// on every replica: one of them applies and the other is rejected.
+// Unsealing first would let a merge still in flight copy a donor that had
+// taken writes after its seal -- the very divergence the seal exists to
+// prevent.
+//
+// Idempotent and safe to race: two sweepers, or a sweeper and Merge's own
+// recovery, both get their abort accepted (a repeat is a no-op) and one of
+// their unseals; the other's finds the seal gone, which is success here.
+// ErrAlreadyMerged means the merge won and nothing must be undone.
+func (n *Node) recoverSeal(ctx context.Context, into, from uint32, sealIndex uint64) error {
+	if err := n.abortMerge(ctx, into, from, sealIndex); err != nil {
+		return err
+	}
+	err := n.unseal(ctx, from, sealIndex)
+	if errors.Is(err, ErrNotSealedAt) {
+		return nil
+	}
+	return err
+}
+
+// abortMerge proposes, in the acceptor's log, that the merge of `from`
+// sealed at sealIndex will not happen.
+func (n *Node) abortMerge(ctx context.Context, into, from uint32, sealIndex uint64) error {
+	return n.proposeThroughDrops(ctx, into, func(ts uint64) ([]byte, error) {
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_MergeAbort{
+			MergeAbort: &rpc.MergeAbortCommand{FromPid: from, SealIndex: sealIndex, StoreTs: ts},
+		}})
+	})
+}
+
+// unseal proposes, in pid's own log, that its seal at sealIndex is undone.
+// Only after the merge was aborted: see recoverSeal.
+func (n *Node) unseal(ctx context.Context, pid uint32, sealIndex uint64) error {
+	return n.proposeThroughDrops(ctx, pid, func(ts uint64) ([]byte, error) {
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Unseal{
+			Unseal: &rpc.UnsealCommand{SealIndex: sealIndex, StoreTs: ts},
+		}})
+	})
+}
+
+// proposeThroughDrops is proposeFresh retried while raft drops the
+// proposal for want of a leader to forward it to. The partition may have
+// none yet -- born by a split moments ago, or mid-election -- and this
+// node is not necessarily its leader. That is transient, and a seal, an
+// abort or an unseal is worth waiting for. Each attempt takes its own
+// timestamp (proposeFresh), so a dropped proposal's stamp is never reused
+// after other writes have passed it.
+func (n *Node) proposeThroughDrops(ctx context.Context, pid uint32, encode func(ts uint64) ([]byte, error)) error {
+	for {
+		err := n.proposeFresh(ctx, pid, encode)
+		if !errors.Is(err, raft.ErrProposalDropped) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster: propose to partition %d: %w", pid, err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// applyMergeAbort runs on every replica of the ACCEPTOR. It decides, in
+// the log that also orders the merge itself, whether the merge of from_pid
+// sealed at seal_index can still happen.
+//
+// Not fenced by the acceptor's own seal, unlike every other mutating
+// command: a merge rejected BECAUSE its acceptor was sealed is precisely
+// one that must be aborted, or its donor stays sealed for good. The
+// outcome record is not a vid-keyed row, so a sealed acceptor's own merge
+// copy is unaffected by it.
+func (n *Node) applyMergeAbort(pid uint32, index uint64, c *rpc.MergeAbortCommand) error {
+	// Before everything: see requireFresh.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
+	from, s := c.GetFromPid(), c.GetSealIndex()
+	if from == pid || s == 0 {
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("cluster: partition %d: abort names no merge (donor %d, seal %d)", pid, from, s))
+	}
+	outcome, err := n.mergeOutcome(pid, from, s)
+	if err != nil {
+		return err
+	}
+	switch outcome {
+	case kv.MergeOutcomeMerged:
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d absorbed %d (seal %d)", ErrAlreadyMerged, pid, from, s))
+	case kv.MergeOutcomeAborted:
+		// A second sweeper, or Merge's own recovery racing one: accepted,
+		// so that proposer goes on to the unseal too.
+		return n.recordApplied(pid, index, c.GetStoreTs())
+	}
+	log.Printf("cluster: node %d: partition %d: merge of %d sealed at %d aborted", n.cfg.NodeID, pid, from, s)
+	return n.landApplied(pid, index, c.GetStoreTs(), []kv.Op{
+		{Key: kv.MergeOutcomeKey(pid, from, s), Val: []byte{kv.MergeOutcomeAborted}},
+	})
+}
+
+// applyUnseal runs on every replica of the DONOR and clears its seal, if
+// it is the seal the command names.
+//
+// It never consults the acceptor: that is another partition's log, applied
+// at a different moment on each replica. The proposer had the abort
+// ACCEPTED before proposing this (recoverSeal), and that is what makes it
+// safe: the merge for this seal can no longer apply anywhere. The seal
+// index fences everything else -- a seal for a later merge is left alone.
+// The range-record check is a fence too: under that ordering the merge
+// that would delete it can never apply, so it holds on every replica, and
+// a donor that has been absorbed is never reopened.
+func (n *Node) applyUnseal(pid uint32, index uint64, c *rpc.UnsealCommand) error {
+	// Before everything: see requireFresh.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
+	idx, _, sealed, err := n.sealRecord(pid)
+	if err != nil {
+		return err
+	}
+	if !sealed || idx != c.GetSealIndex() {
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d, unseal of %d (sealed=%v at %d)", ErrNotSealedAt, pid, c.GetSealIndex(), sealed, idx))
+	}
+	has, err := n.hasRangeRecord(pid)
+	if err != nil {
+		return err
+	}
+	if !has {
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d has been merged away", ErrNotSealedAt, pid))
+	}
+	if err := n.landApplied(pid, index, c.GetStoreTs(), []kv.Op{
+		{Key: kv.PartitionSealedKey(pid), Delete: true},
+	}); err != nil {
+		return err
+	}
+	log.Printf("cluster: node %d: partition %d unsealed (seal %d)", n.cfg.NodeID, pid, idx)
+	return nil
+}
+
+// mergeOutcome reads acceptor's record of how the merge of `from` sealed
+// at sealIndex ended: kv.MergeOutcomeMerged, kv.MergeOutcomeAborted, or 0
+// for neither yet.
+func (n *Node) mergeOutcome(acceptor, from uint32, sealIndex uint64) (byte, error) {
+	var out byte
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		v, err := x.Get(kv.MergeOutcomeKey(acceptor, from, sealIndex))
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(v) != 1 {
+			return fmt.Errorf("cluster: partition %d merge outcome for %d@%d is %d bytes, want 1",
+				acceptor, from, sealIndex, len(v))
+		}
+		out = v[0]
+		return nil
+	})
+	return out, err
+}
+
+// SealForTest seals `from` for a merge into `into`, as Merge does, without
+// proposing the merge: a merge whose proposer died after sealing.
+//
+// TEST-ONLY, like CommitTSForTest: the callers are in the external
+// test/cluster package. Production code must never call it; a seal with no
+// merge behind it strands the donor until the sweeper recovers it.
+func (n *Node) SealForTest(ctx context.Context, into, from uint32) (uint64, error) {
+	return n.seal(ctx, from, into)
+}
+
+// ProposeMergeForTest proposes the merge of `from` sealed at sealIndex into
+// `into` and nothing else: no checks, and no recovery if it is rejected.
+// With SealForTest, a merge arriving late. TEST-ONLY; see SealForTest.
+func (n *Node) ProposeMergeForTest(ctx context.Context, into, from uint32, sealIndex uint64) error {
+	names, err := n.catalogNames(from)
 	if err != nil {
 		return err
 	}
@@ -101,33 +340,26 @@ var ErrCatalogClash = errors.New("cluster: the partitions' catalogs name the sam
 var ErrSealed = errors.New("cluster: partition is sealed for a merge; " +
 	"the write is outside this partition's range now")
 
-// seal closes a partition to writes and returns the log index of the seal.
-// Idempotent: a partition already sealed returns the index it has.
-func (n *Node) seal(ctx context.Context, pid uint32) (uint64, error) {
-	if idx, sealed, err := n.sealIndex(pid); err != nil || sealed {
+// seal closes a partition to writes for a merge into `acceptor` and
+// returns the log index of the seal. Idempotent for the same acceptor: a
+// partition already sealed for it returns the index it has. Sealed for a
+// DIFFERENT acceptor it is refused: the seal names the one log in which
+// its merge's abort is decided (see recoverSeal), so reusing it for
+// another merge would let that merge apply while the named acceptor
+// aborts it, and the donor be reopened after its rows had moved.
+func (n *Node) seal(ctx context.Context, pid, acceptor uint32) (uint64, error) {
+	if idx, sealed, err := n.sealedFor(pid, acceptor); err != nil || sealed {
 		return idx, err
 	}
-	// The donor may have no leader yet -- it was born by a split moments
-	// ago, and this node is the acceptor's leader, not necessarily the
-	// donor's. raft drops a proposal made with no leader to forward it
-	// to; that is transient, and the merge is worth waiting for. Each
-	// attempt takes its own timestamp (proposeFresh), so a dropped
-	// proposal's stamp is never reused after other writes have passed it.
-	for {
-		err := n.proposeFresh(ctx, pid, encodeSeal)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, raft.ErrProposalDropped) {
-			return 0, err
-		}
-		select {
-		case <-ctx.Done():
-			return 0, fmt.Errorf("cluster: seal partition %d: %w", pid, err)
-		case <-time.After(50 * time.Millisecond):
-		}
+	err := n.proposeThroughDrops(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeSeal(ts, acceptor)
+	})
+	// ErrSealed: another proposer's seal got in first. Whether it is ours
+	// to share is judged below, from the record that won.
+	if err != nil && !errors.Is(err, ErrSealed) {
+		return 0, fmt.Errorf("cluster: seal partition %d: %w", pid, err)
 	}
-	idx, sealed, err := n.sealIndex(pid)
+	idx, sealed, err := n.sealedFor(pid, acceptor)
 	if err != nil {
 		return 0, err
 	}
@@ -137,16 +369,46 @@ func (n *Node) seal(ctx context.Context, pid uint32) (uint64, error) {
 	return idx, nil
 }
 
-// applySeal records the seal and its index. From here every write and
-// transactional step on this partition is rejected -- replicated state, so
-// every replica rejects the same entries.
+// sealedFor reports pid's seal if it is for acceptor, and refuses one for
+// anybody else.
+func (n *Node) sealedFor(pid, acceptor uint32) (uint64, bool, error) {
+	idx, acc, sealed, err := n.sealRecord(pid)
+	if err != nil || !sealed {
+		return 0, false, err
+	}
+	if acc != acceptor {
+		return 0, false, fmt.Errorf("%w: partition %d is sealed at %d for a merge into %d, not %d",
+			ErrSealed, pid, idx, acc, acceptor)
+	}
+	return idx, true, nil
+}
+
+// sealRecordLen is the seal record: big-endian index || acceptor. The
+// record written before the acceptor was kept is the index alone, 8
+// bytes, and reads as acceptor 0 -- unknown, so not recoverable.
+const sealRecordLen = 12
+
+// applySeal records the seal, its index and its acceptor. From here every
+// write and transactional step on this partition is rejected -- replicated
+// state, so every replica rejects the same entries.
+//
+// A partition already sealed is not sealed again. Overwriting would move
+// the seal's index under a merge already carrying the old one, and change
+// the acceptor its recovery is decided in.
 func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
 	// Before everything: see requireFresh.
 	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
 		return err
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], index)
+	if idx, acc, sealed, err := n.sealRecord(pid); err != nil {
+		return err
+	} else if sealed {
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d is already sealed at %d for %d", ErrSealed, pid, idx, acc))
+	}
+	var b [sealRecordLen]byte
+	binary.BigEndian.PutUint64(b[:8], index)
+	binary.BigEndian.PutUint32(b[8:], c.GetAcceptor())
 	return n.landApplied(pid, index, c.GetStoreTs(), []kv.Op{
 		{Key: kv.PartitionSealedKey(pid), Val: b[:]},
 	})
@@ -154,9 +416,14 @@ func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
 
 // sealIndex reports whether the partition is sealed and at which index.
 func (n *Node) sealIndex(pid uint32) (uint64, bool, error) {
-	var idx uint64
-	var sealed bool
-	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+	idx, _, sealed, err := n.sealRecord(pid)
+	return idx, sealed, err
+}
+
+// sealRecord reads the partition's seal: its index, the acceptor it is
+// for (0 if unrecorded), and whether there is one.
+func (n *Node) sealRecord(pid uint32) (idx uint64, acceptor uint32, sealed bool, err error) {
+	err = n.data.ViewAt(0, func(x *kv.Txn) error {
 		v, err := x.Get(kv.PartitionSealedKey(pid))
 		if errors.Is(err, kv.ErrNotFound) {
 			return nil
@@ -164,13 +431,18 @@ func (n *Node) sealIndex(pid uint32) (uint64, bool, error) {
 		if err != nil {
 			return err
 		}
-		if len(v) != 8 {
-			return fmt.Errorf("cluster: partition %d seal record is %d bytes, want 8", pid, len(v))
+		switch len(v) {
+		case sealRecordLen:
+			acceptor = binary.BigEndian.Uint32(v[8:])
+		case 8:
+		default:
+			return fmt.Errorf("cluster: partition %d seal record is %d bytes, want 8 or %d",
+				pid, len(v), sealRecordLen)
 		}
-		idx, sealed = binary.BigEndian.Uint64(v), true
+		idx, sealed = binary.BigEndian.Uint64(v[:8]), true
 		return nil
 	})
-	return idx, sealed, err
+	return idx, acceptor, sealed, err
 }
 
 func (n *Node) requireUnsealed(pid uint32) error {
@@ -239,6 +511,19 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		return err
 	}
 	from := c.GetFromPid()
+	// Before the donor's record is even read: an abort that came first in
+	// this log has decided it, and the donor may already be unsealed and
+	// taking writes that this copy would then lose.
+	if s := c.GetSealIndex(); s > 0 {
+		outcome, err := n.mergeOutcome(pid, from, s)
+		if err != nil {
+			return err
+		}
+		if outcome == kv.MergeOutcomeAborted {
+			return n.rejectTxn(pid, index, c.GetStoreTs(),
+				fmt.Errorf("%w: merge of %d sealed at %d into %d", ErrMergeAborted, from, s, pid))
+		}
+	}
 	reportMerge := false
 	donorHasRecord, err := n.hasRangeRecord(from)
 	if err != nil {
@@ -259,9 +544,12 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return err
 		}
 		if from == pid || !a.Adjacent(b) || b.Empty() {
-			// Not valid against this state. Idempotent rather than fatal:
-			// a replayed entry must not kill the replica.
-			return n.recordApplied(pid, index, c.GetStoreTs())
+			// Not valid against this state. A rejection rather than fatal
+			// -- a replayed entry must not kill the replica -- and rather
+			// than a silent no-op, which reported success to a proposer
+			// whose donor stayed sealed with nothing to unseal it.
+			return n.rejectTxn(pid, index, c.GetStoreTs(), fmt.Errorf(
+				"%w: merging %d [%d,%d) into %d [%d,%d)", ErrNotAdjacent, from, b.Lo, b.Hi, pid, a.Lo, a.Hi))
 		}
 
 		// The local donor copy must have applied through the seal. Its
@@ -299,10 +587,16 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		}
 		// The moved rows carry the donor's ids: the acceptor names them too,
 		// from the command's names (the proposer found no clash).
-		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
+		book := []kv.Op{
 			rangeOp(pid, widened, index),
 			{Key: kv.PartitionRangeKey(from), Delete: true},
-		}, n.carriedOps(pid, c.GetNames())...)); err != nil {
+		}
+		// The outcome, in the same batch: an abort of this merge arriving
+		// later is then rejected, and the donor is never reopened.
+		if s := c.GetSealIndex(); s > 0 {
+			book = append(book, kv.Op{Key: kv.MergeOutcomeKey(pid, from, s), Val: []byte{kv.MergeOutcomeMerged}})
+		}
+		if err := n.applyOps(pid, c.GetStoreTs(), append(book, n.carriedOps(pid, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: bookkeeping: %w", from, pid, err)
 		}
 		if err := catalog.Refresh(n.data, pid); err != nil {
