@@ -177,19 +177,40 @@ func (n *Node) recoverSeal(ctx context.Context, into, from uint32, sealIndex uin
 			return gerr
 		}
 		if !gone {
+			if retired, rerr := n.isRetired(into); rerr == nil && retired {
+				return errAcceptorRetiredUnattested
+			}
 			return err
 		}
-		log.Printf("cluster: node %d: partition %d: acceptor %d retired without absorbing it; "+
-			"unsealing (seal %d)", n.cfg.NodeID, from, into, sealIndex)
+		if _, logged := n.unsealLogged.LoadOrStore(sealKey{from, sealIndex}, struct{}{}); !logged {
+			log.Printf("cluster: node %d: partition %d: acceptor %d retired without absorbing it; "+
+				"unsealing (seal %d)", n.cfg.NodeID, from, into, sealIndex)
+		}
 	} else if err != nil {
 		return err
 	}
 	err := n.unseal(ctx, from, sealIndex)
+	if err == nil || errors.Is(err, ErrNotSealedAt) {
+		n.unsealLogged.Delete(sealKey{from, sealIndex})
+	}
 	if errors.Is(err, ErrNotSealedAt) {
 		return nil
 	}
 	return err
 }
+
+// sealKey names one seal: the donor and the index of its seal record.
+type sealKey struct {
+	pid uint32
+	idx uint64
+}
+
+// errAcceptorRetiredUnattested is recoverSeal's answer when this node holds a
+// tombstone for the acceptor that does not attest the acceptor's log was
+// applied through its seal here (written before tombstones attested, or this
+// node never hosted the acceptor). It wraps ErrNotHosted: there is no
+// acceptor log here to abort in.
+var errAcceptorRetiredUnattested = fmt.Errorf("%w: the acceptor is retired and this node's tombstone does not attest it", ErrNotHosted)
 
 // acceptorRetiredWithoutMerging reports whether this node retired `into`
 // after applying its log through its own seal, while `from` still holds its

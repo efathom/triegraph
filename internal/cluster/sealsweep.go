@@ -133,7 +133,14 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 						first := !unhosted[sealID{pid, idx}]
 						unhosted[sealID{pid, idx}] = true
 						mu.Unlock()
-						if first {
+						switch {
+						case !first:
+						case errors.Is(err, errAcceptorRetiredUnattested):
+							log.Printf("cluster: node %d: partition %d: seal at %d is for acceptor %d, which "+
+								"is retired; this node's tombstone does not attest it applied that log through "+
+								"its seal, so another replica whose tombstone does must recover the donor",
+								n.cfg.NodeID, pid, idx, acceptor)
+						default:
 							log.Printf("cluster: node %d: partition %d: seal at %d is for acceptor %d, which "+
 								"this node does not host; waiting for the two to be colocated: %v",
 								n.cfg.NodeID, pid, idx, acceptor, err)

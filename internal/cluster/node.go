@@ -44,6 +44,10 @@ type Node struct {
 	// become invalid after it has sealed.
 	afterSealHook func()
 
+	// unsealLogged holds the seals whose "acceptor retired without
+	// absorbing it" message has been logged, so a retry does not repeat it.
+	unsealLogged sync.Map // sealKey -> struct{}
+
 	// serveErr records how the gRPC server exited. Serve returns non-nil on
 	// Stop (called by Close) as well as on real failures, so this is
 	// diagnostics, not a health signal: non-nil after Close is expected.
