@@ -198,6 +198,12 @@ func (r *Ring) Reset(ts uint64) {
 	if r.start == len(r.buf) {
 		r.buf, r.start = r.buf[:0], 0
 	}
+	// A dated reset dates an undated loss: everything through ts is lost
+	// either way, and leaving Undated for the next batch to date would
+	// put the loss one short of ts when that batch is the reset's own.
+	if ts != Undated && r.evicted && r.evictedTS == Undated {
+		r.evictedTS = ts
+	}
 	r.markLost(ts)
 	r.mu.Unlock()
 	r.wake()

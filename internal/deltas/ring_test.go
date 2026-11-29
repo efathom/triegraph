@@ -226,3 +226,22 @@ func TestResetKeepsEntriesNewerThanIt(t *testing.T) {
 		t.Errorf("ring holds %d bytes, want one entry's", r.Bytes())
 	}
 }
+
+// A dated reset dates an undated loss: a ring born at 300 after an
+// undated loss has lost everything through 300, so a cursor at 299 must
+// resync, not be served the birth as if nothing happened.
+func TestADatedResetDatesAnUndatedLoss(t *testing.T) {
+	h := NewHub(entries(8))
+	h.Reset(2, Undated)
+	h.Apply(Batch{PID: 2, TS: 300, NewestTS: 300, Topology: &Topology{Kind: TopologyBorn, Other: 1, At: 1000}})
+	r := h.Ring(2)
+	if _, resync, _ := r.Since(299, entries(10)); !resync {
+		t.Error("since 299 on a ring born at 300 after an undated loss did not resync")
+	}
+	if _, resync, _ := r.Since(300, entries(10)); resync {
+		t.Error("since 300 should not resync")
+	}
+	if got := r.EvictedTS(); got != 300 {
+		t.Errorf("EvictedTS = %d, want 300", got)
+	}
+}
