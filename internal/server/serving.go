@@ -281,6 +281,14 @@ func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
 	if err != nil {
 		return err
 	}
+	// The snapshot claims everything at or below ts, and a consumer skips
+	// the deltas it covers: a write stamped below ts but not yet applied
+	// here would be in neither. Settle waits it out.
+	if ts != 0 {
+		if err := s.cn.Settle(ctx, p.node.PID(), ts); err != nil {
+			return err
+		}
+	}
 	if err := p.node.RebuildSnapshotAt(ctx, ts); err != nil {
 		return err
 	}

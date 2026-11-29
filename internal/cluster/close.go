@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -49,6 +50,48 @@ func (n *Node) proposeClose(ctx context.Context, pid uint32) error {
 			Close: &rpc.CloseCommand{StoreTs: ts},
 		}})
 	})
+}
+
+// Settle returns once this replica's L for pid is at or above ts, so a
+// read of pid at ts here is final: nothing stamped at or below ts can
+// still apply. Without it a read at a fresh timestamp is not repeatable --
+// another node's write, stamped just below it and still on its way through
+// the log, is above L and lands after the read -- and a snapshot built at
+// ts would miss a change the delta stream reports at or below ts, which a
+// consumer of "snapshot + every change after it" then never applies.
+//
+// When L is already past, it costs nothing. Otherwise it proposes a close
+// from this node (raft forwards a follower's proposal; one dropped for
+// want of a leader is retried until ctx ends): its timestamp is
+// minted after ts, and ProposeWait returns once THIS replica has applied
+// it. A sealed partition refuses the close but still moves L (see
+// applyClose), so L is checked rather than the verdict.
+func (n *Node) Settle(ctx context.Context, pid uint32, ts uint64) error {
+	if !n.data.Managed() {
+		return nil
+	}
+	if l, err := n.NewestAppliedTS(pid); err != nil || l >= ts {
+		return err
+	}
+	// Through drops: a partition a split created a moment ago, or one
+	// mid-election, has no leader to forward to yet, and a rebuild is
+	// worth waiting for one.
+	perr := n.proposeThroughDrops(ctx, pid, func(ts uint64) ([]byte, error) {
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Close{
+			Close: &rpc.CloseCommand{StoreTs: ts},
+		}})
+	})
+	l, err := n.NewestAppliedTS(pid)
+	switch {
+	case err != nil:
+		return err
+	case l >= ts:
+		return nil
+	case perr != nil:
+		return fmt.Errorf("cluster: partition %d: settle through %d (L %d): %w", pid, ts, l, perr)
+	default:
+		return fmt.Errorf("cluster: partition %d: L is %d after a close, below %d: the timestamp source is behind the read", pid, l, ts)
+	}
 }
 
 // runCloser proposes a close, every `every`, for each partition this node

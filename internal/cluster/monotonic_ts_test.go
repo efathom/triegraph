@@ -1,9 +1,11 @@
 package cluster
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -270,5 +272,40 @@ func TestACorruptAppliedStateFailsSnapshotGenerateAndInstall(t *testing.T) {
 	}
 	if _, _, err := n.GenerateSnapshot(1); err == nil {
 		t.Error("GenerateSnapshot over a corrupt applied state reported no error")
+	}
+}
+
+// A read at ts on a replica is final only once nothing stamped at or below
+// ts can still land there: a write stamped below ts by another proposer may
+// be in flight, and §5.0's rule admits it as long as it is above L. Settle
+// closes that window. Before it, a late write at 120 lands under a read at
+// 150; after it, the same write is refused, and Settle proposed nothing
+// when L was already past.
+func TestSettleClosesTimeThroughTheReadTimestamp(t *testing.T) {
+	n := openManagedNode(t)
+	if err := writeAt(n, 1, 100, 1); err != nil {
+		t.Fatal(err)
+	}
+	n.localTS.Store(200) // the timestamp source has moved on, as PD would
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := n.Settle(ctx, 1, 150); err != nil {
+		t.Fatalf("Settle(150) over L=100: %v", err)
+	}
+	if got := newestTS(t, n, 1); got < 150 {
+		t.Fatalf("after Settle(150) L = %d, want >= 150", got)
+	}
+	if err := writeAt(n, 1000, 120, 2); !errors.Is(err, ErrStaleTimestamp) {
+		t.Errorf("a write stamped 120 after Settle(150) = %v, want ErrStaleTimestamp", err)
+	}
+	idx, err := n.AppliedIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Settle(ctx, 1, 150); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := n.AppliedIndex(1); again != idx {
+		t.Errorf("Settle with L already past proposed something: applied index %d -> %d", idx, again)
 	}
 }
