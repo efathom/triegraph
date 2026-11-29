@@ -424,6 +424,11 @@ type propSet struct {
 	known     map[string]uint16
 	pending   map[string]uint16
 	refreshes int
+	// byID names ids that PropID will not find by name: a registry that
+	// said "absent" a moment ago, while the row's own name came with it.
+	byID map[uint16]string
+	// nameErr is what PropName fails with, when set.
+	nameErr error
 }
 
 func (f fakeDeltas) PropID(_ uint32, name string) (uint16, bool, error) {
@@ -436,18 +441,21 @@ func (f fakeDeltas) PropID(_ uint32, name string) (uint16, bool, error) {
 	return id, ok, nil
 }
 
-func (f fakeDeltas) PropName(_ uint32, id uint16) string {
+func (f fakeDeltas) PropName(_ uint32, id uint16) (string, error) {
 	if f.props == nil {
-		return "emb"
+		return "emb", nil
 	}
 	f.props.mu.Lock()
 	defer f.props.mu.Unlock()
+	if f.props.nameErr != nil {
+		return "", f.props.nameErr
+	}
 	for n, i := range f.props.known {
 		if i == id {
-			return n
+			return n, nil
 		}
 	}
-	return ""
+	return f.props.byID[id], nil
 }
 
 func (f fakeDeltas) RefreshCatalog(uint32) error {
@@ -1137,4 +1145,71 @@ func infos(pids ...uint32) []PartitionInfo {
 		out[i] = PartitionInfo{ID: p, Range: kv.VIDRange{Hi: ^uint64(0)}}
 	}
 	return out
+}
+
+// The group is subscribed before it exists, and its first row arrives while
+// a lookup by name still says "unknown" (PD answered absent a moment ago).
+// The row's property id has a name, and it is the requested group's: the
+// stream must deliver the row, not filter it and move its cursor past.
+func TestAGroupNamedOnlyByItsRowsIDStreams(t *testing.T) {
+	hub := deltas.NewHub(0)
+	props := &propSet{known: map[string]uint16{}, byID: map[uint16]string{embProp: "emb"}}
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub, props: props} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1},
+		FeatureGroups: []string{"emb"}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Apply(deltas.Batch{PID: 1, TS: 101, NewestTS: 101})
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{featEntry(102, 4, embProp)})
+	for {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.GetFeatures()) == 1 && d.GetFeatures()[0].GetGroup() == "emb" {
+			return
+		}
+		if d.GetClosedTs() >= 102 {
+			t.Fatalf("the row at 102 was consumed without being delivered: %v", d)
+		}
+	}
+}
+
+// A catalog that cannot reach its registry fails the stream (UNAVAILABLE,
+// so the subscriber retries) rather than reading the row as unnameable and
+// dropping it.
+func TestAPropNameErrorFailsTheStream(t *testing.T) {
+	hub := deltas.NewHub(0)
+	props := &propSet{known: map[string]uint16{}, nameErr: errors.New("registry unreachable")}
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub, props: props} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 100, PartitionIds: []uint32{1},
+		FeatureGroups: []string{"emb"}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{featEntry(101, 4, embProp)})
+	for {
+		d, err := stream.Recv()
+		if err != nil {
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("stream failed with %v, want UNAVAILABLE", err)
+			}
+			return
+		}
+		if d.GetClosedTs() >= 101 {
+			t.Fatalf("the row at 101 was consumed although its name could not be read: %v", d)
+		}
+	}
 }

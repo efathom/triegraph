@@ -111,13 +111,14 @@ type DeltaSource interface {
 	Wait(ctx context.Context, cursors map[uint32]uint64) error
 	SnapshotTS(pid uint32) uint64
 	// PropID resolves a feature group's name to its property id in pid's
-	// catalog. ok is false while the partition has no such property: a
-	// group named before anything has written it streams nothing yet.
-	// The lookup may consult the store behind a stale catalog handle,
-	// rate-limited. err is the catalog failing to open.
+	// catalog. ok is false while no such property exists: a group named
+	// before anything has written it streams nothing yet. The lookup
+	// consults the store behind a stale catalog handle and, in a cluster,
+	// PD's registry. err is the catalog failing to open or the registry
+	// failing to answer -- never a missing name.
 	PropID(pid uint32, name string) (id uint16, ok bool, err error)
-	// PropName is "" when pid's catalog cannot name the property.
-	PropName(pid uint32, id uint16) string
+	// PropName is "" when nothing names the property; err as for PropID.
+	PropName(pid uint32, id uint16) (string, error)
 	// RefreshCatalog re-reads pid's names from the store, unconditionally.
 	RefreshCatalog(pid uint32) error
 }
@@ -1159,38 +1160,42 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 	// warned is the (partition, group) pairs already reported unknown, so
 	// a group nobody creates is one log line, not one per pass.
 	warned := map[string]bool{}
-	// resolve maps pid's requested groups to property ids. A group the
-	// catalog cannot name is looked for in the store (PropID does, rate
-	// limited); a feature entry whose property the handle cannot name is
-	// proof a name has reached the store, so that refreshes at once.
+	// resolve maps pid's requested groups to property ids. A group PropID
+	// cannot resolve is looked for again through the batch's own feature
+	// rows: a row's property id that has a name is the strongest evidence
+	// there is, because names reach a partition's store with (or before)
+	// the rows that use them -- down its log in a cluster, from the
+	// writer's own Ensure* on one node, carried in a split or merge
+	// command. PropID can lag that: PD's registry may have answered
+	// "absent" a moment ago for that exact name. So a row whose property
+	// names a missing group joins it directly.
 	//
-	// The refresh is rate-limited per (partition, property id): an
-	// unresolvable group beside a property that is written but never named
-	// would otherwise reload the catalog on every batch. Keying by id keeps
-	// the property the group is waiting for prompt -- its first sight is an
-	// id this subscription has not refreshed for, so it refreshes at once --
-	// while the same unnameable id is retried only after deltaRefreshEvery.
-	// The trade-off: a batch filtered while its group is unresolved is
-	// consumed (the cursor moves past it), so a change in that window is
-	// LOST on this subscription, not delayed. That is acceptable because
-	// on one node a property's name is always in the store before its rows
-	// (the writer's Ensure* precedes the row; a split or merge carries the
-	// names in the same command). A name arriving after its rows happens
-	// only under the node-local catalog gap
-	// (internal_docs/2026-11-28-catalog-id-divergence.md), where the change
-	// is unnameable anyway.
+	// A row whose property nothing names is refreshed for, rate-limited
+	// per (partition, property id): an unresolvable group beside a
+	// property that is written but never named would otherwise reload the
+	// catalog on every batch, while a new id is still refreshed for at
+	// once. A batch filtered while its group is unresolved is consumed
+	// (the cursor moves past it), so a change in that window is LOST on
+	// this subscription; with names travelling with their rows, the
+	// window is a row nothing can name at all.
+	//
+	// A catalog or registry error fails the stream UNAVAILABLE rather than
+	// filtering the batch: the subscriber retries from its cursor.
 	refreshedAt := map[propRef]time.Time{}
 	resolve := func(pid uint32, es []deltas.Entry) (map[uint16]string, error) {
 		groups := map[uint16]string{}
 		if len(req.GetFeatureGroups()) == 0 {
 			return groups, nil
 		}
+		unavailable := func(err error) error {
+			return status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
+		}
 		lookup := func() ([]string, error) {
 			var missing []string
 			for _, g := range req.GetFeatureGroups() {
 				id, ok, err := b.Deltas.PropID(pid, g)
 				if err != nil {
-					return nil, status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
+					return nil, unavailable(err)
 				}
 				if ok {
 					groups[id] = g
@@ -1205,20 +1210,46 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 			return groups, err
 		}
 		for _, e := range es {
-			if e.Kind == deltas.KindFeature && b.Deltas.PropName(pid, e.Prop) == "" {
-				k := propRef{pid, e.Prop}
-				if t, ok := refreshedAt[k]; ok && time.Since(t) < deltaRefreshEvery {
-					continue
-				}
-				refreshedAt[k] = time.Now()
-				if err := b.Deltas.RefreshCatalog(pid); err != nil {
-					return nil, status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
-				}
-				if missing, err = lookup(); err != nil {
-					return nil, err
-				}
+			if len(missing) == 0 {
 				break
 			}
+			if e.Kind != deltas.KindFeature {
+				continue
+			}
+			if _, ok := groups[e.Prop]; ok {
+				continue
+			}
+			name, err := b.Deltas.PropName(pid, e.Prop)
+			if err != nil {
+				return nil, unavailable(err)
+			}
+			if name != "" {
+				if i := slices.Index(missing, name); i >= 0 {
+					groups[e.Prop] = name
+					missing = slices.Delete(missing, i, i+1)
+				}
+				continue
+			}
+			k := propRef{pid, e.Prop}
+			if t, ok := refreshedAt[k]; ok && time.Since(t) < deltaRefreshEvery {
+				continue
+			}
+			refreshedAt[k] = time.Now()
+			if err := b.Deltas.RefreshCatalog(pid); err != nil {
+				return nil, unavailable(err)
+			}
+			if missing, err = lookup(); err != nil {
+				return nil, err
+			}
+			// lookup knows nothing of groups joined through their rows.
+			missing = slices.DeleteFunc(missing, func(g string) bool {
+				for _, have := range groups {
+					if have == g {
+						return true
+					}
+				}
+				return false
+			})
 		}
 		for _, g := range missing {
 			if k := fmt.Sprintf("%d/%s", pid, g); !warned[k] {

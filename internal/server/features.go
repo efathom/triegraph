@@ -84,7 +84,13 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 		return err
 	}
 	for prop, rows := range byProp {
-		name := n.Catalog().PropName(prop)
+		// An unreachable registry fails the build (the caller's request
+		// errors and the next one rebuilds); skipping the property would
+		// publish a generation without its group, served as empty.
+		name, err := n.Catalog().PropNameErr(prop)
+		if err != nil {
+			return fail(err)
+		}
 		if name == "" {
 			continue
 		}
@@ -123,8 +129,8 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 // group returns pid's group by name with a reference taken, once its
 // snapshot exists; nil when this partition holds no vector rows under that
 // name. That is not an error here: a label can be absent from a
-// partition, and the catalog is per partition, so nothing local can tell
-// an empty group from a wrong name. Refs answers with an empty ref; Bytes
+// partition, and a group nobody has written yet is indistinguishable
+// from a wrong name until something does. Refs answers with an empty ref; Bytes
 // fails only when no routed partition has the group. The caller releases
 // a non-nil group. ts is the snapshot the group was read at.
 func (s *Serving) group(ctx context.Context, pid uint32, name string) (g *features.Group, ts uint64, err error) {

@@ -400,7 +400,14 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 	}
 	// Plan the NORMALIZED statement, whose literals are now $np parameters,
 	// so the cached plan is literal-free and reusable.
-	lp, err := plan.Build(st, n.cat, stats)
+	// Through a Reader: a name the registry could not be asked about
+	// would otherwise plan as absent -- a property reading null, a label
+	// matching nothing -- and the plan would be cached that way.
+	rd := n.cat.Reader()
+	lp, err := plan.Build(st, rd, stats)
+	if rerr := rd.Err(); rerr != nil {
+		return nil, nil, rerr
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -476,16 +483,20 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 		kvSrc.Close()
 		return nil, err
 	}
+	rd := n.cat.Reader()
 	op, err := plan.Compile(lp, plan.Env{
 		Cursors: src,
 		Props:   exec.NewKVPropertySource(txn, n.pid),
 		Labels:  exec.NewKVLabelSource(txn, n.pid),
-		Txn:     txn, PID: n.pid, Params: params, Cat: n.cat,
+		Txn:     txn, PID: n.pid, Params: params, Cat: rd,
 		// dist is nil: a single-node server runs a CALL in-process over its
 		// one partition. Same algorithms, same superstep loop — only the
 		// fragments' location differs.
 		Procedures: NewProcedureRunner(n, nil),
 	})
+	if rerr := rd.Err(); rerr != nil {
+		err = rerr // see planWith: compiling on "unknown" is a wrong answer
+	}
 	if err != nil {
 		txn.Discard()
 		kvSrc.Close()

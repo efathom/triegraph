@@ -48,10 +48,6 @@ type Serving struct {
 
 	mu    sync.Mutex
 	parts map[uint32]*servedPartition
-	// propMisses is when each (pid, group) last went to the store on a miss.
-	propMisses       map[propMiss]time.Time
-	propRefreshEvery time.Duration
-	now              func() time.Time // injectable for tests
 }
 
 type servedPartition struct {
@@ -83,7 +79,7 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		opts.DeltaRingBytes = deltas.DefaultCapacityBytes
 	}
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
-		hub: deltas.NewHub(opts.DeltaRingBytes), propRefreshEvery: defaultPropRefresh, now: time.Now}
+		hub: deltas.NewHub(opts.DeltaRingBytes)}
 	// Every batch from here on feeds the rings. Changes applied before
 	// this point are not in them, so each hosted partition's ring is born
 	// with its history through now marked lost: a subscriber from an older
@@ -213,80 +209,29 @@ func (s *Serving) SnapshotTS(pid uint32) uint64 {
 	return p.node.SnapshotTS()
 }
 
-// defaultPropRefresh bounds how often a miss on one (partition, group) goes
-// to the store: a group nobody ever creates is asked about on every batch,
-// and a reload scans the partition's catalog keys.
-const defaultPropRefresh = time.Second
-
-// maxPropMisses bounds the rate limiter's memory.
-const maxPropMisses = 4096
-
 // PropID implements sampling.DeltaSource: a feature group is named by its
-// property, which each partition's catalog resolves for itself.
-//
-// The shared catalog handle is a memo of the store, and names reach the
-// store without passing through it (catalog writes are node-local: a loader
-// registers on every node, a split or merge carries names), so a miss falls
-// back to the store before it is believed -- at most once per
-// defaultPropRefresh for one (pid, name). An error is the catalog failing to
-// open, not a missing name.
+// property. The catalog looks a miss up in the store (a name that came down
+// the log with its rows, or was carried by a split or merge, is there
+// before this handle knows it) and then, in a cluster, in PD's registry,
+// whose own negative cache bounds what a group nobody creates costs. An
+// error is the catalog failing to open or the registry failing to answer,
+// never a missing name.
 func (s *Serving) PropID(pid uint32, name string) (uint16, bool, error) {
 	cat, err := catalog.Open(s.cn.Store(), pid)
 	if err != nil {
 		return 0, false, err
 	}
-	if id, ok := cat.PropID(name); ok {
-		return id, true, nil
-	}
-	k := propMiss{pid, name}
-	s.mu.Lock()
-	now := s.now()
-	last, seen := s.propMisses[k]
-	due := !seen || now.Sub(last) >= s.propRefreshEvery
-	if due {
-		if s.propMisses == nil {
-			s.propMisses = map[propMiss]time.Time{}
-		}
-		// Names are client-supplied, so the map is bounded: a sweep of
-		// what is old enough to be due again anyway, and if a flood of
-		// fresh names still fills it, a reset (the cost is a few early
-		// reloads, never a wrong answer).
-		if len(s.propMisses) >= maxPropMisses {
-			for k, t := range s.propMisses {
-				if now.Sub(t) >= 4*s.propRefreshEvery {
-					delete(s.propMisses, k)
-				}
-			}
-			if len(s.propMisses) >= maxPropMisses {
-				clear(s.propMisses)
-			}
-		}
-		s.propMisses[k] = now
-	}
-	s.mu.Unlock()
-	if !due {
-		return 0, false, nil
-	}
-	if err := cat.Reload(); err != nil {
-		return 0, false, err
-	}
-	id, ok := cat.PropID(name)
-	return id, ok, nil
+	return cat.PropIDErr(name)
 }
 
-type propMiss struct {
-	pid  uint32
-	name string
-}
-
-// PropName implements sampling.DeltaSource: "" when pid's catalog cannot
-// name the property.
-func (s *Serving) PropName(pid uint32, id uint16) string {
+// PropName implements sampling.DeltaSource: "" when nothing names the
+// property; an error when the registry could not be asked.
+func (s *Serving) PropName(pid uint32, id uint16) (string, error) {
 	cat, err := catalog.Open(s.cn.Store(), pid)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return cat.PropName(id)
+	return cat.PropNameErr(id)
 }
 
 // RefreshCatalog implements sampling.DeltaSource: re-read pid's names from

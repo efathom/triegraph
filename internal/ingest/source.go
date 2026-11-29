@@ -43,6 +43,13 @@ type Edge struct {
 // Twice is a real requirement: Edges is called once to plan placement and
 // once to write. A source backed by a network stream cannot satisfy this;
 // one backed by files can, which is what a bulk load is.
+//
+// Its label, edge-type and property ids are raw catalog ids, and every one
+// must have been Ensure'd (catalog.Mutable) ON THE NODE THAT WRITES THE
+// LOAD, before the load. In a cluster that is what puts each id's name in
+// the same replicated batch as the first row using it (cluster.Node.Write
+// carries the names this node has learned); an id the writing node never
+// ensured reaches the replicas as a row nobody there can name.
 type Source interface {
 	Vertices(fn func(Vertex) error) error
 	Edges(fn func(Edge) error) error

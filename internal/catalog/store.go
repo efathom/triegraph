@@ -237,67 +237,131 @@ func (c *KV) ensureShared(a Allocator, n ns, name string) (uint16, error) {
 	}
 	// Also on a hit: the hit may have been loaded from THIS partition's
 	// store, and the caller may be about to write rows using it to another.
+	//
+	// A hit is trusted, and put above overwrites whatever the cache held:
+	// an entry a store allocated locally before it joined a cluster can
+	// disagree with the registry. Reconciling those (register at the
+	// existing id, refuse loudly on a clash) is startup's job (plan Task
+	// C3), not this one's.
 	c.sh.learn(Entry{NS: uint8(n), ID: id, Name: name})
 	return id, nil
 }
 
-func (c *KV) get(n ns, name string) (uint16, bool) {
+// readTimeout bounds a registry round trip on a read path. Far below
+// allocTimeout: a read is a query or a feature request with a caller
+// waiting, and a registry that cannot answer in this long is reported as
+// an error the caller can retry, not waited on.
+const readTimeout = 2 * time.Second
+
+// getErr resolves a name: the handle's cache, then this partition's store,
+// then the allocator.
+//
+// The store comes before the allocator because a name can reach the store
+// behind this handle -- down the partition's log with the rows that use it,
+// or carried by a split or merge -- and the store is what those rows came
+// with; the registry may be answering from a moment-old "absent". The
+// allocator is asked last because, with ids cluster-wide, rows on other
+// partitions use names this store has never held, and a reader planning
+// with this catalog (server.Distributed) must still resolve them.
+//
+// An error is the registry failing to answer, never a missing name: a
+// caller that read it as "unknown" would answer a query with nothing, or
+// build a feature group without its rows, as if that were the answer.
+func (c *KV) getErr(n ns, name string) (uint16, bool, error) {
 	c.mu.RLock()
 	id, ok := c.toID[n][name]
 	c.mu.RUnlock()
 	if ok {
-		return id, true
+		return id, true, nil
 	}
-	// Ids are cluster-wide under an allocator, and rows on other
-	// partitions use names this partition's store has never held: a
-	// reader planning with this catalog (server.Distributed) must still
-	// resolve them, or a query silently matches nothing.
+	c.mu.Lock()
+	err := c.mergeStore()
+	id, ok = c.toID[n][name]
+	c.mu.Unlock()
+	if err != nil {
+		return 0, false, err
+	}
+	if ok {
+		return id, true, nil
+	}
 	a := c.sh.allocator()
 	if a == nil {
-		return 0, false
+		return 0, false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), allocTimeout)
-	id, ok, err := a.Lookup(ctx, uint8(n), name)
+	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+	id, ok, err = a.Lookup(ctx, uint8(n), name)
 	cancel()
 	if err != nil {
-		log.Printf("catalog: partition %d: look up %q (ns %d): %v", c.pid, name, n, err)
-		return 0, false
+		return 0, false, fmt.Errorf("catalog: partition %d: look up %q (ns %d): %w", c.pid, name, n, err)
 	}
 	if !ok || id == 0 {
-		return 0, false
+		return 0, false, nil
 	}
 	c.mu.Lock()
 	c.put(n, id, name)
 	c.mu.Unlock()
-	return id, true
+	return id, true, nil
 }
 
-func (c *KV) name(n ns, id uint16) string {
+// nameErr is getErr for an id: cache, store, allocator, in that order and
+// for the same reasons. An id a row carries was registered before the row
+// was written, so under an allocator a miss everywhere means the id is
+// garbage, not that it is new.
+func (c *KV) nameErr(n ns, id uint16) (string, bool, error) {
 	c.mu.RLock()
 	name, ok := c.toName[n][id]
 	c.mu.RUnlock()
-	if ok || id == 0 {
-		return name
+	if ok {
+		return name, true, nil
 	}
-	// As in get: a row from another partition may carry an id this store
-	// never named, and every such id is registered.
+	if id == 0 {
+		return "", false, nil
+	}
+	c.mu.Lock()
+	err := c.mergeStore()
+	name, ok = c.toName[n][id]
+	c.mu.Unlock()
+	if err != nil {
+		return "", false, err
+	}
+	if ok {
+		return name, true, nil
+	}
 	a := c.sh.allocator()
 	if a == nil {
-		return ""
+		return "", false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), allocTimeout)
-	name, ok, err := a.Name(ctx, uint8(n), id)
+	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
+	name, ok, err = a.Name(ctx, uint8(n), id)
 	cancel()
 	if err != nil {
-		log.Printf("catalog: partition %d: name id %d (ns %d): %v", c.pid, id, n, err)
-		return ""
+		return "", false, fmt.Errorf("catalog: partition %d: name id %d (ns %d): %w", c.pid, id, n, err)
 	}
 	if !ok {
-		return ""
+		return "", false, nil
 	}
 	c.mu.Lock()
 	c.put(n, id, name)
 	c.mu.Unlock()
+	return name, true, nil
+}
+
+// get and name are the Catalog interface's error-free reads. A registry
+// failure is logged and reads as a miss; read paths whose answer would be
+// wrong rather than merely empty use the *Err methods or a Reader.
+func (c *KV) get(n ns, name string) (uint16, bool) {
+	id, ok, err := c.getErr(n, name)
+	if err != nil {
+		log.Print(err)
+	}
+	return id, ok
+}
+
+func (c *KV) name(n ns, id uint16) string {
+	name, _, err := c.nameErr(n, id)
+	if err != nil {
+		log.Print(err)
+	}
 	return name
 }
 
@@ -307,6 +371,93 @@ func (c *KV) PropID(s string) (uint16, bool)     { return c.get(nsProp, s) }
 func (c *KV) LabelName(id uint16) string         { return c.name(nsLabel, id) }
 func (c *KV) EdgeTypeName(id uint16) string      { return c.name(nsEType, id) }
 func (c *KV) PropName(id uint16) string          { return c.name(nsProp, id) }
+
+// The *Err reads report a registry that could not be reached; ok=false
+// with a nil error is a name (or id) that does not exist.
+func (c *KV) LabelIDErr(s string) (uint16, bool, error)    { return c.getErr(nsLabel, s) }
+func (c *KV) EdgeTypeIDErr(s string) (uint16, bool, error) { return c.getErr(nsEType, s) }
+func (c *KV) PropIDErr(s string) (uint16, bool, error)     { return c.getErr(nsProp, s) }
+func (c *KV) LabelNameErr(id uint16) (string, error) {
+	n, _, err := c.nameErr(nsLabel, id)
+	return n, err
+}
+func (c *KV) EdgeTypeNameErr(id uint16) (string, error) {
+	n, _, err := c.nameErr(nsEType, id)
+	return n, err
+}
+func (c *KV) PropNameErr(id uint16) (string, error) {
+	n, _, err := c.nameErr(nsProp, id)
+	return n, err
+}
+
+// Reader is a Catalog over a KV for one piece of work -- planning a query
+// -- that remembers the first registry failure, so the work can fail with
+// it instead of proceeding on "unknown". The planner takes a Catalog,
+// which has no error to return; the caller checks Err when it is done.
+type Reader struct {
+	c   *KV
+	mu  sync.Mutex
+	err error
+}
+
+// Reader returns a fresh Reader over c.
+func (c *KV) Reader() *Reader { return &Reader{c: c} }
+
+func (r *Reader) note(err error) {
+	if err == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err == nil {
+		r.err = err
+	}
+}
+
+// Err is the first registry failure any read through r hit, or nil.
+func (r *Reader) Err() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+func (r *Reader) LabelID(s string) (uint16, bool) {
+	id, ok, err := r.c.LabelIDErr(s)
+	r.note(err)
+	return id, ok
+}
+
+func (r *Reader) EdgeTypeID(s string) (uint16, bool) {
+	id, ok, err := r.c.EdgeTypeIDErr(s)
+	r.note(err)
+	return id, ok
+}
+
+func (r *Reader) PropID(s string) (uint16, bool) {
+	id, ok, err := r.c.PropIDErr(s)
+	r.note(err)
+	return id, ok
+}
+
+func (r *Reader) LabelName(id uint16) string {
+	n, err := r.c.LabelNameErr(id)
+	r.note(err)
+	return n
+}
+
+func (r *Reader) EdgeTypeName(id uint16) string {
+	n, err := r.c.EdgeTypeNameErr(id)
+	r.note(err)
+	return n
+}
+
+func (r *Reader) PropName(id uint16) string {
+	n, err := r.c.PropNameErr(id)
+	r.note(err)
+	return n
+}
+
+var _ Catalog = (*Reader)(nil)
 
 func (c *KV) EnsureLabel(s string) (uint16, error)    { return c.ensure(nsLabel, s) }
 func (c *KV) EnsureEdgeType(s string) (uint16, error) { return c.ensure(nsEType, s) }

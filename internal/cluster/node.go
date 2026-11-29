@@ -125,6 +125,10 @@ func Open(cfg Config) (*Node, error) {
 	// existing data stamps new writes underneath it, where no current read
 	// can see them.
 	n.localTS.Store(n.data.MaxVersion())
+	// Before anything can open a catalog on the store: see unlinkedNames.
+	if needsPDNames(cfg) {
+		catalog.UseAllocator(n.data, unlinkedNames{})
+	}
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		return fail(err)
 	}

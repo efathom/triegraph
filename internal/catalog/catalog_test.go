@@ -2,9 +2,12 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"triegraph/internal/kv"
 )
@@ -103,7 +106,8 @@ func TestCatalogSurvivesReopen(t *testing.T) {
 }
 
 // Another handle on the same store (a split or merge writing carried names)
-// changes the catalog behind an open one. Reload is how the open one learns.
+// changes the catalog behind an open one. A lookup that misses the cache
+// reads the store, so the open one learns on its own; Reload still works.
 func TestReloadSeesNamesWrittenBehindItsBack(t *testing.T) {
 	s, err := kv.Open(kv.Options{InMemory: true})
 	if err != nil {
@@ -116,8 +120,8 @@ func TestReloadSeesNamesWrittenBehindItsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := other.EnsureProp("b")
-	if open1.PropName(b) != "" {
-		t.Fatal("test premise: the open catalog should not know b yet")
+	if got := open1.PropName(b); got != "b" {
+		t.Fatalf("a miss on id %d read %q, want b from the store", b, got)
 	}
 	if err := open1.Reload(); err != nil {
 		t.Fatal(err)
@@ -396,5 +400,119 @@ func TestKVResolvesAnIDItDoesNotHoldThroughTheAllocator(t *testing.T) {
 	}
 	if _, ok := c.PropID("nobody_registered_this"); ok {
 		t.Error("an unregistered name resolved")
+	}
+}
+
+// countingAlloc never knows a name and counts how often it is asked.
+type countingAlloc struct {
+	fakeAlloc
+	lookups, names atomic.Int64
+}
+
+func (c *countingAlloc) Lookup(context.Context, uint8, string) (uint16, bool, error) {
+	c.lookups.Add(1)
+	return 0, false, nil
+}
+
+func (c *countingAlloc) Name(context.Context, uint8, uint16) (string, bool, error) {
+	c.names.Add(1)
+	return "", false, nil
+}
+
+// A name that reached the store behind the handle -- down the log, with
+// the rows using it -- is found there before the registry is asked: the
+// registry may be answering from a moment-old "absent", and the store is
+// what the rows came with.
+func TestAMissIsLookedForInTheStoreBeforeTheAllocator(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	a := &countingAlloc{}
+	UseAllocator(s, a)
+	c, err := Open(s, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(x *kv.Txn) error {
+		for _, op := range EntryOps(1, []Entry{{NS: uint8(nsProp), ID: 42, Name: "late"}, {NS: uint8(nsLabel), ID: 43, Name: "Late"}}) {
+			if err := x.Set(op.Key, op.Val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := c.PropID("late"); !ok || id != 42 {
+		t.Errorf("PropID(late) = %d, %v; want 42 from the store", id, ok)
+	}
+	if got := c.LabelName(43); got != "Late" {
+		t.Errorf("LabelName(43) = %q, want Late from the store", got)
+	}
+	if a.lookups.Load() != 0 || a.names.Load() != 0 {
+		t.Errorf("the allocator was asked (%d lookups, %d names) for names the store holds", a.lookups.Load(), a.names.Load())
+	}
+}
+
+// failingAlloc cannot reach its registry. Blocking ones wait for the
+// caller's deadline first.
+type failingAlloc struct{ block bool }
+
+var errUnreachable = errors.New("registry unreachable")
+
+func (f failingAlloc) wait(ctx context.Context) error {
+	if f.block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return errUnreachable
+}
+func (f failingAlloc) ID(ctx context.Context, _ uint8, _ string) (uint16, error) {
+	return 0, f.wait(ctx)
+}
+func (f failingAlloc) Lookup(ctx context.Context, _ uint8, _ string) (uint16, bool, error) {
+	return 0, false, f.wait(ctx)
+}
+func (f failingAlloc) Name(ctx context.Context, _ uint8, _ uint16) (string, bool, error) {
+	return "", false, f.wait(ctx)
+}
+
+// A read that cannot reach the registry says so: "unknown" would be a
+// confident wrong answer (an empty feature group, a query matching nothing).
+// And it says so quickly, not after the allocation timeout.
+func TestAReadThatCannotReachTheRegistryFailsFast(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	UseAllocator(s, failingAlloc{})
+	c, err := Open(s, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.PropIDErr("x"); !errors.Is(err, errUnreachable) {
+		t.Errorf("PropIDErr = %v, want the registry's error", err)
+	}
+	if _, err := c.PropNameErr(77); !errors.Is(err, errUnreachable) {
+		t.Errorf("PropNameErr = %v, want the registry's error", err)
+	}
+	r := c.Reader()
+	if _, ok := r.LabelID("Nope"); ok {
+		t.Error("Reader resolved an unreachable label")
+	}
+	if !errors.Is(r.Err(), errUnreachable) {
+		t.Errorf("Reader.Err = %v, want the registry's error", r.Err())
+	}
+
+	UseAllocator(s, failingAlloc{block: true})
+	start := time.Now()
+	if _, _, err := c.LabelIDErr("Slow"); err == nil {
+		t.Error("a registry that never answers resolved")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("a read waited %v on the registry, want a short read timeout", d)
 	}
 }
