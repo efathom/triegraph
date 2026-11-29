@@ -596,7 +596,7 @@ func (c *Client) Names(ctx context.Context) ([]Name, error) {
 	}
 	out := make([]Name, 0, len(resp.GetNames()))
 	for _, n := range resp.GetNames() {
-		if err := validName(n.GetNs(), n.GetName(), n.GetId()); err != nil || n.GetId() == 0 {
+		if err := validEntry(n); err != nil {
 			return nil, fmt.Errorf("pd: PD returned an invalid catalog name %v: %v", n, err)
 		}
 		nm := Name{NS: uint8(n.GetNs()), Name: n.GetName(), ID: uint16(n.GetId())}

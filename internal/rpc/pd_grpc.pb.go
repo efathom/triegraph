@@ -57,8 +57,9 @@ type PdClient interface {
 	// partition, so partitions -- and replicas of one partition -- disagreed
 	// on what an id meant; PD is the one allocator every partition can share.
 	RegisterName(ctx context.Context, in *RegisterNameRequest, opts ...grpc.CallOption) (*RegisterNameResponse, error)
-	// GetNames returns every registered name. Leader-only, so it is never
-	// older than a RegisterName that has already answered.
+	// GetNames returns every registered name. Leader-only, behind a read
+	// barrier, so it is never older than a RegisterName that has already
+	// answered.
 	GetNames(ctx context.Context, in *GetNamesRequest, opts ...grpc.CallOption) (*GetNamesResponse, error)
 }
 
@@ -169,8 +170,9 @@ type PdServer interface {
 	// partition, so partitions -- and replicas of one partition -- disagreed
 	// on what an id meant; PD is the one allocator every partition can share.
 	RegisterName(context.Context, *RegisterNameRequest) (*RegisterNameResponse, error)
-	// GetNames returns every registered name. Leader-only, so it is never
-	// older than a RegisterName that has already answered.
+	// GetNames returns every registered name. Leader-only, behind a read
+	// barrier, so it is never older than a RegisterName that has already
+	// answered.
 	GetNames(context.Context, *GetNamesRequest) (*GetNamesResponse, error)
 	mustEmbedUnimplementedPdServer()
 }

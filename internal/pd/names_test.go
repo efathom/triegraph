@@ -117,6 +117,9 @@ func TestRegisterNameRejectsBadInput(t *testing.T) {
 		{Ns: 256, Name: "x"},
 		{Ns: 1, Name: ""},
 		{Ns: 1, Name: "x", WantId: 1 << 16},
+		// The top id is the high-water allocator's: one migrating name
+		// wanting it would push every later new name into the gaps.
+		{Ns: 1, Name: "x", WantId: 0xFFFF},
 	} {
 		if _, err := srv.RegisterName(ctx, req); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%+v: err = %v, want InvalidArgument", req, err)
@@ -174,8 +177,15 @@ func TestRegisterNameARejectedWantIDGetsTheNextFree(t *testing.T) {
 // failing, gaps a migration left below the high-water mark are used.
 func TestRegisterNameExhaustionIsARejection(t *testing.T) {
 	s := NewState()
-	if err := applyRegister(t, s, 1, "top", 0xFFFF); err != nil {
+	// The highest wish allowed, then the high-water allocator takes the top.
+	if err := applyRegister(t, s, 1, "near top", 0xFFFE); err != nil {
 		t.Fatal(err)
+	}
+	if err := applyRegister(t, s, 1, "top", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustID(t, s, 1, "top"); got != 0xFFFF {
+		t.Fatalf("top = %d, want 0xFFFF", got)
 	}
 	if err := applyRegister(t, s, 1, "gap", 0); err != nil {
 		t.Fatal(err)
@@ -183,7 +193,7 @@ func TestRegisterNameExhaustionIsARejection(t *testing.T) {
 	if got := mustID(t, s, 1, "gap"); got != 1 {
 		t.Errorf("gap = %d, want the lowest free id 1 once the top is taken", got)
 	}
-	for i := 2; i < 0xFFFF; i++ {
+	for i := 2; i < 0xFFFE; i++ {
 		if err := applyRegister(t, s, 1, "n"+itoa(i), uint16(i)); err != nil {
 			t.Fatal(err)
 		}
@@ -334,5 +344,45 @@ func TestRegisterNameSurvivesALeaderChange(t *testing.T) {
 	}
 	if next != id+1 {
 		t.Errorf("a new name on the new leader = %d, want %d", next, id+1)
+	}
+}
+
+// The top id is refused at apply too, so a command that bypassed the
+// server's check cannot disable the high-water policy either.
+func TestApplyRejectsWantingTheTopID(t *testing.T) {
+	s := NewState()
+	err := applyRegister(t, s, 1, "x", 0xFFFF)
+	if err == nil || !raftx.IsRejection(err) {
+		t.Fatalf("want_id 0xFFFF applied: err = %v, want a rejection", err)
+	}
+	if _, ok := s.NameID(1, "x"); ok {
+		t.Error("a rejected registration left the name registered")
+	}
+}
+
+// A snapshot whose names repeat a (ns, name) or a (ns, id) would build two
+// maps that disagree -- a name resolving to an id that resolves to some
+// other name. Restore must refuse it rather than install it.
+func TestRestoreRejectsDuplicateNames(t *testing.T) {
+	for _, tc := range []struct {
+		what  string
+		names []*rpc.Name
+	}{
+		{"a name at two ids", []*rpc.Name{{Ns: 1, Name: "Person", Id: 1}, {Ns: 1, Name: "Person", Id: 2}}},
+		{"an id with two names", []*rpc.Name{{Ns: 1, Name: "Person", Id: 1}, {Ns: 1, Name: "Post", Id: 1}}},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			b := mustMarshal(t, &rpc.PdSnapshot{Names: tc.names})
+			if err := NewState().Restore(b); err == nil {
+				t.Fatal("a snapshot with duplicate names was restored")
+			}
+		})
+	}
+	// The same name or id in DIFFERENT namespaces is not a duplicate.
+	b := mustMarshal(t, &rpc.PdSnapshot{Names: []*rpc.Name{
+		{Ns: 1, Name: "x", Id: 1}, {Ns: 3, Name: "x", Id: 1},
+	}})
+	if err := NewState().Restore(b); err != nil {
+		t.Fatalf("names in different namespaces were refused: %v", err)
 	}
 }

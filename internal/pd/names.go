@@ -17,6 +17,12 @@ var ErrNamespaceFull = errors.New("pd: catalog namespace has no free id")
 // 0 is never valid (it is what an unset id reads as).
 const maxNameID = 0xFFFF
 
+// maxWantID is the largest id a registration may ask for. The top id is
+// reserved to the high-water allocator: one migrating name that wanted it
+// would put the high-water mark at the ceiling and push every later new
+// name into the gaps, which are what other migrating stores want.
+const maxWantID = maxNameID - 1
+
 // Name is one registered catalog name. Once registered it never changes,
 // which is what lets every node cache it without invalidation.
 type Name struct {
@@ -155,23 +161,73 @@ func (s *State) Names() []Name {
 	return s.names.list()
 }
 
-// validName checks what a register_name command must satisfy. Both the
-// server (to answer InvalidArgument) and the apply (to reject a command
-// that got past an older server) run it.
-func validName(ns uint32, name string, want uint32) error {
+// validName checks the (ns, name) half of any registry entry or command.
+func validName(ns uint32, name string) error {
 	switch {
 	case ns == 0 || ns > 0xFF:
 		return fmt.Errorf("pd: catalog namespace %d is not in 1..255", ns)
 	case name == "":
 		return errors.New("pd: a catalog name must not be empty")
-	case want > maxNameID:
-		return fmt.Errorf("pd: wanted catalog id %d does not fit 16 bits", want)
 	}
 	return nil
 }
 
+// validRegistration checks what a register_name command must satisfy. Both
+// the server (to answer InvalidArgument) and the apply (to reject a command
+// that got past an older server) run it.
+func validRegistration(ns uint32, name string, want uint32) error {
+	if err := validName(ns, name); err != nil {
+		return err
+	}
+	if want > maxWantID {
+		return fmt.Errorf("pd: wanted catalog id %d is above the ceiling %d", want, maxWantID)
+	}
+	return nil
+}
+
+// validEntry checks one registered name, as a snapshot or a GetNames
+// response carries it.
+func validEntry(n *rpc.Name) error {
+	if err := validName(n.GetNs(), n.GetName()); err != nil {
+		return err
+	}
+	if n.GetId() == 0 || n.GetId() > maxNameID {
+		return fmt.Errorf("pd: catalog id %d is not in 1..%d", n.GetId(), maxNameID)
+	}
+	return nil
+}
+
+// EncodeRegisterName builds the register_name command. It carries the wish,
+// not an id: the id is chosen by the apply from replicated state, which is
+// the only place every PD replica is guaranteed to choose the same one.
 func EncodeRegisterName(ns uint8, name string, want uint16) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RegisterName{RegisterName: &rpc.RegisterName{
 		Ns: uint32(ns), Name: name, WantId: uint32(want),
 	}}})
+}
+
+// namesFromSnapshot rebuilds the registry from a snapshot's names.
+//
+// A snapshot is this build's own output, but it crosses the network, and a
+// bad one must be refused rather than installed: an invalid entry is an id
+// nothing can resolve, and a repeated (ns, name) or (ns, id) would leave
+// the two directions of the registry disagreeing -- a name resolving to an
+// id that resolves to some other name.
+func namesFromSnapshot(in []*rpc.Name) (names, error) {
+	reg := names{}
+	for _, n := range in {
+		if err := validEntry(n); err != nil {
+			return nil, fmt.Errorf("pd: snapshot holds an invalid catalog name %v: %w", n, err)
+		}
+		ns, name, id := uint8(n.GetNs()), n.GetName(), uint16(n.GetId())
+		sp := reg.space(ns)
+		if prev, dup := sp.toID[name]; dup {
+			return nil, fmt.Errorf("pd: snapshot names %q in ns %d twice, at ids %d and %d", name, ns, prev, id)
+		}
+		if prev, dup := sp.toName[id]; dup {
+			return nil, fmt.Errorf("pd: snapshot gives id %d in ns %d two names, %q and %q", id, ns, prev, name)
+		}
+		reg.put(ns, name, id)
+	}
+	return reg, nil
 }

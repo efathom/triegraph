@@ -210,6 +210,17 @@ func (n *Node) Propose(ctx context.Context, cmd []byte) error {
 	return n.g.ProposeWait(ctx, cmd)
 }
 
+// readBarrier returns once this node has applied everything the PD group
+// had committed when the barrier was issued: a linearizable read point.
+// See Server.GetNames for why leadership alone is not one.
+func (n *Node) readBarrier(ctx context.Context) error {
+	idx, err := n.g.ReadIndexWait(ctx)
+	if err != nil {
+		return err
+	}
+	return n.g.WaitApplied(ctx, idx)
+}
+
 // persistWatermark is the TSO's durability hook.
 //
 // If it cannot commit, no timestamp is issued — which is the correct

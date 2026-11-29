@@ -94,7 +94,7 @@ func (s *State) Apply(index uint64, data []byte) error {
 		delete(s.dir.Stores, c.RemoveStore)
 	case *rpc.PdCommand_RegisterName:
 		r := c.RegisterName
-		if err := validName(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
+		if err := validRegistration(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
 			return raftx.Reject(err)
 		}
 		// The id is not returned: the proposer reads it back from the
@@ -245,15 +245,9 @@ func (s *State) Restore(data []byte) error {
 	for _, pid := range snap.GetRetired() {
 		retired[pid] = struct{}{}
 	}
-	reg := names{}
-	for _, n := range snap.GetNames() {
-		// A snapshot is this build's own output, but it crosses the
-		// network; one that does not decode to a valid registry would
-		// install ids nothing can resolve.
-		if err := validName(n.GetNs(), n.GetName(), n.GetId()); err != nil || n.GetId() == 0 {
-			return fmt.Errorf("pd: snapshot holds an invalid catalog name %v: %v", n, err)
-		}
-		reg.put(uint8(n.GetNs()), n.GetName(), uint16(n.GetId()))
+	reg, err := namesFromSnapshot(snap.GetNames())
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	s.dir, s.watermark, s.applied = dir, snap.GetWatermark(), snap.GetApplied()

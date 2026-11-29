@@ -301,7 +301,10 @@ type RegisterName struct {
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// want_id is honoured when non-zero and free in ns; otherwise the apply
 	// picks. It exists so a store that allocated ids before PD did (Task C3's
-	// migration) can keep them.
+	// migration) can keep them. At most 65534: the top id (65535) is the
+	// high-water allocator's, and a name that took it would push every later
+	// new name into the gaps other migrating stores want. Above that is
+	// refused (InvalidArgument; a rejection at apply).
 	WantId        uint32 `protobuf:"varint,3,opt,name=want_id,json=wantId,proto3" json:"want_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -775,8 +778,8 @@ type RegisterNameRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Ns    uint32                 `protobuf:"varint,1,opt,name=ns,proto3" json:"ns,omitempty"`
 	Name  string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// want_id: see RegisterName.want_id. The response's id says whether it
-	// was honoured.
+	// want_id: see RegisterName.want_id, including its ceiling of 65534.
+	// The response's id says whether it was honoured.
 	WantId        uint32 `protobuf:"varint,3,opt,name=want_id,json=wantId,proto3" json:"want_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

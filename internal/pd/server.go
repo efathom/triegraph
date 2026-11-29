@@ -378,7 +378,7 @@ func (s *Server) RegisterName(ctx context.Context, req *rpc.RegisterNameRequest)
 	if err := s.requireLeader(); err != nil {
 		return nil, err
 	}
-	if err := validName(req.GetNs(), req.GetName(), req.GetWantId()); err != nil {
+	if err := validRegistration(req.GetNs(), req.GetName(), req.GetWantId()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	ns, name := uint8(req.GetNs()), req.GetName()
@@ -404,11 +404,25 @@ func (s *Server) RegisterName(ctx context.Context, req *rpc.RegisterNameRequest)
 	return &rpc.RegisterNameResponse{Id: uint32(id)}, nil
 }
 
-// GetNames returns the whole registry. Leader-only like GetDirectory: a
-// lagging follower could omit a name a RegisterName has already answered.
-func (s *Server) GetNames(_ context.Context, _ *rpc.GetNamesRequest) (*rpc.GetNamesResponse, error) {
+// GetNames returns the whole registry, never older than a RegisterName
+// that has already answered.
+//
+// Being leader is not enough for that: raftx reports leadership as soon as
+// raft elects, before the new leader has applied the entries its
+// predecessor committed, so a just-elected leader's registry can lack a
+// name the old leader already handed out. A ReadIndex barrier closes the
+// window -- etcd raft holds a leader's ReadIndex until it has committed an
+// entry in its own term (raft.go, pendingReadIndexMessages), so the index
+// returned covers everything committed before the election, and waiting
+// for it to apply puts those names in the registry. RegisterName needs no
+// barrier: a missed name there only costs a proposal, which the apply
+// dedupes to the existing id.
+func (s *Server) GetNames(ctx context.Context, _ *rpc.GetNamesRequest) (*rpc.GetNamesResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
 	}
 	return &rpc.GetNamesResponse{Names: namesToPb(s.n.State().Names())}, nil
 }
