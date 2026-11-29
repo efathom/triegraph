@@ -195,3 +195,47 @@ func TestACachedPlanIsReplannedOnceAMissingNameExists(t *testing.T) {
 		t.Errorf("the cached plan from before the id property existed was served:\n%s", plan.Explain(lp))
 	}
 }
+
+// Two planners of one query shape race; the loser must not serve the
+// winner's plan if that plan was built on a name that has since appeared.
+// The statistics callback runs between the cache check and the insert, so
+// planning the same query inside it makes the outer call lose the race to
+// a plan built before the id property existed.
+func TestALostPlanningRaceDoesNotServeAStalePlan(t *testing.T) {
+	s, err := kv.Open(kv.Options{InMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	n, err := Attach(s, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Catalog().EnsureLabel("Person"); err != nil {
+		t.Fatal(err)
+	}
+	const q = "MATCH (n:Person) WHERE n.id = 5 RETURN n"
+	raced := false
+	lp, _, err := n.planWith(q, func() (plan.Stats, error) {
+		if !raced {
+			raced = true
+			inner, _, err := n.plan(q)
+			if err != nil {
+				return nil, err
+			}
+			if strings.Contains(plan.Explain(inner), "SeekByExtID") {
+				t.Fatalf("seek planned before the id property exists:\n%s", plan.Explain(inner))
+			}
+			if _, err := n.Catalog().EnsureProp(catalog.ExternalIDProp); err != nil {
+				return nil, err
+			}
+		}
+		return n.localStats()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.Explain(lp), "SeekByExtID") {
+		t.Errorf("the losing planner served the winner's stale plan:\n%s", plan.Explain(lp))
+	}
+}

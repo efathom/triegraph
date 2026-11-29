@@ -428,14 +428,20 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 		return nil, nil, err
 	}
 
+	entry := &cacheEntry{canon: canon, node: lp, misses: rd.Misses()}
 	n.mu.Lock()
-	if el, ok := n.cache[canon]; ok { // lost the race; keep one entry
+	if el, ok := n.cache[canon]; ok {
+		// Lost the race; keep one entry, and make it this one. The
+		// winner's plan may rest on a name that has appeared since (a
+		// miss the hit path would replan for), while this plan was built
+		// against the catalog as it is now. Serving our own plan and
+		// replacing the entry needs no registry check under n.mu.
 		n.lru.MoveToFront(el)
-		e := el.Value.(*cacheEntry)
+		el.Value = entry
 		n.mu.Unlock()
-		return e.node, params, nil
+		return lp, params, nil
 	}
-	el := n.lru.PushFront(&cacheEntry{canon: canon, node: lp, misses: rd.Misses()})
+	el := n.lru.PushFront(entry)
 	n.cache[canon] = el
 	for n.lru.Len() > n.cap {
 		back := n.lru.Back()

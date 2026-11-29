@@ -134,11 +134,17 @@ func (c *KV) mergeStore() error {
 // is then a generation compare, not a scan under the exclusive lock. The
 // caller holds c.mu.
 func (c *KV) mergeIfStale() error {
-	if c.merged == c.sh.gen(c.pid) {
+	if !c.stale() {
 		return nil
 	}
 	return c.mergeStore()
 }
+
+// stale reports whether names have landed on the partition since the last
+// scan. Misses check it under the READ lock and take the exclusive one only
+// when it is true: a miss per row would otherwise serialise every reader of
+// the partition behind a compare. The caller holds c.mu, either way.
+func (c *KV) stale() bool { return c.merged != c.sh.gen(c.pid) }
 
 // put caches id as name's id, and moves next past it. The caller holds
 // c.mu, or has the catalog to itself.
@@ -250,8 +256,9 @@ const allocTimeout = 30 * time.Second
 func (c *KV) ensureShared(a Allocator, n ns, name string) (uint16, error) {
 	c.mu.RLock()
 	id, ok := c.toID[n][name]
+	stale := !ok && c.stale()
 	c.mu.RUnlock()
-	if !ok {
+	if stale {
 		// The store first, as for a read: a name that came down the log
 		// (or was registered through it before the node linked to PD) is
 		// this partition's already, and needs no round trip.
@@ -313,26 +320,29 @@ const readTimeout = 2 * time.Second
 func (c *KV) getErr(n ns, name string) (uint16, bool, error) {
 	c.mu.RLock()
 	id, ok := c.toID[n][name]
+	stale := !ok && c.stale()
 	c.mu.RUnlock()
 	if ok {
 		return id, true, nil
 	}
-	c.mu.Lock()
-	err := c.mergeIfStale()
-	id, ok = c.toID[n][name]
-	c.mu.Unlock()
-	if err != nil {
-		return 0, false, err
-	}
-	if ok {
-		return id, true, nil
+	if stale {
+		c.mu.Lock()
+		err := c.mergeIfStale()
+		id, ok = c.toID[n][name]
+		c.mu.Unlock()
+		if err != nil {
+			return 0, false, err
+		}
+		if ok {
+			return id, true, nil
+		}
 	}
 	a := c.sh.allocator()
 	if a == nil {
 		return 0, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
-	id, ok, err = a.Lookup(ctx, uint8(n), name)
+	id, ok, err := a.Lookup(ctx, uint8(n), name)
 	cancel()
 	if err != nil {
 		return 0, false, fmt.Errorf("catalog: partition %d: look up %q (ns %d): %w", c.pid, name, n, err)
@@ -353,6 +363,7 @@ func (c *KV) getErr(n ns, name string) (uint16, bool, error) {
 func (c *KV) nameErr(n ns, id uint16) (string, bool, error) {
 	c.mu.RLock()
 	name, ok := c.toName[n][id]
+	stale := !ok && c.stale()
 	c.mu.RUnlock()
 	if ok {
 		return name, true, nil
@@ -360,22 +371,24 @@ func (c *KV) nameErr(n ns, id uint16) (string, bool, error) {
 	if id == 0 {
 		return "", false, nil
 	}
-	c.mu.Lock()
-	err := c.mergeIfStale()
-	name, ok = c.toName[n][id]
-	c.mu.Unlock()
-	if err != nil {
-		return "", false, err
-	}
-	if ok {
-		return name, true, nil
+	if stale {
+		c.mu.Lock()
+		err := c.mergeIfStale()
+		name, ok = c.toName[n][id]
+		c.mu.Unlock()
+		if err != nil {
+			return "", false, err
+		}
+		if ok {
+			return name, true, nil
+		}
 	}
 	a := c.sh.allocator()
 	if a == nil {
 		return "", false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
-	name, ok, err = a.Name(ctx, uint8(n), id)
+	name, ok, err := a.Name(ctx, uint8(n), id)
 	cancel()
 	if err != nil {
 		return "", false, fmt.Errorf("catalog: partition %d: name id %d (ns %d): %w", c.pid, id, n, err)
@@ -441,10 +454,12 @@ type Reader struct {
 	c   *KV
 	mu  sync.Mutex
 	err error
-	// misses are the names looked up through r that did not exist. A plan
-	// built on one of them is only right while it stays missing; see
-	// Misses and KV.AnyResolves.
-	misses []Miss
+	// misses is the set (Miss -> struct{}) of names looked up through r
+	// that did not exist. A plan built on one of them is only right while
+	// it stays missing; see Misses and KV.AnyResolves. A sync.Map because
+	// execution repeats the same few misses once per row from many
+	// goroutines: a repeat is a lock-free load, not a mutex and a scan.
+	misses sync.Map
 }
 
 // Miss is a name a Reader looked up that did not exist.
@@ -472,19 +487,21 @@ func (r *Reader) noteID(n ns, name string, ok bool, err error) {
 	if ok || err != nil {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	m := Miss{NS: uint8(n), Name: name}
-	if !slices.Contains(r.misses, m) {
-		r.misses = append(r.misses, m)
+	if _, seen := r.misses.Load(m); !seen {
+		r.misses.Store(m, struct{}{})
 	}
 }
 
-// Misses lists the names looked up through r that did not exist.
+// Misses lists, in no particular order, the names looked up through r
+// that did not exist.
 func (r *Reader) Misses() []Miss {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.misses)
+	var out []Miss
+	r.misses.Range(func(k, _ any) bool {
+		out = append(out, k.(Miss))
+		return true
+	})
+	return out
 }
 
 // AnyResolves reports whether any of misses now names something (or can

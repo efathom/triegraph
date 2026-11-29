@@ -565,3 +565,53 @@ func TestRepeatedMissesScanTheStoreOnlyAfterNamesLand(t *testing.T) {
 		t.Errorf("partition 2's names made partition 1 rescan %d times", got)
 	}
 }
+
+// A miss whose generation is current needs no exclusive lock: misses come
+// per row in a query, and taking the write lock for each one serialises
+// every reader of the partition behind a compare. Holding the read lock
+// here stands in for those readers; a miss that wanted the write lock
+// would wait for it.
+func TestACurrentMissTakesNoExclusiveLock(t *testing.T) {
+	c := open(t)
+	if _, ok := c.PropID("nope"); ok {
+		t.Fatal("nope resolved")
+	}
+	c.mu.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.PropID("nope")
+		c.PropName(42)
+		c.LabelID("still-nope")
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("a miss at the current generation waited for the exclusive lock")
+	}
+	c.mu.RUnlock()
+	<-done
+}
+
+// The Reader's misses are a set: per-row lookups repeat the same names,
+// and Misses lists each once.
+func TestReaderRecordsEachMissOnce(t *testing.T) {
+	c := open(t)
+	r := c.Reader()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				r.PropID("a")
+				r.LabelID("a")
+				r.PropID("b")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := r.Misses(); len(got) != 3 {
+		t.Errorf("Misses = %v, want 3 distinct misses", got)
+	}
+}
