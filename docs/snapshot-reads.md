@@ -132,8 +132,10 @@ above their p50s — and none of it should be read as an improvement.
   Task 1 (`8cbe4e7`) a partition refuses a write at or below its newest
   applied timestamp and the proposer retries with a fresh one, and idle
   leaders close time, so a partition's state at `ts` is final once its
-  closed time passes `ts` (`Node.Settle` waits for that before a snapshot
-  rebuild). Test: `TestConcurrentWritersFromEveryNodeLandInTimestampOrder`.
+  closed time passes `ts` -- except that a split or merge moves rows between
+  partitions at their original versions, so a read at `ts` of a range that
+  moved after `ts` finds the rows on the new owner (`Node.Settle` waits
+  for that before a snapshot rebuild). Test: `TestConcurrentWritersFromEveryNodeLandInTimestampOrder`.
   Two partitions are still read at the same `ts` independently; nothing
   makes a write that spans them atomic (see below).
 - **No write-conflict detection on graph rows.** `internal/txn` remains

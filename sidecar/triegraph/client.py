@@ -290,7 +290,7 @@ class Client:
     def subscribe(self, since_ts, *, partitions=(), groups=()) -> Iterator[Delta]:
         """SubscribeDeltas as a stream of Delta, one merged stream over the
         partitions (empty = every partition in the cluster), carrying the
-        feature changes of `groups` (empty = topology only). Keeps no state
+        feature changes of `groups` (empty = edges and topology, no feature rows). Keeps no state
         and routes nothing: resyncs, topology events and watermarks are
         surfaced as they arrive; ResumePoint tracks what to resume from. A
         broken stream raises the typed error (Unavailable, ...)."""

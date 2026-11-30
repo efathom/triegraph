@@ -952,7 +952,7 @@ type DeltaSubscription struct {
 	SinceTs      uint64                 `protobuf:"fixed64,1,opt,name=since_ts,json=sinceTs,proto3" json:"since_ts,omitempty"`
 	PartitionIds []uint32               `protobuf:"varint,2,rep,packed,name=partition_ids,json=partitionIds,proto3" json:"partition_ids,omitempty"`
 	// feature_groups: feature groups whose changes are streamed as
-	// GraphDelta.features; empty = topology only.
+	// GraphDelta.features; empty = edges and topology, no feature rows.
 	FeatureGroups []string `protobuf:"bytes,3,rep,name=feature_groups,json=featureGroups,proto3" json:"feature_groups,omitempty"`
 	// local: a peer call. Stream only the partitions this node hosts, with no
 	// merging of other nodes' streams and no watermark; partition_ids empty =

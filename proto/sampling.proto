@@ -98,7 +98,7 @@ message FeatureBlock {
 message DeltaSubscription {
   fixed64 since_ts = 1; repeated uint32 partition_ids = 2;
   // feature_groups: feature groups whose changes are streamed as
-  // GraphDelta.features; empty = topology only.
+  // GraphDelta.features; empty = edges and topology, no feature rows.
   repeated string feature_groups = 3;
   // local: a peer call. Stream only the partitions this node hosts, with no
   // merging of other nodes' streams and no watermark; partition_ids empty =

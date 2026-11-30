@@ -129,8 +129,9 @@ message SplitCommand {
   uint64 split_at = 2;
   // names are the parent's catalog entries, collected by the proposer. Rows
   // hold property/label/edge-type ids; the child's catalog must name them.
-  // Catalogs are written node-locally, so replicas can differ: the names
-  // travel in the command so every replica writes the same ones.
+  // Catalog ids are allocated by PD and are the same on every replica (only
+  // data written before that, and kept, may still differ node to node). The
+  // names travel in the command so every replica writes the same ones.
   repeated CatalogName names = 4;
 }
 

@@ -353,7 +353,7 @@ class Driver:
         self.replica.load_snapshot(at, edges, rows)
         self.stats.setdefault("resync_log", []).append(
             [pid, list(rng) if rng else None, min_ts, sorted(set(at.values()))])
-        self.resume.resync_done(partition=pid, range=rng)
+        self.resume.resync_done(partition=pid, range=rng, at=min(at.values()) if at else None)
         self.stats["resyncs_redone"] += 1
 
     def save(self, force=False):

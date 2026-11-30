@@ -140,7 +140,9 @@ class ResumePoint:
     refreshed snapshot") and does not pin since_ts; it is still in
     pending(), which a trainer must redo after reconnecting whatever
     since_ts() says. A resync repeats (an undated loss, then a dated one): each
-    is tracked, and resync_done(partition=p) clears all of p's. A resync
+    is tracked, and resync_done(partition=p) clears all of p's; with at=
+    (the snapshot_ts the re-read ran at) only those whose floor is at or
+    below it, so a later resync needing a newer snapshot stays. A resync
     for a partition that no longer exists is cleared by its range.
     """
 
@@ -154,15 +156,18 @@ class ResumePoint:
         if delta.resync:
             self._pending.append((delta.partition, delta.range, delta.snapshot_ts))
 
-    def resync_done(self, partition=None, range=None):
+    def resync_done(self, partition=None, range=None, at=None):
         """The re-read of `partition` and/or `range` finished: drop the
-        resyncs naming either. Returns how many were cleared; with neither
-        argument, ValueError."""
+        resyncs naming either. With `at` (the snapshot_ts the re-read ran
+        at), only resyncs whose floor is at or below it: a floorless one
+        (0) always is; one with a higher floor is still owed. Returns how
+        many were cleared; with neither partition nor range, ValueError."""
         if partition is None and range is None:
             raise ValueError("resync_done needs a partition or a range")
         before = len(self._pending)
         self._pending = [(p, r, ts) for p, r, ts in self._pending
-                         if not ((partition is not None and p == partition) or (range is not None and r == tuple(range)))]
+                         if not (((partition is not None and p == partition) or (range is not None and r == tuple(range)))
+                                 and (at is None or ts <= at))]
         return before - len(self._pending)
 
     def pending(self):

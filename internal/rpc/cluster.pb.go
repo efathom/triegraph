@@ -766,8 +766,9 @@ type SplitCommand struct {
 	SplitAt uint64 `protobuf:"varint,2,opt,name=split_at,json=splitAt,proto3" json:"split_at,omitempty"`
 	// names are the parent's catalog entries, collected by the proposer. Rows
 	// hold property/label/edge-type ids; the child's catalog must name them.
-	// Catalogs are written node-locally, so replicas can differ: the names
-	// travel in the command so every replica writes the same ones.
+	// Catalog ids are allocated by PD and are the same on every replica (only
+	// data written before that, and kept, may still differ node to node). The
+	// names travel in the command so every replica writes the same ones.
 	Names         []*CatalogName `protobuf:"bytes,4,rep,name=names,proto3" json:"names,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

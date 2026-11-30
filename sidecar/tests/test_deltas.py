@@ -86,6 +86,17 @@ def test_floorless_resync_does_not_pin_since_ts():
     assert rp.resync_done(partition=4) == 1 and rp.pending() == []
 
 
+def test_resync_done_at_clears_only_resyncs_the_reread_covers():
+    rp = ResumePoint()
+    rp.observe(pb_delta(ts=60, partition=4, resync=True, snapshot_ts=40, range=(100, 200)))
+    rp.observe(pb_delta(ts=70, partition=4, resync=True, snapshot_ts=80, range=(100, 200)))
+    rp.observe(pb_delta(ts=71, partition=4, resync=True, snapshot_ts=0, range=(100, 200)))
+    # A re-read at 50 covers the floor-40 and the floorless resyncs, not the one that needs 80.
+    assert rp.resync_done(partition=4, at=50) == 2
+    assert rp.pending() == [(4, (100, 200), 80)]
+    assert rp.resync_done(partition=4, at=80) == 1 and rp.pending() == []
+
+
 def test_resync_done_needs_an_argument_and_counts():
     rp = ResumePoint()
     with pytest.raises(ValueError):

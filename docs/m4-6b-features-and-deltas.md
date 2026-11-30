@@ -76,7 +76,7 @@ range. The trainer re-reads that range by vid at a snapshot at or above
 
 - `Client.subscribe(since_ts, *, partitions=(), groups=())` yields `Delta`
   objects from one merged stream (empty `partitions` means every partition
-  in the cluster; empty `groups` means topology only). It keeps no state.
+  in the cluster; empty `groups` means edges and topology, no feature rows). It keeps no state.
   A broken stream raises the typed error. No deadline: it is long-lived.
 - `Delta`: `edges` (`src`, `dst`, `etype`), `features[group]` (a list of
   `FeatureRows`, one per dtype/dims), `feature_deletes[group]`,
