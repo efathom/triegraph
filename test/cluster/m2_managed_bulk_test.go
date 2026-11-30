@@ -199,3 +199,86 @@ func TestAManagedMergeMovesRowsWithTheirHistory(t *testing.T) {
 		t.Errorf("merged row at the between-timestamp reads %q, want \"old\": history was lost in the merge", atBetween)
 	}
 }
+
+// A replica caught up by a Raft snapshot takes writes again: a write
+// proposed THROUGH it (a follower forwards the proposal and waits for its
+// own apply) commits. The continual-training gate hung a writer for its
+// whole budget on exactly this, once node 2 had installed a snapshot of
+// partition 1 after a restart: every write through it timed out.
+func TestAReplicaCaughtUpBySnapshotTakesWrites(t *testing.T) {
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
+		t.Fatal(err)
+	}
+	c := Start(t, 3, 1, WithManagedStore(), WithPD(p))
+	writeN(t, c, 1, 20)
+	Eventually(t, "initial convergence", func() bool { return converged(t, c, 1) })
+
+	leader := c.LeaderID(1)
+	var victim uint64
+	for _, id := range []uint64{1, 2, 3} {
+		if id != leader {
+			victim = id
+			break
+		}
+	}
+	victimAt := c.AppliedIndex(t, victim, 1)
+	c.Kill(victim)
+	writeN(t, c, 1, 300)
+	Eventually(t, "the leader's log to be compacted past the victim", func() bool {
+		return c.FirstIndex(t, c.LeaderID(1), 1) > victimAt+1
+	})
+	// Writes keep landing while it restarts and installs, as they do in
+	// the gate: the install races appends the leader is still sending.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	leaderNode := c.Node(c.LeaderID(1))
+	go func() {
+		defer close(done)
+		lo := ShardBounds(0, 1).Lo
+		for i := uint64(0); ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = leaderNode.Write(wctx, 1, func(x *kv.Txn) error {
+				return x.Set(kv.VertexPropKey(1, lo+2_000_000+i%500, 1), []byte("during"))
+			})
+			wcancel()
+		}
+	}()
+	c.Restart(t, victim)
+	time.Sleep(2 * time.Second)
+	close(stop)
+	<-done
+	deadline := time.Now().Add(20 * time.Second)
+	for len(c.Nodes()) != 3 || !converged(t, c, 1) {
+		if time.Now().After(deadline) {
+			for _, n := range c.Nodes() {
+				l, _ := n.NewestAppliedTS(1)
+				t.Logf("node %d: applied %d, first %d, L %d, leader %d", n.ID(), c.AppliedIndex(t, n.ID(), 1),
+					c.FirstIndex(t, n.ID(), 1), l, n.LeaderID(1))
+			}
+			t.Fatal("the lagging replica never caught up")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	lo := ShardBounds(0, 1).Lo
+	for i := uint64(0); i < 5; i++ {
+		vid := lo + 1_000_000 + i
+		wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+		err := c.Node(victim).Write(wctx, 1, func(x *kv.Txn) error {
+			return x.Set(kv.VertexPropKey(1, vid, 1), []byte("after the install"))
+		})
+		wcancel()
+		if err != nil {
+			l, _ := c.Node(victim).NewestAppliedTS(1)
+			t.Fatalf("write %d through node %d after its snapshot install: %v (applied %d, leader %d, L %d)",
+				i, victim, err, c.AppliedIndex(t, victim, 1), c.AppliedIndex(t, c.LeaderID(1), 1), l)
+		}
+	}
+}

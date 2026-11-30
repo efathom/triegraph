@@ -14,6 +14,7 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -325,7 +326,41 @@ func (g *Group) TransferLeader(target uint64) error {
 
 // Step feeds an incoming message from a peer (transport entry point).
 func (g *Group) Step(m *raftpb.Message) error {
-	return g.do(func(rn *raft.RawNode) error { return rn.Step(m) })
+	return g.do(func(rn *raft.RawNode) error {
+		if err := rn.Step(m); err != nil {
+			return err
+		}
+		if m.GetType() == raftpb.MsgAppResp && !m.GetReject() {
+			reportAppliedSnapshot(rn, m.GetFrom())
+		}
+		return nil
+	})
+}
+
+// reportAppliedSnapshot tells raft that a follower it sent a snapshot to has
+// installed it, once the follower's acknowledgement shows it.
+//
+// raft keeps a follower in StateSnapshot -- sending it nothing -- until the
+// application calls ReportSnapshot, or until the follower acknowledges an
+// index from which the log can still catch it up. Nothing here called
+// ReportSnapshot, so a follower whose snapshot was overtaken by the
+// leader's next compaction while it was being installed acknowledged an
+// index the log no longer held and was never sent anything again: it stayed
+// at that snapshot forever, and every write proposed through it timed out
+// waiting for its own apply (found by the M4-6b continual-training gate as
+// a writer hung for its whole budget after a restart). Reporting the
+// install moves the follower to probing, whose first append finds the log
+// compacted and sends a newer snapshot.
+func reportAppliedSnapshot(rn *raft.RawNode, from uint64) {
+	installed := false
+	rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+		if id == from && pr.State == tracker.StateSnapshot && pr.Match >= pr.PendingSnapshot {
+			installed = true
+		}
+	})
+	if installed {
+		rn.ReportSnapshot(from, raft.SnapshotFinish)
+	}
 }
 
 // ReadIndex issues a linearizable read barrier (spec §7.4 follower reads);
