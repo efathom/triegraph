@@ -322,8 +322,9 @@ func (n *Node) OnSnapshotInstall(fn func(pid uint32, ts uint64)) {
 }
 
 // OnPartitionDropped registers a listener for a partition this node stops
-// hosting for good: its group is stopped and its rows dropped (a merged-away
-// donor, once its retention ends). Quick, and no calls back into the node.
+// serving: a merged-away donor once its retention ends (its group stopped,
+// its rows dropped), or a replica moved off this node (its group idle).
+// Quick, and no calls back into the node.
 func (n *Node) OnPartitionDropped(fn func(pid uint32)) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -404,6 +405,27 @@ func (n *Node) IsLearner(pid uint32) bool {
 	return contains(g.ConfState().GetLearners(), n.cfg.NodeID)
 }
 
+// RemovedFrom reports whether pid's group runs here but its configuration
+// no longer includes this node: the replica was moved away. An empty
+// configuration (a learner not yet added) is not a removal.
+func (n *Node) RemovedFrom(pid uint32) bool {
+	g, err := n.group(pid)
+	if err != nil {
+		return false
+	}
+	cs := g.ConfState()
+	if len(cs.GetVoters()) == 0 && len(cs.GetLearners()) == 0 {
+		return false
+	}
+	return !isMember(cs, n.cfg.NodeID)
+}
+
+// isMember reports whether id is in cs in any role, joint halves included.
+func isMember(cs *raftpb.ConfState, id uint64) bool {
+	return contains(cs.GetVoters(), id) || contains(cs.GetVotersOutgoing(), id) ||
+		contains(cs.GetLearners(), id) || contains(cs.GetLearnersNext(), id)
+}
+
 func (n *Node) startGroup(pid uint32, p Partition) error {
 	st, err := n.raft.Storage(uint64(pid))
 	if err != nil {
@@ -437,6 +459,15 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
 		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
 		SnapshotEntries: n.cfg.SnapshotEntries,
+		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
+		// gets no more entries, so what it keeps for subscribers -- its
+		// delta ring -- is dead weight. The group itself stays: it holds
+		// the log and applied state a later re-add resumes from.
+		OnConfChange: func(cs *raftpb.ConfState) {
+			if !isMember(cs, n.cfg.NodeID) {
+				n.notifyDropped(pid)
+			}
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)

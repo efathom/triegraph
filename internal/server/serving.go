@@ -117,6 +117,9 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, pid := range cn.Partitions() {
+		if cn.RemovedFrom(pid) {
+			continue // moved off this node before the restart: no ring
+		}
 		ts, err := cn.AppliedThrough(ctx, pid)
 		if err != nil {
 			// No timestamp source (PD not linked yet): everything so far
@@ -178,17 +181,22 @@ var (
 	_ sampling.DeltaSource = (*Serving)(nil)
 )
 
-// Hosted lists the partitions this node holds, ascending.
-func (s *Serving) Hosted() []uint32 { return s.cn.Partitions() }
+// Hosted lists the partitions this node holds, ascending. A replica moved
+// off this node is not held: its group idles here, but it applies nothing.
+func (s *Serving) Hosted() []uint32 {
+	ps := s.cn.Partitions()
+	out := ps[:0:0]
+	for _, p := range ps {
+		if !s.cn.RemovedFrom(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // Hosts reports whether this node holds pid, as a voter or a learner.
 func (s *Serving) Hosts(pid uint32) bool {
-	for _, p := range s.cn.Partitions() {
-		if p == pid {
-			return true
-		}
-	}
-	return false
+	return s.cn.Hosts(pid) && !s.cn.RemovedFrom(pid)
 }
 
 // Range implements sampling.Local: pid's current vertex-id range. A

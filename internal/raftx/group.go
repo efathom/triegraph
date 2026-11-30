@@ -79,6 +79,12 @@ type GroupConfig struct {
 	// SnapshotEntries is how many applied entries to accumulate past the
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
+
+	// OnConfChange, if set, sees the configuration each applied
+	// membership change produces (a clone). It runs on the apply
+	// goroutine after the change is persisted: quick, and no calls back
+	// into the group.
+	OnConfChange func(*raftpb.ConfState)
 }
 
 func (c *GroupConfig) validate() error {
@@ -841,6 +847,9 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	g.state = st
 	g.confVer++
 	g.mu.Unlock()
+	if fn := g.cfg.OnConfChange; fn != nil {
+		fn(proto.Clone(st).(*raftpb.ConfState))
+	}
 	return nil
 }
 
