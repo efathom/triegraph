@@ -58,6 +58,13 @@ type Node struct {
 	// nil means no PD, which is legal for a single-partition cluster and
 	// refused for a larger one — see commitTS.
 	pd atomic.Pointer[pd.Client]
+	// tsFn, when set, stands in for PD as the timestamp source. A test
+	// seam: it lets a test count and shape allocations.
+	tsFn atomic.Pointer[func(context.Context) (uint64, error)]
+	// loops counts the closer, the seal sweeper and the goroutines they
+	// start, every one of which reads the data store: Close waits for them
+	// before closing it.
+	loops sync.WaitGroup
 	// localTS is the single-partition fallback when there is no PD. It
 	// orders writes within one partition and nowhere else, which is
 	// exactly the scope commitTS allows it.
@@ -522,6 +529,9 @@ func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
 	if !n.data.Managed() {
 		return 0, nil
 	}
+	if f := n.tsFn.Load(); f != nil {
+		return (*f)(ctx)
+	}
 	if c := n.pd.Load(); c != nil {
 		return c.Timestamp(ctx)
 	}
@@ -574,14 +584,26 @@ func StaleRetries() uint64 { return staleRetries.Load() }
 // On an unmanaged store commitTS is zero, the rule does not apply, and
 // this is one ProposeWait.
 func (n *Node) proposeFresh(ctx context.Context, pid uint32, encode func(ts uint64) ([]byte, error)) error {
+	return n.proposeFreshFrom(ctx, pid, 0, encode)
+}
+
+// proposeFreshFrom is proposeFresh with a timestamp already allocated
+// (first, 0 for none) for the first attempt: a caller closing many
+// partitions at once takes one and shares it. A stale verdict allocates
+// afresh, as always.
+func (n *Node) proposeFreshFrom(ctx context.Context, pid uint32, first uint64, encode func(ts uint64) ([]byte, error)) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err
 	}
 	for {
-		ts, err := n.commitTS(ctx, pid)
-		if err != nil {
-			return err
+		ts := first
+		first = 0
+		if ts == 0 {
+			var err error
+			if ts, err = n.commitTS(ctx, pid); err != nil {
+				return err
+			}
 		}
 		b, err := encode(ts)
 		if err != nil {
@@ -596,6 +618,12 @@ func (n *Node) proposeFresh(ctx context.Context, pid uint32, encode func(ts uint
 			return fmt.Errorf("%w (giving up: %v)", err, cerr)
 		}
 	}
+}
+
+// hasTimestampSource reports whether commitTS can answer: PD is linked, or
+// at most one partition is hosted and the local counter is sound.
+func (n *Node) hasTimestampSource() bool {
+	return n.tsFn.Load() != nil || n.pd.Load() != nil || n.partitionCount() <= 1
 }
 
 // partitionCount is how many partitions this node hosts.
@@ -873,6 +901,11 @@ func (n *Node) Close() error {
 		for _, g := range groups {
 			g.Stop()
 		}
+		// The closer, the sweeper and their goroutines read the data
+		// store through ViewAt: let them finish (gcOff is closed and the
+		// groups stopped, so every proposal they wait on has returned)
+		// before it is closed under them.
+		n.loops.Wait()
 		if n.tr != nil {
 			n.tr.Close()
 		}

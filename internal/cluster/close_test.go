@@ -1,8 +1,13 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"os"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,5 +118,89 @@ func TestACloseOnASealedPartitionIsRejectedButRecorded(t *testing.T) {
 	}
 	if got, _ := n.AppliedIndex(1); got != 2 {
 		t.Errorf("applied index = %d, want 2", got)
+	}
+}
+
+// twoPartitions is a managed node hosting partitions 1 and 2, both led
+// here, with no PD.
+func twoPartitions(t *testing.T, interval time.Duration) *Node {
+	t.Helper()
+	n := newNode(t, func(c *Config) {
+		c.ManagedStore = true
+		c.CloseInterval = interval
+		c.Partitions[2] = Partition{Voters: []uint64{1}}
+	})
+	if err := n.Campaign(2); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "partition 2 to lead", func() bool { return n.LeaderID(2) == 1 })
+	return n
+}
+
+// With two partitions and no PD there is no timestamp that orders across
+// them: the closer waits for the link instead of failing for every led
+// partition on every tick.
+func TestTheCloserWaitsForPDOnAMultiPartitionNode(t *testing.T) {
+	var buf syncBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	_ = twoPartitions(t, 20*time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
+	if got := buf.String(); strings.Contains(got, "needs PD") {
+		t.Errorf("the closer kept proposing without PD:\n%s", got)
+	}
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// Idle partitions are closed at one timestamp per tick, not one each.
+func TestIdleClosesShareOneTimestampPerTick(t *testing.T) {
+	n := twoPartitions(t, 50*time.Millisecond)
+	var allocs, next atomic.Uint64
+	next.Store(1_000_000)
+	f := func(context.Context) (uint64, error) {
+		allocs.Add(1)
+		return next.Add(1), nil
+	}
+	closes := countCloses(n)
+	n.tsFn.Store(&f)
+	waitFor(t, "closes on both partitions", func() bool { return closes.Load() >= 8 })
+	a, c := allocs.Load(), uint64(closes.Load())
+	if a*3 > c*2 { // one timestamp serves two partitions' closes: ~c/2
+		t.Errorf("%d timestamps allocated for %d closes, want about one per tick (half as many)", a, c)
+	}
+}
+
+// Close does not return while the closer's goroutines can still read the
+// store it is about to close.
+func TestCloseJoinsTheCloserBeforeTheStore(t *testing.T) {
+	n := twoPartitions(t, 10*time.Millisecond)
+	f := func(context.Context) (uint64, error) { return uint64(time.Now().UnixNano()), nil }
+	n.tsFn.Store(&f)
+	time.Sleep(100 * time.Millisecond)
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { n.loops.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close returned with the closer or sweeper still running")
 	}
 }

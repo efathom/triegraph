@@ -19,6 +19,10 @@ const DefaultSealTimeout = 2 * time.Minute
 // sealSweepProposalWait bounds one recovery (an abort, then an unseal).
 const sealSweepProposalWait = 10 * time.Second
 
+// sealSweepLogEvery is how often a seal whose recovery keeps failing for an
+// unexpected reason is logged.
+const sealSweepLogEvery = time.Minute
+
 // runSealSweeper recovers seals whose merge never applied -- the proposer
 // died after sealing, or its own recovery (Merge's) failed. On each tick,
 // for every partition this node leads that is sealed and still holds its
@@ -58,7 +62,9 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 		pid   uint32
 		index uint64
 	}
+	n.loops.Add(1)
 	go func() {
+		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		var mu sync.Mutex // guards inflight and unhosted
@@ -66,6 +72,7 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 		unhosted := map[sealID]bool{} // seals whose unhosted acceptor was logged
 		seen := map[sealID]time.Time{}
 		warned := map[sealID]bool{}
+		lastLog := map[sealID]time.Time{} // the last unexpected failure logged, per seal
 		for {
 			select {
 			case <-stop:
@@ -113,7 +120,9 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 				if busy {
 					continue
 				}
+				n.loops.Add(1)
 				go func(pid, acceptor uint32, idx uint64) {
+					defer n.loops.Done()
 					defer func() {
 						mu.Lock()
 						delete(inflight, pid)
@@ -149,8 +158,19 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 						errors.Is(err, raftx.ErrStopped):
 						// No quorum, or shutting down: the next tick retries.
 					default:
-						log.Printf("cluster: node %d: partition %d: recover seal at %d (acceptor %d): %v",
-							n.cfg.NodeID, pid, idx, acceptor, err)
+						// Every tick past the timeout would repeat it:
+						// once a minute per seal is enough to be seen.
+						mu.Lock()
+						id := sealID{pid, idx}
+						quiet := time.Since(lastLog[id]) < sealSweepLogEvery
+						if !quiet {
+							lastLog[id] = time.Now()
+						}
+						mu.Unlock()
+						if !quiet {
+							log.Printf("cluster: node %d: partition %d: recover seal at %d (acceptor %d): %v",
+								n.cfg.NodeID, pid, idx, acceptor, err)
+						}
 					}
 				}(pid, acceptor, idx)
 			}
@@ -160,6 +180,7 @@ func (n *Node) runSealSweeper(stop <-chan struct{}, timeout time.Duration) {
 					delete(seen, id)
 					delete(warned, id)
 					delete(unhosted, id)
+					delete(lastLog, id)
 				}
 			}
 			mu.Unlock()

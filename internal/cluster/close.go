@@ -43,9 +43,10 @@ func (n *Node) applyClose(pid uint32, index uint64, c *rpc.CloseCommand) error {
 	return nil
 }
 
-// proposeClose replicates a close of pid at a fresh store timestamp.
-func (n *Node) proposeClose(ctx context.Context, pid uint32) error {
-	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+// proposeClose replicates a close of pid at a fresh store timestamp, or at
+// first (0: allocate one) when the caller took one for several closes.
+func (n *Node) proposeClose(ctx context.Context, pid uint32, first uint64) error {
+	return n.proposeFreshFrom(ctx, pid, first, func(ts uint64) ([]byte, error) {
 		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Close{
 			Close: &rpc.CloseCommand{StoreTs: ts},
 		}})
@@ -120,7 +121,9 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 	if every == 0 {
 		every = defaultCloseInterval
 	}
+	n.loops.Add(1)
 	go func() {
+		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		var mu sync.Mutex // guards seen and inflight
@@ -132,8 +135,15 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 				return
 			case <-t.C:
 			}
+			// A multi-partition node with no PD link has no timestamp that
+			// orders across partitions: proposing would fail for every led
+			// partition, every tick, until the link is up.
+			if !n.hasTimestampSource() {
+				continue
+			}
 			pids := n.Partitions()
 			live := make(map[uint32]bool, len(pids))
+			var idle []uint32
 			for _, pid := range pids {
 				live[pid] = true
 				idx, err := n.AppliedIndex(pid)
@@ -151,12 +161,34 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 				if _, sealed, err := n.sealIndex(pid); err != nil || sealed {
 					continue
 				}
+				idle = append(idle, pid)
+			}
+			// One timestamp for every idle partition's close: a close
+			// needs only a time above that partition's L, and one PD
+			// round trip per partition per tick is a load that grows with
+			// the partition count. A stale verdict allocates afresh.
+			var ts uint64
+			if len(idle) > 0 {
+				ctx, cancel := context.WithTimeout(context.Background(), every)
+				var err error
+				ts, err = n.commitTS(ctx, idle[0])
+				cancel()
+				if err != nil {
+					if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+						log.Printf("cluster: node %d: close: timestamp: %v", n.cfg.NodeID, err)
+					}
+					idle = nil
+				}
+			}
+			for _, pid := range idle {
 				mu.Lock()
 				inflight[pid] = true
 				mu.Unlock()
+				n.loops.Add(1)
 				go func(pid uint32) {
+					defer n.loops.Done()
 					ctx, cancel := context.WithTimeout(context.Background(), every)
-					err := n.proposeClose(ctx, pid)
+					err := n.proposeClose(ctx, pid, ts)
 					cancel()
 					// A deadline or a stopping group is a leader without
 					// quorum or a node shutting down: expected, and one
