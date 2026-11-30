@@ -312,8 +312,9 @@ func sidecarPython(t *testing.T) string {
 
 // gateWorkload is the writers' shared state.
 type gateWorkload struct {
-	c   *SamplingCluster
-	emb uint16
+	c    *SamplingCluster
+	emb  uint16
+	logf func(string, ...any)
 	// mu orders node lookups against Kill/Restart, which replace the
 	// cluster's node map.
 	mu sync.RWMutex
@@ -350,11 +351,16 @@ func (g *gateWorkload) candidates(vid uint64) []uint32 {
 // split or merge underneath) tries the other owner, anything else (the
 // node is down, an election) waits and retries.
 func (g *gateWorkload) write(ctx context.Context, id, vid uint64, fn func(pid uint32, x *kv.Txn) error) bool {
+	began, reported := time.Now(), time.Now()
 	for i := 0; ctx.Err() == nil; i++ {
 		cands := g.candidates(vid)
 		pid := cands[i%len(cands)]
 		n := g.node(id)
 		if n == nil {
+			if time.Since(reported) > 10*time.Second {
+				reported = time.Now()
+				g.logf("a write of %d through node %d has waited %s for the node", vid, id, time.Since(began).Round(time.Second))
+			}
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
@@ -363,6 +369,13 @@ func (g *gateWorkload) write(ctx context.Context, id, vid uint64, fn func(pid ui
 		cancel()
 		if err == nil {
 			return true
+		}
+		if time.Since(reported) > 10*time.Second {
+			reported = time.Now()
+			applied, _ := n.AppliedIndex(pid)
+			l, _ := n.NewestAppliedTS(pid)
+			g.logf("a write of %d through node %d has failed for %s; last, on partition %d (applied %d, L %d): %v",
+				vid, id, time.Since(began).Round(time.Second), pid, applied, l, err)
 		}
 		if !errors.Is(err, cluster.ErrOutOfRange) && !errors.Is(err, cluster.ErrNotHosted) && !pd.IsStaleRoute(err) {
 			time.Sleep(20 * time.Millisecond)
@@ -425,10 +438,15 @@ func (g *gateWorkload) one(ctx context.Context, id uint64, rng *rand.Rand, hosts
 // burst writes batches of edge and feature changes into partition 1 from
 // node id, each batch one commit of many rows: bytes into the small ring,
 // fast, and feature changes that do not wait on the slow single-op path.
-func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, batches int) {
+//
+// It runs until stop is set. Each commit is about a seventh of the ring
+// (128 edges, 4 rows), so the ring turns over in a handful of commits: the
+// lap costs a few round trips -- each commit is one PD timestamp and one
+// raft entry, by design (§5.0) -- not hundreds.
+func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, stop *atomic.Bool) {
 	lo, hi := gateUniverse(true)
-	for b := 0; b < batches && ctx.Err() == nil; b++ {
-		const per = 32
+	for !stop.Load() && ctx.Err() == nil {
+		const per = 128
 		srcs := make([]uint64, per)
 		dsts := make([]uint64, per)
 		ins := make([]bool, per)
@@ -476,6 +494,9 @@ func (g *gateWorkload) burst(ctx context.Context, id uint64, rng *rand.Rand, bat
 			g.edgeOps.Add(per)
 			g.featOps.Add(perRow)
 		}
+		// Paced: the stall needs the stream's buffers full, which takes a
+		// few hundred KB, not as much as a free-running writer produces.
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -521,7 +542,7 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	if emb[1] != emb[2] {
 		t.Fatalf("emb is %d on partition 1 and %d on partition 2: the catalog is not cluster-wide", emb[1], emb[2])
 	}
-	g := &gateWorkload{c: c, emb: emb[1]}
+	g := &gateWorkload{c: c, emb: emb[1], logf: t.Logf}
 	g.upper.Store(2)
 
 	// The starting graph: every vertex, two edges each, a row on most.
@@ -656,10 +677,17 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	t.Logf("replica restarted at %d writes, resuming from %d", g.edgeOps.Load()+g.featOps.Load(), before)
 
 	// Stall it while partition 1 takes a burst, so the attached node's
-	// ring laps the merged stream's cursor: the replica must resync. The
-	// buffering between the ring and a stopped process is large and not
-	// fixed -- the merger queues 64 deltas, each up to a whole ring read,
-	// plus gRPC's windows -- so a stall that did not lap is repeated, larger.
+	// ring laps the replica: it must resync. How much a stopped process's
+	// stream buffers is not fixed (the merger queues 64 deltas, each up to
+	// a whole ring read, plus gRPC's windows), so the stall does not count
+	// on outrunning it. It outlasts the server's send timeout instead
+	// (sampling's deltaSendTimeout, 5 s): the node drops a subscriber whose
+	// Send has blocked that long, and with it everything buffered. Once the
+	// ring has also evicted past the stall's start -- above anything the
+	// stopped replica holds -- its resubscription from its watermark must
+	// resync. Both conditions are polled, so the stall lasts as long as
+	// they take and no longer, however fast the writes are.
+	const gateStallAtLeast = 5*time.Second + 1500*time.Millisecond
 	var lapFrom uint64 // the start of the stall that lapped, 0: none did
 	for attempt := 1; ; attempt++ {
 		resyncs := rp.checkpoint().Resyncs
@@ -667,20 +695,25 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 		stalled := time.Now()
 		stallTS := c.now(t)
 		t.Logf("stall %d from ts %d", attempt, stallTS)
-		var bw sync.WaitGroup
-		for id := uint64(1); id <= 3; id++ {
-			bw.Add(1)
-			go func(id uint64) {
-				defer bw.Done()
-				g.burst(ctx, id, rand.New(rand.NewPCG(id, uint64(attempt))), 400*attempt)
-			}(id)
+		// One burst writer, on the attached node: the other nodes' writers
+		// keep racing it, and more racers on one partition only buy
+		// stale-timestamp retries.
+		var stopBurst atomic.Bool
+		burstDone := make(chan struct{})
+		go func() {
+			defer close(burstDone)
+			g.burst(ctx, 1, rand.New(rand.NewPCG(1, uint64(attempt))), &stopBurst)
+		}()
+		for time.Since(stalled) < gateStallAtLeast || c.Serving(1).Ring(1).EvictedTS() <= stallTS {
+			if ctx.Err() != nil {
+				t.Fatalf("stall %d: the ring evicted through %d, never past the stall's start %d: %v",
+					attempt, c.Serving(1).Ring(1).EvictedTS(), stallTS, ctx.Err())
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		bw.Wait()
+		stopBurst.Store(true)
+		<-burstDone
 		after := c.now(t)
-		Eventually(t, "the attached node's ring to drop the burst's start", func() bool {
-			return c.Serving(1).Ring(1).EvictedTS() >= after || time.Since(stalled) > 15*time.Second
-		})
-		time.Sleep(time.Until(stalled.Add(2 * time.Second)))
 		rp.signal(syscall.SIGCONT)
 		ck := rp.awaitCheckpoint("catch-up after the stall", time.Minute, func(ck *replicaOut) bool { return ck.Watermark >= after })
 		t.Logf("stall %d of %s: replica resyncs %d -> %d", attempt, time.Since(stalled).Round(time.Millisecond), resyncs, ck.Resyncs)
@@ -764,6 +797,11 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 		rp.explain(t, edges, rows)
 	}
 
+	// A write gives up only when the test's whole budget is gone: a
+	// replica that stopped taking writes, not a race the retry absorbs.
+	if n := g.failedOps.Load(); n != 0 {
+		t.Errorf("%d writes never committed within the test's budget", n)
+	}
 	// Not vacuous: every path the gate is about was taken.
 	if stale == 0 {
 		t.Error("no stale-timestamp retry: the writers never raced, so the ordering rule went unexercised")
