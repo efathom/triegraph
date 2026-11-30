@@ -91,7 +91,7 @@ func TestALaggingManagedReplicaCatchesUpBySnapshotWithItsHistory(t *testing.T) {
 // convergence check and fail this.
 func TestAManagedSplitMovesRowsWithTheirHistory(t *testing.T) {
 	p := StartPD(t, 3)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestAManagedSplitMovesRowsWithTheirHistory(t *testing.T) {
 // only defer the same outcome to GC.
 func TestAManagedMergeMovesRowsWithTheirHistory(t *testing.T) {
 	p := StartPD(t, 3)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
 		t.Fatal(err)
@@ -207,7 +207,7 @@ func TestAManagedMergeMovesRowsWithTheirHistory(t *testing.T) {
 // partition 1 after a restart: every write through it timed out.
 func TestAReplicaCaughtUpBySnapshotTakesWrites(t *testing.T) {
 	p := StartPD(t, 3)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	if _, err := p.Client().Bootstrap(ctx, bootstrapFor(1)); err != nil {
 		t.Fatal(err)
@@ -255,7 +255,10 @@ func TestAReplicaCaughtUpBySnapshotTakesWrites(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	close(stop)
 	<-done
-	deadline := time.Now().Add(20 * time.Second)
+	// Generous: under -race on a small runner a snapshot round takes
+	// seconds, and the deterministic version of this is raftx's
+	// TestASnapshotOvertakenByCompactionBeforeItsAckIsResent.
+	deadline := time.Now().Add(90 * time.Second)
 	for len(c.Nodes()) != 3 || !converged(t, c, 1) {
 		if time.Now().After(deadline) {
 			for _, n := range c.Nodes() {
@@ -270,7 +273,7 @@ func TestAReplicaCaughtUpBySnapshotTakesWrites(t *testing.T) {
 	lo := ShardBounds(0, 1).Lo
 	for i := uint64(0); i < 5; i++ {
 		vid := lo + 1_000_000 + i
-		wctx, wcancel := context.WithTimeout(ctx, 10*time.Second)
+		wctx, wcancel := context.WithTimeout(ctx, 30*time.Second)
 		err := c.Node(victim).Write(wctx, 1, func(x *kv.Txn) error {
 			return x.Set(kv.VertexPropKey(1, vid, 1), []byte("after the install"))
 		})

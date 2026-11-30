@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -301,6 +302,29 @@ type recordingReporter struct {
 	mu          sync.Mutex
 	unreachable []uint64
 	snapFailed  []uint64
+	snapSent    []uint64
+}
+
+func (r *recordingReporter) ReportSnapshotFinish(to uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.snapSent = append(r.snapSent, to)
+}
+
+func (r *recordingReporter) sent(to uint64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return count(r.snapSent, to)
+}
+
+func count(ids []uint64, to uint64) int {
+	n := 0
+	for _, id := range ids {
+		if id == to {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *recordingReporter) ReportUnreachable(to uint64) {
@@ -358,6 +382,12 @@ func TestADroppedSnapshotIsReportedToItsGroup(t *testing.T) {
 		if rep.snapshotsFailed(2) != 1 {
 			t.Errorf("snapshot failures reported for 2: %v, want one", rep.snapFailed)
 		}
+		// A full queue is this node's backlog, not the peer being down.
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		if len(rep.unreachable) != 0 {
+			t.Errorf("a full queue reported the peer unreachable: %v", rep.unreachable)
+		}
 	})
 	t.Run("unreachable peer", func(t *testing.T) {
 		tr := NewTransport(r, TransportOptions{QueueDepth: 16, BatchMax: 8}) // nothing listens at peer 2
@@ -378,4 +408,91 @@ func TestADroppedSnapshotIsReportedToItsGroup(t *testing.T) {
 			t.Error("the unreachable peer was not reported unreachable")
 		}
 	})
+}
+
+
+// refusingRouter refuses every message for one group, as a node does for a
+// group it does not host or is stopping.
+type refusingRouter struct {
+	recordingRouter
+	refuse uint64
+}
+
+func (r *refusingRouter) Deliver(group uint64, m *raftpb.Message) error {
+	if group == r.refuse {
+		return errors.New("group not hosted")
+	}
+	return r.recordingRouter.Deliver(group, m)
+}
+
+// liveTransport is a transport from node 1 to a real server for node 2.
+func liveTransport(t *testing.T, router Router) *Transport {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gsrv := grpc.NewServer(ServerOptions()...)
+	RegisterRaftTransportServer(gsrv, NewServer(router))
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(gsrv.Stop)
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: lis.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	tr := NewTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+	return tr
+}
+
+// A snapshot written to the peer's stream is reported sent
+// (SnapshotFinish), as etcd's rafthttp does once the write returns: raft
+// then probes the follower instead of waiting for it, which recovers from a
+// snapshot lost afterwards (the peer died mid-transfer). An ordinary
+// message is not reported at all.
+func TestASentSnapshotIsReportedSent(t *testing.T) {
+	router := &recordingRouter{}
+	tr := liveTransport(t, router)
+	g, rep := tr.ForGroup(1), &recordingReporter{}
+	g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+	g.Send([]*raftpb.Message{msg(2), snapMsg(2)})
+	deadline := time.Now().Add(10 * time.Second)
+	for rep.sent(2) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a snapshot written to the stream was never reported sent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rep.sent(2) != 1 || rep.snapshotsFailed(2) != 0 {
+		t.Errorf("reports for 2: sent %v failed %v, want one sent", rep.snapSent, rep.snapFailed)
+	}
+}
+
+// A snapshot the receiving node refused (its Deliver failed: the group is
+// not hosted there, or is stopping) is reported as a snapshot failure once
+// the batch's ack says so, so raft sends another rather than waiting.
+func TestASnapshotTheReceiverRefusedIsReportedFailed(t *testing.T) {
+	router := &refusingRouter{refuse: 5}
+	tr := liveTransport(t, router)
+	g, rep := tr.ForGroup(5), &recordingReporter{}
+	g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+	other, orep := tr.ForGroup(6), &recordingReporter{}
+	other.(interface{ SetReporter(raftx.Reporter) }).SetReporter(orep)
+	g.Send([]*raftpb.Message{snapMsg(2)})
+	other.Send([]*raftpb.Message{snapMsg(2)})
+	deadline := time.Now().Add(10 * time.Second)
+	for rep.snapshotsFailed(2) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a snapshot the receiver refused was never reported failed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitFor := time.Now().Add(10 * time.Second)
+	for router.count() == 0 && time.Now().Before(waitFor) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if orep.snapshotsFailed(2) != 0 {
+		t.Errorf("group 6's snapshot was delivered but reported failed: %v", orep.snapFailed)
+	}
 }

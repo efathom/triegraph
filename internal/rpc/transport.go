@@ -43,6 +43,10 @@ type Transport struct {
 	opts TransportOptions
 
 	queues map[uint64]chan *queued
+	// groups are the adapters ForGroup handed out, so an ack naming a
+	// group can reach that group's reporter.
+	groupsMu sync.Mutex
+	groups   map[uint64]*groupTransport
 	stop   chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
@@ -77,6 +81,7 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 		reg:    reg,
 		opts:   opts,
 		queues: map[uint64]chan *queued{},
+		groups: map[uint64]*groupTransport{},
 		stop:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -102,7 +107,11 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 // It is a raftx.ReportingTransport: a message it fails to deliver is
 // reported back to the group (see failed).
 func (t *Transport) ForGroup(group uint64) raftx.Transport {
-	return &groupTransport{t: t, group: group}
+	g := &groupTransport{t: t, group: group}
+	t.groupsMu.Lock()
+	t.groups[group] = g
+	t.groupsMu.Unlock()
+	return g
 }
 
 type groupTransport struct {
@@ -218,6 +227,22 @@ func (t *Transport) dropN(peer uint64, n uint64) {
 	}
 }
 
+// sent reports each snapshot in a batch the stream accepted as sent
+// (SnapshotFinish), etcd rafthttp's model: from here raft probes the
+// follower rather than waiting on it, so a snapshot lost after the write
+// returned -- the peer died mid-transfer, the connection reset -- costs a
+// rejected probe and a fresh snapshot, not a follower left behind.
+func (t *Transport) sent(peer uint64, items []*queued) {
+	for _, q := range items {
+		if !q.snap {
+			continue
+		}
+		if r := q.from.reporter(); r != nil {
+			r.ReportSnapshotFinish(peer)
+		}
+	}
+}
+
 // sendLoop owns one peer's stream. It coalesces everything queued into one
 // batch per flush, which is the point of sharing a queue across groups: a
 // node with 64 partitions sends one frame per heartbeat interval, not 64.
@@ -282,7 +307,9 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 			stream = nil
 			t.dropN(peer, uint64(len(batch.Msgs)))
 			t.failed(peer, items, true)
+			continue
 		}
+		t.sent(peer, items)
 	}
 }
 
@@ -344,6 +371,19 @@ func (t *Transport) readAcks(peer uint64, s *peerStream) {
 		}
 		if e := ack.GetError(); e != "" {
 			log.Printf("rpc: node %d reports: %s", peer, e)
+		}
+		// A snapshot the peer refused never reached its group there; the
+		// sender's raft must hear so, or it waits on it for good.
+		for _, group := range ack.GetRefusedSnapshots() {
+			t.groupsMu.Lock()
+			g := t.groups[group]
+			t.groupsMu.Unlock()
+			if g == nil {
+				continue
+			}
+			if r := g.reporter(); r != nil {
+				r.ReportSnapshotFailure(peer)
+			}
 		}
 	}
 }

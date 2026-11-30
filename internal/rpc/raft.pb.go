@@ -146,9 +146,13 @@ type RaftAck struct {
 	// shutting down). Per-message errors are not reported: raft recovers from
 	// a dropped message on its own, and reporting them would cost a round trip
 	// on the hot path.
-	Error         string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Error string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	// The groups whose snapshot (MsgSnap) in this batch the receiver refused
+	// to deliver. Unlike other messages, a lost snapshot is not something
+	// raft retransmits on its own: the sender must report it.
+	RefusedSnapshots []uint64 `protobuf:"varint,3,rep,packed,name=refused_snapshots,json=refusedSnapshots,proto3" json:"refused_snapshots,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RaftAck) Reset() {
@@ -195,6 +199,13 @@ func (x *RaftAck) GetError() string {
 	return ""
 }
 
+func (x *RaftAck) GetRefusedSnapshots() []uint64 {
+	if x != nil {
+		return x.RefusedSnapshots
+	}
+	return nil
+}
+
 var File_proto_raft_proto protoreflect.FileDescriptor
 
 const file_proto_raft_proto_rawDesc = "" +
@@ -205,10 +216,11 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x04msgs\x18\x02 \x03(\v2\x1e.triegraph.rpc.v1.GroupMessageR\x04msgs\"6\n" +
 	"\fGroupMessage\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\x04R\x05group\x12\x10\n" +
-	"\x03msg\x18\x02 \x01(\fR\x03msg\";\n" +
+	"\x03msg\x18\x02 \x01(\fR\x03msg\"h\n" +
 	"\aRaftAck\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\x04R\baccepted\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error2U\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12+\n" +
+	"\x11refused_snapshots\x18\x03 \x03(\x04R\x10refusedSnapshots2U\n" +
 	"\rRaftTransport\x12D\n" +
 	"\x06Stream\x12\x1b.triegraph.rpc.v1.RaftBatch\x1a\x19.triegraph.rpc.v1.RaftAck(\x010\x01B\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 

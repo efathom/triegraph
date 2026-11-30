@@ -46,4 +46,8 @@ message RaftAck {
   // a dropped message on its own, and reporting them would cost a round trip
   // on the hot path.
   string error = 2;
+  // The groups whose snapshot (MsgSnap) in this batch the receiver refused
+  // to deliver. Unlike other messages, a lost snapshot is not something
+  // raft retransmits on its own: the sender must report it.
+  repeated uint64 refused_snapshots = 3;
 }
