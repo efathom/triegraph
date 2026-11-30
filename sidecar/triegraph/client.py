@@ -87,11 +87,13 @@ class Hop:
 
 
 class Client:
-    def __init__(self, addr, *, features_dir=None, deadline=60.0):
+    def __init__(self, addr, *, features_dir=None, deadline=60.0, channel_options=()):
+        """channel_options are extra gRPC channel arguments, after the
+        message-size caps."""
         self.addr = addr
         self.features_dir = features_dir
         self.deadline = deadline
-        self._channel = grpc.insecure_channel(addr, options=CHANNEL_OPTIONS)
+        self._channel = grpc.insecure_channel(addr, options=CHANNEL_OPTIONS + list(channel_options))
         self._stub = pbg.SamplingStub(self._channel)
         self._open = None  # the generator currently holding spans, if any
         self._groups = {}  # (pid, group) -> GroupFile of the newest generation seen

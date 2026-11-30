@@ -443,10 +443,14 @@ def main(argv=None):
     g.add_argument("--until-file", help="a file the stop timestamp will be written to")
     p.add_argument("--out", required=True)
     p.add_argument("--dump", help="also write the final state, every key with its timestamp, here")
+    p.add_argument("--small-window", action="store_true",
+                   help="hold gRPC's receive window at 64 KiB (no BDP growth), so a stopped replica's "
+                        "stream backs up within a few deltas and the node's send timeout drops it")
     args = p.parse_args(argv)
     groups = [x for x in args.groups.split(",") if x]
 
-    client = Client(args.addr, deadline=30.0)
+    opts = [("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 64 << 10)] if args.small_window else []
+    client = Client(args.addr, deadline=30.0, channel_options=opts)
     d = Driver(client, groups, _universe(args.vids), args.since_file)
     d.start()
     print(f"replica: started (start {d.stats['starts']}) from {d.resume.since_ts()}", flush=True)

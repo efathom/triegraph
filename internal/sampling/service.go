@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/deltas"
+	"triegraph/internal/obs"
 	"triegraph/internal/rpc"
 )
 
@@ -904,7 +905,9 @@ const deltaSendTimeout = 5 * time.Second
 // sendWithin runs send and gives up after d, returning RESOURCE_EXHAUSTED.
 // A gRPC Send blocks on flow control with no timeout of its own; the
 // stream's context ends when the handler returns, which unblocks it.
-func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
+//
+// A drop is counted in obs.DeltaSubscribersDropped under stream.
+func sendWithin(ctx context.Context, d time.Duration, stream string, send func() error) error {
 	done := make(chan error, 1)
 	go func() { done <- send() }()
 	t := time.NewTimer(d)
@@ -915,6 +918,7 @@ func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
 	case <-ctx.Done():
 		return status.FromContextError(ctx.Err()).Err()
 	case <-t.C:
+		obs.DeltaSubscribersDropped.WithLabelValues(stream).Inc()
 		return status.Errorf(codes.ResourceExhausted, "sampling: subscriber did not take a delta within %s; dropped", d)
 	}
 }
@@ -1149,8 +1153,12 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			"sampling: deltas need a managed store (managed_store: true), whose changes carry commit timestamps")
 	}
 	ctx := stream.Context()
+	kind := "merged"
+	if req.GetLocal() {
+		kind = "node"
+	}
 	send := func(m *rpc.GraphDelta) error {
-		return sendWithin(ctx, deltaSendTimeout, func() error { return stream.Send(m) })
+		return sendWithin(ctx, deltaSendTimeout, kind, func() error { return stream.Send(m) })
 	}
 	if req.GetLocal() {
 		return s.nodeDeltas(ctx, b, req, send)

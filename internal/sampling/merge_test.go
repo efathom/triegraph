@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,6 +18,7 @@ import (
 
 	"triegraph/internal/deltas"
 	"triegraph/internal/kv"
+	"triegraph/internal/obs"
 	"triegraph/internal/rpc"
 )
 
@@ -605,7 +607,7 @@ func TestASlowSubscriberIsDroppedAndResumesLossless(t *testing.T) {
 	var slow atomic.Bool
 	release := make(chan struct{})
 	send := func(d *rpc.GraphDelta) error {
-		return sendWithin(ctx, 100*time.Millisecond, func() error {
+		return sendWithin(ctx, 100*time.Millisecond, "test-merged", func() error {
 			if slow.Load() {
 				<-release
 			}
@@ -632,6 +634,11 @@ func TestASlowSubscriberIsDroppedAndResumesLossless(t *testing.T) {
 	case err := <-errc:
 		if status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("a stuck subscriber ended the merge with %v, want RESOURCE_EXHAUSTED", err)
+		}
+		// Counted, so an operator (and a test that needs the drop to have
+		// happened) can see a trainer that could not keep up.
+		if n := testutil.ToFloat64(obs.DeltaSubscribersDropped.WithLabelValues("test-merged")); n != 1 {
+			t.Errorf("dropped subscribers counted %v, want 1", n)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stuck subscriber was not dropped")

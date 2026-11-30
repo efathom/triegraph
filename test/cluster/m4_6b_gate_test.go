@@ -22,10 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"triegraph/internal/catalog"
 	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
+	"triegraph/internal/obs"
 	"triegraph/internal/pd"
 )
 
@@ -586,7 +589,7 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 		dump: filepath.Join(dir, "state.json")}
 	rp.args = []string{"--addr", c.Addr(1), "--groups", "emb",
 		"--vids", fmt.Sprintf("%d:%d,%d:%d", p1lo, p1hi, p2lo, p2hi),
-		"--since-file", rp.ckpt, "--until-file", rp.until, "--out", rp.out, "--dump", rp.dump}
+		"--since-file", rp.ckpt, "--until-file", rp.until, "--out", rp.out, "--dump", rp.dump, "--small-window"}
 	rp.start()
 	t.Cleanup(func() {
 		if !rp.exited.Load() {
@@ -677,59 +680,60 @@ func TestContinualTrainingReplicaMatchesTheGraph(t *testing.T) {
 	t.Logf("replica restarted at %d writes, resuming from %d", g.edgeOps.Load()+g.featOps.Load(), before)
 
 	// Stall it while partition 1 takes a burst, so the attached node's
-	// ring laps the replica: it must resync. How much a stopped process's
-	// stream buffers is not fixed (the merger queues 64 deltas, each up to
-	// a whole ring read, plus gRPC's windows), so the stall does not count
-	// on outrunning it. It outlasts the server's send timeout instead
-	// (sampling's deltaSendTimeout, 5 s): the node drops a subscriber whose
-	// Send has blocked that long, and with it everything buffered. Once the
-	// ring has also evicted past the stall's start -- above anything the
-	// stopped replica holds -- its resubscription from its watermark must
-	// resync. Both conditions are polled, so the stall lasts as long as
-	// they take and no longer, however fast the writes are.
-	const gateStallAtLeast = 5*time.Second + 1500*time.Millisecond
-	var lapFrom uint64 // the start of the stall that lapped, 0: none did
-	for attempt := 1; ; attempt++ {
-		resyncs := rp.checkpoint().Resyncs
-		rp.signal(syscall.SIGSTOP)
-		stalled := time.Now()
-		stallTS := c.now(t)
-		t.Logf("stall %d from ts %d", attempt, stallTS)
-		// One burst writer, on the attached node: the other nodes' writers
-		// keep racing it, and more racers on one partition only buy
-		// stale-timestamp retries.
-		var stopBurst atomic.Bool
-		burstDone := make(chan struct{})
-		go func() {
-			defer close(burstDone)
-			g.burst(ctx, 1, rand.New(rand.NewPCG(1, uint64(attempt))), &stopBurst)
-		}()
-		for time.Since(stalled) < gateStallAtLeast || c.Serving(1).Ring(1).EvictedTS() <= stallTS {
-			if ctx.Err() != nil {
-				t.Fatalf("stall %d: the ring evicted through %d, never past the stall's start %d: %v",
-					attempt, c.Serving(1).Ring(1).EvictedTS(), stallTS, ctx.Err())
-			}
-			time.Sleep(20 * time.Millisecond)
+	// ring laps the replica: it must resync.
+	//
+	// A lap is a loss only if the stream's own cursor falls behind the
+	// ring, and a stopped process's stream can buffer a lot -- the merger
+	// queues 64 deltas, each up to a whole ring read, and gRPC's windows
+	// grow with throughput -- so outrunning it is not a condition this test
+	// can see, and under -race on a loaded runner it did not happen at all
+	// (three stalls, every ring evicted past the stall, no drop, no
+	// resync). The stall therefore holds until the node has DROPPED the
+	// stopped subscriber (its send timeout, counted in
+	// obs.DeltaSubscribersDropped): the stream and everything buffered for
+	// it are gone, and the replica will resubscribe from its watermark,
+	// which is at or below stallTS (it cannot have seen anything later).
+	// And until the ring has evicted past stallTS. Both together are
+	// exactly "the replica's resume cursor is below what the ring holds",
+	// so the resubscription must resync. The replica runs with a 64 KiB
+	// receive window (--small-window), which makes the drop come within a
+	// few deltas rather than after megabytes.
+	dropped := func() float64 { return testutil.ToFloat64(obs.DeltaSubscribersDropped.WithLabelValues("merged")) }
+	resyncs := rp.checkpoint().Resyncs
+	dropsBefore := dropped()
+	rp.signal(syscall.SIGSTOP)
+	stalled := time.Now()
+	stallTS := c.now(t)
+	t.Logf("stall from ts %d", stallTS)
+	// One burst writer, on the attached node: the other nodes' writers keep
+	// racing it, and more racers on one partition only buy stale-timestamp
+	// retries.
+	var stopBurst atomic.Bool
+	burstDone := make(chan struct{})
+	go func() {
+		defer close(burstDone)
+		g.burst(ctx, 1, rand.New(rand.NewPCG(1, 7)), &stopBurst)
+	}()
+	for dropped() <= dropsBefore || c.Serving(1).Ring(1).EvictedTS() <= stallTS {
+		if ctx.Err() != nil {
+			t.Fatalf("stall: after %s the node dropped the replica %v times and the ring evicted through %d (stall from %d): %v",
+				time.Since(stalled).Round(time.Second), dropped()-dropsBefore, c.Serving(1).Ring(1).EvictedTS(), stallTS, ctx.Err())
 		}
-		stopBurst.Store(true)
-		<-burstDone
-		after := c.now(t)
-		rp.signal(syscall.SIGCONT)
-		ck := rp.awaitCheckpoint("catch-up after the stall", time.Minute, func(ck *replicaOut) bool { return ck.Watermark >= after })
-		t.Logf("stall %d of %s: replica resyncs %d -> %d", attempt, time.Since(stalled).Round(time.Millisecond), resyncs, ck.Resyncs)
-		if ck.Resyncs > resyncs {
-			lapFrom = stallTS
-			break
-		}
-		if attempt == 3 {
-			break
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	// Not node 2's restart resync standing in for the lap: a stall must
+	stopBurst.Store(true)
+	<-burstDone
+	after := c.now(t)
+	rp.signal(syscall.SIGCONT)
+	ck = rp.awaitCheckpoint("catch-up after the stall", 2*time.Minute, func(ck *replicaOut) bool { return ck.Watermark >= after })
+	t.Logf("stall of %s: dropped, ring evicted through %d (stall from %d); replica resyncs %d -> %d",
+		time.Since(stalled).Round(time.Millisecond), c.Serving(1).Ring(1).EvictedTS(), stallTS, resyncs, ck.Resyncs)
+	// Not node 2's restart resync standing in for the lap: the stall must
 	// itself have produced one.
-	if lapFrom == 0 {
-		t.Fatalf("three stalls never lapped the attached node's ring: no resync\n%s", rp.logTail())
+	if ck.Resyncs <= resyncs {
+		t.Fatalf("the replica resumed from below the ring and saw no resync\n%s", rp.logTail())
 	}
+	lapFrom := stallTS
 
 	// Enough writes, then stop.
 	awaitWrites("the edge and feature write counts", func() bool {
