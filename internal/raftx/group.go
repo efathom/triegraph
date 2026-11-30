@@ -133,6 +133,12 @@ type Group struct {
 	waitMu  sync.Mutex
 	waiters map[uint64][]chan struct{}
 
+	// reports are a transport's failed-send reports, waiting for the
+	// loop; reportc wakes it. See report.go.
+	reportMu sync.Mutex
+	reports  []peerReport
+	reportc  chan struct{}
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -169,6 +175,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		cfg:     cfg,
 		st:      st,
 		reqc:    make(chan request),
+		reportc: make(chan struct{}, 1),
 		tick:    make(chan time.Duration, 1),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
@@ -220,6 +227,9 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		// So ConfState() answers correctly before the first conf change of
 		// this process reaches the apply loop.
 		g.state = cs
+	}
+	if rt, ok := cfg.Transport.(ReportingTransport); ok {
+		rt.SetReporter(g)
 	}
 	go g.loop()
 	return g, nil
@@ -557,6 +567,8 @@ func (g *Group) loop() {
 			g.rn.Tick()
 		case req := <-g.reqc:
 			req.reply <- req.fn(g.rn)
+		case <-g.reportc:
+			g.applyReports()
 		}
 		// Drain after every tick AND every request: waiting for the next
 		// tick to persist a proposal's entries puts a TickMS-sized floor

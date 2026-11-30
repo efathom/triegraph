@@ -9,6 +9,8 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/raftx"
 )
 
 // recordingRouter captures what the server side delivered.
@@ -286,10 +288,94 @@ func TestStreamKeepsDeliveringAfterAWindowfulOfAcks(t *testing.T) {
 func waitForQueued(t *testing.T, tr *Transport, peer uint64) *GroupMessage {
 	t.Helper()
 	select {
-	case gm := <-tr.queueFor(peer):
-		return gm
+	case q := <-tr.queueFor(peer):
+		return q.gm
 	case <-time.After(2 * time.Second):
 		t.Fatal("nothing was queued")
 		return nil
 	}
+}
+
+// recordingReporter captures what a transport reported to its group.
+type recordingReporter struct {
+	mu          sync.Mutex
+	unreachable []uint64
+	snapFailed  []uint64
+}
+
+func (r *recordingReporter) ReportUnreachable(to uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unreachable = append(r.unreachable, to)
+}
+
+func (r *recordingReporter) ReportSnapshotFailure(to uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.snapFailed = append(r.snapFailed, to)
+}
+
+func (r *recordingReporter) snapshotsFailed(to uint64) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, id := range r.snapFailed {
+		if id == to {
+			n++
+		}
+	}
+	return n
+}
+
+func snapMsg(to uint64) *raftpb.Message {
+	t := raftpb.MsgSnap
+	return &raftpb.Message{Type: &t, To: proto.Uint64(to), From: proto.Uint64(1)}
+}
+
+// A snapshot the transport could not deliver is reported to its group as a
+// snapshot failure: raft otherwise keeps the follower in StateSnapshot,
+// sending it nothing, waiting for a snapshot that never arrived. Every
+// drop path reports -- no peer, a full queue, and a peer that cannot be
+// reached -- and an ordinary message dropped is not a snapshot failure.
+func TestADroppedSnapshotIsReportedToItsGroup(t *testing.T) {
+	r := testRegistry(t)
+	t.Run("unknown peer", func(t *testing.T) {
+		tr := newPausedTransport(r, TransportOptions{QueueDepth: 4, BatchMax: 1})
+		defer tr.Close()
+		g, rep := tr.ForGroup(1), &recordingReporter{}
+		g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+		g.Send([]*raftpb.Message{snapMsg(99), msg(99)})
+		if rep.snapshotsFailed(99) != 1 {
+			t.Errorf("snapshot failures reported for 99: %v, want one", rep.snapFailed)
+		}
+	})
+	t.Run("full queue", func(t *testing.T) {
+		tr := newPausedTransport(r, TransportOptions{QueueDepth: 1, BatchMax: 1})
+		defer tr.Close()
+		g, rep := tr.ForGroup(1), &recordingReporter{}
+		g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+		g.Send([]*raftpb.Message{msg(2), snapMsg(2)})
+		if rep.snapshotsFailed(2) != 1 {
+			t.Errorf("snapshot failures reported for 2: %v, want one", rep.snapFailed)
+		}
+	})
+	t.Run("unreachable peer", func(t *testing.T) {
+		tr := NewTransport(r, TransportOptions{QueueDepth: 16, BatchMax: 8}) // nothing listens at peer 2
+		defer tr.Close()
+		g, rep := tr.ForGroup(1), &recordingReporter{}
+		g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+		g.Send([]*raftpb.Message{snapMsg(2)})
+		deadline := time.Now().Add(10 * time.Second)
+		for rep.snapshotsFailed(2) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("a snapshot to an unreachable peer was dropped without a report")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		rep.mu.Lock()
+		defer rep.mu.Unlock()
+		if len(rep.unreachable) == 0 {
+			t.Error("the unreachable peer was not reported unreachable")
+		}
+	})
 }
