@@ -776,7 +776,19 @@ func (m *merger) follow(pid uint32, p *mergePart, ts uint64, tp *rpc.TopologyEve
 			m.add(other, m.req.GetSinceTs())
 		}
 	case rpc.TopologyEvent_MERGED_FROM:
-		if dp := m.parts[other]; dp != nil && !dp.merged {
+		dp := m.parts[other]
+		if dp == nil && m.all && !m.retired[other] && ts > m.req.GetSinceTs() {
+			// The donor left the directory before this subscription read
+			// it, so only the acceptor says its changes in (since_ts, ts]
+			// are owed: follow it from since_ts, and read its tail from
+			// the retained ring or, with none, have it re-read. Its own
+			// range was never listed; the acceptor's, which now holds it,
+			// bounds the re-read (a superset, never the whole keyspace).
+			m.add(other, m.req.GetSinceTs())
+			dp = m.parts[other]
+			dp.rng, dp.hasRange = p.rng, p.hasRange
+		}
+		if dp != nil && !dp.merged {
 			m.knowMerge(dp, pid)
 			dp.mergedAt = ts
 			if dp.src == nil {

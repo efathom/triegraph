@@ -785,6 +785,70 @@ func TestAMergeWhoseRetainedRingIsGoneResyncsTheDonorsRange(t *testing.T) {
 	}
 }
 
+// A merged-stream subscription that starts after the donor was retired from
+// the directory never listed it: only the acceptor's MERGED_FROM says the
+// donor's changes in (since_ts, merge] are still owed. They come from the
+// donor's retained ring.
+func TestASubscriptionStartedAfterTheDonorWasRetiredReadsItsTailFromTheRetainedRing(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(2, false)
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	n3.hub.Ring(2).Append(edgeAt(101, 101))
+	n3.hub.Ring(2).Append(edgeAt(102, 102))
+	n3.hub.Apply(deltas.Batch{PID: 2, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedInto, Other: 1}})
+	n3.hub.Apply(deltas.Batch{PID: 1, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedFrom, Other: 2}})
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	seen := map[uint64]bool{}
+	for _, d := range got {
+		for _, src := range srcs(t, d) {
+			seen[src] = true
+		}
+		if d.GetResync() {
+			t.Errorf("a resync although the donor's ring was there: %v", d)
+		}
+	}
+	if !seen[101] || !seen[102] {
+		t.Errorf("the donor's changes seen %v, want 101 and 102 from its retained ring", seen)
+	}
+}
+
+// As above with no ring anywhere: the donor's range is re-read, and the
+// resync names a real range, never the whole keyspace.
+func TestASubscriptionStartedAfterTheDonorWasRetiredResyncsItsRangeWhenNoRingIsLeft(t *testing.T) {
+	r := newMergeRig(t)
+	r.peerHosts.set(2, false)
+	r.selfHosts.set(1, false)
+	n3 := r.addPeer(t, 3, 1)
+	n3.hub.Apply(deltas.Batch{PID: 1, TS: 110, NewestTS: 110, Topology: &deltas.Topology{Kind: deltas.TopologyMergedFrom, Other: 2}})
+	n3.hub.Ring(1).Append(edgeAt(120, 120))
+	r.router.drop(2)
+	r.router.place(1, 3, 0, 2000)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rd := r.subscribe(t, ctx, &rpc.DeltaSubscription{SinceTs: 100})
+	got := rd.until(t, "watermark 120", 10*time.Second, func(d *rpc.GraphDelta) bool { return d.GetWatermark() >= 120 })
+	resynced := false
+	for _, d := range got {
+		if d.GetResync() && d.GetPartitionId() == 2 {
+			rg := d.GetRange()
+			if rg.GetHi() == 0 || rg.GetLo() > 1000 || rg.GetHi() < 2000 || d.GetSnapshotTs() < 110 {
+				t.Errorf("donor resync %v, want a bounded range covering [1000,2000) from at or after the merge at 110", d)
+			}
+			resynced = true
+		}
+	}
+	if !resynced {
+		t.Errorf("no resync for a donor retired before the subscription, with no ring: %v", got)
+	}
+}
+
 // A partition the directory starts listing mid-stream counts toward the
 // watermark from the moment it is listed, at the cursor it will open
 // from, not only once its source is up.
