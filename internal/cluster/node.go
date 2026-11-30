@@ -74,6 +74,8 @@ type Node struct {
 	// wholesale. Guarded by mu. See OnApply and OnSnapshotInstall.
 	listeners        []ApplyListener
 	installListeners []func(pid uint32, ts uint64)
+	// dropListeners hear of a partition this node stops hosting for good.
+	dropListeners []func(pid uint32)
 
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
@@ -310,6 +312,24 @@ func (n *Node) OnSnapshotInstall(fn func(pid uint32, ts uint64)) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.installListeners = append(n.installListeners, fn)
+}
+
+// OnPartitionDropped registers a listener for a partition this node stops
+// hosting for good: its group is stopped and its rows dropped (a merged-away
+// donor, once its retention ends). Quick, and no calls back into the node.
+func (n *Node) OnPartitionDropped(fn func(pid uint32)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.dropListeners = append(n.dropListeners, fn)
+}
+
+func (n *Node) notifyDropped(pid uint32) {
+	n.mu.RLock()
+	ls := n.dropListeners
+	n.mu.RUnlock()
+	for _, fn := range ls {
+		fn(pid)
+	}
 }
 
 func (n *Node) notifyInstalled(pid uint32, ts uint64) {

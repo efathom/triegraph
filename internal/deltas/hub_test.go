@@ -253,3 +253,14 @@ func TestTheHubIsSafeUnderConcurrentApplyAndRead(t *testing.T) {
 		}
 	}
 }
+
+func TestDropForgetsAPartitionsRing(t *testing.T) {
+	h := NewHub(entries(16))
+	h.Ring(1)
+	h.Ring(2)
+	h.Drop(1)
+	if got := h.Partitions(); len(got) != 1 || got[0] != 2 {
+		t.Errorf("rings after Drop(1) = %v, want [2]", got)
+	}
+	h.Drop(9) // not there: nothing happens
+}

@@ -70,6 +70,9 @@ func run() int {
 		"comma-separated PD addresses this store reports to, as `id=host:port` "+
 			"(bare addresses are numbered from 1 in the order given, which is "+
 			"only right if that order matches the PD node ids)")
+	deltaRingBytes := flag.Int("delta-ring-bytes", 0,
+		"bytes each hosted partition's change ring may hold (0 = 64 MiB); "+
+			"memory use is this times the hosted partitions, worst case")
 	flag.Parse()
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -97,12 +100,13 @@ func run() int {
 
 	if *clusterCfg != "" {
 		return runCluster(clusterOptions{
-			cfgPath:  *clusterCfg,
-			pdList:   *pdAddrs,
-			httpAddr: *httpAddr,
-			boltAddr: *boltAddr,
-			pprof:    *enablePprof,
-			batched:  *batchExpand,
+			cfgPath:   *clusterCfg,
+			pdList:    *pdAddrs,
+			httpAddr:  *httpAddr,
+			boltAddr:  *boltAddr,
+			pprof:     *enablePprof,
+			batched:   *batchExpand,
+			ringBytes: *deltaRingBytes,
 		})
 	}
 
@@ -204,6 +208,8 @@ type clusterOptions struct {
 	boltAddr string
 	pprof    bool
 	batched  bool
+	// ringBytes bounds each partition's delta ring; 0 is the default.
+	ringBytes int
 }
 
 // runCluster starts this node as a Raft member and blocks until signalled.
@@ -309,7 +315,7 @@ func runCluster(opts clusterOptions) int {
 	}
 	log.Printf("triegraphd: reporting to PD at %v", addrs)
 
-	serving := server.NewServing(node, c, server.ServingOptions{})
+	serving := server.NewServing(node, c, server.ServingOptions{DeltaRingBytes: opts.ringBytes})
 	defer serving.Close()
 	// Peer lookup goes through the static registry: a node PD adds later
 	// is not in it, and a hop routed there fails UNAVAILABLE until this

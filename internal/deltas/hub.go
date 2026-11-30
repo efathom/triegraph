@@ -103,6 +103,16 @@ func (h *Hub) Wait(ctx context.Context, cursors map[uint32]uint64) error {
 	return ctx.Err()
 }
 
+// Drop forgets pid's ring, freeing its memory: the node no longer hosts the
+// partition and keeps nothing of it. Readers parked on the hub wake and
+// find the ring gone.
+func (h *Hub) Drop(pid uint32) {
+	h.mu.Lock()
+	delete(h.rings, pid)
+	h.cond.Broadcast()
+	h.mu.Unlock()
+}
+
 // Reset is Ring.Reset for pid: born now with history through ts, or
 // replaced by a snapshot at ts.
 func (h *Hub) Reset(pid uint32, ts uint64) { h.Ring(pid).Reset(ts) }

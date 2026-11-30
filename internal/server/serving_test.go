@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,16 +24,25 @@ import (
 // leader elected.
 func singleClusterNode(t *testing.T) *cluster.Node {
 	t.Helper()
+	return singleClusterNodeWith(t, nil)
+}
+
+func singleClusterNodeWith(t *testing.T, tweak func(*cluster.Config)) *cluster.Node {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := lis.Addr().String()
-	cn, err := cluster.Open(cluster.Config{
+	cfg := cluster.Config{
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
 		RaftDir: t.TempDir(), DataDir: t.TempDir(),
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
-	})
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	cn, err := cluster.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,5 +360,33 @@ func TestAWaitForARebuildInProgressHonoursTheContext(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
 			t.Errorf("%s behind a rebuild in progress: %v after %s, want its deadline", name, err, time.Since(start))
 		}
+	}
+}
+
+// A merged-away donor's ring is kept while its group is, for a subscriber
+// that missed the merge, and dropped with the group: a ring per partition
+// the node ever hosted would only grow.
+func TestARetiredDonorsRingIsDropped(t *testing.T) {
+	cn := singleClusterNodeWith(t, func(c *cluster.Config) { c.DonorRetention = 300 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := cn.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	for cn.LeaderID(2) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := NewServing(cn, nil, ServingOptions{FeaturesDir: t.TempDir()})
+	defer s.Close()
+	s.Ring(2) // the donor has a ring while it is hosted
+	if err := cn.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for slices.Contains(s.Partitions(), 2) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the retired donor's ring is still held: %v", s.Partitions())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

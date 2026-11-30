@@ -63,9 +63,16 @@ const EntryBytes = int(unsafe.Sizeof(Entry{}))
 
 func (e *Entry) cost() int { return EntryBytes + len(e.Row) }
 
-// DefaultCapacityBytes is a ring's bound when none is given: the spec's
-// arena.delta_run_max. Edge-only rings stay far under it.
-const DefaultCapacityBytes = 256 << 20
+// DefaultCapacityBytes is a ring's bound when none is given. It is per
+// partition, and a ring holds what it is given until it laps: a node
+// hosting many partitions with feature groups can fill every ring, so the
+// product of this and the partition count is the worst case in memory.
+// 64 MiB keeps that to a few GiB for a typical node while still holding
+// minutes of feature churn; raise it (triegraphd --delta-ring-bytes) where
+// subscribers fall further behind than that, at a ring's cost per
+// partition. An edge-only partition rarely fills it, but a feature-heavy
+// one can.
+const DefaultCapacityBytes = 64 << 20
 
 // Undated is a Reset timestamp for a loss whose time could not be read:
 // everything applied before now is lost, whenever that was.

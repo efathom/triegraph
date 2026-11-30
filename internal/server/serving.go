@@ -30,7 +30,7 @@ type ServingOptions struct {
 	FeaturesDir string
 	// DeltaRingBytes bounds each partition's change ring. Bytes, not
 	// entries: a feature row is hundreds of bytes where an edge is a few
-	// words. 0 means deltas.DefaultCapacityBytes (256 MiB).
+	// words. 0 means deltas.DefaultCapacityBytes (64 MiB).
 	DeltaRingBytes int
 }
 
@@ -127,6 +127,10 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 		s.hub.Reset(pid, ts)
 	}
 	cn.OnSnapshotInstall(s.hub.Reset)
+	// A merged-away donor's group is dropped once its retention ends; its
+	// ring, kept until then for a subscriber that missed the merge, goes
+	// with it.
+	cn.OnPartitionDropped(s.hub.Drop)
 	return s
 }
 

@@ -752,6 +752,7 @@ func (n *Node) retireDonor(from uint32) error {
 	if err := n.raft.DropGroup(uint64(from)); err != nil {
 		return fmt.Errorf("drop raft log: %w", err)
 	}
+	n.notifyDropped(from)
 	log.Printf("cluster: node %d: retired merged-away partition %d", n.cfg.NodeID, from)
 	return nil
 }

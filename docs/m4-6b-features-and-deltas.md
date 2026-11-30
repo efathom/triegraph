@@ -31,8 +31,10 @@ What makes that true:
   "apply order breaks timestamp order" when the rule is disabled), with unit
   tests in `internal/cluster/monotonic_ts_test.go`.
 - **A delta ring bounded in bytes** records edge changes, feature changes,
-  topology events and the closed ts (Task 4). Default 256 MiB
-  (`DeltaRingBytes`). `Ring.Since` never splits a timestamp.
+  topology events and the closed ts (Task 4). Default 64 MiB
+  per partition (`DeltaRingBytes`, `triegraphd --delta-ring-bytes`); a node
+  hosting many partitions can hold that many rings full, so size it against
+  the partition count. A partition's ring is dropped when its group is. `Ring.Since` never splits a timestamp.
 - **A merged cluster-wide stream with a watermark** (Task 8, `8eee79a`).
   The watermark W is the lowest closed ts over every followed partition. It
   means every change with ts <= W in every subscribed partition has been
