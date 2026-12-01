@@ -91,7 +91,7 @@ def test_a_resync_is_marked_done_once_its_range_is_evicted(fake):
 
 def test_stop_joins_the_thread(fake):
     _, client, _, f = follow(fake, [])
-    f.stop()
+    assert f.stop() is True
     assert not f.alive()
     client.close()
 
@@ -109,4 +109,28 @@ def test_stop_interrupts_a_stream_that_is_waiting_on_the_server(fake):
         assert time.time() - t0 < 1.0
     finally:
         s.delta_hold.set()
+        client.close()
+
+
+def test_a_delta_that_fails_to_apply_is_not_counted_as_resumed_past(fake):
+    s, addr = fake
+    s.deltas = [changed(1, 105), pb.GraphDelta(watermark=106)]
+    client = Client(addr)
+    cache = FeatureCache(4, DIMS, group="emb")
+    cache.admit(Counter({1: 3, 2: 2}), fetch, at=100)
+    real, failed = cache.apply, []
+
+    def flaky(d):
+        if d.watermark == 106 and not failed:
+            failed.append(d)
+            raise RuntimeError("device error")
+        real(d)
+    cache.apply = flaky
+    f = CacheFollower(client, cache, since_ts=100, reconnect_wait=0.05).start()
+    try:
+        assert until(lambda: len([1 for k, _ in s.calls if k == "subscribe"]) >= 2)
+        subs = [r for k, r in s.calls if k == "subscribe"]
+        assert subs[1].since_ts == 100  # not 106: that delta never applied
+    finally:
+        f.stop()
         client.close()

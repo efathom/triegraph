@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"math/rand"
 	"strconv"
@@ -134,5 +135,26 @@ func TestChurnSeedIsFreshPerRunUnlessGiven(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	if b := churnSeed(0); a == b || a == 0 {
 		t.Fatalf("seed 0 gave %d then %d; want fresh, non-zero seeds", a, b)
+	}
+}
+
+func TestChurnRidesThroughAFailedWrite(t *testing.T) {
+	h := &trainHost{}
+	calls := 0
+	h.write = func(ctx context.Context, vid uint64, row []float32) (uint64, error) {
+		calls++
+		if calls == 2 {
+			return 0, errors.New("pd: no PD could serve the request")
+		}
+		return uint64(100 + calls), nil
+	}
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := h.churn(ctx, 50, 1, 10, nil, &out); err != nil {
+		t.Fatalf("churn stopped on a failed write: %v", err)
+	}
+	if lines := strings.Count(out.String(), "\n"); lines != calls-1 || calls < 4 {
+		t.Fatalf("%d writes, %d logged; want every successful write logged", calls, lines)
 	}
 }

@@ -63,6 +63,10 @@ type trainHost struct {
 
 	mu      sync.Mutex
 	pending map[string]chan uint64 // emb key -> the write's store ts
+
+	// write replaces one row and returns the store ts it landed at;
+	// writeRow, or a test's stand-in.
+	write func(ctx context.Context, vid uint64, row []float32) (uint64, error)
 }
 
 const trainPID = 1
@@ -142,6 +146,7 @@ func openTrainHost(cfg trainHostConfig) (*trainHost, error) {
 		return nil, fmt.Errorf("the store has no %q property; is it an ogb load?", ogb.PropEmb)
 	}
 	h.embID = id
+	h.write = h.writeRow
 	return h, nil
 }
 
@@ -228,18 +233,30 @@ func (h *trainHost) writeRow(ctx context.Context, vid uint64, row []float32) (ui
 	err := h.node.Write(ctx, trainPID, func(x *kv.Txn) error {
 		return x.Set(bytes.Clone(key), val)
 	})
+	// A failed write may still have landed (a timeout after the proposal):
+	// wait a little for its apply either way, so a landed write is logged.
+	wait := time.Minute
 	if err != nil {
-		h.mu.Lock()
-		delete(h.pending, string(key))
-		h.mu.Unlock()
-		return 0, err
+		wait = 5 * time.Second
 	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
 	select {
 	case ts := <-ch:
 		return ts, nil
+	case <-t.C:
 	case <-ctx.Done():
+	}
+	h.mu.Lock()
+	delete(h.pending, string(key))
+	h.mu.Unlock()
+	if err == nil {
+		err = fmt.Errorf("write of %d applied nowhere within %s", vid, wait)
+	}
+	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
+	return 0, err
 }
 
 // churnSeed is seed, or a fresh one per run when seed is 0.
@@ -274,12 +291,15 @@ func (h *trainHost) churn(ctx context.Context, rate int, seed int64, maxVID uint
 		}
 		vid := pickVID(r, maxVID, vids)
 		row := churnRow(r)
-		ts, err := h.writeRow(ctx, vid, row)
+		ts, err := h.write(ctx, vid, row)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("churn write of %d: %w", vid, err)
+			// Transient (PD or Raft busy): this write did not land, so it is
+			// not logged; churn goes on.
+			log.Printf("train-host: churn write of %d: %v (skipped)", vid, err)
+			continue
 		}
 		if _, err := fmt.Fprintf(out, "%d %d %s\n", vid, ts, rowHash(row)); err != nil {
 			return err

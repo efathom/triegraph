@@ -67,6 +67,10 @@ type servedPartition struct {
 	// groups is the current generation of feature groups, by name. Guarded
 	// by Serving.mu; replaced wholesale by buildGroups.
 	groups map[string]*features.Group
+	// flights are the builds queued or running for this partition, by
+	// kind ("ensure", "refresh"): every caller of a kind waits on the one
+	// in flight. Guarded by Serving.mu. See detached.
+	flights map[string]*flight
 	// groupsTS is the snapshot timestamp groups were read at, replaced
 	// with them under Serving.mu so a block's rows and its timestamp
 	// never come from different generations.
@@ -345,15 +349,22 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 	if p.built.Load() {
 		return p.node, nil
 	}
-	if err := s.detached(ctx, p, func(bctx context.Context) error {
+	if _, err := s.detached(ctx, p, "ensure", func(bctx context.Context) (uint64, error) {
 		if p.built.Load() {
-			return nil
+			return 0, nil
 		}
-		return s.rebuild(bctx, p)
+		return 0, s.rebuild(bctx, p)
 	}); err != nil {
 		return nil, err
 	}
 	return p.node, nil
+}
+
+// flight is one detached build; done closes when it finishes.
+type flight struct {
+	done chan struct{}
+	ts   uint64
+	err  error
 }
 
 // detached runs fn under p's build lock on its own goroutine, bounded by
@@ -362,27 +373,47 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 // rpc.MaxDeadline (30 s), and a large partition (ogbn-products: about
 // 1.5 min) takes longer than that to build. Cancelled with its caller, it
 // would never finish, and every retry would start over. A caller that
-// gives up gets ctx's error; the build goes on, and a later call finds it
-// done (or joins the queue behind it).
-func (s *Serving) detached(ctx context.Context, p *servedPartition, fn func(context.Context) error) error {
-	done := make(chan error, 1)
-	go func() {
-		if err := p.building.lock(s.life); err != nil {
-			done <- err
-			return
-		}
-		defer p.building.unlock()
-		if err := s.life.Err(); err != nil { // the lock won a race with Close
-			done <- err
-			return
-		}
-		done <- fn(s.life)
-	}()
+// gives up gets ctx's error; the build goes on.
+//
+// One flight per kind per partition: a caller finding one queued or
+// running waits on it instead of queuing its own, so callers retrying
+// through a slow or stuck build cost nothing, and their result is that
+// build's.
+func (s *Serving) detached(ctx context.Context, p *servedPartition, kind string,
+	fn func(context.Context) (uint64, error)) (uint64, error) {
+	s.mu.Lock()
+	if p.flights == nil {
+		p.flights = map[string]*flight{}
+	}
+	f := p.flights[kind]
+	if f == nil {
+		f = &flight{done: make(chan struct{})}
+		p.flights[kind] = f
+		go func() {
+			defer close(f.done)
+			defer func() {
+				s.mu.Lock()
+				delete(p.flights, kind)
+				s.mu.Unlock()
+			}()
+			if err := p.building.lock(s.life); err != nil {
+				f.err = err
+				return
+			}
+			defer p.building.unlock()
+			if err := s.life.Err(); err != nil { // the lock won a race with Close
+				f.err = err
+				return
+			}
+			f.ts, f.err = fn(s.life)
+		}()
+	}
+	s.mu.Unlock()
 	select {
-	case err := <-done:
-		return err
+	case <-f.done:
+		return f.ts, f.err
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 }
 
@@ -407,19 +438,16 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var ts uint64
-	err = s.detached(ctx, p, func(bctx context.Context) error {
+	ts, err := s.detached(ctx, p, "refresh", func(bctx context.Context) (uint64, error) {
 		if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
-			ts = p.node.SnapshotTS()
-			return fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
+			return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
 				sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),
 				(s.opts.MinRebuildInterval - since).Round(time.Millisecond))
 		}
 		if err := s.rebuild(bctx, p); err != nil {
-			return err
+			return 0, err
 		}
-		ts = p.node.SnapshotTS()
-		return nil
+		return p.node.SnapshotTS(), nil
 	})
 	if err != nil && ctx.Err() != nil {
 		return 0, err

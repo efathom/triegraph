@@ -185,11 +185,12 @@ def check_transparency(client, seeds, fanout, *, dims, classes, labels, batch_si
     return same, f"{steps} steps, max |dloss| {max(abs(a - b) for a, b in zip(l1, l2)):.3g}, hit rate {hit_rate:.3f}"
 
 
-def coherence_verdict(*, stale, resyncs, hits):
-    """Pass only with no stale row, a resync handled on the way, and cache
-    hits among the rows checked -- without hits only fresh reads were
-    checked, and the cache's coherence was not tested at all."""
-    return not stale and resyncs > 0 and hits > 0
+def coherence_verdict(*, stale, resyncs, hits, emptied, evictions):
+    """Pass only with no stale row, a resync that emptied the cache, cache
+    hits among the rows checked, and live writes evicting cached rows
+    during the run -- without hits only fresh reads were checked; without
+    evictions no write reached the cache, and its coherence was not tested."""
+    return not stale and resyncs > 0 and emptied and hits > 0 and evictions > 0
 
 
 def check_coherence(client, seeds, fanout, *, dims, hot, churn_log, batch_size, rng_seed, steps, device,
@@ -209,8 +210,10 @@ def check_coherence(client, seeds, fanout, *, dims, hot, churn_log, batch_size, 
     end = time.time() + settle
     while cache.stats()["resyncs"] == 0 and time.time() < end:
         time.sleep(0.2)
-    follower.stop()
-    resyncs = cache.stats()["resyncs"]
+    if not follower.stop():
+        return False, "phase 1: the follower did not stop; re-admitting now would race it"
+    st1 = cache.stats()
+    resyncs, emptied, evicted_in_phase1 = st1["resyncs"], st1["size"] == 0, st1["evictions"]
 
     # Counted BEFORE the snapshot: the follower must start close behind it,
     # or the host's churn laps the ring again and phase 2 resyncs too.
@@ -240,11 +243,13 @@ def check_coherence(client, seeds, fanout, *, dims, hot, churn_log, batch_size, 
     bad = stale_rows(served, read_churn_log(churn_log))
     st = cache.stats()
     detail = (f"{len(served)} churned-set rows checked ({hits} cache hits) over {steps} batches, "
-              f"{len(bad)} stale; phase-1 resyncs {resyncs}, evictions {st['evictions']}, "
+              f"{len(bad)} stale; phase-1 resyncs {resyncs} (cache emptied: {emptied}), "
+              f"phase-2 evictions by live writes {st['evictions'] - evicted_in_phase1}, "
               f"follower error {follower.error!r}")
     if bad:
         detail += f"; first: {bad[0]}"
-    return coherence_verdict(stale=bad, resyncs=resyncs, hits=hits), detail
+    return coherence_verdict(stale=bad, resyncs=resyncs, hits=hits, emptied=emptied,
+                             evictions=st["evictions"] - evicted_in_phase1), detail
 
 
 def split(labels, seed=0):
@@ -283,7 +288,8 @@ def main(argv=None):
     ap.add_argument("--capacity", type=int, default=200_000)
     ap.add_argument("--count-batches", type=int, default=200, help="batches the admission pass samples")
     ap.add_argument("--refresh-every", type=int, default=20)
-    ap.add_argument("--min-accuracy", type=float, default=0.0)
+    ap.add_argument("--min-accuracy", type=float, default=0.80,
+                    help="the floor docs/m4-6c-gate.md sets (measured 0.8574 and 0.8489 after 1 epoch)")
     ap.add_argument("--atol", type=float, default=None, help="0 = bit-identical (default on cpu)")
     a = ap.parse_args(argv)
     fanout = [int(k) for k in a.fanout.split(",")]

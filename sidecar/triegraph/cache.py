@@ -182,12 +182,15 @@ class CacheFollower:
         return self._thread is not None and self._thread.is_alive()
 
     def stop(self, timeout=5.0):
+        """Stop and join. Returns whether the thread has stopped: a caller
+        about to re-admit must not proceed while it still applies deltas."""
         self._stop.set()
         cancel = self._cancel
         if cancel is not None:
             cancel()
         if self._thread is not None:
             self._thread.join(timeout)
+        return not self.alive()
 
     def _run(self):
         while not self._stop.is_set():
@@ -199,8 +202,10 @@ class CacheFollower:
                 for d in stream:
                     if self._stop.is_set():
                         return
-                    self.resume.observe(d)
+                    # Applied first: a delta whose apply fails must not move
+                    # the resume point past it, or its evictions are lost.
                     self.cache.apply(d)
+                    self.resume.observe(d)
                     if d.resync:
                         self.resume.resync_done(partition=d.partition, range=d.range)
             except Exception as e:  # noqa: BLE001 -- any stream failure reconnects

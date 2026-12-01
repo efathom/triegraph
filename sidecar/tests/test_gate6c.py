@@ -94,7 +94,10 @@ def test_refresh_retries_while_the_server_is_still_building():
 
 def test_coherence_needs_a_resync_and_cache_hits_to_pass():
     from triegraph.gate6c import coherence_verdict
-    assert coherence_verdict(stale=[], resyncs=1, hits=10)
-    assert not coherence_verdict(stale=[], resyncs=1, hits=0)  # only fresh reads were checked
-    assert not coherence_verdict(stale=[], resyncs=0, hits=10)
-    assert not coherence_verdict(stale=[(1, 2, "a", "b")], resyncs=1, hits=10)
+    ok = dict(stale=[], resyncs=1, hits=10, emptied=True, evictions=5)
+    assert coherence_verdict(**ok)
+    assert not coherence_verdict(**{**ok, "hits": 0})  # only fresh reads were checked
+    assert not coherence_verdict(**{**ok, "resyncs": 0})
+    assert not coherence_verdict(**{**ok, "emptied": False})  # the resync was not handled
+    assert not coherence_verdict(**{**ok, "evictions": 0})  # no write reached the cache
+    assert not coherence_verdict(**{**ok, "stale": [(1, 2, "a", "b")]})

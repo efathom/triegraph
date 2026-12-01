@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"runtime"
 	"testing"
 	"time"
 
@@ -435,5 +436,33 @@ func TestASnapshotBuildFinishesAfterItsCallerGivesUp(t *testing.T) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Callers that give up on a build in progress share it rather than each
+// leaving a goroutine queued behind it: retries during a slow (or stuck)
+// build must not grow without bound.
+func TestAbandonedWaitersShareOneBuild(t *testing.T) {
+	cn := singleClusterNode(t)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond})
+	defer s.Close()
+	p, err := s.partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.building.lock(context.Background()); err != nil { // a build in progress
+		t.Fatal(err)
+	}
+	before := runtime.NumGoroutine()
+	for i := 0; i < 50; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		_, _, _ = s.Open(ctx, 1, nil)
+		_, _ = s.Refresh(ctx, 1)
+		cancel()
+	}
+	grew := runtime.NumGoroutine() - before
+	p.building.unlock()
+	if grew > 4 {
+		t.Fatalf("100 abandoned calls left %d goroutines behind; want at most one build per kind", grew)
 	}
 }
