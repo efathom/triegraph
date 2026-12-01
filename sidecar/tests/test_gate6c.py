@@ -73,3 +73,28 @@ def test_row_hash_is_sha256_of_little_endian_float32():
     r = np.array([1.5, -2.0], dtype="<f4")
     assert row_hash(torch.from_numpy(r)) == hashlib.sha256(r.tobytes()).hexdigest()
     assert row_hash(torch.from_numpy(row(1))) == hashlib.sha256(row(1).astype("<f4").tobytes()).hexdigest()
+
+
+def test_refresh_retries_while_the_server_is_still_building():
+    from triegraph.errors import Unavailable
+    from triegraph.gate6c import refresh_until_done
+
+    class Slow:
+        calls = 0
+
+        def refresh(self, pid):
+            Slow.calls += 1
+            if Slow.calls < 3:
+                raise Unavailable("context deadline exceeded")
+            return type("R", (), {"snapshot_ts": 42})()
+
+    assert refresh_until_done(Slow(), 1, pause=0) == 42
+    assert Slow.calls == 3
+
+
+def test_coherence_needs_a_resync_and_cache_hits_to_pass():
+    from triegraph.gate6c import coherence_verdict
+    assert coherence_verdict(stale=[], resyncs=1, hits=10)
+    assert not coherence_verdict(stale=[], resyncs=1, hits=0)  # only fresh reads were checked
+    assert not coherence_verdict(stale=[], resyncs=0, hits=10)
+    assert not coherence_verdict(stale=[(1, 2, "a", "b")], resyncs=1, hits=10)

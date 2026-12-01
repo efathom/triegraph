@@ -242,6 +242,14 @@ func (h *trainHost) writeRow(ctx context.Context, vid uint64, row []float32) (ui
 	}
 }
 
+// churnSeed is seed, or a fresh one per run when seed is 0.
+func churnSeed(seed int64) int64 {
+	if seed != 0 {
+		return seed
+	}
+	return time.Now().UnixNano()
+}
+
 // pickVID draws a churn target: from vids when there are any, else from
 // [1, maxVID].
 func pickVID(r *rand.Rand, maxVID uint64, vids []uint64) uint64 {
@@ -286,7 +294,8 @@ func trainHostCmd(args []string) int {
 	state := fs.String("state", "", "directory for the host's raft and PD state (default: <data>.host)")
 	addr := fs.String("listen", "127.0.0.1:0", "sampling service address")
 	rate := fs.Int("churn-rate", 0, "emb rows replaced per second (0 = no churn)")
-	seed := fs.Int64("churn-seed", 1, "churn RNG seed")
+	seed := fs.Int64("churn-seed", 0, "churn RNG seed (0 = fresh per run: the store persists across runs, "+
+		"and a repeated seed rewrites rows a coherence check would then mistake for later writes)")
 	logPath := fs.String("churn-log", "", "where churn writes are logged (required with --churn-rate)")
 	maxVID := fs.Uint64("churn-max-vid", 2449029, "churn picks vids in [1, this] (products: 2,449,029 nodes)")
 	ring := fs.Int("ring-bytes", 0, "per-partition delta ring bytes (0 = default; small forces resyncs)")
@@ -323,7 +332,7 @@ func trainHostCmd(args []string) int {
 				return 1
 			}
 		}
-		if err := h.churn(ctx, *rate, *seed, *maxVID, vids, f); err != nil {
+		if err := h.churn(ctx, *rate, churnSeed(*seed), *maxVID, vids, f); err != nil {
 			log.Printf("train-host: %v", err)
 			return 1
 		}

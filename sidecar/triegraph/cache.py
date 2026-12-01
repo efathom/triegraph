@@ -12,6 +12,10 @@ evicts the cached vids in [lo, hi) (hi 0 = unbounded); one with no known
 floor (snapshot_ts 0) empties the cache. Admission is never re-run
 implicitly: the hit rate after a resync is reported, not assumed.
 
+Re-admitting while a CacheFollower runs skips the changes between the new
+rows' snapshot and the follower's position: stop the follower, admit, and
+start a new one from the admission's `at`.
+
 Position: the cache's rows are as of `watermark`, which moves only with
 an applied merged-stream watermark. A sample at snapshot S may use cached
 rows only once watermark >= S; lookup waits for that (bounded), else

@@ -18,7 +18,8 @@ pass. Correctness only: nothing here measures or claims speed.
   --emit-hot), every churned row the trainer is served equals the latest
   logged write at or before the position it was served at -- the sample's
   snapshot for a miss, the cache's watermark for a hit -- or the loaded row
-  when there is none. The host's small ring forces a resync on the way.
+  when there is none. A subscription from before the host's rings forces a
+  resync on the way. The host must churn with a fresh seed (its default).
 - accuracy: GraphSAGE trained on a fixed-seed 80/10/10 split reaches
   --min-accuracy on the validation set.
 """
@@ -89,6 +90,21 @@ def stale_rows(served, log):
     return bad
 
 
+def refresh_until_done(client, pid, *, budget=900.0, pause=2.0):
+    """Refresh pid's snapshot, retrying while the server is still building:
+    a build outlives the 30 s RPC cap, so a large partition's first
+    refresh times out at least once before it lands. Returns snapshot_ts."""
+    from .errors import Unavailable
+    end = time.time() + budget
+    while True:
+        try:
+            return client.refresh(pid).snapshot_ts
+        except Unavailable:
+            if time.time() > end:
+                raise
+            time.sleep(pause)
+
+
 def _fetch(client, group=GROUP):
     def f(vids):
         v, r, _ = client.features(group, vids)
@@ -141,7 +157,7 @@ def train(client, seeds, fanout, *, dims, classes, labels, batch_size, rng_seed,
 
 
 def admitted_cache(client, seeds, fanout, *, dims, capacity, batch_size, rng_seed, device):
-    snap = client.refresh(1).snapshot_ts
+    snap = refresh_until_done(client, 1)
     counts = count_pass(client, seeds, fanout, batch_size=batch_size, rng_seed=rng_seed)
     cache = FeatureCache(capacity, dims, group=GROUP, device=device)
     cache.admit(counts, _fetch(client), at=snap)
@@ -169,12 +185,40 @@ def check_transparency(client, seeds, fanout, *, dims, classes, labels, batch_si
     return same, f"{steps} steps, max |dloss| {max(abs(a - b) for a, b in zip(l1, l2)):.3g}, hit rate {hit_rate:.3f}"
 
 
+def coherence_verdict(*, stale, resyncs, hits):
+    """Pass only with no stale row, a resync handled on the way, and cache
+    hits among the rows checked -- without hits only fresh reads were
+    checked, and the cache's coherence was not tested at all."""
+    return not stale and resyncs > 0 and hits > 0
+
+
 def check_coherence(client, seeds, fanout, *, dims, hot, churn_log, batch_size, rng_seed, steps, device,
-                    capacity, refresh_every):
+                    capacity, refresh_every, settle=30.0):
+    """Two phases. 1: admit, follow from ts 1 -- before the host's rings
+    begin -- so the follower's first read is a resync, which empties the
+    cache (one partition: its range is everything). 2: re-admit with the follower STOPPED and follow
+    again from the new admission's snapshot -- a cache re-admitted while
+    following would skip the changes between that snapshot and the
+    follower's position -- then train, checking every churned-set row
+    served, cache hits included, against the churn log."""
     cache = admitted_cache(client, seeds, fanout, dims=dims, capacity=capacity, batch_size=batch_size,
                            rng_seed=rng_seed, device=device)
-    follower = CacheFollower(client, cache, since_ts=cache.watermark).start()
-    served = []
+    # From ts 1: older than the host's rings, which were born at its start
+    # with their history marked lost, so the first read is a resync.
+    follower = CacheFollower(client, cache, since_ts=1).start()
+    end = time.time() + settle
+    while cache.stats()["resyncs"] == 0 and time.time() < end:
+        time.sleep(0.2)
+    follower.stop()
+    resyncs = cache.stats()["resyncs"]
+
+    # Counted BEFORE the snapshot: the follower must start close behind it,
+    # or the host's churn laps the ring again and phase 2 resyncs too.
+    counts = count_pass(client, seeds, fanout, batch_size=batch_size, rng_seed=rng_seed)
+    snap = refresh_until_done(client, 1)
+    cache.admit(counts, _fetch(client), at=snap)
+    follower = CacheFollower(client, cache, since_ts=snap).start()
+    served, hits = [], 0
     hot = set(hot)
     try:
         for i, b in enumerate(Batches(client, seeds, fanout, batch_size=batch_size, group=GROUP, dims=dims,
@@ -182,22 +226,25 @@ def check_coherence(client, seeds, fanout, *, dims, hot, churn_log, batch_size, 
             if i == steps:
                 break
             nid = b.n_id.tolist()
+            mask = b.cache_mask.tolist()
             for j, v in enumerate(nid):
                 if v in hot:
-                    pos = b.cache_watermark if bool(b.cache_mask[j]) else b.snapshot_ts
+                    pos = b.cache_watermark if mask[j] else b.snapshot_ts
+                    hits += mask[j]
                     served.append((v, pos, row_hash(b.x[j])))
             if refresh_every and (i + 1) % refresh_every == 0:
-                client.refresh(1)
+                refresh_until_done(client, 1)
         time.sleep(1.0)  # let the host log the writes the last batches could have seen
     finally:
         follower.stop()
     bad = stale_rows(served, read_churn_log(churn_log))
     st = cache.stats()
-    detail = (f"{len(served)} churned-set rows checked over {steps} batches, {len(bad)} stale; "
-              f"resyncs {st['resyncs']}, evictions {st['evictions']}, follower error {follower.error!r}")
+    detail = (f"{len(served)} churned-set rows checked ({hits} cache hits) over {steps} batches, "
+              f"{len(bad)} stale; phase-1 resyncs {resyncs}, evictions {st['evictions']}, "
+              f"follower error {follower.error!r}")
     if bad:
         detail += f"; first: {bad[0]}"
-    return not bad and st["resyncs"] > 0, detail
+    return coherence_verdict(stale=bad, resyncs=resyncs, hits=hits), detail
 
 
 def split(labels, seed=0):
@@ -235,7 +282,7 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--capacity", type=int, default=200_000)
     ap.add_argument("--count-batches", type=int, default=200, help="batches the admission pass samples")
-    ap.add_argument("--refresh-every", type=int, default=5)
+    ap.add_argument("--refresh-every", type=int, default=20)
     ap.add_argument("--min-accuracy", type=float, default=0.0)
     ap.add_argument("--atol", type=float, default=None, help="0 = bit-identical (default on cpu)")
     a = ap.parse_args(argv)
@@ -248,7 +295,7 @@ def main(argv=None):
     admit_seeds = train_seeds[: a.count_batches * a.batch_size]
     ok = True
     with Client(a.addr, deadline=600) as c:
-        c.refresh(1)
+        refresh_until_done(c, 1)
         if a.emit_hot:
             cache = admitted_cache(c, admit_seeds, fanout, dims=dims, capacity=a.capacity,
                                    batch_size=a.batch_size, rng_seed=11, device="cpu")

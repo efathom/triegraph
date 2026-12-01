@@ -125,3 +125,14 @@ func TestChurnPicksOnlyFromTheGivenVidsWhenThereAreAny(t *testing.T) {
 		}
 	}
 }
+
+func TestChurnSeedIsFreshPerRunUnlessGiven(t *testing.T) {
+	if churnSeed(42) != 42 {
+		t.Fatal("an explicit seed was not used")
+	}
+	a := churnSeed(0)
+	time.Sleep(time.Millisecond)
+	if b := churnSeed(0); a == b || a == 0 {
+		t.Fatalf("seed 0 gave %d then %d; want fresh, non-zero seeds", a, b)
+	}
+}
