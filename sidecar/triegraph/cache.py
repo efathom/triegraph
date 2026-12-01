@@ -145,3 +145,60 @@ class FeatureCache:
             return {"size": len(self._slot), "hits": self._stats["hits"], "misses": self._stats["misses"],
                     "evictions": self._stats["evictions"], "resyncs": self._stats["resyncs"],
                     "behind": self._stats["behind"], "watermark": self.watermark}
+
+
+class CacheFollower:
+    """Applies the delta stream to a FeatureCache on a daemon thread.
+
+    Subscribes (merged stream, the cache's group) from resume.since_ts();
+    each delta is observed by the ResumePoint and applied to the cache. A
+    resync is done once the cache has evicted it: eviction IS the re-read,
+    since later misses read fresh. On a stream error or end, records error,
+    waits reconnect_wait and resubscribes from the resume point. The cache's
+    watermark moves only through applied deltas, so a dead stream freezes
+    it and lookups for newer samples get no hits."""
+
+    def __init__(self, client, cache, *, since_ts, reconnect_wait=1.0):
+        from .deltas import ResumePoint
+        self.client, self.cache, self.reconnect_wait = client, cache, reconnect_wait
+        self.resume = ResumePoint(since_ts)
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._cancel = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="triegraph-cache-follower", daemon=True)
+        self._thread.start()
+        return self
+
+    def alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def stop(self, timeout=5.0):
+        self._stop.set()
+        cancel = self._cancel
+        if cancel is not None:
+            cancel()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                stream, self._cancel = self.client.subscription(self.resume.since_ts(), groups=[self.cache.group])
+                if self._stop.is_set():
+                    self._cancel()
+                    return
+                for d in stream:
+                    if self._stop.is_set():
+                        return
+                    self.resume.observe(d)
+                    self.cache.apply(d)
+                    if d.resync:
+                        self.resume.resync_done(partition=d.partition, range=d.range)
+            except Exception as e:  # noqa: BLE001 -- any stream failure reconnects
+                if self._stop.is_set():
+                    return
+                self.error = e
+            self._stop.wait(self.reconnect_wait)
