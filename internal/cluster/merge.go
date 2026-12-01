@@ -585,6 +585,27 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 				fmt.Errorf("%w: merge of %d sealed at %d into %d", ErrMergeAborted, from, s, pid))
 		}
 	}
+	// The local donor copy must have applied through the seal BEFORE its
+	// range record is read: until then this replica's view of the donor
+	// (its range, even whether it still exists) can differ from the
+	// replica that proposed the merge -- a split of the donor applied
+	// before the seal is the case -- and the merge would then decide
+	// differently here. After the seal the donor applies nothing but
+	// rejections, so every replica reads the same donor. Its group runs
+	// from its own loop, so waiting on it from this one is safe; a donor
+	// already retired here has nothing left to wait for.
+	if s := c.GetSealIndex(); s > 0 && from != pid {
+		if dg, err := n.group(from); err == nil {
+			wctx, cancel := context.WithTimeout(context.Background(), mergeDonorWait)
+			err := dg.WaitApplied(wctx, s)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
+					"its seal at %d within %s (at %d): %w",
+					from, pid, s, mergeDonorWait, dg.AppliedIndex(), err)
+			}
+		}
+	}
 	reportMerge := false
 	donorHasRecord, err := n.hasRangeRecord(from)
 	if err != nil {
@@ -613,30 +634,9 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 				"%w: merging %d [%d,%d) into %d [%d,%d)", ErrNotAdjacent, from, b.Lo, b.Hi, pid, a.Lo, a.Hi))
 		}
 
-		// The local donor copy must have applied through the seal. Its
-		// group is still running here (the record exists), and applies
-		// from its own loop, so waiting on it from this one is safe.
-		if dg, err := n.group(from); err == nil && c.GetSealIndex() > 0 {
-			wctx, cancel := context.WithTimeout(context.Background(), mergeDonorWait)
-			appliedBefore := dg.AppliedIndex()
-			err := dg.WaitApplied(wctx, c.GetSealIndex())
-			cancel()
-			driftLog("[DEBUG-drift] node %d: merge %d->%d: seal=%d donor applied before wait=%d after wait=%d",
-				n.cfg.NodeID, from, pid, c.GetSealIndex(), appliedBefore, dg.AppliedIndex())
-			if err != nil {
-				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
-					"its seal at %d within %s (at %d): %w",
-					from, pid, c.GetSealIndex(), mergeDonorWait, dg.AppliedIndex(), err)
-			}
-		}
-
 		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
 		if err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
-		}
-		if dg, gerr := n.group(from); gerr == nil {
-			driftLog("[DEBUG-drift] node %d: merge %d->%d: extracted %d rows, donor applied now=%d",
-				n.cfg.NodeID, from, pid, len(moved), dg.AppliedIndex())
 		}
 		widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
 		// The moved rows keep their own versions; the bookkeeping is a

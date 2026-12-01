@@ -39,6 +39,11 @@ type Node struct {
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
+	// pdRemoved and pdStrikes are checkRemovals' verdicts and evidence:
+	// partitions PD places elsewhere while this node never applied its
+	// removal. Guarded by mu.
+	pdRemoved map[uint32]bool
+	pdStrikes map[uint32]int
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.
@@ -118,11 +123,13 @@ func Open(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		cfg:     cfg,
-		groups:  map[uint32]*raftx.Group{},
-		writeMu: map[uint32]*sync.Mutex{},
-		newest:  map[uint32]uint64{},
-		gcOff:   make(chan struct{}),
+		cfg:       cfg,
+		groups:    map[uint32]*raftx.Group{},
+		writeMu:   map[uint32]*sync.Mutex{},
+		pdRemoved: map[uint32]bool{},
+		pdStrikes: map[uint32]int{},
+		newest:    map[uint32]uint64{},
+		gcOff:     make(chan struct{}),
 	}
 
 	var err error
@@ -413,6 +420,9 @@ func (n *Node) RemovedFrom(pid uint32) bool {
 	if err != nil {
 		return false
 	}
+	if n.pdSaysRemoved(pid) {
+		return true
+	}
 	cs := g.ConfState()
 	if len(cs.GetVoters()) == 0 && len(cs.GetLearners()) == 0 {
 		return false
@@ -466,6 +476,8 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		OnConfChange: func(cs *raftpb.ConfState) {
 			if !isMember(cs, n.cfg.NodeID) {
 				n.notifyDropped(pid)
+			} else if n.pdSaysRemoved(pid) {
+				n.withdrawRemoval(pid) // re-added: see checkRemovals
 			}
 		},
 	})

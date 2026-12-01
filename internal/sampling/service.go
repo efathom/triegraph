@@ -1343,7 +1343,15 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 	goneSince := map[uint32]time.Time{}
 	for {
 		progressed := false
+		held := b.Deltas.Partitions()
 		for _, pid := range pids {
+			// A partition that left this node and whose ring was dropped
+			// (merged away and retired, or a replica moved off) has said
+			// all it will. Ring would create an empty one again, kept
+			// forever; skip it and let the gone check below end the stream.
+			if !slices.Contains(held, pid) && !b.Local.Hosts(pid) {
+				continue
+			}
 			// Each Since reports a resync on its own evidence: reported
 			// again only if the ring lapped the cursor again, which is
 			// exactly when a subscriber must hear it again.

@@ -1213,3 +1213,52 @@ func TestAPropNameErrorFailsTheStream(t *testing.T) {
 		}
 	}
 }
+
+// movingLocal hosts partition 1 until gone is set.
+type movingLocal struct {
+	fakeLocal
+	gone *atomic.Bool
+}
+
+func (m movingLocal) Hosts(pid uint32) bool { return pid == 1 && !m.gone.Load() }
+func (m movingLocal) Hosted() []uint32 {
+	if m.gone.Load() {
+		return nil
+	}
+	return []uint32{1}
+}
+
+// A partition that leaves the node mid-stream has its ring dropped. The
+// stream must end without bringing an empty ring back for good.
+func TestAStreamDoesNotRecreateADroppedRing(t *testing.T) {
+	hub := deltas.NewHub(4 * deltas.EntryBytes)
+	gone := &atomic.Bool{}
+	svc := newService(movingLocal{fakeLocal{fakeSampler{deg: map[uint64]int{}}}, gone}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.Ring(1).Append([]deltas.Entry{{TS: 101, Src: 1, Dst: 2}})
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	gone.Store(true)
+	hub.Drop(1)
+	for {
+		_, err := stream.Recv()
+		if err == nil {
+			continue
+		}
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("stream ended with %v, want NOT_FOUND", err)
+		}
+		break
+	}
+	if slices.Contains(hub.Partitions(), 1) {
+		t.Fatal("the stream recreated the dropped ring")
+	}
+}
