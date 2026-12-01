@@ -38,14 +38,15 @@ official split files are not extracted by `bench ogb fetch`).
 |---|---|---|
 | batches | **PASS** | 20 batches: the PyG batch's edge set equals the raw hops', and every row equals a fresh `GetFeatures` read (16 s) |
 | transparency | **PASS** | 50 training steps (GraphSAGE, Adam) on CPU through the cache vs without it: identical losses (max \|Δloss\| 0) and identical parameters; hit rate 0.323 (144 s) |
-| coherence | **PASS** | 50 row replacements/s on the hot set during training: 1,907,610 hot-set rows served over 60 batches, 1,821,263 of them cache hits, 0 stale; 1 resync handled; 11,170 evictions from live writes (151 s) |
+| coherence | **PASS** | 50 row replacements/s on the hot set during training: 1,907,610 hot-set rows served over 60 batches, 1,820,933 of them cache hits, 0 stale; 1 resync, which emptied the cache; 11,204 evictions of cached rows by live writes (151 s) |
 | accuracy | **PASS** | GraphSAGE (2 layers, hidden 256), 1 epoch on MPS: validation accuracy 0.8574 (620 s); floor then set at 0.80 and confirmed by a second run at 0.8489 (599 s). MPS training is not bit-reproducible, hence the spread |
 
 Coherence, precisely: every hot-set row the trainer was served equals the
 latest logged write at or before the position it was served at — the
 sample's snapshot for a miss, the cache's watermark for a hit — or the
-loaded row when there is none. The check fails without cache hits, so it
-cannot pass on fresh reads alone. Phase 1 forces a resync (a subscription
+loaded row when there is none. The check fails without cache hits, without
+live writes evicting cached rows, or if the phase-1 resync does not empty
+the cache, so it cannot pass on fresh reads alone. Phase 1 forces a resync (a subscription
 older than the host's rings) and the cache empties; phase 2 re-admits with
 the follower stopped and follows from the new snapshot.
 
