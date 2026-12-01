@@ -21,8 +21,12 @@ func TestRemovedReplicaIsDroppedAndStaysRemovedAcrossRestart(t *testing.T) {
 		leader := c.Leader(pid)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		cv, err := leader.ConfVer(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := leader.ApplyOperator(ctx, &rpc.Operator{
-			Kind: rpc.Operator_TRANSFER_LEADER, PartitionId: pid, Target: 1,
+			Kind: rpc.Operator_TRANSFER_LEADER, PartitionId: pid, Target: 1, ConfVer: cv,
 		}); err != nil {
 			t.Fatal(err)
 		}
