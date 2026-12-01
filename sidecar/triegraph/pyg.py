@@ -104,14 +104,26 @@ def structure(hops, seeds):
     return n_id, edge_index, num_nodes[0], num_nodes, [len(h.dst) for h in hops]
 
 
-def build_batch(hops, seeds, *, group, dims, fetch=None, labels=None):
+def build_batch(hops, seeds, *, group, dims, fetch=None, labels=None, cache=None):
     """One sample() call's hops as a PyG Data. fetch(vids) -> (vids, rows)
     reads rows the hops' views do not hold (the last hop's new vertices
-    have none); labels maps vid -> class and sets y for the seeds."""
+    have none); labels maps vid -> class and sets y for the seeds.
+
+    With a FeatureCache, rows it holds come from it -- only once its
+    watermark has reached the sample's snapshot (see FeatureCache.lookup);
+    the rest are read as without it. cache_hits counts the rows it served."""
     n_id, edge_index, batch_size, num_nodes, num_edges = structure(hops, seeds)
     x = torch.zeros(len(n_id), dims, dtype=torch.float32)
-    missing = fill_rows(n_id, x, np.zeros(len(n_id), dtype=bool), hops, group, fetch)
-    return _data(hops, n_id, x, edge_index, batch_size, num_nodes, num_edges, missing, labels)
+    have = np.zeros(len(n_id), dtype=bool)
+    snapshot = max((ts for h in hops for ts in h.snapshots.values()), default=0)
+    if cache is not None and len(n_id):
+        rows, hit = cache.lookup(torch.from_numpy(n_id), at_least=snapshot)
+        if hit.any():
+            x[hit] = rows[hit.to(rows.device)].to("cpu", torch.float32)
+        have = hit.numpy()
+    missing = fill_rows(n_id, x, have, hops, group, fetch)
+    return _data(hops, n_id, x, edge_index, batch_size, num_nodes, num_edges, missing, labels,
+                 cache_hits=int(have.sum()))
 
 
 def _data(hops, n_id, x, edge_index, batch_size, num_nodes, num_edges, missing, labels, **extra):
@@ -148,4 +160,4 @@ class Batches:
             hops = self.client.sample_all(seeds, self.fanout, groups=[self.group],
                                           etypes=self.etypes, seed=self.rng_seed + i)
             yield build_batch(hops, seeds, group=self.group, dims=self.dims,
-                              fetch=self._fetch, labels=self.labels)
+                              fetch=self._fetch, labels=self.labels, cache=self.cache)
