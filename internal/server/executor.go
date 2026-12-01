@@ -90,6 +90,12 @@ type Node struct {
 type cacheEntry struct {
 	canon string
 	node  plan.Node
+	// misses are the names the plan was built on the absence of. Ids
+	// never change meaning, so a plan built on names that all existed is
+	// good forever; one built while a name was missing (a label, the
+	// external-id property that decides a seek) is good only while it
+	// stays missing.
+	misses []catalog.Miss
 }
 
 // Open opens the store and catalog for a partition.
@@ -390,9 +396,19 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 		n.lru.MoveToFront(el)
 		e := el.Value.(*cacheEntry)
 		n.mu.Unlock()
-		return e.node, params, nil
+		// Checked outside n.mu: a check can reach the registry.
+		if len(e.misses) == 0 || !n.cat.AnyResolves(e.misses) {
+			return e.node, params, nil
+		}
+		n.mu.Lock()
+		if cur, ok := n.cache[canon]; ok && cur == el {
+			n.lru.Remove(el)
+			delete(n.cache, canon)
+		}
+		n.mu.Unlock()
+	} else {
+		n.mu.Unlock()
 	}
-	n.mu.Unlock()
 
 	stats, err := statsOf()
 	if err != nil {
@@ -400,19 +416,32 @@ func (n *Node) planWith(query string, statsOf func() (plan.Stats, error)) (plan.
 	}
 	// Plan the NORMALIZED statement, whose literals are now $np parameters,
 	// so the cached plan is literal-free and reusable.
-	lp, err := plan.Build(st, n.cat, stats)
+	// Through a Reader: a name the registry could not be asked about
+	// would otherwise plan as absent -- a property reading null, a label
+	// matching nothing -- and the plan would be cached that way.
+	rd := n.cat.Reader()
+	lp, err := plan.Build(st, rd, stats)
+	if rerr := rd.Err(); rerr != nil {
+		return nil, nil, rerr
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 
+	entry := &cacheEntry{canon: canon, node: lp, misses: rd.Misses()}
 	n.mu.Lock()
-	if el, ok := n.cache[canon]; ok { // lost the race; keep one entry
+	if el, ok := n.cache[canon]; ok {
+		// Lost the race; keep one entry, and make it this one. The
+		// winner's plan may rest on a name that has appeared since (a
+		// miss the hit path would replan for), while this plan was built
+		// against the catalog as it is now. Serving our own plan and
+		// replacing the entry needs no registry check under n.mu.
 		n.lru.MoveToFront(el)
-		e := el.Value.(*cacheEntry)
+		el.Value = entry
 		n.mu.Unlock()
-		return e.node, params, nil
+		return lp, params, nil
 	}
-	el := n.lru.PushFront(&cacheEntry{canon: canon, node: lp})
+	el := n.lru.PushFront(entry)
 	n.cache[canon] = el
 	for n.lru.Len() > n.cap {
 		back := n.lru.Back()
@@ -476,16 +505,20 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 		kvSrc.Close()
 		return nil, err
 	}
+	rd := n.cat.Reader()
 	op, err := plan.Compile(lp, plan.Env{
 		Cursors: src,
 		Props:   exec.NewKVPropertySource(txn, n.pid),
 		Labels:  exec.NewKVLabelSource(txn, n.pid),
-		Txn:     txn, PID: n.pid, Params: params, Cat: n.cat,
+		Txn:     txn, PID: n.pid, Params: params, Cat: rd,
 		// dist is nil: a single-node server runs a CALL in-process over its
 		// one partition. Same algorithms, same superstep loop — only the
 		// fragments' location differs.
 		Procedures: NewProcedureRunner(n, nil),
 	})
+	if rerr := rd.Err(); rerr != nil {
+		err = rerr // see planWith: compiling on "unknown" is a wrong answer
+	}
 	if err != nil {
 		txn.Discard()
 		kvSrc.Close()

@@ -2,11 +2,11 @@ package cluster
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
@@ -43,8 +43,15 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	// Newest version first per key, so the first live hit is current.
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range ops {
-		if bytes.Equal(op.Key, want) && !op.Delete && len(op.Val) == 8 {
-			index = binary.BigEndian.Uint64(op.Val)
+		if bytes.Equal(op.Key, want) && !op.Delete {
+			// An undecodable value is corruption, not "nothing to dump":
+			// answering no-snapshot-needed would hide it until a follower
+			// that needs this snapshot never gets one.
+			i, _, err := decodeAppliedState(pid, op.Val)
+			if err != nil {
+				return 0, nil, err
+			}
+			index = i
 			break
 		}
 	}
@@ -78,43 +85,80 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
 			wb.GetPid(), pid)
 	}
-	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
-		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
-	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
+	// The sender's L rides in its applied state, newest version first.
+	// Installing it is what keeps the ordering rule a replicated fact: a
+	// replica caught up by snapshot must refuse exactly the commands its
+	// peers refuse, so it must hold the L they hold. A legacy 8-byte value
+	// carries none, and reads as zero on every replica alike.
+	var newest uint64
+	haveApplied := false
+	want := kv.AppliedIndexKey(pid)
 	for _, op := range wb.GetOps() {
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: op.GetVersion()})
+		if !haveApplied && !op.GetDel() && bytes.Equal(op.GetKey(), want) {
+			haveApplied = true
+			// Refused, not defaulted to zero: a replica installing L=0
+			// would accept commands its peers reject, and diverge.
+			_, l, err := decodeAppliedState(pid, op.GetVal())
+			if err != nil {
+				return fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
+			}
+			newest = l
+		}
+	}
+	// On a managed store the explicit index goes at the newest version any
+	// row in the dump carries: above everything installed, so a read at
+	// latest finds it, and no newer than the sender's own state.
+	var top uint64
+	if n.data.Managed() {
+		for _, op := range ops {
+			if op.Version > top {
+				top = op.Version
+			}
+		}
+		if top == 0 {
+			return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
+		}
+	}
+	// Dropped only once the payload has been read and checked in full, so
+	// every refusal above leaves this replica's state as it was.
+	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
+		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
 	// The index is written explicitly as well as riding in the dump: a
 	// snapshot generated before the applied-index key existed would
 	// otherwise install with no position at all.
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], index)
-	idx := kv.Op{Key: kv.AppliedIndexKey(pid), Val: b[:]}
+	if !n.data.Managed() {
+		newest = 0
+	}
+	idx := appliedOp(pid, index, newest)
 	if !n.data.Managed() {
 		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
 			return err
 		}
-		n.notifyInstalled(pid, index)
-		return nil
+		return n.installed(pid, index)
 	}
 	// Each row at the version it had on the sender, so this replica's
-	// history matches its peers'. The explicit index goes at the newest
-	// version any row in the dump carries: above everything installed, so
-	// a read at latest finds it, and no newer than the sender's own state.
-	var top uint64
-	for _, op := range ops {
-		if op.Version > top {
-			top = op.Version
-		}
-	}
-	if top == 0 {
-		return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
-	}
+	// history matches its peers'.
 	idx.Version = top
 	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
 		return err
 	}
-	n.notifyInstalled(pid, top)
+	// Set, not merely forgotten, once the rows are in: the install runs on
+	// the partition's own apply loop, so no check races it, and an
+	// unconditional set overrides whatever a concurrent NewestAppliedTS
+	// cached from the store while the prefix was dropped.
+	n.setNewestTS(pid, newest)
+	return n.installed(pid, top)
+}
+
+// installed finishes an install: the partition's catalog rows were replaced
+// under the shared handle, which must re-read them, and listeners are told.
+func (n *Node) installed(pid uint32, ts uint64) error {
+	if err := catalog.Refresh(n.data, pid); err != nil {
+		return fmt.Errorf("cluster: partition %d: reload catalog after install: %w", pid, err)
+	}
+	n.notifyInstalled(pid, ts)
 	return nil
 }

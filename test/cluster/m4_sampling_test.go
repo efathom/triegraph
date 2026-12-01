@@ -159,8 +159,7 @@ func TestSampleAcrossTwoPartitionsMatchesTheOracle(t *testing.T) {
 
 // Feature refs ride in the blocks: a hosting coordinator gets a ref into
 // its own arena for the partition it holds, a non-hosting one gets none
-// and pulls rows through GetFeatures instead -- which for a partition off
-// that node is UNIMPLEMENTED, honestly, rather than a copy.
+// and pulls rows through GetFeatures instead, which relays them.
 func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 	c := StartWithSampling(t, 3, 2, WithNonHostingNode(), WithRanges(twoPartitionRanges))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -220,12 +219,14 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
+	// The non-hosting node relays the row from a holder rather than
+	// refusing: Task 6 retired UNIMPLEMENTED for a remote vid.
 	stream, err := rpc.NewSamplingClient(conn).GetFeatures(ctx, &rpc.FeatureRequest{Group: "emb", Vids: sampling.EncodeVIDs([]uint64{1})})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
-		t.Errorf("GetFeatures on a node without the partition: %v, want UNIMPLEMENTED", err)
+	if relayed, err := stream.Recv(); err != nil || relayed.GetRows() != 1 || relayed.GetPartitionId() != 1 {
+		t.Errorf("GetFeatures on a node without the partition: %v, %v, want the relayed row", relayed, err)
 	}
 	conn2, _ := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(), grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	defer func() { _ = conn2.Close() }()
@@ -242,9 +243,8 @@ func TestSampleBlocksCarryFeatureRefsForLocalPartitions(t *testing.T) {
 	}
 }
 
-// GATE: a subscriber sees edges as they land, and a split reports the
-// moved edges as inserts under the new partition and deletes under the
-// old one -- the tiling a trainer's cached adjacency must follow.
+// GATE: a subscriber sees edges as they land, and a split reports no
+// moved edges (it is topology; Task 7 rewrites this test around that).
 func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	// Managed: deltas carry PD's commit timestamps, which is what keeps a
 	// cursor meaningful across the split below.
@@ -261,7 +261,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	// The ring was born after the harness's own writes (the range records),
 	// so a subscriber from 0 is behind it and must be told so; one from a
 	// timestamp taken after the birth is not.
-	early, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}})
+	early, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 0, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}})
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,29 +314,124 @@ func TestSubscribeDeltasFollowsWritesAndASplit(t *testing.T) {
 		t.Fatalf("inserted edges = %v", got)
 	}
 
-	// Split at 1000: the edge from 5000 moves to partition 2.
+	// Split at 1000: the edge from 5000 moves to partition 2. A split is
+	// topology, not edges: partition 1 reports it as an event, and neither
+	// partition reports the moved edge.
 	c.SplitPartition(t, 1, 2, 1000)
-	d, err := stream.Recv()
+	// A marker write on partition 1, after the event.
+	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+		if err := x.CreateVertex(1, 7, []uint16{7}); err != nil {
+			return err
+		}
+		return x.SetEdgeOut(1, 7, 3, 8, 0, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Closes may interleave as bare closed_ts deltas; everything else on
+	// the stream, in order, is the split and then the marker.
+	var splitAt uint64
+	for sawMarker := false; !sawMarker; {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ins, _ := sampling.DecodeEdges(d.GetInserted())
+		del, _ := sampling.DecodeEdges(d.GetDeleted())
+		switch tp := d.GetTopology(); {
+		case tp != nil:
+			if splitAt != 0 || tp.GetKind() != rpc.TopologyEvent_SPLIT || tp.GetOther() != 2 || tp.GetAt() != 1000 ||
+				d.GetPartitionId() != 1 || len(ins)+len(del) != 0 {
+				t.Fatalf("topology delta = %v", d)
+			}
+			splitAt = d.GetTs()
+		case len(ins)+len(del) > 0:
+			if splitAt == 0 || len(del) != 0 || len(ins) != 1 || ins[0].Src != 7 || d.GetPartitionId() != 1 {
+				t.Fatalf("after the split partition 1 reported %v (inserted %v, deleted %v), want the event then only the marker edge", d, ins, del)
+			}
+			sawMarker = true
+		}
+	}
+	// Partition 2's ring is born at the split: a cursor from the split's
+	// timestamp is not behind it, so no resync, and the edge that moved
+	// is not reported as an insert -- the first insert is a new write.
+	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: splitAt, PartitionIds: []uint32{2}, Local: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	del, _ := sampling.DecodeEdges(d.GetDeleted())
-	if d.GetPartitionId() != 1 || len(del) != 1 || del[0].Src != 5000 || del[0].Dst != 1 {
-		t.Fatalf("after the split partition 1 reported %v (deleted %v), want the moved edge deleted", d, del)
+	Eventually(t, "partition 2 to elect a leader", func() bool { return c.Leader(2) != nil })
+	if err := c.Leader(2).Write(ctx, 2, func(x *kv.Txn) error {
+		if err := x.CreateVertex(2, 5001, []uint16{7}); err != nil {
+			return err
+		}
+		return x.SetEdgeOut(2, 5001, 3, 9, 0, nil)
+	}); err != nil {
+		t.Fatal(err)
 	}
-	// Partition 2's ring was born by the split itself, with the moved rows
-	// as its first entries: nothing before them to have missed.
-	moved, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{2}})
+	for {
+		d, err := moved.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetResync() || d.GetPartitionId() != 2 {
+			t.Fatalf("partition 2 subscribed from the split sent %v", d)
+		}
+		if ins, _ := sampling.DecodeEdges(d.GetInserted()); len(ins) > 0 {
+			if len(ins) != 1 || ins[0].Src != 5001 {
+				t.Fatalf("partition 2 inserted %v, want only the new edge, not the one that moved", ins)
+			}
+			return
+		}
+	}
+}
+
+// An idle partition still moves its subscribers' clocks: with no writes the
+// leader's closes arrive as bare deltas whose closed_ts only rises.
+func TestAnIdlePartitionStreamsAdvancingClosedTs(t *testing.T) {
+	c := StartWithSampling(t, 3, 1, WithManagedStore(), WithCloseInterval(100*time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	conn, err := grpc.NewClient(c.Addr(2), append(rpc.DialOptions(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err = moved.Recv()
+	defer func() { _ = conn.Close() }()
+	since, err := c.PD.Client().Timestamp(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ins, _ := sampling.DecodeEdges(d.GetInserted())
-	if d.GetPartitionId() != 2 || len(ins) != 1 || ins[0].Src != 5000 || ins[0].Dst != 1 {
-		t.Fatalf("partition 2's first delta = %v (inserted %v), want the moved edge", d, ins)
+	stream, err := rpc.NewSamplingClient(conn).SubscribeDeltas(ctx,
+		&rpc.DeltaSubscription{SinceTs: since, PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last uint64
+	var firstAt time.Time
+	for seen := 0; seen < 3; {
+		d, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.GetResync() {
+			continue // the ring's own birth, if it postdates since
+		}
+		if len(d.GetInserted())+len(d.GetDeleted())+len(d.GetFeatures()) != 0 || d.GetTopology() != nil {
+			t.Fatalf("an idle partition sent %v", d)
+		}
+		if d.GetClosedTs() <= last {
+			t.Fatalf("closed_ts %d after %d", d.GetClosedTs(), last)
+		}
+		last = d.GetClosedTs()
+		if seen == 0 {
+			firstAt = time.Now()
+		}
+		seen++
+	}
+	// Three closes at 100 ms take 200 ms after the first; at the 1 s
+	// default they would take 2 s. 1 s is generous for CI and fails the
+	// default.
+	if took := time.Since(firstAt); took > time.Second {
+		t.Fatalf("two more closes took %s with a 100 ms close interval", took)
 	}
 }
 

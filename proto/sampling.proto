@@ -67,19 +67,71 @@ message HopRequest {
 
 message HopResponse { bytes edges = 1; fixed64 snapshot_ts = 2; }
 
-message RefreshRequest { uint32 partition_id = 1; }
+message RefreshRequest {
+  uint32 partition_id = 1;
+  // peer: set by a node refreshing on behalf of another. A partition this
+  // node does not host is NOT_FOUND, never relayed again.
+  bool peer = 2;
+}
 message RefreshResponse {
   fixed64 snapshot_ts = 1;         // the partition's snapshot after this call
   bool rebuilt = 2;                // false: inside the rate limit, snapshot_ts is the existing one
   string reason = 3;               // why not, when not rebuilt
 }
 
-message FeatureRequest { string group = 1; bytes vids = 2; }
+message FeatureRequest {
+  string group = 1; bytes vids = 2;
+  // peer: set by a node reading on behalf of another node. A vid this node
+  // does not host is answered OUT_OF_RANGE (the caller's map is stale:
+  // re-resolve and retry), not UNAVAILABLE (this node is down).
+  bool peer = 3;
+}
 message FeatureBlock {
   bytes tensor = 1; DType dtype = 2; uint32 rows = 3; uint32 dims = 4; bytes vids = 5;
+  // partition_id: the partition the rows were read from.
+  uint32 partition_id = 6;
+  // snapshot_ts: the timestamp of the snapshot the rows were read at, so a
+  // consumer can tell which deltas already apply to them.
+  fixed64 snapshot_ts = 7;
 }
 
-message DeltaSubscription { fixed64 since_ts = 1; repeated uint32 partition_ids = 2; }
+message DeltaSubscription {
+  fixed64 since_ts = 1; repeated uint32 partition_ids = 2;
+  // feature_groups: feature groups whose changes are streamed as
+  // GraphDelta.features; empty = edges and topology, no feature rows.
+  repeated string feature_groups = 3;
+  // local: a peer call. Stream only the partitions this node hosts, with no
+  // merging of other nodes' streams and no watermark; partition_ids empty =
+  // every partition this node hosts. false (a trainer): one merged stream
+  // over the subscribed partitions wherever they live -- partition_ids empty
+  // = every partition in the cluster -- with a watermark.
+  bool local = 4;
+}
+
+// FeatureDelta: changes to one feature group in a partition. One group may
+// appear in several FeatureDeltas of one GraphDelta when its rows differ in
+// dtype or dims (a FeatureDelta has one shape); `deleted` rides the first.
+message FeatureDelta {
+  string group = 1; DType dtype = 2; uint32 dims = 3;
+  bytes vids = 4;                  // vids whose row was set or replaced
+  bytes rows = 5;                  // their new rows, in vids order
+  bytes deleted = 6;               // vids whose row was removed
+}
+
+// TopologyEvent: a partition split or merge, so a consumer can follow a
+// vid range to the partition that now holds it.
+message TopologyEvent {
+  enum Kind { KIND_UNSPECIFIED = 0; SPLIT = 1; BORN = 2; MERGED_FROM = 3; MERGED_INTO = 4; }
+  Kind kind = 1;
+  uint32 other = 2;                // the partition on the other side of the event
+  // at: a split's vid, where the child's range starts (0 for a merge). The
+  // event's timestamp is the GraphDelta's ts.
+  fixed64 at = 3;
+}
+
+// VidRange: [lo, hi); hi = 0 means unbounded.
+message VidRange { fixed64 lo = 1; fixed64 hi = 2; }
+
 message GraphDelta {
   fixed64 ts = 1; uint32 partition_id = 2;
   bytes inserted = 3;              // packed edge columns, seed = src, hop = 0
@@ -89,7 +141,29 @@ message GraphDelta {
   // ts is recoverable from the stream: call RefreshSnapshot, re-read the
   // partition from the snapshot it reports, and subscribe again from that
   // timestamp. snapshot_ts is the snapshot the node holds now, which may
-  // itself predate the loss.
+  // itself predate the loss. A resync may repeat: a partition whose loss
+  // could not be dated when it happened reports a resync with no entries,
+  // then a second resync carrying entries once the loss is dated. A
+  // consumer that resyncs again on each one is correct. On the merged
+  // stream the watermark may pass snapshot_ts before the consumer has
+  // re-read -- the server cannot know when it finishes -- so a consumer that
+  // reconnects before finishing a resync's re-read must resume from
+  // min(watermark, that resync's snapshot_ts) and redo it. A resync may name
+  // a partition that no longer exists: one merged away while its stream
+  // was down. Do not refresh that partition: call RefreshSnapshot for the
+  // range's current owner and re-read the RANGE by vid at the refreshed
+  // snapshot (a replica that has not applied the merge answers OUT_OF_RANGE
+  // for those vids, so a routed re-read lands on one that has).
+  // snapshot_ts is then a floor, 0 when none is known.
   bool resync = 5;
   fixed64 snapshot_ts = 6;
+  repeated FeatureDelta features = 7;  // feature changes, for subscribed groups
+  TopologyEvent topology = 8;      // set when this delta reports a split or merge
+  // closed_ts: the partition's L when read: no later change has
+  // ts <= closed_ts, so the consumer may advance its clock to it.
+  fixed64 closed_ts = 9;
+  VidRange range = 10;             // set with resync: the vids to re-read
+  // watermark: merged stream only. Every change with ts <= watermark, in
+  // every subscribed partition, has been delivered.
+  fixed64 watermark = 11;
 }

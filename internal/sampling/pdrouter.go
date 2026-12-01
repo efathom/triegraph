@@ -1,6 +1,7 @@
 package sampling
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -47,7 +48,7 @@ func (r *pdRouter) Serve(ctx context.Context, pid uint32) (uint64, error) {
 	}
 	p, ok := d.Partitions[pid]
 	if !ok {
-		return 0, fmt.Errorf("sampling: partition %d is not in the directory", pid)
+		return 0, fmt.Errorf("%w: %d", ErrUnknownPartition, pid)
 	}
 	return serveFrom(p), nil
 }
@@ -68,3 +69,16 @@ func serveFrom(p pd.PartitionMeta) uint64 {
 }
 
 func (r *pdRouter) Invalidate() { r.pc.InvalidateDirectory() }
+
+func (r *pdRouter) Partitions(ctx context.Context) ([]PartitionInfo, error) {
+	d, err := r.pc.Directory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PartitionInfo, 0, len(d.Partitions))
+	for pid, p := range d.Partitions {
+		out = append(out, PartitionInfo{ID: pid, Range: p.Range})
+	}
+	slices.SortFunc(out, func(a, b PartitionInfo) int { return cmp.Compare(a.ID, b.ID) })
+	return out, nil
+}

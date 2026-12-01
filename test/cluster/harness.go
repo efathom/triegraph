@@ -25,6 +25,11 @@ type Cluster struct {
 	cfgs  map[uint64]cluster.Config
 	nodes map[uint64]*cluster.Node
 	parts []uint32
+	// pd, when set, is linked to every node as it opens -- voters,
+	// learners, coordinator-only nodes and restarts alike. A cluster
+	// member takes its catalog ids from PD and refuses new names until it
+	// links, so a node opened without the link cannot register a schema.
+	pd *PDCluster
 }
 
 // Option customises a cluster before its nodes open.
@@ -34,13 +39,27 @@ type startOptions struct {
 	services func(nodeID uint64) []func(*grpc.Server, *cluster.Node)
 	learners int
 	managed  bool
-	pd       *PDCluster
+	// closeInterval overrides how often an idle partition's time is
+	// closed; 0 keeps the node's default.
+	closeInterval time.Duration
+	// sealTimeout overrides cluster.Config.SealTimeout; 0 keeps the
+	// node's default.
+	sealTimeout time.Duration
+	// donorRetention overrides cluster.Config.DonorRetention; 0 keeps the
+	// node's default.
+	donorRetention time.Duration
+	pd             *PDCluster
 	// nonHosting is how many extra stores to bring up that host NO
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
 	nonHosting int
+	// placement overrides which voters hold each partition. See
+	// WithPlacement.
+	placement map[uint32][]uint64
 	// ranges overrides ShardBounds, one per partition. See WithRanges.
 	ranges []kv.VIDRange
+	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
+	ringBytes map[uint64]int
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -50,6 +69,23 @@ type startOptions struct {
 // The ranges must tile the keyspace, as ShardBounds does.
 func WithRanges(ranges []kv.VIDRange) Option {
 	return func(o *startOptions) { o.ranges = ranges }
+}
+
+// WithPlacement puts each partition on only the listed voters instead of
+// on every node, so a node can hold some partitions and not others -- what
+// a request that mixes local and remote partitions needs. A node listed
+// nowhere hosts nothing. Not combined with learners: they join every
+// partition.
+func WithPlacement(placement map[uint32][]uint64) Option {
+	return func(o *startOptions) { o.placement = placement }
+}
+
+// WithDeltaRingBytes sizes each listed node's delta rings (one per hosted
+// partition; server.ServingOptions.DeltaRingBytes) instead of the 256 MiB
+// default, so a test can make a stalled subscriber lap one. Only the
+// sampling harness binds a Serving, so only it reads this.
+func WithDeltaRingBytes(perNode map[uint64]int) Option {
+	return func(o *startOptions) { o.ringBytes = perNode }
 }
 
 // WithServices registers extra gRPC services on every node, before it starts
@@ -75,6 +111,25 @@ func WithPD(p *PDCluster) Option {
 // name one.
 func WithManagedStore() Option {
 	return func(o *startOptions) { o.managed = true }
+}
+
+// WithCloseInterval sets how often a partition leader closes an idle
+// partition's time (cluster.Config.CloseInterval).
+func WithCloseInterval(d time.Duration) Option {
+	return func(o *startOptions) { o.closeInterval = d }
+}
+
+// WithSealTimeout sets how long a donor stays sealed for a merge that has
+// not applied before its leader's sweeper aborts it
+// (cluster.Config.SealTimeout).
+func WithSealTimeout(d time.Duration) Option {
+	return func(o *startOptions) { o.sealTimeout = d }
+}
+
+// WithDonorRetention sets how long a merged-away donor is kept before it
+// retires (cluster.Config.DonorRetention).
+func WithDonorRetention(d time.Duration) Option {
+	return func(o *startOptions) { o.donorRetention = d }
 }
 
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
@@ -137,7 +192,11 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
-		pmap[uint32(p)] = cluster.Partition{Voters: ids, Learners: learnerIDs}
+		voters := ids
+		if v, ok := o.placement[uint32(p)]; ok {
+			voters = v
+		}
+		pmap[uint32(p)] = cluster.Partition{Voters: voters, Learners: learnerIDs}
 		pids = append(pids, uint32(p))
 	}
 
@@ -148,19 +207,30 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
 		partitions := pmap
+		if o.placement != nil {
+			partitions = map[uint32]cluster.Partition{}
+			for pid, part := range pmap {
+				if slices.Contains(part.Voters, id) {
+					partitions[pid] = part
+				}
+			}
+		}
 		for _, obs := range observerIDs {
 			if id == obs {
 				partitions = map[uint32]cluster.Partition{}
 			}
 		}
 		c.cfgs[id] = cluster.Config{
-			NodeID:     id,
-			Addr:       peers[id],
-			Listener:   lis[id],
-			Peers:      peers,
-			Partitions: partitions,
-			RaftDir:    t.TempDir(),
-			DataDir:    t.TempDir(),
+			NodeID:         id,
+			Addr:           peers[id],
+			Listener:       lis[id],
+			Peers:          peers,
+			Partitions:     partitions,
+			RaftDir:        t.TempDir(),
+			DataDir:        t.TempDir(),
+			CloseInterval:  o.closeInterval,
+			SealTimeout:    o.sealTimeout,
+			DonorRetention: o.donorRetention,
 			// 100ms ticks give a 1s election timeout (ElectionTick is 10).
 			//
 			// NOT lower. At 20ms the timeout is 200ms, and a cluster running
@@ -179,12 +249,11 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			c.cfgs[id] = cfg
 		}
 	}
+	// Linked as each node opens (see open), before any range is set: see
+	// WithPD.
+	c.pd = o.pd
 	for _, id := range ids {
 		c.open(t, id)
-		if o.pd != nil {
-			// Before any range is set: see WithPD.
-			c.nodes[id].StartPDLink(o.pd.Client(), time.Hour)
-		}
 	}
 	t.Cleanup(c.Stop)
 
@@ -225,6 +294,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		cancel()
 		Eventually(t, fmt.Sprintf("partition %d's range to replicate", pid), func() bool {
 			for _, n := range c.Nodes() {
+				if !slices.Contains(n.Partitions(), pid) {
+					continue // placed elsewhere (WithPlacement)
+				}
 				got, err := n.Range(pid)
 				if err != nil || got != r {
 					return false
@@ -287,6 +359,19 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	cfg.Listener = nil
 	c.cfgs[id] = cfg
 	c.nodes[id] = n
+	if c.pd != nil {
+		if err := linkPD(n, c.pd); err != nil {
+			t.Fatalf("link node %d to PD: %v", id, err)
+		}
+	}
+}
+
+// linkPD links n to p, bounded: a link waits for PD indefinitely, and a
+// test whose PD never answers should fail, not hang.
+func linkPD(n *cluster.Node, p *PDCluster) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return n.StartPDLink(ctx, p.Client(), time.Hour)
 }
 
 // reservePort binds a loopback port and KEEPS the socket, returning both
@@ -318,9 +403,13 @@ func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
 // have to order ACROSS partitions and only PD can say so, which
 // cluster.Node.commitTS refuses to fake. The heartbeat interval is long
 // because these tests want the timestamp source, not the scheduler.
-func (c *Cluster) AttachPD(p *PDCluster) {
-	for _, n := range c.nodes {
-		n.StartPDLink(p.Client(), time.Hour)
+func (c *Cluster) AttachPD(t *testing.T, p *PDCluster) {
+	t.Helper()
+	c.pd = p // and every node opened from here on
+	for id, n := range c.nodes {
+		if err := linkPD(n, p); err != nil {
+			t.Fatalf("link node %d to PD: %v", id, err)
+		}
 	}
 }
 

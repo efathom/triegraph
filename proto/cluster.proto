@@ -89,6 +89,9 @@ message ClusterCommand {
     TxnCommand txn = 4;
     GCCommand gc = 5;
     SealCommand seal = 6;
+    CloseCommand close = 7;
+    MergeAbortCommand merge_abort = 8;
+    UnsealCommand unseal = 9;
   }
 }
 
@@ -124,6 +127,20 @@ message SplitCommand {
   // split_at is the first vertex id that moves. The old partition keeps
   // [lo, split_at); the new one takes [split_at, hi).
   uint64 split_at = 2;
+  // names are the parent's catalog entries, collected by the proposer. Rows
+  // hold property/label/edge-type ids; the child's catalog must name them.
+  // Catalog ids are allocated by PD and are the same on every replica (only
+  // data written before that, and kept, may still differ node to node). The
+  // names travel in the command so every replica writes the same ones.
+  repeated CatalogName names = 4;
+}
+
+// CatalogName is one catalog entry: ns is the namespace (label, edge type,
+// property), id the 16-bit id rows carry, name what it means.
+message CatalogName {
+  uint32 ns = 1;
+  uint32 id = 2;
+  string name = 3;
 }
 
 // MergeCommand absorbs an adjacent partition.
@@ -139,6 +156,9 @@ message MergeCommand {
   // whatever the donor's leader had committed since. Measured as both
   // divergence and lost transfers under the nemesis.
   uint64 seal_index = 3;
+  // names are the donor's catalog entries, as on SplitCommand. The proposer
+  // refused the merge if any id clashes with the acceptor's catalog.
+  repeated CatalogName names = 4;
 }
 
 // SealCommand closes a partition to writes, ahead of a merge.
@@ -152,6 +172,48 @@ message MergeCommand {
 message SealCommand {
   // As on WriteBatch.commit_ts.
   uint64 store_ts = 1;
+  // acceptor is the partition this seal is for. A seal whose merge never
+  // applies is recovered by aborting the merge in THIS partition's log
+  // (MergeAbortCommand), the only log in which that decision is ordered
+  // against the merge itself, so the seal must name it. Zero on a seal
+  // written before it was recorded: such a seal cannot be recovered.
+  //
+  // Requires every replica on a binary that knows MergeAbortCommand and
+  // UnsealCommand: no mixed-version rolling upgrade across this change.
+  uint32 acceptor = 2;
+}
+
+// MergeAbortCommand decides, in the ACCEPTOR's log, that the merge of
+// from_pid sealed at seal_index will not happen.
+//
+// applyMerge runs in the same log, so log order settles a late merge
+// racing its abort identically on every replica: an abort after the merge
+// is rejected (the rows have moved; the donor must stay sealed and
+// retire), and a merge after the abort is rejected and moves nothing. Only
+// once an abort is ACCEPTED may the donor be unsealed (UnsealCommand);
+// unsealing first would let a merge still in flight copy a donor that has
+// taken writes since its seal.
+//
+// Every replica must run a binary that knows this command (an older one
+// fails to decode it): no mixed-version rolling upgrade across this change.
+message MergeAbortCommand {
+  uint32 from_pid = 1;
+  uint64 seal_index = 2;
+  // As on WriteBatch.commit_ts.
+  uint64 store_ts = 3;
+}
+
+// UnsealCommand reopens a donor to writes after its merge was aborted.
+//
+// In the DONOR's log. It names the seal it undoes: a partition sealed at
+// any other index -- a newer seal for a different merge -- is left sealed.
+//
+// Every replica must run a binary that knows this command (an older one
+// fails to decode it): no mixed-version rolling upgrade across this change.
+message UnsealCommand {
+  uint64 seal_index = 1;
+  // As on WriteBatch.commit_ts.
+  uint64 store_ts = 2;
 }
 
 // TxnCommand is a transactional step replicated as the COMMAND, not as its
@@ -320,4 +382,13 @@ message TxnReadResponse {
   bytes lock = 4;
   bytes locked_key = 5;
   string error = 6;
+}
+
+// CloseCommand advances a partition's time. It changes no data: it exists
+// so an idle partition's newest applied timestamp keeps moving, which is
+// what lets a consumer waiting on that timestamp (the delta stream,
+// snapshot reads) make progress without writes. store_ts obeys the same
+// strictly-increasing rule as every timestamped command.
+message CloseCommand {
+  uint64 store_ts = 1;
 }

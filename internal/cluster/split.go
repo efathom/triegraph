@@ -7,6 +7,7 @@ import (
 	"log"
 	"slices"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 )
@@ -20,8 +21,7 @@ var ErrBadSplit = errors.New("cluster: invalid split")
 // rows from its own copy of the data — see applySplit — so nothing is
 // transferred and there is no window in which the two halves disagree.
 func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) error {
-	g, err := n.group(pid)
-	if err != nil {
+	if _, err := n.group(pid); err != nil {
 		return err
 	}
 	if newPID == 0 || newPID == pid {
@@ -43,15 +43,15 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
-	ts, err := n.commitTS(ctx, pid)
+	// The parent's catalog names the ids its rows hold; the child gets the
+	// same names, carried in the command (see SplitCommand.names).
+	names, err := n.catalogNames(pid)
 	if err != nil {
 		return err
 	}
-	b, err := encodeSplit(newPID, splitAt, ts)
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeSplit(newPID, splitAt, ts, names)
+	})
 }
 
 // applySplit runs on EVERY replica, from the group's loop goroutine.
@@ -84,8 +84,20 @@ func (n *Node) Split(ctx context.Context, pid, newPID uint32, splitAt uint64) er
 // which is harmless — the bytes are identical, and no write can reach the
 // new one until its group is up. Only then is the old range narrowed and
 // the moved rows dropped.
+//
+// The child starts with L = the split's store timestamp, in the same batch
+// as its range record: every row it holds was moved at or below that
+// timestamp, and its first write must come after the split in the
+// timestamp order exactly as it does in time.
 func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
+	// Before everything: see requireFresh. A replay of a split that crashed
+	// part way meets the L recorded before it (its own is recorded last),
+	// so it is not mistaken for stale.
+	if err := n.requireFresh(pid, c.GetStoreTs()); err != nil {
+		return err
+	}
 	newPID, splitAt := c.GetNewPid(), c.GetSplitAt()
+	reportSplit := false
 	r, err := n.Range(pid)
 	if err != nil {
 		return err
@@ -133,16 +145,36 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: split %d: write new partition: %w", pid, err)
 		}
-		if err := n.applyOps(pid, c.GetStoreTs(), []kv.Op{
+		//
+		// The child's applied index is zero -- its own log has applied
+		// nothing -- and its L is the split's timestamp (zero on an
+		// unmanaged store).
+		childL := c.GetStoreTs()
+		if !n.data.Managed() {
+			childL = 0
+		}
+		// The child's rows hold the parent's property, label and edge-type
+		// ids; its catalog must name them. The names are the command's, not
+		// this replica's own catalog. In the same batch as the range
+		// record, so a replay that finds the record also finds the names.
+		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
-		}); err != nil {
+			appliedOp(newPID, 0, childL),
+		}, n.carriedOps(newPID, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
-		// The rows now exist in newPID and, once step 4 runs, not in pid.
-		// Both sides are reported here, where the moved set is in hand;
-		// step 4's DeleteRange yields no ops to report from.
-		n.notifyApplied(newPID, c.GetStoreTs(), index, moved)
-		n.notifyApplied(pid, c.GetStoreTs(), index, deleteOps(moved, pid))
+		// A catalog handle opened before the names landed has not seen them.
+		if err := catalog.Refresh(n.data, newPID); err != nil {
+			return fmt.Errorf("cluster: split %d: reload catalog: %w", pid, err)
+		}
+		n.setNewestTS(newPID, childL)
+		// The child is reported here, after its L is set. The parent is
+		// reported once its own applied state has landed (step 5), so its
+		// NewestTS covers the split. Neither carries the moved rows: they
+		// are a copy under a new partition id, not edge changes.
+		n.emit(newPID, c.GetStoreTs(), index, nil,
+			&Topology{Kind: TopologyBorn, Other: pid, At: splitAt})
+		reportSplit = true
 	}
 
 	// STEP 2: the new group. Same voters: the data is already on all of
@@ -181,7 +213,14 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		n.cfg.NodeID, pid, splitAt, newPID, splitAt, oldHi)
 
 	// STEP 5: done, and only now.
-	return n.recordApplied(pid, index, c.GetStoreTs())
+	if err := n.recordApplied(pid, index, c.GetStoreTs()); err != nil {
+		return err
+	}
+	if reportSplit {
+		n.emit(pid, c.GetStoreTs(), index, nil,
+			&Topology{Kind: TopologySplit, Other: newPID, At: splitAt})
+	}
+	return nil
 }
 
 // Partitions lists the partitions this node currently hosts, ascending.

@@ -37,6 +37,10 @@ type Store struct {
 	db      *badger.DB
 	managed bool
 
+	// memo holds one value per key for the life of the store; see Memo.
+	memoMu sync.Mutex
+	memo   map[any]any
+
 	// discard is the safe point: no read below it is answered, because
 	// the versions it would need may already have been reclaimed. See
 	// SetDiscardBelow.
@@ -759,4 +763,25 @@ func (s *Store) LastGCError() error {
 		return errors.New(v.(string))
 	}
 	return nil
+}
+
+// Memo returns the value make built for key, building it on first use. It
+// lets a package keep one shared object per store (a catalog per partition,
+// whose id allocation must be serialised across every handle on the node)
+// without a package-level registry that would outlive the store.
+func (s *Store) Memo(key any, make func() (any, error)) (any, error) {
+	s.memoMu.Lock()
+	defer s.memoMu.Unlock()
+	if v, ok := s.memo[key]; ok {
+		return v, nil
+	}
+	v, err := make()
+	if err != nil {
+		return nil, err
+	}
+	if s.memo == nil {
+		s.memo = map[any]any{}
+	}
+	s.memo[key] = v
+	return v, nil
 }

@@ -76,6 +76,13 @@ type Config struct {
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`
 
+	// CloseInterval is how often a partition leader that has applied
+	// nothing since the last tick proposes a CloseCommand, so an idle
+	// partition's newest timestamp keeps advancing. 0 means one second;
+	// negative disables it. Off regardless on an unmanaged store, which has
+	// no timestamps to advance.
+	CloseInterval time.Duration `json:"close_interval,omitempty"`
+
 	// MVCCGCHorizon is how far behind the wall clock the transactional
 	// keyspace's GC safe point trails. A snapshot read older than this is
 	// refused with txn.ErrSnapshotTooOld rather than answered from
@@ -92,6 +99,12 @@ type Config struct {
 	// that is behind can still bring its own copy of the donor up to the
 	// seal from peers. 0 means five minutes. See applyMerge.
 	DonorRetention time.Duration `json:"donor_retention,omitempty"`
+	// SealTimeout is how long a donor may stay sealed for a merge that has
+	// not applied before its leader aborts the merge in the acceptor's log
+	// and unseals it. A merge's proposer that dies after sealing would
+	// otherwise leave the donor's range unwritable forever. 0 means two
+	// minutes; negative disables the sweeper. See runSealSweeper.
+	SealTimeout time.Duration `json:"seal_timeout,omitempty"`
 
 	// PD maps PD node ids to addresses. Empty means no control plane: the
 	// static Partitions map above is the whole topology, which is plan 1's

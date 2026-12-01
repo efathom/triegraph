@@ -107,7 +107,7 @@ func TestASealedPartitionRefusesSplitAndMerge(t *testing.T) {
 	n := splitThen(t, 10, 20, 60, 70) // 1 = [0,50), 2 = [50,inf)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := n.seal(ctx, 2); err != nil {
+	if _, err := n.seal(ctx, 2, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.Split(ctx, 2, 3, 100); !errors.Is(err, ErrSealed) {
@@ -225,7 +225,7 @@ func TestASealFencesEveryMutatingStep(t *testing.T) {
 		t.Fatalf("prewrite before seal: %v", err)
 	}
 
-	if _, err := n.seal(ctx, 2); err != nil {
+	if _, err := n.seal(ctx, 2, 1); err != nil {
 		t.Fatal(err)
 	}
 

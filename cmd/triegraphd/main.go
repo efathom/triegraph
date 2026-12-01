@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -69,6 +70,9 @@ func run() int {
 		"comma-separated PD addresses this store reports to, as `id=host:port` "+
 			"(bare addresses are numbered from 1 in the order given, which is "+
 			"only right if that order matches the PD node ids)")
+	deltaRingBytes := flag.Int("delta-ring-bytes", 0,
+		"bytes each hosted partition's change ring may hold (0 = 64 MiB); "+
+			"memory use is this times the hosted partitions, worst case")
 	flag.Parse()
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -96,12 +100,13 @@ func run() int {
 
 	if *clusterCfg != "" {
 		return runCluster(clusterOptions{
-			cfgPath:  *clusterCfg,
-			pdList:   *pdAddrs,
-			httpAddr: *httpAddr,
-			boltAddr: *boltAddr,
-			pprof:    *enablePprof,
-			batched:  *batchExpand,
+			cfgPath:   *clusterCfg,
+			pdList:    *pdAddrs,
+			httpAddr:  *httpAddr,
+			boltAddr:  *boltAddr,
+			pprof:     *enablePprof,
+			batched:   *batchExpand,
+			ringBytes: *deltaRingBytes,
 		})
 	}
 
@@ -203,6 +208,8 @@ type clusterOptions struct {
 	boltAddr string
 	pprof    bool
 	batched  bool
+	// ringBytes bounds each partition's delta ring; 0 is the default.
+	ringBytes int
 }
 
 // runCluster starts this node as a Raft member and blocks until signalled.
@@ -250,8 +257,23 @@ func runCluster(opts clusterOptions) int {
 	if opts.pdList == "" {
 		log.Printf("triegraphd: no --pd; serving Raft and the admin surface only " +
 			"(the Bolt query surface needs PD's directory to route)")
-		return serveUntilSignal(opts.httpAddr, opts.pprof, nil)
+		return serveUntilSignal(opts.httpAddr, opts.pprof)
 	}
+
+	// Up before anything that waits on PD: see admin.
+	adm, err := startAdmin(opts.httpAddr, opts.pprof)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 1
+	}
+	defer adm.shutdown()
+	// One registration from here to shutdown: SIGTERM during bootstrap or
+	// the link ends the wait promptly, and one during the setup between
+	// the link and serving (or while serving) is the same clean shutdown.
+	// Dropping it at any point would leave a gap where the signal kills
+	// the process with the store open.
+	sctx, sstop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer sstop()
 
 	addrs, err := parsePDAddrs(opts.pdList)
 	if err != nil {
@@ -269,15 +291,31 @@ func runCluster(opts clusterOptions) int {
 	// idempotent, so a first boot and a restart are the same path — which
 	// is what makes the static config a fallback rather than a parallel
 	// system.
-	bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	bctx, bcancel := context.WithTimeout(sctx, 30*time.Second)
 	if _, err := c.Bootstrap(bctx, bootstrapFromConfig(cfg)); err != nil {
 		log.Printf("triegraphd: PD bootstrap: %v", err)
 	}
 	bcancel()
-	node.StartPDLink(c, cfg.HeartbeatInterval)
+	// Linking waits for PD as long as it takes, with Raft running: the
+	// node's replicas must not leave their partitions over PD's liveness.
+	// SIGTERM still ends the wait, closing the node cleanly. A refused
+	// link is a store whose existing names PD would read differently:
+	// serving it would answer with rows under the wrong names, so the
+	// daemon exits with the error naming them instead. Serving and Bolt
+	// start only after the link.
+	// /readyz stays 503 the whole time.
+	err = node.StartPDLink(sctx, c, cfg.HeartbeatInterval)
+	if sctx.Err() != nil {
+		log.Printf("triegraphd: signalled while starting; shutting down")
+		return 0
+	}
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 1
+	}
 	log.Printf("triegraphd: reporting to PD at %v", addrs)
 
-	serving := server.NewServing(node, c, server.ServingOptions{})
+	serving := server.NewServing(node, c, server.ServingOptions{DeltaRingBytes: opts.ringBytes})
 	defer serving.Close()
 	// Peer lookup goes through the static registry: a node PD adds later
 	// is not in it, and a hop routed there fails UNAVAILABLE until this
@@ -312,7 +350,12 @@ func runCluster(opts clusterOptions) int {
 	log.Printf("triegraphd: Bolt listening on %s (UNAUTHENTICATED; batched expansion=%v)",
 		bsrv.Addr(), opts.batched)
 
-	return serveUntilSignal(opts.httpAddr, opts.pprof, bsrv)
+	if sctx.Err() != nil {
+		// Signalled during setup: Bolt never serves.
+		log.Printf("triegraphd: signalled while starting; shutting down")
+		return 0
+	}
+	return adm.serveUntilSignal(sctx, bsrv)
 }
 
 // parsePDAddrs turns the --pd flag into the id-to-address map the client
@@ -397,47 +440,106 @@ func runPD(cfgPath, httpAddr string, pprof bool) int {
 	}()
 	log.Printf("triegraphd: PD node %d listening on %s (peers %v)",
 		cfg.NodeID, cfg.Addr, cfg.Peers)
-	return serveUntilSignal(httpAddr, pprof, nil)
+	return serveUntilSignal(httpAddr, pprof)
 }
 
-// serveUntilSignal runs the admin surface, optionally a Bolt listener, and
-// blocks until SIGTERM. Shared by both cluster roles, which differ only in
-// what they started before calling it; PD passes a nil bsrv.
-func serveUntilSignal(httpAddr string, pprof bool, bsrv *bolt.Server) int {
-	// The GC poller lives here rather than in run(): every daemon mode
-	// (single-node, cluster member, PD) funnels through this function, so
-	// every mode emits GCPauseSeconds with no per-mode wiring.
-	stopGC := obs.StartGCPoller(5 * time.Second)
-	defer stopGC()
+// admin is the unauthenticated admin HTTP surface: /livez, /readyz,
+// metrics and, if asked, pprof.
+//
+// It starts before anything that may wait -- PD bootstrap, linking to PD,
+// which waits as long as PD is down -- so that liveness answers the whole
+// time. A supervisor probing /livez would otherwise kill a node that is
+// only waiting, taking its Raft replicas with it. Readiness is separate:
+// /readyz is 503 until the node serves what it is for (linked, and Bolt
+// listening where it has Bolt), so a load balancer can tell the two apart.
+type admin struct {
+	ln     net.Listener
+	srv    *http.Server
+	ready  atomic.Bool
+	stopGC func()
+}
+
+// startAdmin binds httpAddr and serves the admin surface on it.
+//
+// Bound here, synchronously, and fatal if it cannot be. This used to be
+// ListenAndServe on a goroutine with the error logged and ignored, which
+// left a node that lost the bind race -- its own previous incarnation not
+// yet torn down after a SIGKILL -- serving Raft and Bolt with no /livez,
+// no metrics and no pprof, indistinguishable from the outside from one
+// that hung. A node whose health surface cannot come up is not up.
+func startAdmin(httpAddr string, pprof bool) (*admin, error) {
+	a := &admin{}
 	mux := obs.MetricsMux(obs.MuxOptions{Pprof: pprof})
 	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	// Bound here, synchronously, and fatal if it cannot be. This used to
-	// be ListenAndServe on a goroutine with the error logged and ignored,
-	// which left a node that lost the bind race -- its own previous
-	// incarnation not yet torn down after a SIGKILL -- serving Raft and
-	// Bolt with no /livez, no metrics and no pprof, indistinguishable
-	// from the outside from one that hung. A node whose health surface
-	// cannot come up is not up.
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !a.ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("not ready"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
 	ln, err := net.Listen("tcp", httpAddr)
 	if err != nil {
-		log.Printf("triegraphd: obs HTTP: %v", err)
-		return 1
+		return nil, fmt.Errorf("obs HTTP: %w", err)
 	}
-	srv := &http.Server{
+	a.ln = ln
+	a.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := a.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("triegraphd: obs HTTP: %v", err)
 		}
 	}()
+	// The GC poller lives here rather than in run(): every daemon mode
+	// (single-node, cluster member, PD) starts this surface, so every mode
+	// emits GCPauseSeconds with no per-mode wiring.
+	a.stopGC = obs.StartGCPoller(5 * time.Second)
+	return a, nil
+}
 
+func (a *admin) addr() string { return a.ln.Addr().String() }
+
+// setReady sets what /readyz answers: 200 when ready, 503 otherwise.
+func (a *admin) setReady(ready bool) { a.ready.Store(ready) }
+
+func (a *admin) shutdown() {
+	a.ready.Store(false)
+	a.stopGC()
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+	_ = a.srv.Shutdown(ctx)
+}
+
+// serveUntilSignal starts the admin surface and waits for SIGTERM: the
+// modes with nothing to wait for before they are ready (PD, a cluster
+// member with no --pd).
+func serveUntilSignal(httpAddr string, pprof bool) int {
+	a, err := startAdmin(httpAddr, pprof)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 1
+	}
+	defer a.shutdown()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return a.serveUntilSignal(ctx, nil)
+}
+
+// serveUntilSignal serves bsrv (if any) alongside the running admin
+// surface, marks the node ready, and blocks until ctx ends -- the signal
+// context the caller registered at startup, so a SIGTERM at any moment
+// from then on is a clean shutdown rather than the default kill. The
+// caller shuts the admin surface down.
+func (a *admin) serveUntilSignal(ctx context.Context, bsrv *bolt.Server) int {
 	boltCtx, boltCancel := context.WithCancel(context.Background())
 	defer boltCancel()
 	if bsrv != nil {
@@ -447,19 +549,17 @@ func serveUntilSignal(httpAddr string, pprof bool, bsrv *bolt.Server) int {
 			}
 		}()
 	}
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	a.setReady(true)
+	<-ctx.Done()
+	// Not ready the moment the signal lands, before anything closes: a
+	// load balancer polling /readyz stops sending work to a node that is
+	// about to stop serving it.
+	a.setReady(false)
 
 	// Bolt goes first. Cancelling closes the listener and every live
 	// session, so no query is still reading the store when the caller's
 	// deferred node.Close runs — a query mid-flight against a closing
 	// Badger instance is a panic, not an error.
 	boltCancel()
-
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-	defer cancel()
-	_ = srv.Shutdown(ctx)
 	return 0
 }

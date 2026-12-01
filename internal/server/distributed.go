@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"time"
@@ -219,8 +220,10 @@ type DistributedOptions struct {
 //
 // It reuses server.Node's parser, planner and plan cache verbatim; the only
 // thing that differs is what Compile is handed. The catalog is read from
-// this node's lowest-numbered hosted partition: labels and edge types are
-// cluster-wide and every partition holds the same copy.
+// this node's lowest-numbered hosted partition. Ids are cluster-wide (PD
+// allocates them), so its map is every partition's; a name only other
+// partitions' rows use, which its store need not hold, it resolves
+// through PD.
 type Distributed struct {
 	cn   *cluster.Node
 	pc   *pd.Client
@@ -250,6 +253,15 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	if opts.StatsTTL <= 0 {
 		opts.StatsTTL = 30 * time.Second
 	}
+	// The base catalog was opened now; a merge into (or a split out of) the
+	// base partition writes names into its store. Same rule as Serving.
+	cn.OnApply(func(e cluster.ApplyEvent) {
+		if catalogChanged(e) && e.PID == base.PID() {
+			if err := base.Catalog().Reload(); err != nil {
+				log.Printf("server: reload partition %d's catalog: %v", e.PID, err)
+			}
+		}
+	})
 	return &Distributed{
 		cn: cn, pc: pc, base: base, opts: opts,
 		// The TTL bounds how long a crashed query can pin the store. It
@@ -472,6 +484,9 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		local.Close()
 		return nil, err
 	}
+	// Names through a Reader, as in planWith: a registry that could not
+	// be asked must fail the query, not compile it on "unknown".
+	rd := d.base.cat.Reader()
 	env := plan.Env{
 		Cursors: src,
 		// Properties and labels are read from the BASE partition only.
@@ -481,7 +496,7 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		// the exit gate projects vertex ids for exactly this reason.
 		Props:  exec.NewKVPropertySource(txn, d.base.pid),
 		Labels: exec.NewKVLabelSource(txn, d.base.pid),
-		Txn:    txn, PID: d.base.pid, Params: merged, Cat: d.base.cat,
+		Txn:    txn, PID: d.base.pid, Params: merged, Cat: rd,
 		// A CALL here runs across the cluster: each partition's vertex work
 		// happens on the node that owns it, and this node only coordinates.
 		Procedures: NewProcedureRunner(d.base, d),
@@ -504,7 +519,7 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	// nothing for it to do, and the allocation is pure cost on a pure
 	// traversal; the partition-bound sources stay in place and are never
 	// called, which keeps that a no-op rather than a second branch.
-	if keys := plan.CollectMetaKeys(lp, d.base.cat); !keys.Empty() {
+	if keys := plan.CollectMetaKeys(lp, rd); !keys.Empty() {
 		fetcher := exec.NewMetaFetcher(ctx, loc, dial, clusterMeta{d.cn}, keys,
 			exec.NewMetaCache(d.opts.MetaCacheSize))
 		env.Props = exec.NewRoutedPropertySource(fetcher)
@@ -512,6 +527,9 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		env.Prefetch = fetcher
 	}
 	op, err := plan.Compile(lp, env)
+	if rerr := rd.Err(); rerr != nil {
+		err = rerr
+	}
 	if err != nil {
 		txn.Discard()
 		src.Close()

@@ -2,6 +2,8 @@ package sampling
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -36,14 +38,18 @@ func TestPDRouterPrefersLearnerThenLeaderThenLowestVoter(t *testing.T) {
 			t.Errorf("Serve(%d) = %d, %v; want %d", pid, got, err, want)
 		}
 	}
-	if _, err := r.Serve(ctx, 4); err == nil {
-		t.Error("an unknown partition was served")
+	if _, err := r.Serve(ctx, 4); !errors.Is(err, ErrUnknownPartition) {
+		t.Errorf("an unknown partition: %v, want ErrUnknownPartition", err)
 	}
 	if pid, err := r.Route(ctx, 150); err != nil || pid != 2 {
 		t.Errorf("Route(150) = %d, %v", pid, err)
 	}
 	if _, err := r.Route(ctx, 1000); err == nil {
 		t.Error("an uncovered vid routed")
+	}
+	want := []PartitionInfo{{1, kv.VIDRange{Lo: 0, Hi: 100}}, {2, kv.VIDRange{Lo: 100, Hi: 200}}, {3, kv.VIDRange{Lo: 200, Hi: 300}}}
+	if parts, err := r.Partitions(ctx); err != nil || !slices.Equal(parts, want) {
+		t.Errorf("Partitions = %v, %v; want every partition in the directory with its range, ascending", parts, err)
 	}
 	r.Invalidate()
 	if src.invalidated != 1 {

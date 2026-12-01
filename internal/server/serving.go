@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/cluster"
 	"triegraph/internal/deltas"
 	"triegraph/internal/features"
@@ -26,8 +28,10 @@ type ServingOptions struct {
 	// FeaturesDir is where sealed feature group files go. Empty means
 	// <data dir>/features.
 	FeaturesDir string
-	// DeltaRingEntries bounds each partition's change ring. 0 means 1M.
-	DeltaRingEntries int
+	// DeltaRingBytes bounds each partition's change ring. Bytes, not
+	// entries: a feature row is hundreds of bytes where an edge is a few
+	// words. 0 means deltas.DefaultCapacityBytes (64 MiB).
+	DeltaRingBytes int
 }
 
 // Serving holds a per-partition server.Node for every partition this
@@ -48,8 +52,8 @@ type Serving struct {
 
 type servedPartition struct {
 	node      *Node
-	building  sync.Mutex // one rebuild at a time per partition
-	lastBuild time.Time  // guarded by building
+	building  buildLock // one rebuild at a time per partition
+	lastBuild time.Time // guarded by building
 	// built is set once the first rebuild has published a Ring. Open
 	// checks it without the lock: a rebuild swaps the Ring atomically and
 	// the old one serves until then, so sampling must not queue behind a
@@ -58,7 +62,29 @@ type servedPartition struct {
 	// groups is the current generation of feature groups, by name. Guarded
 	// by Serving.mu; replaced wholesale by buildGroups.
 	groups map[string]*features.Group
+	// groupsTS is the snapshot timestamp groups were read at, replaced
+	// with them under Serving.mu so a block's rows and its timestamp
+	// never come from different generations.
+	groupsTS uint64
 }
+
+// buildLock is a mutex whose wait ends with the waiter's context. A
+// rebuild holds it across Settle -- a raft round trip, or as long as a
+// partition without quorum makes it -- and every sampler, feature pull
+// and refresh of the partition that finds no snapshot waits behind it; a
+// sync.Mutex would hold each of them past its own deadline.
+type buildLock chan struct{}
+
+func (l buildLock) lock(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l buildLock) unlock() { <-l }
 
 func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	if opts.MinRebuildInterval <= 0 {
@@ -67,11 +93,11 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	if opts.MaxPinnedRuns <= 0 {
 		opts.MaxPinnedRuns = 4096
 	}
-	if opts.DeltaRingEntries <= 0 {
-		opts.DeltaRingEntries = 1 << 20
+	if opts.DeltaRingBytes <= 0 {
+		opts.DeltaRingBytes = deltas.DefaultCapacityBytes
 	}
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
-		hub: deltas.NewHub(opts.DeltaRingEntries)}
+		hub: deltas.NewHub(opts.DeltaRingBytes)}
 	// Every batch from here on feeds the rings. Changes applied before
 	// this point are not in them, so each hosted partition's ring is born
 	// with its history through now marked lost: a subscriber from an older
@@ -79,22 +105,75 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	// rather than served the gap as if nothing happened. A Raft snapshot
 	// install replaces a partition's rows the same way and resets the
 	// ring likewise.
+	//
+	// The listener goes first and the births after: a batch landing in
+	// between is then either in the ring (newer than the birth, kept by
+	// Reset) or covered by the birth's loss. The other order would drop a
+	// batch newer than the birth without a word.
+	cn.OnApply(func(e cluster.ApplyEvent) {
+		s.hub.Apply(deltaBatch(e))
+		s.reloadCatalog(e)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, pid := range cn.Partitions() {
+		if cn.RemovedFrom(pid) {
+			continue // moved off this node before the restart: no ring
+		}
 		ts, err := cn.AppliedThrough(ctx, pid)
 		if err != nil {
 			// No timestamp source (PD not linked yet): everything so far
-			// is lost from the ring's point of view, whatever its
-			// timestamp. MaxUint64 makes every subscriber resync once,
-			// which is the honest answer when the birth cannot be dated.
-			ts = ^uint64(0)
+			// is lost, whenever it was. The ring resyncs every cursor
+			// until the partition's next batch dates the loss.
+			ts = deltas.Undated
 		}
 		s.hub.Reset(pid, ts)
 	}
-	cn.OnApply(s.hub.OnApply)
 	cn.OnSnapshotInstall(s.hub.Reset)
+	// A merged-away donor's group is dropped once its retention ends; its
+	// ring, kept until then for a subscriber that missed the merge, goes
+	// with it.
+	cn.OnPartitionDropped(s.hub.Drop)
 	return s
+}
+
+// catalogChanged reports whether e is a topology event after which e.PID
+// holds rows whose names a split or merge wrote into its catalog: the
+// acceptor of a merge, and the child of a split.
+func catalogChanged(e cluster.ApplyEvent) bool {
+	return e.Topology != nil &&
+		(e.Topology.Kind == cluster.TopologyMergedFrom || e.Topology.Kind == cluster.TopologyBorn)
+}
+
+// reloadCatalog re-reads the catalog of an attached partition whose rows
+// just gained names from another partition's. The catalog handle was opened
+// when the partition was first served; without this a feature group over
+// a carried property would resolve to no name and the rows would vanish.
+// A partition not yet attached opens its catalog fresh, after the names.
+func (s *Serving) reloadCatalog(e cluster.ApplyEvent) {
+	if !catalogChanged(e) {
+		return
+	}
+	s.mu.Lock()
+	p := s.parts[e.PID]
+	s.mu.Unlock()
+	if p == nil {
+		return
+	}
+	if err := p.node.Catalog().Reload(); err != nil {
+		log.Printf("server: reload partition %d's catalog: %v", e.PID, err)
+	}
+}
+
+// deltaBatch converts an apply event for the hub. deltas sits below
+// cluster in the import graph, so the conversion lives here; the topology
+// kinds are equal value for value (pinned by a test).
+func deltaBatch(e cluster.ApplyEvent) deltas.Batch {
+	b := deltas.Batch{PID: e.PID, TS: e.TS, Ops: e.Ops, NewestTS: e.NewestTS}
+	if t := e.Topology; t != nil {
+		b.Topology = &deltas.Topology{Kind: deltas.TopologyKind(t.Kind), Other: t.Other, At: t.At}
+	}
+	return b
 }
 
 var (
@@ -102,17 +181,22 @@ var (
 	_ sampling.DeltaSource = (*Serving)(nil)
 )
 
-// Hosted lists the partitions this node holds, ascending.
-func (s *Serving) Hosted() []uint32 { return s.cn.Partitions() }
+// Hosted lists the partitions this node holds, ascending. A replica moved
+// off this node is not held: its group idles here, but it applies nothing.
+func (s *Serving) Hosted() []uint32 {
+	ps := s.cn.Partitions()
+	out := ps[:0:0]
+	for _, p := range ps {
+		if !s.cn.RemovedFrom(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // Hosts reports whether this node holds pid, as a voter or a learner.
 func (s *Serving) Hosts(pid uint32) bool {
-	for _, p := range s.cn.Partitions() {
-		if p == pid {
-			return true
-		}
-	}
-	return false
+	return s.cn.Hosts(pid) && !s.cn.RemovedFrom(pid)
 }
 
 // Range implements sampling.Local: pid's current vertex-id range. A
@@ -155,6 +239,36 @@ func (s *Serving) SnapshotTS(pid uint32) uint64 {
 	return p.node.SnapshotTS()
 }
 
+// PropID implements sampling.DeltaSource: a feature group is named by its
+// property. The catalog looks a miss up in the store (a name that came down
+// the log with its rows, or was carried by a split or merge, is there
+// before this handle knows it) and then, in a cluster, in PD's registry,
+// whose own negative cache bounds what a group nobody creates costs. An
+// error is the catalog failing to open or the registry failing to answer,
+// never a missing name.
+func (s *Serving) PropID(pid uint32, name string) (uint16, bool, error) {
+	cat, err := catalog.Open(s.cn.Store(), pid)
+	if err != nil {
+		return 0, false, err
+	}
+	return cat.PropIDErr(name)
+}
+
+// PropName implements sampling.DeltaSource: "" when nothing names the
+// property; an error when the registry could not be asked.
+func (s *Serving) PropName(pid uint32, id uint16) (string, error) {
+	cat, err := catalog.Open(s.cn.Store(), pid)
+	if err != nil {
+		return "", err
+	}
+	return cat.PropNameErr(id)
+}
+
+// RefreshCatalog implements sampling.DeltaSource: re-read pid's names from
+// the store now. A feature entry whose property the handle cannot name is
+// proof that a name has reached the store since the handle last looked.
+func (s *Serving) RefreshCatalog(pid uint32) error { return catalog.Refresh(s.cn.Store(), pid) }
+
 // Partition returns the served node for pid, attaching it on first use.
 func (s *Serving) Partition(pid uint32) (*Node, error) {
 	p, err := s.partition(pid)
@@ -177,7 +291,7 @@ func (s *Serving) partition(pid uint32) (*servedPartition, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &servedPartition{node: n}
+	p := &servedPartition{node: n, building: make(buildLock, 1)}
 	s.parts[pid] = p
 	return p, nil
 }
@@ -196,6 +310,14 @@ func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
 	ts, err := s.readTS(ctx)
 	if err != nil {
 		return err
+	}
+	// The snapshot claims everything at or below ts, and a consumer skips
+	// the deltas it covers: a write stamped below ts but not yet applied
+	// here would be in neither. Settle waits it out.
+	if ts != 0 {
+		if err := s.cn.Settle(ctx, p.node.PID(), ts); err != nil {
+			return err
+		}
 	}
 	if err := p.node.RebuildSnapshotAt(ctx, ts); err != nil {
 		return err
@@ -217,8 +339,10 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 	if p.built.Load() {
 		return p.node, nil
 	}
-	p.building.Lock()
-	defer p.building.Unlock()
+	if err := p.building.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer p.building.unlock()
 	if p.built.Load() {
 		return p.node, nil
 	}
@@ -249,8 +373,10 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	p.building.Lock()
-	defer p.building.Unlock()
+	if err := p.building.lock(ctx); err != nil {
+		return 0, err
+	}
+	defer p.building.unlock()
 	if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
 		return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
 			sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),

@@ -44,10 +44,11 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 	n := p.node
 	pid := n.PID()
 	gen := uint64(time.Now().UnixNano())
+	ts := n.SnapshotTS()
 	byProp := map[uint16][]features.Row{}
 	dtypes := map[uint16]exec.VecDType{}
 	dims := map[uint16]int{}
-	err := s.cn.Store().ViewAt(n.SnapshotTS(), func(x *kv.Txn) error {
+	err := s.cn.Store().ViewAt(ts, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.PartitionTagPrefix(pid, kv.TagVertexProp), func(k, v []byte) error {
 			if len(k) != kv.PropKeyLen || len(v) == 0 || v[0] != exec.VectorTag {
 				return nil
@@ -83,7 +84,13 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 		return err
 	}
 	for prop, rows := range byProp {
-		name := n.Catalog().PropName(prop)
+		// An unreachable registry fails the build (the caller's request
+		// errors and the next one rebuilds); skipping the property would
+		// publish a generation without its group, served as empty.
+		name, err := n.Catalog().PropNameErr(prop)
+		if err != nil {
+			return fail(err)
+		}
 		if name == "" {
 			continue
 		}
@@ -95,7 +102,7 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 	}
 	s.mu.Lock()
 	old := p.groups
-	p.groups = built
+	p.groups, p.groupsTS = built, ts
 	s.mu.Unlock()
 	// The previous generation goes now, along with any file a previous
 	// process left for this partition. A sidecar that still maps an old
@@ -122,28 +129,29 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 // group returns pid's group by name with a reference taken, once its
 // snapshot exists; nil when this partition holds no vector rows under that
 // name. That is not an error here: a label can be absent from a
-// partition, and the catalog is per partition, so nothing local can tell
-// an empty group from a wrong name. Refs answers with an empty ref; Bytes
+// partition, and a group nobody has written yet is indistinguishable
+// from a wrong name until something does. Refs answers with an empty ref; Bytes
 // fails only when no routed partition has the group. The caller releases
-// a non-nil group.
-func (s *Serving) group(ctx context.Context, pid uint32, name string) (*features.Group, error) {
+// a non-nil group. ts is the snapshot the group was read at.
+func (s *Serving) group(ctx context.Context, pid uint32, name string) (g *features.Group, ts uint64, err error) {
 	if _, err := s.ensureSnapshot(ctx, pid); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	g := s.parts[pid].groups[name]
+	p := s.parts[pid]
+	g = p.groups[name]
 	if g != nil && !g.Acquire() {
 		// Closed between the swap and here: only Serving.Close does that.
-		return nil, errors.New("server: serving is closed")
+		return nil, 0, errors.New("server: serving is closed")
 	}
-	return g, nil
+	return g, p.groupsTS, nil
 }
 
 // Refs implements sampling.FeatureSource: one gathered span per call,
 // held -- with the group's mapping -- until release.
 func (s *Serving) Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error) {
-	g, err := s.group(ctx, pid, group)
+	g, _, err := s.group(ctx, pid, group)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -181,7 +189,14 @@ func (s *Serving) Refs(ctx context.Context, pid uint32, group string, vids []uin
 // routeLocal buckets vids by the partition that holds them here. Through
 // PD's directory when there is one; a node with no PD and exactly one
 // partition needs no directory to know where everything is.
-func (s *Serving) routeLocal(ctx context.Context, vids []uint64) (map[uint32][]uint64, error) {
+//
+// A vid whose partition is not hosted here, or that has left the range the
+// partition owns now (it split after the caller read the directory; the
+// old partition's rows still contain the vid until its next rebuild), is
+// not served: it wraps ErrFeaturesMoved for a peer, who re-resolves, and
+// ErrFeaturesRemote otherwise. Serving it would hand back a stale row
+// under the old partition's name.
+func (s *Serving) routeLocal(ctx context.Context, vids []uint64, peer bool) (map[uint32][]uint64, error) {
 	hosted := s.cn.Partitions()
 	out := map[uint32][]uint64{}
 	if s.pc == nil {
@@ -195,13 +210,29 @@ func (s *Serving) routeLocal(ctx context.Context, vids []uint64) (map[uint32][]u
 	if err != nil {
 		return nil, err
 	}
+	notHere := sampling.ErrFeaturesRemote
+	if peer {
+		notHere = sampling.ErrFeaturesMoved
+	}
+	ranges := map[uint32]*kv.VIDRange{}
 	for _, v := range vids {
 		p, err := d.Route(v)
 		if err != nil {
 			return nil, err
 		}
 		if !slices.Contains(hosted, p.ID) {
-			return nil, fmt.Errorf("%w: vertex %d is in partition %d", sampling.ErrFeaturesRemote, v, p.ID)
+			return nil, fmt.Errorf("%w: vertex %d is in partition %d", notHere, v, p.ID)
+		}
+		r, seen := ranges[p.ID]
+		if !seen {
+			if cur, ok := s.Range(p.ID); ok {
+				r = &cur
+			}
+			ranges[p.ID] = r
+		}
+		if r != nil && !r.Contains(v) {
+			return nil, fmt.Errorf("%w: vertex %d is outside partition %d's range [%d,%d)",
+				notHere, v, p.ID, r.Lo, r.Hi)
 		}
 		out[p.ID] = append(out[p.ID], v)
 	}
@@ -209,9 +240,9 @@ func (s *Serving) routeLocal(ctx context.Context, vids []uint64) (map[uint32][]u
 }
 
 // Bytes implements sampling.FeatureSource: the rows themselves, in blocks
-// of at most featureBlockBytes, partition by partition.
-func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) (err error) {
-	byPID, err := s.routeLocal(ctx, vids)
+// of at most featureBlockBytes, partition by partition in ascending order.
+func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, peer bool, emit func(*rpc.FeatureBlock) error) (err error) {
+	byPID, err := s.routeLocal(ctx, vids, peer)
 	if err != nil {
 		return err
 	}
@@ -227,7 +258,7 @@ func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit f
 		}
 	}()
 	for _, pid := range pids {
-		g, err := s.group(ctx, pid, group)
+		g, ts, err := s.group(ctx, pid, group)
 		if err != nil {
 			return err
 		}
@@ -235,7 +266,7 @@ func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit f
 			continue
 		}
 		found = true
-		if err := s.streamGroup(g, byPID[pid], emit); err != nil {
+		if err := s.streamGroup(g, pid, ts, byPID[pid], emit); err != nil {
 			g.Release()
 			return err
 		}
@@ -245,7 +276,7 @@ func (s *Serving) Bytes(ctx context.Context, group string, vids []uint64, emit f
 }
 
 // streamGroup emits want's rows of g in blocks of at most featureBlockBytes.
-func (s *Serving) streamGroup(g *features.Group, want []uint64, emit func(*rpc.FeatureBlock) error) error {
+func (s *Serving) streamGroup(g *features.Group, pid uint32, ts uint64, want []uint64, emit func(*rpc.FeatureBlock) error) error {
 	width := g.Dims() * g.DType().Width()
 	perBlock := max(featureBlockBytes/width, 1)
 	for len(want) > 0 {
@@ -265,6 +296,7 @@ func (s *Serving) streamGroup(g *features.Group, want []uint64, emit func(*rpc.F
 		if err := emit(&rpc.FeatureBlock{
 			Tensor: tensor, Dtype: rpc.DType(g.DType()), Rows: uint32(len(present)),
 			Dims: uint32(g.Dims()), Vids: sampling.EncodeVIDs(present),
+			PartitionId: pid, SnapshotTs: ts,
 		}); err != nil {
 			return err
 		}

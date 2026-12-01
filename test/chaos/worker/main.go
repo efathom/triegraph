@@ -122,7 +122,15 @@ func run(c cfg) error {
 	// reach the partition leader. Without this the gate's PD was a pure
 	// timestamp oracle: nothing was ever split or merged under load, and
 	// the directory never learned who led what.
-	node.StartPDLink(pc, ccfg.HeartbeatInterval)
+	// Waits for PD as long as it takes (Raft keeps running meanwhile);
+	// SIGTERM during the wait ends it, and there is no workload state to
+	// snapshot yet.
+	lctx, lstop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	err = node.StartPDLink(lctx, pc, ccfg.HeartbeatInterval)
+	lstop()
+	if err != nil {
+		return err
+	}
 
 	l, resumeSeq, err := chaos.NewOpLog(c.oplog)
 	if err != nil {

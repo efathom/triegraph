@@ -7,7 +7,6 @@ releases them when it ends -- so a Hop kept past the next sample() must
 be materialize()d first.
 """
 import os
-import warnings
 from dataclasses import dataclass, field
 from typing import Iterator
 
@@ -16,6 +15,8 @@ import numpy as np
 import torch
 
 from . import blocks
+from .blocks import as_tensor
+from .deltas import Delta, decode_delta
 from .arenas import GroupFile, group_path
 from .errors import ArenaMismatch, ConcurrentSample, SnapshotStale, status_to_error
 from .rpc import sampling_pb2 as pb
@@ -31,15 +32,6 @@ CHANNEL_OPTIONS = [
     ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
     ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
 ]
-
-
-def as_tensor(arr):
-    """torch.from_numpy without the read-only warning: the arrays here
-    view bytes objects and read-only mappings on purpose, and torch's
-    warning is about writes we never make."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        return torch.from_numpy(arr)
 
 
 @dataclass
@@ -95,11 +87,13 @@ class Hop:
 
 
 class Client:
-    def __init__(self, addr, *, features_dir=None, deadline=60.0):
+    def __init__(self, addr, *, features_dir=None, deadline=60.0, channel_options=()):
+        """channel_options are extra gRPC channel arguments, after the
+        message-size caps."""
         self.addr = addr
         self.features_dir = features_dir
         self.deadline = deadline
-        self._channel = grpc.insecure_channel(addr, options=CHANNEL_OPTIONS)
+        self._channel = grpc.insecure_channel(addr, options=CHANNEL_OPTIONS + list(channel_options))
         self._stub = pbg.SamplingStub(self._channel)
         self._open = None  # the generator currently holding spans, if any
         self._groups = {}  # (pid, group) -> GroupFile of the newest generation seen
@@ -217,14 +211,14 @@ class Client:
                     views.append(g.span(r.offset, r.length))
                     vid_parts.append(vids)
                 else:
-                    got_vids, rows = self.features(name, vids)
+                    got_vids, rows, _ = self.features(name, vids)
                     if rows.shape[0]:
                         views.append(rows.numpy())
                         vid_parts.append(got_vids.numpy().view("<u8"))
                         copied = True
             missing = [int(v) for v in frontier if int(v) not in covered]
             if missing:
-                got_vids, rows = self.features(name, missing)
+                got_vids, rows, _ = self.features(name, missing)
                 if rows.shape[0]:
                     views.append(rows.numpy())
                     vid_parts.append(got_vids.numpy().view("<u8"))
@@ -273,17 +267,40 @@ class Client:
         return Refresh(r.snapshot_ts, r.rebuilt, r.reason)
 
     def features(self, group, vids):
-        """GetFeatures: (vids, rows) as tensors, copied. Rows the node has
-        no row for are absent from vids."""
+        """GetFeatures: (vids, rows, origins), copied. The node relays rows
+        from any partition; origins lists (partition_id, snapshot_ts, start,
+        stop) -- the row slice rows[start:stop] (and vids[start:stop]) that
+        partition served, at that snapshot, so a consumer can tell which
+        deltas already apply. Vids the cluster has no row for are absent."""
         req = pb.FeatureRequest(group=group, vids=np.asarray(vids, dtype="<u8").tobytes())
-        got_vids, tensors = [], []
+        got_vids, tensors, origins, n = [], [], [], 0
         try:
             for b in self._stub.GetFeatures(req, timeout=self.deadline):
                 dt = np.dtype("<f4") if b.dtype == pb.FP32 else np.dtype("<f2")
                 tensors.append(np.frombuffer(b.tensor, dtype=dt).reshape(b.rows, b.dims).copy())
                 got_vids.append(np.frombuffer(b.vids, dtype="<u8").copy())
+                origins.append((b.partition_id, b.snapshot_ts, n, n + b.rows))
+                n += b.rows
         except grpc.RpcError as e:
             raise status_to_error(e, features=True, group=group) from None
         if not tensors:
-            return torch.empty(0, dtype=torch.int64), torch.empty(0, 0)
-        return (as_tensor(np.concatenate(got_vids).view(np.int64)), as_tensor(np.concatenate(tensors)))
+            return torch.empty(0, dtype=torch.int64), torch.empty(0, 0), []
+        return (as_tensor(np.concatenate(got_vids).view(np.int64)), as_tensor(np.concatenate(tensors)), origins)
+
+    def subscribe(self, since_ts, *, partitions=(), groups=()) -> Iterator[Delta]:
+        """SubscribeDeltas as a stream of Delta, one merged stream over the
+        partitions (empty = every partition in the cluster), carrying the
+        feature changes of `groups` (empty = edges and topology, no feature rows). Keeps no state
+        and routes nothing: resyncs, topology events and watermarks are
+        surfaced as they arrive; ResumePoint tracks what to resume from. A
+        broken stream raises the typed error (Unavailable, ...)."""
+        req = pb.DeltaSubscription(since_ts=since_ts, partition_ids=[int(p) for p in partitions],
+                                   feature_groups=list(groups))
+        stream = self._stub.SubscribeDeltas(req)  # no deadline: the stream is long-lived
+        try:
+            for d in stream:
+                yield decode_delta(d)
+        except grpc.RpcError as e:
+            raise status_to_error(e) from None
+        finally:
+            stream.cancel()

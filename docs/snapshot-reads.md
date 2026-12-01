@@ -125,6 +125,19 @@ above their p50s — and none of it should be read as an improvement.
 ## What this does not give
 
 - **No serializability.** Write skew stays possible (ADR-5).
+- **Repeatability holds per partition, not across partitions.** A managed
+  read at `ts` used to be unrepeatable: a write's timestamp is taken before
+  it is proposed, so two nodes could apply ts 11 after ts 12 and a later
+  read at 12 would see a write that an earlier one did not. Since M4-6b
+  Task 1 (`8cbe4e7`) a partition refuses a write at or below its newest
+  applied timestamp and the proposer retries with a fresh one, and idle
+  leaders close time, so a partition's state at `ts` is final once its
+  closed time passes `ts` -- except that a split or merge moves rows between
+  partitions at their original versions, so a read at `ts` of a range that
+  moved after `ts` finds the rows on the new owner (`Node.Settle` waits
+  for that before a snapshot rebuild). Test: `TestConcurrentWritersFromEveryNodeLandInTimestampOrder`.
+  Two partitions are still read at the same `ts` independently; nothing
+  makes a write that spans them atomic (see below).
 - **No write-conflict detection on graph rows.** `internal/txn` remains
   the answer for cross-partition atomic *writes*; this is about reads.
 - **The race itself is not directly gated.** The test asserts the

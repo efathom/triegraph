@@ -2,9 +2,13 @@ package sampling
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/deltas"
+	"triegraph/internal/obs"
 	"triegraph/internal/rpc"
 )
 
@@ -52,18 +57,25 @@ type FeatureSource interface {
 	// the group's arena and describes it; release frees the span. Vids
 	// without a row are left out of the ref's vid list.
 	Refs(ctx context.Context, pid uint32, group string, vids []uint64) (*rpc.FeatureRef, func(), error)
-	// Bytes streams the rows of vids in group, in blocks. An error
-	// wrapping ErrFeaturesRemote means a vid lives on another node.
-	Bytes(ctx context.Context, group string, vids []uint64, emit func(*rpc.FeatureBlock) error) error
+	// Bytes streams the rows of vids in group, in blocks, each naming its
+	// partition and snapshot. It serves only what this node holds: a vid
+	// in a partition it does not host, or outside the partition's current
+	// range, is an error wrapping ErrFeaturesMoved when peer is set (the
+	// caller read another node's directory and must re-resolve) and
+	// ErrFeaturesRemote otherwise. Crossing nodes is Service.GetFeatures's
+	// job, not the source's.
+	Bytes(ctx context.Context, group string, vids []uint64, peer bool, emit func(*rpc.FeatureBlock) error) error
 }
 
 // Errors a FeatureSource wraps so the service can answer with the right
-// status: a remote partition (feature refs are arena offsets on one host,
-// so its rows are the sidecar's business, not a hop) is UNIMPLEMENTED; a
+// status: a vid this node does not hold is a stale route -- OUT_OF_RANGE
+// for a peer, which re-resolves, and for anyone else a failed relay,
+// UNAVAILABLE (never UNIMPLEMENTED: the node relays rows it lacks); a
 // group no partition has is NOT_FOUND; a gather region full of spans other
 // streams still hold is RESOURCE_EXHAUSTED, to retry.
 var (
 	ErrFeaturesRemote = errors.New("sampling: features for a partition this node does not hold")
+	ErrFeaturesMoved  = errors.New("sampling: the vertex is no longer in a partition this node holds")
 	ErrNoFeatureGroup = errors.New("sampling: no such feature group")
 	ErrFeaturesBusy   = errors.New("sampling: feature gather region is full")
 )
@@ -73,8 +85,10 @@ func featureStatus(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, ErrFeaturesMoved):
+		return status.Error(codes.OutOfRange, err.Error())
 	case errors.Is(err, ErrFeaturesRemote):
-		return status.Error(codes.Unimplemented, err.Error())
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, ErrNoFeatureGroup):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, ErrFeaturesBusy):
@@ -97,6 +111,17 @@ type DeltaSource interface {
 	// Wait blocks until some ring has an entry newer than its cursor.
 	Wait(ctx context.Context, cursors map[uint32]uint64) error
 	SnapshotTS(pid uint32) uint64
+	// PropID resolves a feature group's name to its property id in pid's
+	// catalog. ok is false while no such property exists: a group named
+	// before anything has written it streams nothing yet. The lookup
+	// consults the store behind a stale catalog handle and, in a cluster,
+	// PD's registry. err is the catalog failing to open or the registry
+	// failing to answer -- never a missing name.
+	PropID(pid uint32, name string) (id uint16, ok bool, err error)
+	// PropName is "" when nothing names the property; err as for PropID.
+	PropName(pid uint32, id uint16) (string, error)
+	// RefreshCatalog re-reads pid's names from the store, unconditionally.
+	RefreshCatalog(pid uint32) error
 }
 
 // Service implements rpc.SamplingServer.
@@ -110,6 +135,7 @@ type Service struct {
 	rpc.UnimplementedSamplingServer
 	opts  Options
 	quota *Quota
+	merge mergeTimings // the merged delta stream's directory timings
 
 	mu sync.RWMutex
 	b  Binding
@@ -119,7 +145,7 @@ func NewService(opts Options) *Service {
 	if opts.MaxDraws <= 0 {
 		opts.MaxDraws = DefaultMaxDraws
 	}
-	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws)}
+	return &Service{opts: opts, quota: NewQuota(opts.MaxDraws), merge: defaultMergeTimings}
 }
 
 // Bind attaches what the service samples from. May be called again to
@@ -642,13 +668,16 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 		return nil, err
 	}
 	local := b.Local
+	if !local.Hosts(req.GetPartitionId()) {
+		if req.GetPeer() {
+			return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d",
+				req.GetPartitionId(), s.opts.Self)
+		}
+		return s.refreshRemote(ctx, b, req.GetPartitionId())
+	}
 	r, ok := local.(Refresher)
 	if !ok {
 		return nil, status.Error(codes.Unimplemented, "sampling: this node cannot rebuild snapshots")
-	}
-	if !local.Hosts(req.GetPartitionId()) {
-		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d",
-			req.GetPartitionId(), s.opts.Self)
 	}
 	ts, err := r.Refresh(ctx, req.GetPartitionId())
 	if errors.Is(err, ErrRefreshTooSoon) {
@@ -664,7 +693,55 @@ func (s *Service) RefreshSnapshot(ctx context.Context, req *rpc.RefreshRequest) 
 	return &rpc.RefreshResponse{SnapshotTs: ts, Rebuilt: true}, nil
 }
 
+// refreshRemote relays RefreshSnapshot to the node serving pid. A trainer
+// talks to one node, and a resync may name a partition that node does not
+// hold -- whose re-read must still be at a snapshot newer than the loss --
+// so the attached node asks the owner, the same node a sample or feature
+// pull of pid is routed to. The peer is asked as a peer: one that no longer
+// holds pid says NOT_FOUND rather than relaying again, the directory is
+// re-read, and the owner it names now is asked once more.
+func (s *Service) refreshRemote(ctx context.Context, b Binding, pid uint32) (*rpc.RefreshResponse, error) {
+	if b.Peer == nil {
+		return nil, status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
+	}
+	var last error
+	for attempt := 0; attempt < 2; attempt++ {
+		node, err := b.Router.Serve(ctx, pid)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		if node == s.opts.Self {
+			return nil, status.Errorf(codes.Unavailable,
+				"sampling: partition %d is routed to this node but not open here yet", pid)
+		}
+		cl, err := b.Peer(node)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		resp, err := cl.RefreshSnapshot(ctx, &rpc.RefreshRequest{PartitionId: pid, Peer: true})
+		if err == nil {
+			return resp, nil
+		}
+		last = remoteStatus(err)
+		if status.Code(err) != codes.NotFound {
+			return nil, last
+		}
+		b.Router.Invalidate()
+	}
+	return nil, last
+}
+
 // GetFeatures streams the rows of the requested vids in one group.
+//
+// A peer call (a node reading for another) is answered from this node's
+// partitions only: a vid it does not hold is OUT_OF_RANGE so the caller
+// re-resolves. Any other call is the relay: each vid is routed to its
+// partition, local partitions are read here and remote ones are pulled
+// from their owner as a peer, so the caller sees one complete stream
+// whichever node it asked. Blocks come in ascending partition order per
+// attempt, not across a re-route (every block names its partition).
+// It charges no quota: a feature row costs a read, not a sampling draw,
+// and a relayed read is no more expensive than a local one.
 func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFeaturesServer) error {
 	b, err := s.bound()
 	if err != nil {
@@ -680,11 +757,144 @@ func (s *Service) GetFeatures(req *rpc.FeatureRequest, stream rpc.Sampling_GetFe
 	if req.GetGroup() == "" || len(vids) == 0 {
 		return status.Error(codes.InvalidArgument, "sampling: group and vids are required")
 	}
-	return featureStatus(b.Features.Bytes(stream.Context(), req.GetGroup(), vids, stream.Send))
+	ctx, group := stream.Context(), req.GetGroup()
+	if req.GetPeer() {
+		return featureStatus(b.Features.Bytes(ctx, group, vids, true, stream.Send))
+	}
+	return s.relayFeatures(ctx, b, group, vids, stream.Send)
 }
 
-// deltaBatch bounds one GraphDelta's entries: 64k edges is ~2 MiB packed.
-const deltaBatch = 65536
+// relayFeatures reads vids' rows from wherever they live. A refusal that
+// says the route was stale (the owner no longer holds a vid) invalidates
+// the directory and re-routes what is left once; a second refusal is
+// UNAVAILABLE, because a directory that was just refreshed and still
+// disagrees with the nodes is a cluster mid-change, not a client error.
+func (s *Service) relayFeatures(ctx context.Context, b Binding, group string, vids []uint64,
+	emit func(*rpc.FeatureBlock) error) error {
+	pending := vids
+	var found bool
+attempts:
+	for attempt := 0; ; attempt++ {
+		byPID, err := routeVIDs(ctx, b.Router, pending)
+		if err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+		pids := make([]uint32, 0, len(byPID))
+		for pid := range byPID {
+			pids = append(pids, pid)
+		}
+		slices.Sort(pids)
+		for i, pid := range pids {
+			var err error
+			if b.Local.Hosts(pid) {
+				err = b.Features.Bytes(ctx, group, byPID[pid], false, emit)
+			} else {
+				err = s.featuresRemote(ctx, b, pid, group, byPID[pid], emit)
+			}
+			switch {
+			case err == nil:
+				found = true
+			case errors.Is(err, ErrNoFeatureGroup) || status.Code(err) == codes.NotFound:
+				// This partition has no such group; another may.
+			case errors.Is(err, ErrFeaturesRemote) || errors.Is(err, ErrFeaturesMoved) ||
+				status.Code(err) == codes.OutOfRange:
+				if attempt == 1 {
+					return status.Errorf(codes.Unavailable,
+						"sampling: partition %d still refuses its vertices after a directory refresh: %v", pid, err)
+				}
+				// Everything from this partition on is unserved: the
+				// earlier partitions' rows are already out.
+				pending = pending[:0:0]
+				for _, p := range pids[i:] {
+					pending = append(pending, byPID[p]...)
+				}
+				b.Router.Invalidate()
+				continue attempts
+			default:
+				return featureStatus(err)
+			}
+		}
+		if !found {
+			return status.Errorf(codes.NotFound, "%v: no partition has %q", ErrNoFeatureGroup, group)
+		}
+		return nil
+	}
+}
+
+// routeVIDs buckets vids by the partition the directory says holds them.
+// A vid in no partition's range fails the call, as does an unreachable
+// directory: leaving it out would be a silently missing row.
+func routeVIDs(ctx context.Context, r Router, vids []uint64) (map[uint32][]uint64, error) {
+	out := map[uint32][]uint64{}
+	for _, v := range vids {
+		pid, err := r.Route(ctx, v)
+		if err != nil {
+			return nil, err
+		}
+		out[pid] = append(out[pid], v)
+	}
+	return out, nil
+}
+
+// featuresRemote pulls vids' rows of pid from the node serving it, as a
+// peer, and passes each block to emit. A failure to reach the node is
+// UNAVAILABLE; the owner's own refusal (OUT_OF_RANGE: it no longer holds
+// a vid) comes back as is for the caller to re-route.
+func (s *Service) featuresRemote(ctx context.Context, b Binding, pid uint32, group string, vids []uint64,
+	emit func(*rpc.FeatureBlock) error) error {
+	if b.Peer == nil {
+		return status.Errorf(codes.Unavailable,
+			"sampling: partition %d is not hosted on node %d and no fan-out is configured", pid, s.opts.Self)
+	}
+	node, err := b.Router.Serve(ctx, pid)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	if node == s.opts.Self {
+		return status.Errorf(codes.Unavailable,
+			"sampling: partition %d is routed to this node but not open here yet", pid)
+	}
+	cl, err := b.Peer(node)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	rs, err := cl.GetFeatures(ctx, &rpc.FeatureRequest{Group: group, Vids: EncodeVIDs(vids), Peer: true})
+	if err != nil {
+		return remoteStatus(err)
+	}
+	for {
+		blk, err := rs.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return remoteStatus(err)
+		}
+		if err := emit(blk); err != nil {
+			return err
+		}
+	}
+}
+
+// remoteStatus keeps a peer's refusals the relay acts on and turns any
+// other failure -- a dead connection included -- into UNAVAILABLE rather
+// than leaking a transport error as UNKNOWN.
+func remoteStatus(err error) error {
+	switch status.Code(err) {
+	case codes.OutOfRange, codes.NotFound, codes.ResourceExhausted, codes.InvalidArgument, codes.Canceled,
+		codes.DeadlineExceeded, codes.Unavailable:
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
+
+// deltaBatchBytes bounds what one Ring.Since call returns, in ring bytes,
+// and so what one GraphDelta carries: the transport's 4 MiB message bound
+// (featureBlockBytes). Wire size is below ring size -- an edge is 16 bytes
+// on the wire against EntryBytes in the ring, a row is the same bytes plus
+// an 8-byte vid -- so a batch fits. Only one timestamp's entries larger
+// than the bound could exceed it, and Since never splits a timestamp.
+const deltaBatchBytes = 4 << 20
 
 // deltaSendTimeout is how long one delta may sit in a blocked Send before
 // the subscriber is dropped (spec §6): a trainer that cannot keep up
@@ -695,7 +905,9 @@ const deltaSendTimeout = 5 * time.Second
 // sendWithin runs send and gives up after d, returning RESOURCE_EXHAUSTED.
 // A gRPC Send blocks on flow control with no timeout of its own; the
 // stream's context ends when the handler returns, which unblocks it.
-func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
+//
+// A drop is counted in obs.DeltaSubscribersDropped under stream.
+func sendWithin(ctx context.Context, d time.Duration, stream string, send func() error) error {
 	done := make(chan error, 1)
 	go func() { done <- send() }()
 	t := time.NewTimer(d)
@@ -706,14 +918,228 @@ func sendWithin(ctx context.Context, d time.Duration, send func() error) error {
 	case <-ctx.Done():
 		return status.FromContextError(ctx.Err()).Err()
 	case <-t.C:
+		obs.DeltaSubscribersDropped.WithLabelValues(stream).Inc()
 		return status.Errorf(codes.ResourceExhausted, "sampling: subscriber did not take a delta within %s; dropped", d)
 	}
 }
 
-// SubscribeDeltas streams adjacency changes since a timestamp, per
-// partition, and stays open until the client goes away. A subscriber
-// whose since_ts predates a ring gets one delta with resync set and the
-// snapshot timestamp to re-read from, then continues from there.
+// deltaAcc collects the data entries between two topology events into one
+// GraphDelta.
+type deltaAcc struct {
+	// edges is the newest op on each edge, order its first appearance:
+	// like a feature row, a delete then a re-insert in one message is an
+	// insert only (and an insert then a delete a delete), or a consumer
+	// applying inserts before deletes would end up without the edge.
+	edges map[Edge]bool // value: deleted
+	order []Edge
+	size  int // estimated wire bytes
+	// feats is, per property, the newest entry for each vid: a later write
+	// or delete of a vid supersedes an earlier one in the same message.
+	feats map[uint16]map[uint64]deltas.Entry
+	ts    uint64
+	any   bool
+}
+
+// deltaRefreshEvery is how often one subscription reloads a partition's
+// catalog for the same unnameable property.
+const deltaRefreshEvery = time.Second
+
+type propRef struct {
+	pid  uint32
+	prop uint16
+}
+
+// deltaFraming is headroom under the wire bound for protobuf framing, which
+// the size estimate does not count.
+const deltaFraming = 4096
+
+func entryWireBytes(e deltas.Entry) int {
+	if e.Kind == deltas.KindEdge {
+		return edgeWireBytes
+	}
+	return 8 + len(e.Row)
+}
+
+// edgeWireBytes over-estimates an edge on the wire (EncodeEdges), for
+// chunking only.
+const edgeWireBytes = 24
+
+func (a *deltaAcc) add(e deltas.Entry, groups map[uint16]string) {
+	switch e.Kind {
+	case deltas.KindEdge:
+		edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
+		if a.edges == nil {
+			a.edges = map[Edge]bool{}
+		}
+		if _, seen := a.edges[edge]; !seen {
+			a.order = append(a.order, edge)
+			a.size += edgeWireBytes
+		}
+		a.edges[edge] = e.Del
+	case deltas.KindFeature:
+		// The ring records every property delete and every non-vector
+		// write, whatever the property, so the subscription's groups
+		// filter here.
+		if _, ok := groups[e.Prop]; !ok {
+			return
+		}
+		if a.feats == nil {
+			a.feats = map[uint16]map[uint64]deltas.Entry{}
+		}
+		if a.feats[e.Prop] == nil {
+			a.feats[e.Prop] = map[uint64]deltas.Entry{}
+		}
+		a.feats[e.Prop][e.VID] = e
+		a.size += 8 + len(e.Row)
+	default:
+		return
+	}
+	a.ts, a.any = e.TS, true
+}
+
+// featureDeltas packs each group's rows in vid order. A group whose rows
+// differ in dtype or dims (the property was rewritten with another shape)
+// gets one FeatureDelta per shape, since a FeatureDelta has one.
+func (a *deltaAcc) featureDeltas(groups map[uint16]string) []*rpc.FeatureDelta {
+	props := make([]uint16, 0, len(a.feats))
+	for p := range a.feats {
+		props = append(props, p)
+	}
+	slices.SortFunc(props, func(x, y uint16) int { return strings.Compare(groups[x], groups[y]) })
+	var out []*rpc.FeatureDelta
+	for _, p := range props {
+		rows := a.feats[p]
+		vids := make([]uint64, 0, len(rows))
+		for v := range rows {
+			vids = append(vids, v)
+		}
+		slices.Sort(vids)
+		type shape struct {
+			dt   uint8
+			dims uint32
+		}
+		first := len(out)
+		byShape := map[shape]*rpc.FeatureDelta{}
+		var deleted []uint64
+		for _, v := range vids {
+			e := rows[v]
+			if e.Del {
+				deleted = append(deleted, v)
+				continue
+			}
+			k := shape{e.DType, e.Dims}
+			fd := byShape[k]
+			if fd == nil {
+				fd = &rpc.FeatureDelta{Group: groups[p], Dtype: rpc.DType(e.DType), Dims: e.Dims}
+				byShape[k] = fd
+				out = append(out, fd)
+			}
+			fd.Vids = binary.LittleEndian.AppendUint64(fd.Vids, v)
+			fd.Rows = append(fd.Rows, e.Row...)
+		}
+		if len(deleted) > 0 {
+			if len(out) == first {
+				out = append(out, &rpc.FeatureDelta{Group: groups[p]})
+			}
+			out[first].Deleted = EncodeVIDs(deleted)
+		}
+	}
+	return out
+}
+
+func topologyKind(k deltas.TopologyKind) rpc.TopologyEvent_Kind {
+	switch k {
+	case deltas.TopologySplit:
+		return rpc.TopologyEvent_SPLIT
+	case deltas.TopologyBorn:
+		return rpc.TopologyEvent_BORN
+	case deltas.TopologyMergedFrom:
+		return rpc.TopologyEvent_MERGED_FROM
+	case deltas.TopologyMergedInto:
+		return rpc.TopologyEvent_MERGED_INTO
+	}
+	return rpc.TopologyEvent_KIND_UNSPECIFIED
+}
+
+// deltaMessages turns one Since result into GraphDeltas: the data entries
+// between topology events in one, each topology event in its own, in
+// timestamp order, so a consumer sees a split exactly between the changes
+// before it and after it. prev is the closed timestamp already delivered
+// and closed where Since says everything through is delivered.
+//
+// Ring.Since never splits a timestamp, but the wire has a bound
+// (deltaBatchBytes), so a message that outgrows it is cut, even inside one
+// timestamp. A cut between timestamps promises the last one in the chunk; a
+// cut inside one keeps the previous promise, which is below it. Only the
+// last message carries closed. A topology event's timestamp is unique on
+// its partition (a split or merge is a Raft command of its own, nothing
+// else applies at it), so an event is never part of such a cut.
+//
+// With nothing to carry the result is one bare message that only advances
+// closed_ts.
+func deltaMessages(pid uint32, es []deltas.Entry, groups map[uint16]string, prev, closed uint64) []*rpc.GraphDelta {
+	var out []*rpc.GraphDelta
+	var acc deltaAcc
+	lastClosed := prev
+	emit := func(m *rpc.GraphDelta) {
+		out = append(out, m)
+		lastClosed = m.ClosedTs
+	}
+	flush := func(promise uint64) {
+		if !acc.any {
+			acc = deltaAcc{}
+			return
+		}
+		var ins, del []Edge
+		for _, e := range acc.order {
+			if acc.edges[e] {
+				del = append(del, e)
+			} else {
+				ins = append(ins, e)
+			}
+		}
+		emit(&rpc.GraphDelta{
+			Ts: acc.ts, PartitionId: pid, ClosedTs: promise,
+			Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
+			Features: acc.featureDeltas(groups),
+		})
+		acc = deltaAcc{}
+	}
+	for _, e := range es {
+		if e.Kind != deltas.KindTopology {
+			if acc.any && acc.size+entryWireBytes(e) > deltaBatchBytes-deltaFraming {
+				if e.TS != acc.ts {
+					flush(acc.ts)
+				} else {
+					flush(lastClosed)
+				}
+			}
+			acc.add(e, groups)
+			continue
+		}
+		flush(acc.ts)
+		emit(&rpc.GraphDelta{
+			Ts: e.TS, PartitionId: pid, ClosedTs: e.TS,
+			Topology: &rpc.TopologyEvent{Kind: topologyKind(e.Topo), Other: e.Other, At: e.At},
+		})
+	}
+	flush(acc.ts)
+	if len(out) == 0 {
+		return []*rpc.GraphDelta{{PartitionId: pid, ClosedTs: closed}}
+	}
+	out[len(out)-1].ClosedTs = max(out[len(out)-1].ClosedTs, closed)
+	return out
+}
+
+// SubscribeDeltas streams changes since a timestamp -- edges, the
+// subscribed feature groups' rows, split and merge events -- and stays open
+// until the client goes away. local = false (a trainer) is the merged
+// stream over every subscribed partition in the cluster, wherever it lives,
+// with a watermark (mergedDeltas); local = true (a merger asking a peer) is
+// this node's own partitions only (nodeDeltas).
+//
+// Either way every send gets deltaSendTimeout: a subscriber that stops
+// reading is dropped rather than left holding the stream's memory.
 func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Sampling_SubscribeDeltasServer) error {
 	b, err := s.bound()
 	if err != nil {
@@ -727,12 +1153,52 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 			"sampling: deltas need a managed store (managed_store: true), whose changes carry commit timestamps")
 	}
 	ctx := stream.Context()
+	kind := "merged"
+	if req.GetLocal() {
+		kind = "node"
+	}
+	send := func(m *rpc.GraphDelta) error {
+		return sendWithin(ctx, deltaSendTimeout, kind, func() error { return stream.Send(m) })
+	}
+	if req.GetLocal() {
+		return s.nodeDeltas(ctx, b, req, send)
+	}
+	return s.mergedDeltas(ctx, b, req, send)
+}
+
+// nodeGoneGrace is how long nodeDeltas keeps serving a partition this node
+// has stopped hosting before it says NOT_FOUND. A merge marks the donor
+// retiring an instant before the donor's ring records the merge event, so
+// refusing at once would end the stream just short of the one event that
+// tells a merger to stop asking for the donor.
+const nodeGoneGrace = time.Second
+
+// nodeHostCheckEvery bounds how long nodeDeltas waits on the rings before
+// looking again at which partitions it still hosts: a partition that moved
+// away goes quiet rather than waking anyone.
+const nodeHostCheckEvery = time.Second
+
+// nodeDeltas is the per-node stream: the partitions this node holds (all of
+// them when partition_ids is empty). Every GraphDelta carries closed_ts,
+// the partition's time through which everything has been delivered, so an
+// idle partition still lets a consumer's clock move. A subscriber whose
+// since_ts predates a ring gets one delta with resync set, the vid range to
+// re-read and the snapshot timestamp to re-read it from, then continues.
+//
+// A partition that leaves this node (moved, merged away) is served until
+// its ring is drained and nodeGoneGrace has passed, then the stream ends
+// NOT_FOUND, so a merger re-routes it instead of waiting on a ring that
+// will never move again.
+func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubscription, sendMsg func(*rpc.GraphDelta) error) error {
 	pids := req.GetPartitionIds()
 	if len(pids) == 0 {
 		pids = b.Local.Hosted()
 	}
+	rings := b.Deltas.Partitions()
 	for _, pid := range pids {
-		if !b.Local.Hosts(pid) {
+		// A ring outlives its partition's departure by a moment: one
+		// that is still here may hold the event saying where it went.
+		if !b.Local.Hosts(pid) && !slices.Contains(rings, pid) {
 			return status.Errorf(codes.NotFound, "sampling: partition %d is not hosted on node %d", pid, s.opts.Self)
 		}
 	}
@@ -740,50 +1206,203 @@ func (s *Service) SubscribeDeltas(req *rpc.DeltaSubscription, stream rpc.Samplin
 	for _, pid := range pids {
 		cursors[pid] = req.GetSinceTs()
 	}
-	send := func(pid uint32, es []deltas.Entry, resync bool) error {
-		var ins, del []Edge
-		var ts uint64
-		for _, e := range es {
-			edge := Edge{Seed: e.Src, Src: e.Src, Dst: e.Dst, EType: e.EType}
-			if e.Del {
-				del = append(del, edge)
-			} else {
-				ins = append(ins, edge)
-			}
-			ts = e.TS
+	// warned is the (partition, group) pairs already reported unknown, so
+	// a group nobody creates is one log line, not one per pass.
+	warned := map[string]bool{}
+	// resolve maps pid's requested groups to property ids. A group PropID
+	// cannot resolve is looked for again through the batch's own feature
+	// rows: a row's property id that has a name is the strongest evidence
+	// there is, because names reach a partition's store with (or before)
+	// the rows that use them -- down its log in a cluster, from the
+	// writer's own Ensure* on one node, carried in a split or merge
+	// command. PropID can lag that: PD's registry may have answered
+	// "absent" a moment ago for that exact name. So a row whose property
+	// names a missing group joins it directly.
+	//
+	// A row whose property nothing names is refreshed for, rate-limited
+	// per (partition, property id): an unresolvable group beside a
+	// property that is written but never named would otherwise reload the
+	// catalog on every batch, while a new id is still refreshed for at
+	// once. A batch filtered while its group is unresolved is consumed
+	// (the cursor moves past it), so a change in that window is LOST on
+	// this subscription; with names travelling with their rows, the
+	// window is a row nothing can name at all.
+	//
+	// A catalog or registry error fails the stream UNAVAILABLE rather than
+	// filtering the batch: the subscriber retries from its cursor.
+	refreshedAt := map[propRef]time.Time{}
+	resolve := func(pid uint32, es []deltas.Entry) (map[uint16]string, error) {
+		groups := map[uint16]string{}
+		if len(req.GetFeatureGroups()) == 0 {
+			return groups, nil
 		}
-		return sendWithin(ctx, deltaSendTimeout, func() error {
-			return stream.Send(&rpc.GraphDelta{
-				Ts: ts, PartitionId: pid, Inserted: EncodeEdges(ins, false), Deleted: EncodeEdges(del, false),
-				Resync: resync, SnapshotTs: b.Deltas.SnapshotTS(pid),
+		unavailable := func(err error) error {
+			return status.Errorf(codes.Unavailable, "sampling: partition %d's catalog: %v", pid, err)
+		}
+		lookup := func() ([]string, error) {
+			var missing []string
+			for _, g := range req.GetFeatureGroups() {
+				id, ok, err := b.Deltas.PropID(pid, g)
+				if err != nil {
+					return nil, unavailable(err)
+				}
+				if ok {
+					groups[id] = g
+				} else {
+					missing = append(missing, g)
+				}
+			}
+			return missing, nil
+		}
+		missing, err := lookup()
+		if err != nil || len(missing) == 0 {
+			return groups, err
+		}
+		for _, e := range es {
+			if len(missing) == 0 {
+				break
+			}
+			if e.Kind != deltas.KindFeature {
+				continue
+			}
+			if _, ok := groups[e.Prop]; ok {
+				continue
+			}
+			name, err := b.Deltas.PropName(pid, e.Prop)
+			if err != nil {
+				return nil, unavailable(err)
+			}
+			if name != "" {
+				if i := slices.Index(missing, name); i >= 0 {
+					groups[e.Prop] = name
+					missing = slices.Delete(missing, i, i+1)
+				}
+				continue
+			}
+			k := propRef{pid, e.Prop}
+			if t, ok := refreshedAt[k]; ok && time.Since(t) < deltaRefreshEvery {
+				continue
+			}
+			refreshedAt[k] = time.Now()
+			if err := b.Deltas.RefreshCatalog(pid); err != nil {
+				return nil, unavailable(err)
+			}
+			if missing, err = lookup(); err != nil {
+				return nil, err
+			}
+			// lookup knows nothing of groups joined through their rows.
+			missing = slices.DeleteFunc(missing, func(g string) bool {
+				for _, have := range groups {
+					if have == g {
+						return true
+					}
+				}
+				return false
 			})
-		})
+		}
+		for _, g := range missing {
+			if k := fmt.Sprintf("%d/%s", pid, g); !warned[k] {
+				warned[k] = true
+				log.Printf("sampling: feature group %q unknown on partition %d: its changes are not streamed", g, pid)
+			}
+		}
+		return groups, nil
 	}
+	send := func(pid uint32, es []deltas.Entry, resync bool, prev, closed uint64) error {
+		groups, err := resolve(pid, es)
+		if err != nil {
+			return err
+		}
+		msgs := deltaMessages(pid, es, groups, prev, closed)
+		for _, m := range msgs {
+			m.SnapshotTs = b.Deltas.SnapshotTS(pid)
+		}
+		if resync {
+			msgs[0].Resync = true
+			if r, ok := b.Local.Range(pid); ok {
+				hi := r.Hi
+				if hi == ^uint64(0) {
+					hi = 0 // the wire's "unbounded"
+				}
+				msgs[0].Range = &rpc.VidRange{Lo: r.Lo, Hi: hi}
+			} else {
+				msgs[0].Range = &rpc.VidRange{}
+			}
+		}
+		for _, m := range msgs {
+			if err := sendMsg(m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// undatedSent marks a partition whose undated loss has been reported,
+	// so it is not reported again on every pass.
+	undatedSent := map[uint32]bool{}
+	// goneSince is when each partition was first seen no longer hosted.
+	goneSince := map[uint32]time.Time{}
 	for {
 		progressed := false
 		for _, pid := range pids {
 			// Each Since reports a resync on its own evidence: reported
 			// again only if the ring lapped the cursor again, which is
 			// exactly when a subscriber must hear it again.
-			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatch)
+			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatchBytes)
 			if len(es) == 0 && !resync {
+				// Time moved (a close) with nothing else to say: tell the
+				// consumer, and take the new cursor, or Wait, which wakes
+				// on L, would wake at once.
+				if next > cursors[pid] {
+					if err := send(pid, nil, false, cursors[pid], next); err != nil {
+						return err
+					}
+					cursors[pid] = next
+				}
 				continue
 			}
-			progressed = true
-			if err := send(pid, es, resync); err != nil {
+			undated := resync && len(es) == 0 && b.Deltas.Ring(pid).EvictedTS() == deltas.Undated
+			if undated && undatedSent[pid] {
+				continue // already told; nothing more until a batch dates the loss
+			}
+			if err := send(pid, es, resync, cursors[pid], next); err != nil {
 				return err
 			}
+			undatedSent[pid] = undated
+			before := cursors[pid]
 			cursors[pid] = next
-			if resync && len(es) == 0 {
+			if resync && len(es) == 0 && !undated {
 				// Nothing held past the loss: continue from the loss
-				// point rather than reporting it forever.
+				// point rather than reporting it forever. An undated loss
+				// has no point to continue from; the cursor stays where
+				// it is until the next batch dates it.
 				cursors[pid] = max(cursors[pid], b.Deltas.Ring(pid).EvictedTS())
+			}
+			if len(es) > 0 || cursors[pid] != before {
+				progressed = true
 			}
 		}
 		if progressed {
 			continue
 		}
-		if err := b.Deltas.Wait(ctx, cursors); err != nil {
+		// Drained: a partition no longer hosted here has said all it will.
+		for _, pid := range pids {
+			if b.Local.Hosts(pid) {
+				delete(goneSince, pid)
+				continue
+			}
+			if t, ok := goneSince[pid]; !ok {
+				goneSince[pid] = time.Now()
+			} else if time.Since(t) >= nodeGoneGrace {
+				return status.Errorf(codes.NotFound, "sampling: partition %d is no longer hosted on node %d", pid, s.opts.Self)
+			}
+		}
+		wctx, cancel := context.WithTimeout(ctx, nodeHostCheckEvery)
+		err := b.Deltas.Wait(wctx, cursors)
+		cancel()
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 			return status.FromContextError(err).Err()
 		}
 	}

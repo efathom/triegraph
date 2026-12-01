@@ -14,6 +14,7 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -78,6 +79,12 @@ type GroupConfig struct {
 	// SnapshotEntries is how many applied entries to accumulate past the
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
+
+	// OnConfChange, if set, sees the configuration each applied
+	// membership change produces (a clone). It runs on the apply
+	// goroutine after the change is persisted: quick, and no calls back
+	// into the group.
+	OnConfChange func(*raftpb.ConfState)
 }
 
 func (c *GroupConfig) validate() error {
@@ -132,6 +139,12 @@ type Group struct {
 	waitMu  sync.Mutex
 	waiters map[uint64][]chan struct{}
 
+	// reports are a transport's failed-send reports, waiting for the
+	// loop; reportc wakes it. See report.go.
+	reportMu sync.Mutex
+	reports  []peerReport
+	reportc  chan struct{}
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -168,6 +181,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		cfg:     cfg,
 		st:      st,
 		reqc:    make(chan request),
+		reportc: make(chan struct{}, 1),
 		tick:    make(chan time.Duration, 1),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
@@ -219,6 +233,9 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		// So ConfState() answers correctly before the first conf change of
 		// this process reaches the apply loop.
 		g.state = cs
+	}
+	if rt, ok := cfg.Transport.(ReportingTransport); ok {
+		rt.SetReporter(g)
 	}
 	go g.loop()
 	return g, nil
@@ -325,7 +342,41 @@ func (g *Group) TransferLeader(target uint64) error {
 
 // Step feeds an incoming message from a peer (transport entry point).
 func (g *Group) Step(m *raftpb.Message) error {
-	return g.do(func(rn *raft.RawNode) error { return rn.Step(m) })
+	return g.do(func(rn *raft.RawNode) error {
+		if err := rn.Step(m); err != nil {
+			return err
+		}
+		if m.GetType() == raftpb.MsgAppResp && !m.GetReject() {
+			reportAppliedSnapshot(rn, m.GetFrom())
+		}
+		return nil
+	})
+}
+
+// reportAppliedSnapshot tells raft that a follower it sent a snapshot to has
+// installed it, once the follower's acknowledgement shows it.
+//
+// raft keeps a follower in StateSnapshot -- sending it nothing -- until the
+// application calls ReportSnapshot, or until the follower acknowledges an
+// index from which the log can still catch it up. Nothing here called
+// ReportSnapshot, so a follower whose snapshot was overtaken by the
+// leader's next compaction while it was being installed acknowledged an
+// index the log no longer held and was never sent anything again: it stayed
+// at that snapshot forever, and every write proposed through it timed out
+// waiting for its own apply (found by the M4-6b continual-training gate as
+// a writer hung for its whole budget after a restart). Reporting the
+// install moves the follower to probing, whose first append finds the log
+// compacted and sends a newer snapshot.
+func reportAppliedSnapshot(rn *raft.RawNode, from uint64) {
+	installed := false
+	rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+		if id == from && pr.State == tracker.StateSnapshot && pr.Match >= pr.PendingSnapshot {
+			installed = true
+		}
+	})
+	if installed {
+		rn.ReportSnapshot(from, raft.SnapshotFinish)
+	}
 }
 
 // ReadIndex issues a linearizable read barrier (spec §7.4 follower reads);
@@ -522,6 +573,8 @@ func (g *Group) loop() {
 			g.rn.Tick()
 		case req := <-g.reqc:
 			req.reply <- req.fn(g.rn)
+		case <-g.reportc:
+			g.applyReports()
 		}
 		// Drain after every tick AND every request: waiting for the next
 		// tick to persist a proposal's entries puts a TickMS-sized floor
@@ -794,6 +847,9 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	g.state = st
 	g.confVer++
 	g.mu.Unlock()
+	if fn := g.cfg.OnConfChange; fn != nil {
+		fn(proto.Clone(st).(*raftpb.ConfState))
+	}
 	return nil
 }
 

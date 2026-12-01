@@ -67,6 +67,16 @@ var (
 		Namespace: "triegraph", Name: "rpc_messages_dropped_total",
 	}, []string{"peer"})
 
+	// DeltaSubscribersDropped counts SubscribeDeltas streams dropped because
+	// the subscriber stopped taking deltas (sampling's send timeout), by
+	// stream: "merged" (a trainer) or "node" (a merger reading a peer). A
+	// dropped trainer resumes from its watermark, and resyncs if the ring
+	// lapped it meanwhile; without the count, a trainer that cannot keep
+	// up looks like one that is merely resyncing a lot.
+	DeltaSubscribersDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "triegraph", Name: "delta_subscribers_dropped_total",
+	}, []string{"stream"})
+
 	// GCPauseSeconds is a plain histogram (no labels) so it is always
 	// emitted; the label-bearing vecs above only appear once observed,
 	// which is the correct Prometheus behavior for empty label sets.
@@ -108,7 +118,7 @@ func MustRegister() {
 	registerOnce.Do(func() {
 		prometheus.MustRegister(QueryDuration, FragmentFanout, ArenaBytes,
 			RaftApplyDuration, LearnerLagTS, GCPauseSeconds,
-			RPCDuration, RPCInFlight, RPCDropped,
+			RPCDuration, RPCInFlight, RPCDropped, DeltaSubscribersDropped,
 			SSPPRDuration, SSPPRPushEdges, SSPPRWalkSteps, SSPPRRMax)
 	})
 }

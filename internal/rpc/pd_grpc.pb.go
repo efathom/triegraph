@@ -24,6 +24,8 @@ const (
 	Pd_StoreHeartbeat_FullMethodName  = "/triegraph.pd.v1.Pd/StoreHeartbeat"
 	Pd_GetDirectory_FullMethodName    = "/triegraph.pd.v1.Pd/GetDirectory"
 	Pd_RequestOperator_FullMethodName = "/triegraph.pd.v1.Pd/RequestOperator"
+	Pd_RegisterName_FullMethodName    = "/triegraph.pd.v1.Pd/RegisterName"
+	Pd_GetNames_FullMethodName        = "/triegraph.pd.v1.Pd/GetNames"
 )
 
 // PdClient is the client API for Pd service.
@@ -50,6 +52,15 @@ type PdClient interface {
 	// the partition's leader, and is subject to the one-operator-per-
 	// partition rule. Leader-only, like every other write.
 	RequestOperator(ctx context.Context, in *RequestOperatorRequest, opts ...grpc.CallOption) (*RequestOperatorResponse, error)
+	// RegisterName returns the cluster-wide id of a catalog name, allocating
+	// one on first use. Leader-only. Catalog ids used to be allocated per
+	// partition, so partitions -- and replicas of one partition -- disagreed
+	// on what an id meant; PD is the one allocator every partition can share.
+	RegisterName(ctx context.Context, in *RegisterNameRequest, opts ...grpc.CallOption) (*RegisterNameResponse, error)
+	// GetNames returns every registered name. Leader-only, behind a read
+	// barrier, so it is never older than a RegisterName that has already
+	// answered.
+	GetNames(ctx context.Context, in *GetNamesRequest, opts ...grpc.CallOption) (*GetNamesResponse, error)
 }
 
 type pdClient struct {
@@ -110,6 +121,26 @@ func (c *pdClient) RequestOperator(ctx context.Context, in *RequestOperatorReque
 	return out, nil
 }
 
+func (c *pdClient) RegisterName(ctx context.Context, in *RegisterNameRequest, opts ...grpc.CallOption) (*RegisterNameResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RegisterNameResponse)
+	err := c.cc.Invoke(ctx, Pd_RegisterName_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pdClient) GetNames(ctx context.Context, in *GetNamesRequest, opts ...grpc.CallOption) (*GetNamesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetNamesResponse)
+	err := c.cc.Invoke(ctx, Pd_GetNames_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PdServer is the server API for Pd service.
 // All implementations must embed UnimplementedPdServer
 // for forward compatibility.
@@ -134,6 +165,15 @@ type PdServer interface {
 	// the partition's leader, and is subject to the one-operator-per-
 	// partition rule. Leader-only, like every other write.
 	RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error)
+	// RegisterName returns the cluster-wide id of a catalog name, allocating
+	// one on first use. Leader-only. Catalog ids used to be allocated per
+	// partition, so partitions -- and replicas of one partition -- disagreed
+	// on what an id meant; PD is the one allocator every partition can share.
+	RegisterName(context.Context, *RegisterNameRequest) (*RegisterNameResponse, error)
+	// GetNames returns every registered name. Leader-only, behind a read
+	// barrier, so it is never older than a RegisterName that has already
+	// answered.
+	GetNames(context.Context, *GetNamesRequest) (*GetNamesResponse, error)
 	mustEmbedUnimplementedPdServer()
 }
 
@@ -158,6 +198,12 @@ func (UnimplementedPdServer) GetDirectory(context.Context, *GetDirectoryRequest)
 }
 func (UnimplementedPdServer) RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RequestOperator not implemented")
+}
+func (UnimplementedPdServer) RegisterName(context.Context, *RegisterNameRequest) (*RegisterNameResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterName not implemented")
+}
+func (UnimplementedPdServer) GetNames(context.Context, *GetNamesRequest) (*GetNamesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNames not implemented")
 }
 func (UnimplementedPdServer) mustEmbedUnimplementedPdServer() {}
 func (UnimplementedPdServer) testEmbeddedByValue()            {}
@@ -270,6 +316,42 @@ func _Pd_RequestOperator_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Pd_RegisterName_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterNameRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PdServer).RegisterName(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pd_RegisterName_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PdServer).RegisterName(ctx, req.(*RegisterNameRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Pd_GetNames_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNamesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PdServer).GetNames(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pd_GetNames_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PdServer).GetNames(ctx, req.(*GetNamesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Pd_ServiceDesc is the grpc.ServiceDesc for Pd service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -296,6 +378,14 @@ var Pd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RequestOperator",
 			Handler:    _Pd_RequestOperator_Handler,
+		},
+		{
+			MethodName: "RegisterName",
+			Handler:    _Pd_RegisterName_Handler,
+		},
+		{
+			MethodName: "GetNames",
+			Handler:    _Pd_GetNames_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

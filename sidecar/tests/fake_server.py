@@ -32,7 +32,9 @@ class Scripted(pbg.SamplingServicer):
         self.fail = None          # (StatusCode, message, times) or None
         self.refresh_ts = 100
         self.rows = {}            # group -> {vid: np.ndarray row}
-        self.remote_partitions = set()
+        self.origins = {}         # vid -> (partition_id, snapshot_ts); default (1, 100)
+        self.deltas = []          # GraphDeltas SubscribeDeltas streams
+        self.delta_fail = None    # (StatusCode, message): abort after the deltas
         self.calls = []
 
     def SampleNeighbors(self, request, context):
@@ -53,15 +55,22 @@ class Scripted(pbg.SamplingServicer):
         vids = np.frombuffer(request.vids, dtype="<u8")
         if request.group not in self.rows:
             context.abort(grpc.StatusCode.NOT_FOUND, f"no such feature group {request.group!r}")
+        by_origin = {}
         for v in vids:
-            if v in self.remote_partitions:
-                context.abort(grpc.StatusCode.UNIMPLEMENTED, "features for a partition this node does not hold")
-        present = [v for v in vids if v in self.rows[request.group]]
-        if not present:
-            return
-        rows = np.stack([self.rows[request.group][v] for v in present])
-        yield pb.FeatureBlock(tensor=rows.tobytes(), dtype=pb.FP32 if rows.dtype == np.float32 else pb.FP16,
-                              rows=len(present), dims=rows.shape[1], vids=encode_vids(present))
+            if v in self.rows[request.group]:
+                by_origin.setdefault(self.origins.get(int(v), (1, 100)), []).append(v)
+        for (pid, ts), present in by_origin.items():
+            rows = np.stack([self.rows[request.group][v] for v in present])
+            yield pb.FeatureBlock(tensor=rows.tobytes(), dtype=pb.FP32 if rows.dtype == np.float32 else pb.FP16,
+                                  rows=len(present), dims=rows.shape[1], vids=encode_vids(present),
+                                  partition_id=pid, snapshot_ts=ts)
+
+    def SubscribeDeltas(self, request, context):
+        self.calls.append(("subscribe", request))
+        for d in self.deltas:
+            yield d
+        if self.delta_fail:
+            context.abort(*self.delta_fail)
 
 
 def start(servicer):

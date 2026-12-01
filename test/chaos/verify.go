@@ -39,10 +39,12 @@ func appliedIndex(x *kv.Txn, pid uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(v) != 8 {
-		return 0, fmt.Errorf("chaos: applied-index row is %d bytes, want 8", len(v))
+	// 8 bytes before the partition recorded its newest store timestamp,
+	// 16 (index || timestamp) since; the index is the first 8 either way.
+	if len(v) != 8 && len(v) != 16 {
+		return 0, fmt.Errorf("chaos: applied-index row is %d bytes, want 8 or 16", len(v))
 	}
-	return binary.BigEndian.Uint64(v), nil
+	return binary.BigEndian.Uint64(v[:8]), nil
 }
 
 // StoreDigest opens a node's data directory and summarises one partition.

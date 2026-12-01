@@ -42,7 +42,11 @@ type Transport struct {
 	reg  *Registry
 	opts TransportOptions
 
-	queues map[uint64]chan *GroupMessage
+	queues map[uint64]chan *queued
+	// groups are the adapters ForGroup handed out, so an ack naming a
+	// group can reach that group's reporter.
+	groupsMu sync.Mutex
+	groups   map[uint64]*groupTransport
 	stop   chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
@@ -76,7 +80,8 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 	t := &Transport{
 		reg:    reg,
 		opts:   opts,
-		queues: map[uint64]chan *GroupMessage{},
+		queues: map[uint64]chan *queued{},
+		groups: map[uint64]*groupTransport{},
 		stop:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -85,7 +90,7 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 	// is check this and park.
 	t.paused.Store(paused)
 	for _, id := range reg.IDs() {
-		q := make(chan *GroupMessage, opts.QueueDepth)
+		q := make(chan *queued, opts.QueueDepth)
 		t.queues[id] = q
 		t.wg.Add(1)
 		go t.sendLoop(id, q)
@@ -98,25 +103,77 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 // raftx.Transport is Send(msgs) with no group parameter — the group is known
 // at wiring time, not per call — so the tag is attached here rather than by
 // widening an interface that is already verified.
+//
+// It is a raftx.ReportingTransport: a message it fails to deliver is
+// reported back to the group (see failed).
 func (t *Transport) ForGroup(group uint64) raftx.Transport {
-	return groupTransport{t: t, group: group}
+	g := &groupTransport{t: t, group: group}
+	t.groupsMu.Lock()
+	t.groups[group] = g
+	t.groupsMu.Unlock()
+	return g
 }
 
 type groupTransport struct {
 	t     *Transport
 	group uint64
+	rep   atomic.Pointer[raftx.Reporter]
 }
 
-func (g groupTransport) Send(msgs []*raftpb.Message) { g.t.send(g.group, msgs) }
+func (g *groupTransport) Send(msgs []*raftpb.Message) { g.t.send(g, msgs) }
+
+// SetReporter implements raftx.ReportingTransport.
+func (g *groupTransport) SetReporter(r raftx.Reporter) { g.rep.Store(&r) }
+
+func (g *groupTransport) reporter() raftx.Reporter {
+	if r := g.rep.Load(); r != nil {
+		return *r
+	}
+	return nil
+}
+
+// queued is one message waiting for its peer's stream, with what a failed
+// send must report.
+type queued struct {
+	gm   *GroupMessage
+	snap bool // a MsgSnap: its loss is reported as a snapshot failure
+	from *groupTransport
+}
+
+// failed reports undelivered messages to their groups, as etcd's own
+// transport does. raft keeps a follower it sent a snapshot to in
+// StateSnapshot, sending it nothing, until the snapshot is reported, so a
+// snapshot lost here unreported leaves that follower behind for good. Any
+// other message raft retransmits on its own; it is reported only when the
+// peer itself is unreachable (unreachable), which moves a replicating
+// follower back to probing. Reports are non-blocking (raftx queues them),
+// which matters because send runs on the group's own loop goroutine.
+func (t *Transport) failed(peer uint64, qs []*queued, unreachable bool) {
+	told := map[*groupTransport]bool{}
+	for _, q := range qs {
+		r := q.from.reporter()
+		if r == nil {
+			continue
+		}
+		if unreachable && !told[q.from] {
+			told[q.from] = true
+			r.ReportUnreachable(peer)
+		}
+		if q.snap {
+			r.ReportSnapshotFailure(peer)
+		}
+	}
+}
 
 // send enqueues messages, dropping any it cannot place immediately.
 //
 // This runs on the group's loop goroutine. It must not block: that goroutine
 // also services Propose, Step and every Ready, so a Send that waits on a
 // slow peer stops the whole partition.
-func (t *Transport) send(group uint64, msgs []*raftpb.Message) {
+func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 	for _, m := range msgs {
 		to := m.GetTo()
+		item := &queued{snap: m.GetType() == raftpb.MsgSnap, from: from}
 		q, ok := t.queues[to]
 		if !ok {
 			// Either an unknown peer, or addressed to this node. The
@@ -130,19 +187,24 @@ func (t *Transport) send(group uint64, msgs []*raftpb.Message) {
 			// missing queue means "not in the topology", and the
 			// message is dropped and counted for raft to retransmit.
 			t.drop(to)
+			t.failed(to, []*queued{item}, true)
 			continue
 		}
 		b, err := proto.Marshal(m)
 		if err != nil {
 			t.drop(to)
+			t.failed(to, []*queued{item}, false)
 			continue
 		}
+		item.gm = &GroupMessage{Group: from.group, Msg: b}
 		select {
-		case q <- &GroupMessage{Group: group, Msg: b}:
+		case q <- item:
 		default:
-			// Queue full. Safe: raft retransmits anything unacknowledged.
-			// Costly and invisible without the metric, hence the counter.
+			// Queue full. Safe: raft retransmits anything unacknowledged
+			// (a snapshot once it is reported). Costly and invisible
+			// without the metric, hence the counter.
 			t.drop(to)
+			t.failed(to, []*queued{item}, false)
 		}
 	}
 }
@@ -165,10 +227,26 @@ func (t *Transport) dropN(peer uint64, n uint64) {
 	}
 }
 
+// sent reports each snapshot in a batch the stream accepted as sent
+// (SnapshotFinish), etcd rafthttp's model: from here raft probes the
+// follower rather than waiting on it, so a snapshot lost after the write
+// returned -- the peer died mid-transfer, the connection reset -- costs a
+// rejected probe and a fresh snapshot, not a follower left behind.
+func (t *Transport) sent(peer uint64, items []*queued) {
+	for _, q := range items {
+		if !q.snap {
+			continue
+		}
+		if r := q.from.reporter(); r != nil {
+			r.ReportSnapshotFinish(peer)
+		}
+	}
+}
+
 // sendLoop owns one peer's stream. It coalesces everything queued into one
 // batch per flush, which is the point of sharing a queue across groups: a
 // node with 64 partitions sends one frame per heartbeat interval, not 64.
-func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
+func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 	defer t.wg.Done()
 	var stream *peerStream
 	defer func() {
@@ -189,30 +267,35 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 			}
 			continue
 		}
-		var first *GroupMessage
+		var first *queued
 		select {
 		case <-t.stop:
 			return
 		case first = <-q:
 		}
 
-		batch := &RaftBatch{From: t.reg.Self(), Msgs: []*GroupMessage{first}}
+		items := []*queued{first}
 		// Drain whatever else is already waiting. Non-blocking: this is a
 		// coalescing pass, not a wait for more work.
 	drain:
-		for len(batch.Msgs) < t.opts.BatchMax {
+		for len(items) < t.opts.BatchMax {
 			select {
 			case m := <-q:
-				batch.Msgs = append(batch.Msgs, m)
+				items = append(items, m)
 			default:
 				break drain
 			}
+		}
+		batch := &RaftBatch{From: t.reg.Self(), Msgs: make([]*GroupMessage, len(items))}
+		for i, it := range items {
+			batch.Msgs[i] = it.gm
 		}
 
 		if stream == nil {
 			stream = t.openStream(peer)
 			if stream == nil {
 				t.dropN(peer, uint64(len(batch.Msgs)))
+				t.failed(peer, items, true)
 				continue
 			}
 		}
@@ -223,7 +306,10 @@ func (t *Transport) sendLoop(peer uint64, q chan *GroupMessage) {
 			stream.close()
 			stream = nil
 			t.dropN(peer, uint64(len(batch.Msgs)))
+			t.failed(peer, items, true)
+			continue
 		}
+		t.sent(peer, items)
 	}
 }
 
@@ -286,6 +372,19 @@ func (t *Transport) readAcks(peer uint64, s *peerStream) {
 		if e := ack.GetError(); e != "" {
 			log.Printf("rpc: node %d reports: %s", peer, e)
 		}
+		// A snapshot the peer refused never reached its group there; the
+		// sender's raft must hear so, or it waits on it for good.
+		for _, group := range ack.GetRefusedSnapshots() {
+			t.groupsMu.Lock()
+			g := t.groups[group]
+			t.groupsMu.Unlock()
+			if g == nil {
+				continue
+			}
+			if r := g.reporter(); r != nil {
+				r.ReportSnapshotFailure(peer)
+			}
+		}
 	}
 }
 
@@ -305,7 +404,7 @@ func (t *Transport) dropped() uint64 { return t.drops.Load() }
 
 // queueFor exposes a peer's queue so a test can observe what was enqueued
 // without a live peer on the other end.
-func (t *Transport) queueFor(peer uint64) chan *GroupMessage { return t.queues[peer] }
+func (t *Transport) queueFor(peer uint64) chan *queued { return t.queues[peer] }
 
 // newPausedTransport builds a transport whose send loops are parked before
 // they start, so a test can fill a queue and then look at it without racing

@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/raftdb"
@@ -38,6 +39,14 @@ type Node struct {
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
+	// afterSealHook, when set (tests only), runs in Merge between the
+	// donor's seal and the merge proposal: the window in which a merge can
+	// become invalid after it has sealed.
+	afterSealHook func()
+
+	// unsealLogged holds the seals whose "acceptor retired without
+	// absorbing it" message has been logged, so a retry does not repeat it.
+	unsealLogged sync.Map // sealKey -> struct{}
 
 	// serveErr records how the gRPC server exited. Serve returns non-nil on
 	// Stop (called by Close) as well as on real failures, so this is
@@ -49,6 +58,13 @@ type Node struct {
 	// nil means no PD, which is legal for a single-partition cluster and
 	// refused for a larger one — see commitTS.
 	pd atomic.Pointer[pd.Client]
+	// tsFn, when set, stands in for PD as the timestamp source. A test
+	// seam: it lets a test count and shape allocations.
+	tsFn atomic.Pointer[func(context.Context) (uint64, error)]
+	// loops counts the closer, the seal sweeper and the goroutines they
+	// start, every one of which reads the data store: Close waits for them
+	// before closing it.
+	loops sync.WaitGroup
 	// localTS is the single-partition fallback when there is no PD. It
 	// orders writes within one partition and nowhere else, which is
 	// exactly the scope commitTS allows it.
@@ -65,6 +81,8 @@ type Node struct {
 	// wholesale. Guarded by mu. See OnApply and OnSnapshotInstall.
 	listeners        []ApplyListener
 	installListeners []func(pid uint32, ts uint64)
+	// dropListeners hear of a partition this node stops hosting for good.
+	dropListeners []func(pid uint32)
 
 	mu     sync.RWMutex
 	groups map[uint32]*raftx.Group
@@ -82,6 +100,10 @@ type Node struct {
 	// price of making read-then-write closures sound; TiKV pays it as
 	// per-key latches, which is finer-grained and much more machinery.
 	writeMu map[uint32]*sync.Mutex
+	// newest is each partition's L, the newest store timestamp it has
+	// applied, mirrored from its applied state; see newestTS. Managed
+	// stores only.
+	newest map[uint32]uint64
 
 	closeOnce sync.Once
 }
@@ -99,6 +121,7 @@ func Open(cfg Config) (*Node, error) {
 		cfg:     cfg,
 		groups:  map[uint32]*raftx.Group{},
 		writeMu: map[uint32]*sync.Mutex{},
+		newest:  map[uint32]uint64{},
 		gcOff:   make(chan struct{}),
 	}
 
@@ -119,6 +142,10 @@ func Open(cfg Config) (*Node, error) {
 	// existing data stamps new writes underneath it, where no current read
 	// can see them.
 	n.localTS.Store(n.data.MaxVersion())
+	// Before anything can open a catalog on the store: see unlinkedNames.
+	if needsPDNames(cfg) {
+		catalog.UseAllocator(n.data, unlinkedNames{})
+	}
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		return fail(err)
 	}
@@ -226,6 +253,8 @@ func Open(cfg Config) (*Node, error) {
 		horizon = 10 * time.Minute
 	}
 	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
+	n.runCloser(n.gcOff, cfg.CloseInterval)
+	n.runSealSweeper(n.gcOff, cfg.SealTimeout)
 	// The value-log janitor was written but never started: nothing called
 	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
 	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.
@@ -233,12 +262,43 @@ func Open(cfg Config) (*Node, error) {
 	return n, nil
 }
 
-// ApplyListener observes applied batches: the partition, the store
-// timestamp the batch landed at (the log index on an unmanaged store, so
-// it still orders within a partition), and the ops. A split or merge
-// reports the rows it moved as inserts under the receiving partition and
-// deletes under the giving one.
-type ApplyListener func(pid uint32, storeTS uint64, ops []kv.Op)
+// TopologyKind says which side of a split or merge an event reports.
+type TopologyKind uint8
+
+const (
+	TopologySplit      TopologyKind = iota + 1 // on the parent: Other = new pid, At = split vid
+	TopologyBorn                               // on the child:  Other = parent,  At = split vid
+	TopologyMergedFrom                         // on the acceptor: Other = donor
+	TopologyMergedInto                         // on the donor:    Other = acceptor
+)
+
+// Topology is a split or merge as a listener sees it: which partitions
+// are related and where, never the rows that moved. Rows move by copy
+// under a new partition id, so mirroring them as ops would hand a
+// consumer thousands of events that change no edge in the graph.
+type Topology struct {
+	Kind  TopologyKind
+	Other uint32
+	At    uint64
+}
+
+// ApplyEvent is one applied batch on one partition.
+type ApplyEvent struct {
+	PID uint32
+	// TS is the store timestamp the batch landed at (the log index on an
+	// unmanaged store, so it still orders within a partition).
+	TS uint64
+	// Ops is nil for a topology or close event.
+	Ops []kv.Op
+	// NewestTS is the partition's L after this batch: time on it has
+	// reached this value. Zero on an unmanaged store.
+	NewestTS uint64
+	// Topology is set for split and merge events only.
+	Topology *Topology
+}
+
+// ApplyListener observes applied batches.
+type ApplyListener func(ApplyEvent)
 
 // OnApply registers a listener. It runs on the group's apply goroutine,
 // after the batch is durable and before the next entry applies, so it
@@ -261,6 +321,25 @@ func (n *Node) OnSnapshotInstall(fn func(pid uint32, ts uint64)) {
 	n.installListeners = append(n.installListeners, fn)
 }
 
+// OnPartitionDropped registers a listener for a partition this node stops
+// serving: a merged-away donor once its retention ends (its group stopped,
+// its rows dropped), or a replica moved off this node (its group idle).
+// Quick, and no calls back into the node.
+func (n *Node) OnPartitionDropped(fn func(pid uint32)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.dropListeners = append(n.dropListeners, fn)
+}
+
+func (n *Node) notifyDropped(pid uint32) {
+	n.mu.RLock()
+	ls := n.dropListeners
+	n.mu.RUnlock()
+	for _, fn := range ls {
+		fn(pid)
+	}
+}
+
 func (n *Node) notifyInstalled(pid uint32, ts uint64) {
 	n.mu.RLock()
 	ls := n.installListeners
@@ -270,9 +349,15 @@ func (n *Node) notifyInstalled(pid uint32, ts uint64) {
 	}
 }
 
-// notifyApplied tells every listener about a landed batch. ts is the
-// store timestamp, or the log index where the store has none.
+// notifyApplied tells every listener about a landed batch. It must run
+// after the batch's L is set, so the event's NewestTS covers the batch.
 func (n *Node) notifyApplied(pid uint32, storeTS, index uint64, ops []kv.Op) {
+	n.emit(pid, storeTS, index, ops, nil)
+}
+
+// emit builds and delivers one event. storeTS is the store timestamp, or
+// the log index where the store has none.
+func (n *Node) emit(pid uint32, storeTS, index uint64, ops []kv.Op, topo *Topology) {
 	n.mu.RLock()
 	ls := n.listeners
 	n.mu.RUnlock()
@@ -283,8 +368,11 @@ func (n *Node) notifyApplied(pid uint32, storeTS, index uint64, ops []kv.Op) {
 	if ts == 0 {
 		ts = index
 	}
+	// A failed read leaves NewestTS at zero: "no promise", the safe side.
+	l, _ := n.newestTS(pid)
+	ev := ApplyEvent{PID: pid, TS: ts, Ops: ops, NewestTS: l, Topology: topo}
 	for _, fn := range ls {
-		fn(pid, ts, ops)
+		fn(ev)
 	}
 }
 
@@ -317,6 +405,27 @@ func (n *Node) IsLearner(pid uint32) bool {
 	return contains(g.ConfState().GetLearners(), n.cfg.NodeID)
 }
 
+// RemovedFrom reports whether pid's group runs here but its configuration
+// no longer includes this node: the replica was moved away. An empty
+// configuration (a learner not yet added) is not a removal.
+func (n *Node) RemovedFrom(pid uint32) bool {
+	g, err := n.group(pid)
+	if err != nil {
+		return false
+	}
+	cs := g.ConfState()
+	if len(cs.GetVoters()) == 0 && len(cs.GetLearners()) == 0 {
+		return false
+	}
+	return !isMember(cs, n.cfg.NodeID)
+}
+
+// isMember reports whether id is in cs in any role, joint halves included.
+func isMember(cs *raftpb.ConfState, id uint64) bool {
+	return contains(cs.GetVoters(), id) || contains(cs.GetVotersOutgoing(), id) ||
+		contains(cs.GetLearners(), id) || contains(cs.GetLearnersNext(), id)
+}
+
 func (n *Node) startGroup(pid uint32, p Partition) error {
 	st, err := n.raft.Storage(uint64(pid))
 	if err != nil {
@@ -328,10 +437,13 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	}
 	// The applied index comes from kvdb, not from the Raft store: see
 	// readAppliedIndex. raftdb's copy can be ahead after a crash.
-	applied, err := n.readAppliedIndex(pid)
+	applied, newest, err := n.readAppliedState(pid)
 	if err != nil {
 		return err
 	}
+	// L is loaded with the index, before the group can apply anything
+	// against it.
+	n.setNewestTS(pid, newest)
 	g, err := raftx.StartGroup(raftx.GroupConfig{
 		PartitionID: uint64(pid),
 		Self:        n.cfg.NodeID,
@@ -347,6 +459,15 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
 		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
 		SnapshotEntries: n.cfg.SnapshotEntries,
+		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
+		// gets no more entries, so what it keeps for subscribers -- its
+		// delta ring -- is dead weight. The group itself stays: it holds
+		// the log and applied state a later re-add resumes from.
+		OnConfChange: func(cs *raftpb.ConfState) {
+			if !isMember(cs, n.cfg.NodeID) {
+				n.notifyDropped(pid)
+			}
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)
@@ -439,6 +560,9 @@ func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
 	if !n.data.Managed() {
 		return 0, nil
 	}
+	if f := n.tsFn.Load(); f != nil {
+		return (*f)(ctx)
+	}
 	if c := n.pd.Load(); c != nil {
 		return c.Timestamp(ctx)
 	}
@@ -447,7 +571,90 @@ func (n *Node) commitTS(ctx context.Context, pid uint32) (uint64, error) {
 			"cluster: partition %d: a managed multi-partition cluster needs PD for "+
 				"commit timestamps; a local counter does not order across partitions", pid)
 	}
+	// Raised to the partition's L first. The counter is per node, and a
+	// replica that has applied another node's writes would otherwise keep
+	// stamping below them, have every proposal refused as stale, and climb
+	// out one increment per round trip. L is what this replica has
+	// applied, so after the refusal it reports (ProposeWait returns after
+	// the local apply) the next stamp is above the L that refused it.
+	l, err := n.newestTS(pid)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		cur := n.localTS.Load()
+		if cur >= l || n.localTS.CompareAndSwap(cur, l) {
+			break
+		}
+	}
 	return n.localTS.Add(1), nil
+}
+
+// staleRetries counts proposals refused as stale and re-proposed at a
+// fresh timestamp; see StaleRetries.
+var staleRetries atomic.Uint64
+
+// StaleRetries is how many proposals, process-wide, were refused with
+// ErrStaleTimestamp and retried. A test that means to exercise the
+// ordering rule checks it moved: passing because nothing raced proves
+// nothing.
+func StaleRetries() uint64 { return staleRetries.Load() }
+
+// proposeFresh allocates a store timestamp, proposes the command encode
+// builds at it, and waits for this node's apply. On ErrStaleTimestamp --
+// another proposer's later-allocated timestamp reached the log first --
+// it allocates a fresh one and proposes again, until ctx ends.
+//
+// A fresh timestamp is the whole remedy. PD allocates at the point of
+// use and monotonically, so a timestamp taken after the refusal is above
+// the L that refused it; one retry normally suffices, and no backoff is
+// needed because nothing is contended but the ordering. Every proposer of
+// a timestamped command comes through here (Write via writeOnce), so the
+// verdict never reaches a caller except as the cause of a context ending.
+//
+// On an unmanaged store commitTS is zero, the rule does not apply, and
+// this is one ProposeWait.
+func (n *Node) proposeFresh(ctx context.Context, pid uint32, encode func(ts uint64) ([]byte, error)) error {
+	return n.proposeFreshFrom(ctx, pid, 0, encode)
+}
+
+// proposeFreshFrom is proposeFresh with a timestamp already allocated
+// (first, 0 for none) for the first attempt: a caller closing many
+// partitions at once takes one and shares it. A stale verdict allocates
+// afresh, as always.
+func (n *Node) proposeFreshFrom(ctx context.Context, pid uint32, first uint64, encode func(ts uint64) ([]byte, error)) error {
+	g, err := n.group(pid)
+	if err != nil {
+		return err
+	}
+	for {
+		ts := first
+		first = 0
+		if ts == 0 {
+			var err error
+			if ts, err = n.commitTS(ctx, pid); err != nil {
+				return err
+			}
+		}
+		b, err := encode(ts)
+		if err != nil {
+			return err
+		}
+		err = g.ProposeWait(ctx, b)
+		if !errors.Is(err, ErrStaleTimestamp) {
+			return err
+		}
+		staleRetries.Add(1)
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("%w (giving up: %v)", err, cerr)
+		}
+	}
+}
+
+// hasTimestampSource reports whether commitTS can answer: PD is linked, or
+// at most one partition is hosted and the local counter is sound.
+func (n *Node) hasTimestampSource() bool {
+	return n.tsFn.Load() != nil || n.pd.Load() != nil || n.partitionCount() <= 1
 }
 
 // partitionCount is how many partitions this node hosts.
@@ -488,8 +695,7 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 }
 
 func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error) error {
-	g, err := n.group(pid)
-	if err != nil {
+	if _, err := n.group(pid); err != nil {
 		return err
 	}
 	// Held across Simulate AND the propose. That excludes writers on THIS
@@ -521,15 +727,29 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 	if err := n.requireUnsealed(pid); err != nil {
 		return err
 	}
-	ts, err := n.commitTS(ctx, pid)
-	if err != nil {
+	// The names this node has learned and pid's log may not carry yet go
+	// in the same batch as the rows, so no replica can apply a row whose
+	// id it cannot name: the name row and the row land together, through
+	// the log, on every replica. Only once the entry commits are they
+	// marked carried; a failed or conflicting batch landed neither.
+	names, carried := catalog.Unlogged(n.data, pid)
+	if len(names) > 0 {
+		ops = append(names, ops...)
+	}
+	// A stale refusal re-proposes the SAME ops and reads at a fresh
+	// timestamp, without re-running fn: the refused entry applied nothing
+	// and checked nothing, and the reads are checked again, at apply, for
+	// the new entry. A conflict is a different verdict, returned to Write,
+	// which re-runs fn.
+	if err := n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		return encodeCheckedBatch(pid, ops, reads, ts)
+	}); err != nil {
 		return err
 	}
-	b, err := encodeCheckedBatch(pid, ops, reads, ts)
-	if err != nil {
-		return err
+	if carried != nil {
+		carried()
 	}
-	return g.ProposeWait(ctx, b)
+	return nil
 }
 
 // WriteTxn replicates a transactional step as a COMMAND rather than as its
@@ -553,21 +773,19 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 // verdict, not a fault: every replica reaches it identically from the same
 // bytes.
 func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) error {
-	g, err := n.group(pid)
-	if err != nil {
-		return err
-	}
-	// The store version, chosen here so every replica lands the rows at
-	// the same one. Distinct from the Percolator commit_ts the command may
-	// also carry.
-	if c.StoreTs, err = n.commitTS(ctx, pid); err != nil {
-		return err
-	}
-	b, err := proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
-	if err != nil {
-		return err
-	}
-	return g.ProposeWait(ctx, b)
+	// The store version, chosen per attempt so every replica lands the rows
+	// at the same one, and fresh on a stale refusal. Distinct from the
+	// Percolator commit_ts the command may also carry, which is the
+	// transaction's and never changes here.
+	//
+	// Only internal/txn's own keyspace (TagTxnLock, TagTxnData,
+	// TagTxnWrite, the GC safe point) is written through here; graph rows
+	// go through Write. That matters to the delta stream, which sees graph
+	// rows only.
+	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+		c.StoreTs = ts
+		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
+	})
 }
 
 // Read runs fn against the local data store at the latest local state.
@@ -714,6 +932,11 @@ func (n *Node) Close() error {
 		for _, g := range groups {
 			g.Stop()
 		}
+		// The closer, the sweeper and their goroutines read the data
+		// store through ViewAt: let them finish (gcOff is closed and the
+		// groups stopped, so every proposal they wait on has returned)
+		// before it is closed under them.
+		n.loops.Wait()
 		if n.tr != nil {
 			n.tr.Close()
 		}

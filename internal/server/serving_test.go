@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,16 +24,25 @@ import (
 // leader elected.
 func singleClusterNode(t *testing.T) *cluster.Node {
 	t.Helper()
+	return singleClusterNodeWith(t, nil)
+}
+
+func singleClusterNodeWith(t *testing.T, tweak func(*cluster.Config)) *cluster.Node {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	addr := lis.Addr().String()
-	cn, err := cluster.Open(cluster.Config{
+	cfg := cluster.Config{
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
 		RaftDir: t.TempDir(), DataDir: t.TempDir(),
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
-	})
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	cn, err := cluster.Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,12 +205,12 @@ func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
 	if ref, _, err := s.Refs(ctx, 1, "name", []uint64{1}); err != nil || ref.GetRows() != 0 || ref.GetLength() != 0 {
 		t.Errorf("a string property served as a feature group: %v, %v", ref, err)
 	}
-	if err := s.Bytes(ctx, "name", []uint64{1}, func(*rpc.FeatureBlock) error { return nil }); err == nil {
+	if err := s.Bytes(ctx, "name", []uint64{1}, false, func(*rpc.FeatureBlock) error { return nil }); err == nil {
 		t.Error("Bytes for a group no partition has succeeded")
 	}
 
 	var blocks []*rpc.FeatureBlock
-	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, func(b *rpc.FeatureBlock) error {
+	if err := s.Bytes(ctx, "emb", []uint64{2, 3}, false, func(b *rpc.FeatureBlock) error {
 		blocks = append(blocks, b)
 		return nil
 	}); err != nil {
@@ -207,6 +218,10 @@ func TestServingBuildsFeatureGroupsFromVectorProperties(t *testing.T) {
 	}
 	if len(blocks) != 1 || blocks[0].GetRows() != 2 || len(blocks[0].GetTensor()) != 16 {
 		t.Fatalf("blocks = %v", blocks)
+	}
+	if blocks[0].GetPartitionId() != 1 || blocks[0].GetSnapshotTs() != s.SnapshotTS(1) {
+		t.Errorf("block names partition %d at ts %d, want partition 1 at its snapshot %d",
+			blocks[0].GetPartitionId(), blocks[0].GetSnapshotTs(), s.SnapshotTS(1))
 	}
 	if f := math.Float32frombits(binary.LittleEndian.Uint32(blocks[0].GetTensor()[8:12])); f != 3 {
 		t.Errorf("Bytes row 1 = %v, want 3", f)
@@ -235,4 +250,143 @@ func outDegree(smp sampling.LocalSampler, v uint64) int {
 	d := 0
 	smp.Run(v, func(n int, _ func(int) (uint64, uint16)) { d = n })
 	return d
+}
+
+// A merge widens a partition with rows that name properties only the
+// donor's catalog knew. A Serving that already served the acceptor holds
+// the catalog it opened with; it must pick up the carried names, build the
+// donor's vector group from them, and never hand a carried id to a new name.
+func TestAMergeReachesALiveServingsCatalog(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cat1, err := catalog.Open(cn.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat1.EnsureProp("name"); err != nil {
+		t.Fatal(err)
+	}
+	write := func(pid uint32, vid uint64, prop uint16, val exec.Value) {
+		t.Helper()
+		if err := cn.Write(ctx, pid, func(x *kv.Txn) error {
+			if err := x.CreateVertex(pid, vid, []uint16{7}); err != nil {
+				return err
+			}
+			return x.Set(kv.VertexPropKey(pid, vid, prop), exec.EncodeValue(val))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1, 10, 1, exec.Str("a"))
+	write(1, 60, 1, exec.Str("b"))
+	if err := cn.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	for cn.LeaderID(2) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: t.TempDir()})
+	defer s.Close()
+	// Serve the acceptor now: its catalog is opened here, before the merge.
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// The donor creates a vector property the acceptor has never heard of.
+	cat2, _ := catalog.Open(cn.Store(), 2)
+	emb, err := cat2.EnsureProp("emb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(2, 70, emb, exec.Vector32([]float32{7, 7}))
+	write(2, 80, emb, exec.Vector32([]float32{8, 8}))
+
+	if err := cn.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Refresh(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := s.Bytes(ctx, "emb", []uint64{70, 80}, false, func(b *rpc.FeatureBlock) error {
+		rows += int(b.GetRows())
+		return nil
+	}); err != nil || rows != 2 {
+		t.Fatalf("after the merge GetFeatures returned %d rows, %v; want the donor's 2", rows, err)
+	}
+
+	node, err := s.Partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := node.Catalog().EnsureProp("brand-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh <= emb {
+		t.Errorf("a new property got id %d, at or below the carried id %d", fresh, emb)
+	}
+	if got := node.Catalog().PropName(emb); got != "emb" {
+		t.Errorf("the donor's id %d now names %q", emb, got)
+	}
+}
+
+// A caller waiting behind another's rebuild of the same partition gives up
+// when its own context ends: a rebuild can wait on Settle (a raft round
+// trip, or a partition without quorum) and must not hold every sampler,
+// feature pull and refresh of that partition past their deadlines.
+func TestAWaitForARebuildInProgressHonoursTheContext(t *testing.T) {
+	cn := singleClusterNode(t)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond})
+	defer s.Close()
+	p, err := s.partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := p.building.lock(ctx); err != nil { // a rebuild in progress
+		t.Fatal(err)
+	}
+	defer p.building.unlock()
+	for name, call := range map[string]func(context.Context) error{
+		"open":    func(ctx context.Context) error { _, _, err := s.Open(ctx, 1, nil); return err },
+		"refresh": func(ctx context.Context) error { _, err := s.Refresh(ctx, 1); return err },
+	} {
+		wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		start := time.Now()
+		err := call(wctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 2*time.Second {
+			t.Errorf("%s behind a rebuild in progress: %v after %s, want its deadline", name, err, time.Since(start))
+		}
+	}
+}
+
+// A merged-away donor's ring is kept while its group is, for a subscriber
+// that missed the merge, and dropped with the group: a ring per partition
+// the node ever hosted would only grow.
+func TestARetiredDonorsRingIsDropped(t *testing.T) {
+	cn := singleClusterNodeWith(t, func(c *cluster.Config) { c.DonorRetention = 300 * time.Millisecond })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := cn.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	for cn.LeaderID(2) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s := NewServing(cn, nil, ServingOptions{FeaturesDir: t.TempDir()})
+	defer s.Close()
+	s.Ring(2) // the donor has a ring while it is hosted
+	if err := cn.Merge(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for slices.Contains(s.Partitions(), 2) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the retired donor's ring is still held: %v", s.Partitions())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

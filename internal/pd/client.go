@@ -17,6 +17,12 @@ import (
 	"triegraph/internal/rpc"
 )
 
+// DefaultDirectoryTTL is DirectoryTTL when none is given: the store
+// heartbeat interval, the rate at which PD's own picture can change. A
+// reader that must not act on a directory older than its own start (the
+// merged delta stream) waits this long for a read it can trust.
+const DefaultDirectoryTTL = 5 * time.Second
+
 // ClientOptions tunes the client.
 type ClientOptions struct {
 	// Timeout bounds each individual RPC. Every call needs one — spec §11.4
@@ -66,7 +72,7 @@ func (o ClientOptions) withDefaults() ClientOptions {
 		o.Timeout = 3 * time.Second
 	}
 	if o.DirectoryTTL == 0 {
-		o.DirectoryTTL = 5 * time.Second
+		o.DirectoryTTL = DefaultDirectoryTTL
 	}
 	if o.DirectoryRetryInterval == 0 {
 		o.DirectoryRetryInterval = time.Second
@@ -99,6 +105,11 @@ type Client struct {
 	dirTry   time.Time
 	dirStale bool // an explicit invalidation: refresh on the next read
 	closed   bool
+
+	// nameIDs and idNames cache the catalog name registry. Never
+	// invalidated: see RegisterName.
+	nameIDs map[nameKey]uint16
+	idNames map[idKey]string
 
 	dirCalls atomic.Uint64
 }
@@ -522,4 +533,105 @@ func (c *Client) RouteWithRetry(ctx context.Context, vid uint64, fn func(Partiti
 func IsStaleRoute(err error) bool {
 	return err != nil && (errors.Is(err, ErrNoRoute) ||
 		strings.Contains(err.Error(), "outside this partition's range"))
+}
+
+// nameKey is a (namespace, name) cache key.
+type nameKey struct {
+	ns   uint8
+	name string
+}
+
+// idKey is a (namespace, id) cache key.
+type idKey struct {
+	ns uint8
+	id uint16
+}
+
+// RegisterName returns the cluster-wide id of (ns, name), registering it
+// with wantID (0 for "any") if PD has never seen it. The returned id is
+// the one to use whether or not wantID was honoured.
+//
+// Cached for the life of the client with no TTL: PD never changes or
+// reuses a registered id, so a cached answer cannot go stale, and a node
+// pays one round trip per name rather than one per write.
+func (c *Client) RegisterName(ctx context.Context, ns uint8, name string, wantID uint16) (uint16, error) {
+	c.mu.Lock()
+	id, ok := c.nameIDs[nameKey{ns, name}]
+	c.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	var got uint32
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		r, err := cl.RegisterName(ctx, &rpc.RegisterNameRequest{
+			Ns: uint32(ns), Name: name, WantId: uint32(wantID),
+		})
+		if err != nil {
+			return err
+		}
+		got = r.GetId()
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if got == 0 || got > maxNameID {
+		return 0, fmt.Errorf("pd: PD returned catalog id %d for %q in ns %d", got, name, ns)
+	}
+	c.cacheName(Name{NS: ns, Name: name, ID: uint16(got)})
+	return uint16(got), nil
+}
+
+// Names fetches the whole registry from PD, ordered by (ns, id), and
+// caches it.
+func (c *Client) Names(ctx context.Context) ([]Name, error) {
+	var resp *rpc.GetNamesResponse
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		r, err := cl.GetNames(ctx, &rpc.GetNamesRequest{})
+		resp = r
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Name, 0, len(resp.GetNames()))
+	for _, n := range resp.GetNames() {
+		if err := validEntry(n); err != nil {
+			return nil, fmt.Errorf("pd: PD returned an invalid catalog name %v: %v", n, err)
+		}
+		nm := Name{NS: uint8(n.GetNs()), Name: n.GetName(), ID: uint16(n.GetId())}
+		c.cacheName(nm)
+		out = append(out, nm)
+	}
+	return out, nil
+}
+
+// CachedName returns the name this client has seen at (ns, id), without
+// going to PD. A miss means only that this client has not seen it: call
+// Names to fetch the registry.
+func (c *Client) CachedName(ns uint8, id uint16) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	name, ok := c.idNames[idKey{ns, id}]
+	return name, ok
+}
+
+// CachedID returns the id this client has seen for (ns, name), without
+// going to PD and without registering anything. A miss means only that
+// this client has not seen it: call Names to fetch the registry.
+func (c *Client) CachedID(ns uint8, name string) (uint16, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id, ok := c.nameIDs[nameKey{ns, name}]
+	return id, ok
+}
+
+func (c *Client) cacheName(n Name) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nameIDs == nil {
+		c.nameIDs, c.idNames = map[nameKey]uint16{}, map[idKey]string{}
+	}
+	c.nameIDs[nameKey{n.NS, n.Name}] = n.ID
+	c.idNames[idKey{n.NS, n.ID}] = n.Name
 }

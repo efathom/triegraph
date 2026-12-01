@@ -78,7 +78,31 @@ const (
 	// (which keys on TagPartitionRange under real pids) never mistakes it
 	// for one.
 	TagRetired Tag = 0x12
+
+	// TagMergeOutcome records, under the ACCEPTOR's prefix, how a sealed
+	// merge ended: absorbed, or aborted before it applied. Its key body is
+	// the donor's id and the seal's index. A replicated record in the
+	// acceptor's own log state, because that log is where a late merge and
+	// its abort are ordered -- each consults it to reject the other. Not a
+	// vid-keyed tag, so ExtractRange never moves it.
+	TagMergeOutcome Tag = 0x13
 )
+
+// Merge outcome values (see TagMergeOutcome).
+const (
+	MergeOutcomeMerged  byte = 'm'
+	MergeOutcomeAborted byte = 'a'
+)
+
+// MergeOutcomeKey is where acceptor records how the merge of `from` sealed
+// at sealIndex ended.
+func MergeOutcomeKey(acceptor, from uint32, sealIndex uint64) []byte {
+	k := make([]byte, HdrLen+PIDLen+8)
+	putHdr(k, acceptor, TagMergeOutcome)
+	binary.BigEndian.PutUint32(k[HdrLen:], from)
+	binary.BigEndian.PutUint64(k[HdrLen+PIDLen:], sealIndex)
+	return k
+}
 
 // MetaPID is the reserved partition id under which node-wide meta records
 // (retirement tombstones) live. Never a real partition on a storage node.
@@ -258,6 +282,10 @@ func EncodeOrderableFloat64(f float64) uint64 {
 // be ahead of the data. Recovering from that number would skip entries that
 // were never applied. This one is written in the same batch as the data it
 // describes, so it cannot be ahead of it.
+//
+// Its value is the index followed by the partition's newest applied store
+// timestamp, 16 bytes big-endian; an older 8-byte value is the index alone.
+// See cluster.ErrStaleTimestamp.
 func AppliedIndexKey(pid uint32) []byte {
 	k := make([]byte, HdrLen)
 	putHdr(k, pid, TagApplyState)

@@ -23,6 +23,8 @@ type SamplingCluster struct {
 	PD       *PDCluster
 	services map[uint64]*sampling.Service
 	servings map[uint64]*server.Serving
+	// ringBytes is WithDeltaRingBytes, kept for the Serving a Restart binds.
+	ringBytes map[uint64]int
 }
 
 // StartWithSampling is Start plus a PD (bootstrapped for `parts`), and the
@@ -46,10 +48,17 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 	p := StartPD(t, nodes)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if _, err := p.Client().Bootstrap(ctx, bootstrapRanges(ranges, nil)); err != nil {
+	req := bootstrapRanges(ranges, nil)
+	for _, part := range req.Partitions {
+		if v, ok := o.placement[part.Id]; ok {
+			part.Voters = v // PD's directory must agree with where the groups are
+		}
+	}
+	if _, err := p.Client().Bootstrap(ctx, req); err != nil {
 		t.Fatalf("bootstrap PD: %v", err)
 	}
-	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{}}
+	sc := &SamplingCluster{PD: p, services: map[uint64]*sampling.Service{}, servings: map[uint64]*server.Serving{},
+		ringBytes: o.ringBytes}
 	opts = append(opts, WithPD(p), WithServices(func(id uint64) []func(*grpc.Server, *cluster.Node) {
 		return []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) {
@@ -75,7 +84,8 @@ func StartWithSampling(t *testing.T, nodes, parts int, opts ...Option) *Sampling
 func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 	// A tiny rebuild interval so a test may refresh at will; the daemon's
 	// default is 30 s.
-	serving := server.NewServing(n, sc.PD.Client(), server.ServingOptions{MinRebuildInterval: time.Nanosecond})
+	serving := server.NewServing(n, sc.PD.Client(), server.ServingOptions{MinRebuildInterval: time.Nanosecond,
+		DeltaRingBytes: sc.ringBytes[id]})
 	sc.servings[id] = serving
 	sc.services[id].Bind(sampling.Binding{
 		Local: serving, Router: sampling.NewPDRouter(sc.PD.Client(), id),
@@ -88,6 +98,19 @@ func (sc *SamplingCluster) bind(id uint64, n *cluster.Node) {
 		},
 		Features: serving, Deltas: serving,
 	})
+}
+
+// Restart reopens a killed node the way the daemon boots one: linked to PD
+// (a managed store's writes and closes need its timestamps; Cluster.open
+// links it) and with a fresh Serving bound to the sampling service its new gRPC server
+// registered. Cluster.Restart alone would leave that service unbound.
+func (sc *SamplingCluster) Restart(t *testing.T, id uint64) {
+	t.Helper()
+	if s := sc.servings[id]; s != nil {
+		s.Close()
+	}
+	sc.Cluster.Restart(t, id) // linked to PD as it opens
+	sc.bind(id, sc.nodes[id])
 }
 
 // Addr is the gRPC address of a node.

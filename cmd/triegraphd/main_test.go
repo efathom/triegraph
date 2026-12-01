@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+)
 
 // The --pd flag decides which address the client believes each PD node is
 // at. Numbering by list position is right only when the operator happened to
@@ -48,5 +53,52 @@ func TestParsePDAddrs(t *testing.T) {
 				t.Errorf("parsePDAddrs(%q) = %v, want an error", tc.in, got)
 			}
 		})
+	}
+}
+
+// The admin surface comes up before the node links to PD, which can take
+// as long as PD is down: /livez answers 200 from the start, so a
+// liveness-probing supervisor does not kill a node that is only waiting,
+// and /readyz answers 503 until the node is linked and serving.
+func TestAdminIsLiveBeforeReady(t *testing.T) {
+	a, err := startAdmin("127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.shutdown()
+	get := func(path string) int {
+		t.Helper()
+		resp, err := http.Get("http://" + a.addr() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := get("/livez"); got != http.StatusOK {
+		t.Errorf("/livez before ready = %d, want 200", got)
+	}
+	if got := get("/readyz"); got != http.StatusServiceUnavailable {
+		t.Errorf("/readyz before ready = %d, want 503", got)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- a.serveUntilSignal(ctx, nil) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for get("/readyz") != http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatal("/readyz never became 200 once serving")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := get("/livez"); got != http.StatusOK {
+		t.Errorf("/livez after ready = %d, want 200", got)
+	}
+	// The signal: readiness drops before anything closes, so a load
+	// balancer stops sending work to a node that is about to stop.
+	cancel()
+	<-done
+	if got := get("/readyz"); got != http.StatusServiceUnavailable {
+		t.Errorf("/readyz after the signal = %d, want 503", got)
 	}
 }
