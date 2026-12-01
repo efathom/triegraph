@@ -390,3 +390,50 @@ func TestARetiredDonorsRingIsDropped(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A snapshot build outlives the call that started it. RPCs are capped at
+// rpc.MaxDeadline (30 s) and a products-sized partition takes longer than
+// that to build: a build cancelled with its caller would never finish.
+func TestASnapshotBuildFinishesAfterItsCallerGivesUp(t *testing.T) {
+	cn := singleClusterNode(t)
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond})
+	defer s.Close()
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.Open(gone, 1, nil); err == nil {
+		t.Fatal("Open with a cancelled context succeeded")
+	}
+	p, err := s.partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !p.built.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the first build stopped when its caller went away")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	if err := p.building.lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := p.lastBuild
+	p.building.unlock()
+	time.Sleep(time.Millisecond)
+	if _, err := s.Refresh(gone, 1); err == nil {
+		t.Fatal("Refresh with a cancelled context succeeded")
+	}
+	for {
+		if err := p.building.lock(ctx); err != nil {
+			t.Fatal("the refresh stopped when its caller went away")
+		}
+		again := p.lastBuild
+		p.building.unlock()
+		if again.After(first) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
