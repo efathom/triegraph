@@ -241,6 +241,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			// was computed against PD's range, which the store may be
 			// about to learn for the first time.
 			n.adoptRanges(ctx, c)
+			n.checkRemovals(ctx, c)
 			for _, op := range ops {
 				if err := n.ApplyOperator(ctx, op); err != nil {
 					// A stale operator included. It is expected during

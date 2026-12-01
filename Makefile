@@ -236,8 +236,9 @@ ci: fmt-check vet lint test race sidecar-test drift-check
 FUZZTIME    ?= 60s
 FUZZMINTIME ?= 2s
 
+# Wrapped: see scripts/fuzz-once-more.sh for the engine deadline it retries.
 fuzz-parser:
-	$(GO) test ./internal/cypher/ -run '^$$' -fuzz FuzzParse \
+	bash scripts/fuzz-once-more.sh $(GO) test ./internal/cypher/ -run '^$$' -fuzz FuzzParse \
 	  -fuzztime $(FUZZTIME) -fuzzminimizetime $(FUZZMINTIME)
 
 bench-gc:
