@@ -116,14 +116,18 @@ def build_batch(hops, seeds, *, group, dims, fetch=None, labels=None, cache=None
     x = torch.zeros(len(n_id), dims, dtype=torch.float32)
     have = np.zeros(len(n_id), dtype=bool)
     snapshot = max((ts for h in hops for ts in h.snapshots.values()), default=0)
+    watermark = 0
     if cache is not None and len(n_id):
-        rows, hit = cache.lookup(torch.from_numpy(n_id), at_least=snapshot)
+        rows, hit, watermark = cache.lookup(torch.from_numpy(n_id), at_least=snapshot, with_watermark=True)
         if hit.any():
             x[hit] = rows[hit.to(rows.device)].to("cpu", torch.float32)
         have = hit.numpy()
     missing = fill_rows(n_id, x, have, hops, group, fetch)
+    # cache_mask/cache_watermark: which rows the cache served, and the
+    # position they are as of -- what a coherence check needs.
     return _data(hops, n_id, x, edge_index, batch_size, num_nodes, num_edges, missing, labels,
-                 cache_hits=int(have.sum()))
+                 cache_hits=int(have.sum()), cache_mask=torch.from_numpy(have.copy()),
+                 cache_watermark=watermark)
 
 
 def _data(hops, n_id, x, edge_index, batch_size, num_nodes, num_edges, missing, labels, **extra):

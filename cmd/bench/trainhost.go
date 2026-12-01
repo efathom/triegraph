@@ -25,6 +25,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -240,9 +242,19 @@ func (h *trainHost) writeRow(ctx context.Context, vid uint64, row []float32) (ui
 	}
 }
 
-// churn writes `rate` rows a second to random vids in [1, maxVID] until ctx
-// ends, one line per landed write: "<vid> <ts> <sha256 of the row>".
-func (h *trainHost) churn(ctx context.Context, rate int, seed int64, maxVID uint64, out io.Writer) error {
+// pickVID draws a churn target: from vids when there are any, else from
+// [1, maxVID].
+func pickVID(r *rand.Rand, maxVID uint64, vids []uint64) uint64 {
+	if len(vids) > 0 {
+		return vids[r.Intn(len(vids))]
+	}
+	return 1 + uint64(r.Int63n(int64(maxVID)))
+}
+
+// churn writes `rate` rows a second to random vids (from vids, or in
+// [1, maxVID]) until ctx ends, one line per landed write:
+// "<vid> <ts> <sha256 of the row>".
+func (h *trainHost) churn(ctx context.Context, rate int, seed int64, maxVID uint64, vids []uint64, out io.Writer) error {
 	r := rand.New(rand.NewSource(seed))
 	tick := time.NewTicker(time.Second / time.Duration(rate))
 	defer tick.Stop()
@@ -252,7 +264,7 @@ func (h *trainHost) churn(ctx context.Context, rate int, seed int64, maxVID uint
 			return nil
 		case <-tick.C:
 		}
-		vid := 1 + uint64(r.Int63n(int64(maxVID)))
+		vid := pickVID(r, maxVID, vids)
 		row := churnRow(r)
 		ts, err := h.writeRow(ctx, vid, row)
 		if err != nil {
@@ -278,6 +290,7 @@ func trainHostCmd(args []string) int {
 	logPath := fs.String("churn-log", "", "where churn writes are logged (required with --churn-rate)")
 	maxVID := fs.Uint64("churn-max-vid", 2449029, "churn picks vids in [1, this] (products: 2,449,029 nodes)")
 	ring := fs.Int("ring-bytes", 0, "per-partition delta ring bytes (0 = default; small forces resyncs)")
+	vidsPath := fs.String("churn-vids", "", "file of vids (one per line) churn draws from, e.g. the gate's --emit-hot")
 	_ = fs.Parse(args)
 	if *data == "" || (*rate > 0 && *logPath == "") {
 		fs.Usage()
@@ -303,7 +316,14 @@ func trainHostCmd(args []string) int {
 			return 1
 		}
 		defer func() { _ = f.Close() }()
-		if err := h.churn(ctx, *rate, *seed, *maxVID, f); err != nil {
+		var vids []uint64
+		if *vidsPath != "" {
+			if vids, err = readVIDs(*vidsPath); err != nil {
+				log.Printf("train-host: %v", err)
+				return 1
+			}
+		}
+		if err := h.churn(ctx, *rate, *seed, *maxVID, vids, f); err != nil {
 			log.Printf("train-host: %v", err)
 			return 1
 		}
@@ -311,4 +331,21 @@ func trainHostCmd(args []string) int {
 	}
 	<-ctx.Done()
 	return 0
+}
+
+// readVIDs reads one decimal vid per line.
+func readVIDs(path string) ([]uint64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []uint64
+	for _, line := range strings.Fields(string(b)) {
+		v, err := strconv.ParseUint(line, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }

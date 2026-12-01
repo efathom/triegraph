@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"math/rand"
 	"strconv"
 	"strings"
 	"testing"
@@ -70,7 +71,7 @@ func TestTrainHostServesSamplesAndLogsChurnAsItsDeltas(t *testing.T) {
 	}
 	var logged bytes.Buffer
 	cctx, ccancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	if err := h.churn(cctx, 20, 7, 3, &logged); err != nil {
+	if err := h.churn(cctx, 20, 7, 3, nil, &logged); err != nil {
 		t.Fatal(err)
 	}
 	ccancel()
@@ -108,6 +109,19 @@ func TestTrainHostServesSamplesAndLogsChurnAsItsDeltas(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Fatalf("write %d: delta %+v, logged %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestChurnPicksOnlyFromTheGivenVidsWhenThereAreAny(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	set := []uint64{5, 9, 12}
+	for i := 0; i < 100; i++ {
+		if v := pickVID(r, 1000, set); v != 5 && v != 9 && v != 12 {
+			t.Fatalf("picked %d outside %v", v, set)
+		}
+		if v := pickVID(r, 3, nil); v < 1 || v > 3 {
+			t.Fatalf("picked %d outside [1,3]", v)
 		}
 	}
 }

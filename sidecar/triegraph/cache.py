@@ -81,9 +81,10 @@ class FeatureCache:
         with self._cond:
             return sorted(self._slot)
 
-    def lookup(self, vids, at_least, wait=2.0):
+    def lookup(self, vids, at_least, wait=2.0, with_watermark=False):
         """(rows, hit_mask) for vids: rows on the cache's device, zero where
-        missed. No hits at all unless watermark >= at_least within `wait`."""
+        missed. No hits at all unless watermark >= at_least within `wait`.
+        with_watermark adds the watermark the hits are as of."""
         vl = vids.tolist()
         rows = torch.zeros(len(vl), self.dims, dtype=self.dtype, device=self.device)
         hit = torch.zeros(len(vl), dtype=torch.bool)
@@ -93,7 +94,7 @@ class FeatureCache:
             if self.watermark < at_least:
                 self._stats["misses"] += len(vl)
                 self._stats["behind"] += 1
-                return rows, hit
+                return (rows, hit, self.watermark) if with_watermark else (rows, hit)
             pos, slots = [], []
             for i, v in enumerate(vl):
                 s = self._slot.get(v)
@@ -106,7 +107,8 @@ class FeatureCache:
                 hit[p] = True
             self._stats["hits"] += len(pos)
             self._stats["misses"] += len(vl) - len(pos)
-        return rows, hit
+            wm = self.watermark
+        return (rows, hit, wm) if with_watermark else (rows, hit)
 
     def _evict(self, v):
         s = self._slot.pop(v, None)
