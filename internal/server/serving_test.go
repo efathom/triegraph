@@ -7,8 +7,8 @@ import (
 	"math"
 	"net"
 	"os"
-	"slices"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
