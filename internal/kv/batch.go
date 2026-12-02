@@ -99,13 +99,13 @@ func (s *Store) simulate(fn func(*Txn) error, reads bool) ([]Op, []Read, error) 
 	}
 	t := s.db.NewTransaction(true)
 	defer t.Discard()
-	return runRecorded(&Txn{t: t}, fn, reads)
+	return runRecorded(&Txn{t: t, managed: s.managed}, fn, reads)
 }
 
 func (s *Store) simulateAt(readTs uint64, fn func(*Txn) error, reads bool) ([]Op, []Read, error) {
 	t := s.db.NewTransactionAt(readTs, true)
 	defer t.Discard()
-	return runRecorded(&Txn{t: t}, fn, reads)
+	return runRecorded(&Txn{t: t, managed: s.managed}, fn, reads)
 }
 
 func runRecorded(x *Txn, fn func(*Txn) error, reads bool) ([]Op, []Read, error) {

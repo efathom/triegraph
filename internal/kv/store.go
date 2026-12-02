@@ -236,7 +236,7 @@ func (s *Store) Update(fn func(*Txn) error) error {
 		return ErrManaged
 	}
 	return s.write(func() error {
-		return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+		return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t, managed: s.managed}) })
 	})
 }
 
@@ -248,7 +248,7 @@ func (s *Store) UpdateAt(commitTs uint64, fn func(*Txn) error) error {
 	}
 	t := s.db.NewTransactionAt(commitTs, true)
 	defer t.Discard()
-	if err := fn(&Txn{t: t}); err != nil {
+	if err := fn(&Txn{t: t, managed: s.managed}); err != nil {
 		return err
 	}
 	return s.write(func() error { return t.CommitAt(commitTs, nil) })
@@ -267,19 +267,22 @@ func (s *Store) ViewAt(ts uint64, fn func(*Txn) error) error {
 		return fmt.Errorf("kv: read at ts %d: %w", ts, ErrSnapshotTooOld)
 	}
 	if ts == 0 {
-		return s.db.View(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+		return s.db.View(func(t *badger.Txn) error { return fn(&Txn{t: t, managed: s.managed}) })
 	}
 	if !s.managed {
 		return fmt.Errorf("kv: read at ts=%d: %w", ts, ErrUnmanaged)
 	}
 	t := s.db.NewTransactionAt(ts, false)
 	defer t.Discard()
-	return fn(&Txn{t: t})
+	return fn(&Txn{t: t, managed: s.managed})
 }
 
 // Txn wraps a Badger transaction with graph-aware helpers.
 type Txn struct {
 	t *badger.Txn
+	// managed mirrors the owning Store, for operations (LatestVersion) that
+	// Badger only supports on a managed DB.
+	managed bool
 
 	// deferred, when non-nil, collects counter bumps instead of applying
 	// them. See DeferCounters.
@@ -544,7 +547,7 @@ func (s *Store) NewReadTxn(ts uint64) (*Txn, error) {
 	if ts != 0 && !s.managed {
 		return nil, ErrUnmanaged
 	}
-	return &Txn{t: s.readTxn(ts)}, nil
+	return &Txn{t: s.readTxn(ts), managed: s.managed}, nil
 }
 
 // readTxn opens a Badger read transaction at ts, where zero means latest

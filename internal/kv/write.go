@@ -5,6 +5,7 @@
 package kv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -487,4 +488,180 @@ func (x *Txn) ForEachInSourceCount(pid uint32, fn func(etype uint16, n uint64) e
 // many labels each carries.
 func (x *Txn) VertexCount(pid uint32) (uint64, error) {
 	return x.counter(NextVertexIDKey(pid))
+}
+
+// LatestVersion reports the timestamp of key's newest version visible to
+// this transaction, tombstones included: a delete is a version, and a
+// conflict check must see it. found is false when the key has never been
+// written, or every version is below the discard point.
+// Managed stores only.
+func (x *Txn) LatestVersion(key []byte) (ts uint64, found bool, err error) {
+	if !x.managed {
+		return 0, false, ErrUnmanaged
+	}
+	opts := badger.DefaultIteratorOptions
+	opts.AllVersions = true
+	opts.PrefetchValues = false
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	it.Seek(key)
+	if !it.Valid() || !bytes.Equal(it.Item().Key(), key) {
+		return 0, false, nil
+	}
+	return it.Item().Version(), true, nil
+}
+
+// dropCounter subtracts one from a statistics counter, never below zero.
+func (x *Txn) dropCounter(key []byte) error {
+	n, err := x.counter(key)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	return x.Set(key, binary.BigEndian.AppendUint64(nil, n-1))
+}
+
+// AddLabel gives a vertex a label. Idempotent: the label-index row is
+// written and the cardinality bumped only if the vertex lacked the label.
+func (x *Txn) AddLabel(pid uint32, vid uint64, label uint16) error {
+	key := LabelIndexKey(pid, label, vid)
+	if _, err := x.Get(key); err == nil {
+		return nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err := x.Set(key, nil); err != nil {
+		return err
+	}
+	return x.bumpCounter(LabelCardinalityKey(pid, label))
+}
+
+// RemoveLabel takes a label off a vertex. Idempotent: the cardinality drops
+// only if the vertex carried the label.
+func (x *Txn) RemoveLabel(pid uint32, vid uint64, label uint16) error {
+	key := LabelIndexKey(pid, label, vid)
+	if _, err := x.Get(key); errors.Is(err, ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := x.Delete(key); err != nil {
+		return err
+	}
+	return x.dropCounter(LabelCardinalityKey(pid, label))
+}
+
+// vertexPropPrefix covers every property row of one vertex.
+func vertexPropPrefix(pid uint32, vid uint64) []byte {
+	k := make([]byte, HdrLen+8)
+	putHdr(k, pid, TagVertexProp)
+	binary.BigEndian.PutUint64(k[HdrLen:], vid)
+	return k
+}
+
+// DeleteVertex removes the stub, every label-index row and every property
+// row of a vertex, decrementing each label's cardinality. It does not touch
+// adjacency: the caller decides between refusing and detaching.
+func (x *Txn) DeleteVertex(pid uint32, vid uint64) error {
+	// Collect first: deleting while iterating a Badger txn is not safe.
+	var labels []uint16
+	err := x.ForEachLabelCount(pid, func(label uint16, _ uint64) error {
+		_, err := x.Get(LabelIndexKey(pid, label, vid))
+		switch {
+		case err == nil:
+			labels = append(labels, label)
+			return nil
+		case errors.Is(err, ErrNotFound):
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, l := range labels {
+		if err := x.RemoveLabel(pid, vid, l); err != nil {
+			return err
+		}
+	}
+	var props [][]byte
+	if err := x.ScanPrefix(vertexPropPrefix(pid, vid), func(k, _ []byte) error {
+		props = append(props, k)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, k := range props {
+		if err := x.Delete(k); err != nil {
+			return err
+		}
+	}
+	return x.Delete(VertexStubKey(pid, vid))
+}
+
+// DeleteEdgeOut removes the forward half of an edge, mirroring SetEdgeOut:
+// the edge-type counter drops only if the row existed, so a replayed delete
+// does not under-count.
+func (x *Txn) DeleteEdgeOut(pid uint32, src uint64, etype uint16, dst, seq uint64) error {
+	key := AdjOutKey(pid, src, etype, dst, seq)
+	if _, err := x.Get(key); errors.Is(err, ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := x.Delete(key); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, src)
+	return x.dropCounter(EdgeTypeCountKey(pid, etype))
+}
+
+// DeleteEdgeIn removes the reverse half of an edge, mirroring SetEdgeIn:
+// no counter, idempotent.
+func (x *Txn) DeleteEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) error {
+	if err := x.Delete(AdjInKey(pid, dst, etype, src, seq)); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, dst)
+	return nil
+}
+
+// VertexEdges calls fn for every edge row held by vid, out-rows first then
+// in-rows, with the far endpoint as other. The rows are collected before fn
+// runs, so fn may delete them.
+func (x *Txn) VertexEdges(pid uint32, vid uint64, fn func(out bool, etype uint16, other, seq uint64) error) error {
+	type row struct {
+		out        bool
+		etype      uint16
+		other, seq uint64
+	}
+	var rows []row
+	for _, tag := range []Tag{TagAdjOut, TagAdjIn} {
+		prefix := make([]byte, HdrLen+8)
+		putHdr(prefix, pid, tag)
+		binary.BigEndian.PutUint64(prefix[HdrLen:], vid)
+		err := x.ScanPrefix(prefix, func(k, _ []byte) error {
+			if len(k) != AdjKeyLen {
+				return fmt.Errorf("kv: malformed adjacency key (%d bytes)", len(k))
+			}
+			rows = append(rows, row{
+				out:   tag == TagAdjOut,
+				etype: binary.BigEndian.Uint16(k[13:]),
+				other: binary.BigEndian.Uint64(k[15:]),
+				seq:   binary.BigEndian.Uint64(k[23:]),
+			})
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, r := range rows {
+		if err := fn(r.out, r.etype, r.other, r.seq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
