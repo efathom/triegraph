@@ -204,7 +204,7 @@ grammar:
 # defect or a harness regression, not background noise — investigate it.
 .PHONY: chaos
 chaos:
-	$(GO) test -tags chaos ./test/chaos/ -v -timeout 45m
+	$(GO) test -count=1 -tags chaos ./test/chaos/ -v -timeout 45m
 
 drift-check: proto
 	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
