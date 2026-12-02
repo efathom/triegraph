@@ -466,3 +466,70 @@ func TestAbandonedWaitersShareOneBuild(t *testing.T) {
 		t.Fatalf("100 abandoned calls left %d goroutines behind; want at most one build per kind", grew)
 	}
 }
+
+// A feature-group build is a full scan of the partition's vector rows; it
+// must stop with its context, or Close waits out the whole scan.
+func TestAFeatureGroupBuildStopsWithItsContext(t *testing.T) {
+	cn := singleClusterNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cat, err := catalog.Open(cn.Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb, err := cat.EnsureProp("emb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cn.Write(ctx, 1, func(x *kv.Txn) error {
+		if err := x.CreateVertex(1, 1, []uint16{7}); err != nil {
+			return err
+		}
+		return x.Set(kv.VertexPropKey(1, 1, emb), exec.EncodeValue(exec.Vector32([]float32{1, 2})))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: t.TempDir()})
+	defer s.Close()
+	if _, err := s.ensureSnapshot(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.partition(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, stop := context.WithCancel(context.Background())
+	stop()
+	if err := p.building.lock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer p.building.unlock()
+	if err := s.buildGroups(gone, p); !errors.Is(err, context.Canceled) {
+		t.Fatalf("buildGroups with a cancelled context = %v, want context.Canceled", err)
+	}
+}
+
+// Close while a detached build runs: the build ends, Close returns
+// promptly, and nothing touches the closed node (go test -race).
+func TestCloseDuringADetachedBuild(t *testing.T) {
+	cn := singleClusterNode(t)
+	for i := 0; i < 20; i++ {
+		s := NewServing(cn, nil, ServingOptions{MinRebuildInterval: time.Nanosecond, FeaturesDir: t.TempDir()})
+		gone, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, _ = s.Open(gone, 1, nil) // starts a detached build and returns
+		done := make(chan struct{})
+		go func() { s.Close(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: Close did not return while a build ran", i)
+		}
+		s.mu.Lock()
+		left := len(s.parts)
+		s.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("round %d: %d partitions still attached after Close", i, left)
+		}
+	}
+}
