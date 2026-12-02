@@ -1,0 +1,340 @@
+package txn
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"triegraph/internal/kv"
+)
+
+// This file is the DIRECT mode of the two-phase commit: the transaction's
+// rows land in the direct keyspace — the rows Cypher reads, versioned by
+// Badger — instead of Percolator's data and write families, so a reader pays
+// nothing per row. Only the lock and the decision use the transactional
+// keyspace, and they reuse its lock slot and write records:
+//
+//   - a direct lock sits at LockKey(pid, row key) and carries the staged
+//     operation itself (Kind, Value), because the direct keyspace has no
+//     place to stage a value that readers would not see;
+//   - the decision is a write record on the PRIMARY key only, exactly where
+//     Percolator keeps it, so PrimaryStatus and recordedDecision read a direct
+//     transaction's fate unchanged.
+//
+// Each step is a pure function of the partition's state and the replicated
+// command, run at apply time on every replica (see command.go).
+
+// ErrNoLock means a direct commit named a key that holds no lock of its
+// transaction and has no committed decision to explain why. The transaction
+// either never prewrote the key or was rolled back; either way there is
+// nothing here to commit. A verdict: every replica reads the same state.
+//
+// On a SECONDARY partition a retried commit also lands here, because the
+// decision lives with the primary and nothing on this partition records that
+// the earlier attempt succeeded. The coordinator, which has already seen the
+// primary commit, can treat it as done: a secondary is never rolled back once
+// its primary has committed.
+var ErrNoLock = errors.New("txn: key holds no lock of this transaction")
+
+// CounterDelta is one commutative statistics counter's change. Counters are
+// applied with the commit and never conflict-checked: they would make every
+// pair of creates conflict.
+type CounterDelta struct {
+	Key   []byte
+	Delta int64
+}
+
+// DirectPrewrite stages a transaction's mutations on one partition.
+//
+// Every key in muts and reads is checked: another transaction's lock rejects
+// with ErrKeyLocked (as *ErrLockedAt, so the caller can resolve it), and a
+// version newer than startTS rejects with ErrWriteConflict. Reads are
+// validated and never locked — that is what lets concurrent edge creates on
+// one vertex proceed while a delete of it conflicts with each of them.
+//
+// Every check runs before any lock is staged. LatestVersion is not recorded
+// in a read set and, inside an update transaction, can surface this
+// transaction's own pending writes; checking all first keeps a lock staged
+// for one key from being read back as a version of another, and leaves
+// nothing staged when any key conflicts.
+func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, primary []byte, startTS, ttlMillis uint64) error {
+	if len(muts) > 0 && len(primary) == 0 {
+		return fmt.Errorf("%w: direct prewrite names no primary", ErrMalformedCommand)
+	}
+	for _, m := range muts {
+		if m.Kind != KindPut && m.Kind != KindDelete {
+			return fmt.Errorf("%w: direct mutation kind %v", ErrMalformedCommand, m.Kind)
+		}
+		if err := checkDirectKey(x, pid, m.Key, startTS); err != nil {
+			return err
+		}
+		// A transaction rolled back past its TTL must not be revived by a
+		// retried prewrite: the rollback record is what made it final.
+		rolledBack, err := hasRollbackRecord(x, pid, m.Key, startTS)
+		if err != nil {
+			return err
+		}
+		if rolledBack {
+			return fmt.Errorf("%w: %x, transaction %d", ErrAlreadyRolledBack, m.Key, startTS)
+		}
+	}
+	for _, r := range reads {
+		if err := checkDirectKey(x, pid, r, startTS); err != nil {
+			return err
+		}
+	}
+	for _, m := range muts {
+		l := Lock{
+			Primary: primary, StartTS: startTS, Kind: m.Kind, TTLMillis: ttlMillis,
+			Direct: true,
+		}
+		if m.Kind == KindPut {
+			l.Value = m.Value
+		}
+		if err := x.Set(kv.LockKey(pid, m.Key), l.Encode()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkDirectKey is prewrite's per-key conflict check.
+func checkDirectKey(x *kv.Txn, pid uint32, key []byte, startTS uint64) error {
+	l, ok, err := ReadLock(x, pid, key)
+	if err != nil {
+		return err
+	}
+	if ok && l.StartTS != startTS {
+		return &ErrLockedAt{Lock: l, Key: append([]byte(nil), key...)}
+	}
+	// Our own lock means this is a retried prewrite; the version check
+	// still holds, since a locked key gains no other writer.
+	ts, found, err := x.LatestVersion(key)
+	if err != nil {
+		return err
+	}
+	if found && ts > startTS {
+		return fmt.Errorf("%w: %x has a version at %d, after our start %d",
+			ErrWriteConflict, key, ts, startTS)
+	}
+	return nil
+}
+
+// hasRollbackRecord reports whether key carries this transaction's rollback
+// record. One point lookup: a rollback record sits at exactly startTS.
+func hasRollbackRecord(x *kv.Txn, pid uint32, key []byte, startTS uint64) (bool, error) {
+	v, err := x.Get(kv.WriteKey(pid, key, startTS))
+	if errors.Is(err, kv.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	w, err := DecodeWriteRecord(v)
+	if err != nil {
+		return false, err
+	}
+	return w.StartTS == startTS && w.Kind == KindRollback, nil
+}
+
+// DirectCommit commits a transaction's keys on one partition.
+//
+// It returns each key's staged operation as a row at Version=commitTS, for
+// the caller to land in the same batch; it deletes the locks and applies the
+// counter deltas in x. When primary is set, this partition holds the primary
+// key, and the decision (committed at commitTS) is recorded there — the
+// point at which the transaction is decided.
+//
+// A key with no lock of this transaction is a retry if the decision is
+// already recorded committed (no row, no error), and ErrNoLock otherwise.
+// Counters are applied only when this call committed at least one key, so a
+// retry does not count twice.
+func DirectCommit(x *kv.Txn, pid uint32, keys [][]byte, counters []CounterDelta, primary bool, startTS, commitTS uint64) ([]kv.Op, error) {
+	if commitTS <= startTS {
+		// recordedDecision's bounded walk relies on a commit record sitting
+		// above its start timestamp.
+		return nil, fmt.Errorf("%w: commit timestamp %d is not after start %d",
+			ErrMalformedCommand, commitTS, startTS)
+	}
+	if len(keys) == 0 && len(counters) > 0 {
+		// Nothing would tell a retry from a first attempt, so the deltas
+		// could only ever be applied blind.
+		return nil, fmt.Errorf("%w: direct commit carries counters but no keys", ErrMalformedCommand)
+	}
+	var (
+		rows     []kv.Op
+		recorded bool
+		decided  bool
+		status   Status
+		statusTS uint64
+	)
+	for _, k := range keys {
+		l, ok, err := ReadLock(x, pid, k)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || l.StartTS != startTS {
+			if !decided {
+				status, statusTS, err = directDecision(x, pid, keys, startTS)
+				if err != nil {
+					return nil, err
+				}
+				decided = true
+			}
+			if status != StatusCommitted {
+				return nil, fmt.Errorf("%w: %x, transaction %d", ErrNoLock, k, startTS)
+			}
+			if statusTS != commitTS {
+				return nil, fmt.Errorf(
+					"%w: transaction %d was committed at %d but this commit carries %d",
+					ErrMalformedCommand, startTS, statusTS, commitTS)
+			}
+			continue // already committed: a retry
+		}
+		if !l.Direct {
+			return nil, fmt.Errorf("%w: %x holds a percolator lock for transaction %d",
+				ErrMalformedCommand, k, startTS)
+		}
+		if l.IsPrimary(k) {
+			if !primary {
+				// Its rows would land with no decision recorded, and every
+				// resolver would then read the transaction as rolled back.
+				return nil, fmt.Errorf("%w: %x is transaction %d's primary but the commit is not marked primary",
+					ErrMalformedCommand, k, startTS)
+			}
+			if err := x.Set(kv.WriteKey(pid, k, commitTS),
+				WriteRecord{StartTS: startTS, Kind: l.Kind}.Encode()); err != nil {
+				return nil, err
+			}
+			recorded = true
+		}
+		rows = append(rows, kv.Op{
+			Key:     append([]byte(nil), k...),
+			Val:     l.Value,
+			Delete:  l.Kind == KindDelete,
+			Version: commitTS,
+		})
+		if err := x.Delete(kv.LockKey(pid, k)); err != nil {
+			return nil, err
+		}
+	}
+	if len(rows) == 0 {
+		return nil, nil // a retry: everything was already committed
+	}
+	if primary && !recorded {
+		return nil, fmt.Errorf("%w: primary commit of transaction %d does not hold its primary key",
+			ErrMalformedCommand, startTS)
+	}
+	for _, c := range counters {
+		if err := addCounter(x, c); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+// directDecision reads a direct transaction's recorded decision from the
+// keys of one command. Only the primary carries a record, and it is among
+// the keys of the primary's partition; on any other partition this finds
+// none and reports rolled back.
+func directDecision(x *kv.Txn, pid uint32, keys [][]byte, startTS uint64) (Status, uint64, error) {
+	for _, k := range keys {
+		st, ts, err := recordedDecision(x, pid, k, startTS)
+		if err != nil {
+			return StatusPending, 0, err
+		}
+		if st == StatusCommitted {
+			return st, ts, nil
+		}
+	}
+	return StatusRolledBack, 0, nil
+}
+
+// addCounter applies one delta, saturating at zero like dropCounter: a
+// statistic is never negative, and a wrap would read as an enormous count.
+func addCounter(x *kv.Txn, c CounterDelta) error {
+	var n uint64
+	v, err := x.Get(c.Key)
+	switch {
+	case errors.Is(err, kv.ErrNotFound):
+	case err != nil:
+		return err
+	case len(v) != 8:
+		return fmt.Errorf("%w: counter %x is %d bytes, want 8", ErrCorruptRecord, c.Key, len(v))
+	default:
+		n = binary.BigEndian.Uint64(v)
+	}
+	if c.Delta >= 0 {
+		n += uint64(c.Delta)
+	} else if d := uint64(-(c.Delta + 1)) + 1; d >= n {
+		n = 0
+	} else {
+		n -= d
+	}
+	return x.Set(c.Key, binary.BigEndian.AppendUint64(nil, n))
+}
+
+// DirectRollback aborts a transaction's keys on one partition, deleting its
+// locks. When primary is set it also records the rollback — at startTS, as
+// Percolator does — on every key of the command, which includes the
+// primary: the record is what makes the abort final, so a late prewrite or
+// commit of the same transaction is refused. Recording on every key rather
+// than only the one whose lock names itself keeps that true when the
+// primary's own prewrite never staged a lock.
+//
+// A key whose transaction has already committed refuses with
+// ErrAlreadyCommitted; another transaction's lock is left alone.
+func DirectRollback(x *kv.Txn, pid uint32, keys [][]byte, primary bool, startTS uint64) error {
+	for _, k := range keys {
+		l, ok, err := ReadLock(x, pid, k)
+		if err != nil {
+			return err
+		}
+		mine := ok && l.StartTS == startTS
+		if mine && !l.Direct {
+			return fmt.Errorf("%w: %x holds a percolator lock for transaction %d",
+				ErrMalformedCommand, k, startTS)
+		}
+		if mine && l.IsPrimary(k) && !primary {
+			return fmt.Errorf("%w: %x is transaction %d's primary but the rollback is not marked primary",
+				ErrMalformedCommand, k, startTS)
+		}
+		if !mine {
+			st, _, err := recordedDecision(x, pid, k, startTS)
+			if err != nil {
+				return err
+			}
+			if st == StatusCommitted {
+				return fmt.Errorf("%w: %x, transaction %d", ErrAlreadyCommitted, k, startTS)
+			}
+		}
+		if primary {
+			if err := x.Set(kv.WriteKey(pid, k, startTS),
+				WriteRecord{StartTS: startTS, Kind: KindRollback}.Encode()); err != nil {
+				return err
+			}
+		}
+		if mine {
+			if err := x.Delete(kv.LockKey(pid, k)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// DirectLocks calls fn for every direct lock held in the partition, with the
+// row key it locks. Percolator locks share the slot family and are skipped.
+func DirectLocks(x *kv.Txn, pid uint32, fn func(key []byte, l Lock) error) error {
+	prefix := kv.LockKey(pid, nil)
+	return x.ScanPrefix(prefix, func(k, v []byte) error {
+		l, err := DecodeLock(v)
+		if err != nil {
+			return err
+		}
+		if !l.Direct {
+			return nil
+		}
+		return fn(k[len(prefix):], l)
+	})
+}

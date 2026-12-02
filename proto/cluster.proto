@@ -268,6 +268,23 @@ message TxnCommand {
   // commit timestamp and is zero for a prewrite. Zero on an unmanaged
   // store, where it is ignored.
   uint64 store_ts = 11;
+
+  // DIRECT_PREWRITE: keys the transaction read and depends on (a vertex's
+  // existence). Validated like the mutations -- no other transaction's lock,
+  // no version newer than start_ts -- but never locked.
+  repeated bytes reads = 12;
+  // DIRECT_COMMIT: commutative statistics deltas for this partition, applied
+  // with the commit and never conflict-checked.
+  repeated CounterDelta counters = 13;
+  // DIRECT_COMMIT, DIRECT_ROLLBACK: this partition holds the transaction's
+  // primary key, so the step also records the transaction's decision there.
+  bool primary_here = 14;
+}
+
+// CounterDelta is one statistics counter's change.
+message CounterDelta {
+  bytes key = 1;
+  int64 delta = 2;
 }
 
 // TxnOp names the step. UNSPECIFIED is rejected rather than defaulted: a
@@ -284,6 +301,12 @@ enum TxnOp {
   TXN_OP_CHECK_PRIMARY = 4;
   // RESOLVE applies a decided transaction's fate to one of its other keys.
   TXN_OP_RESOLVE = 5;
+  // The DIRECT steps commit into the direct keyspace -- the rows Cypher
+  // reads -- rather than into Percolator's data and write families. The
+  // lock carries the staged operation, so commit carries no data.
+  TXN_OP_DIRECT_PREWRITE = 6;
+  TXN_OP_DIRECT_COMMIT = 7;
+  TXN_OP_DIRECT_ROLLBACK = 8;
 }
 
 // TxnStatus mirrors txn.Status, values included: pending is the zero value

@@ -51,6 +51,9 @@ func (k Kind) valid() bool { return k >= KindPut && k <= KindRollback }
 // Lock is the in-doubt marker on a key.
 //
 // Layout: | start_ts:8 | ttl_ms:8 | kind:1 | primary_len:2 | primary |
+// followed, for a DIRECT lock only, by | 0x01 | value_len:4 | value |.
+// A Percolator lock keeps the old bytes exactly, so every lock written
+// before the trailer existed decodes as Direct=false.
 type Lock struct {
 	// Primary is the key holding this transaction's decision. EVERY lock a
 	// transaction stages points at the same one; a reader that meets a lock
@@ -64,15 +67,37 @@ type Lock struct {
 	// and a secondary whose primary is alive must wait however long that
 	// takes. 0 means no expiry.
 	TTLMillis uint64
+	// Direct marks a lock staged by DirectPrewrite: its key is a row of the
+	// direct keyspace, and the operation itself (Kind, and Value for a put)
+	// rides in the lock, because the direct keyspace has nowhere to stage a
+	// value that readers would not see.
+	Direct bool
+	// Value is a direct put's staged value. Empty for a delete, and always
+	// for a Percolator lock, whose value is staged under DataKey.
+	Value []byte
 }
 
+// directLockTag opens the direct-lock trailer. A byte rather than nothing
+// so a future trailer can be told apart instead of misread as this one.
+const directLockTag = 0x01
+
 func (l Lock) Encode() []byte {
-	b := make([]byte, 0, 19+len(l.Primary))
+	n := 19 + len(l.Primary)
+	if l.Direct {
+		n += 5 + len(l.Value)
+	}
+	b := make([]byte, 0, n)
 	b = binary.BigEndian.AppendUint64(b, l.StartTS)
 	b = binary.BigEndian.AppendUint64(b, l.TTLMillis)
 	b = append(b, byte(l.Kind))
 	b = binary.BigEndian.AppendUint16(b, uint16(len(l.Primary)))
-	return append(b, l.Primary...)
+	b = append(b, l.Primary...)
+	if l.Direct {
+		b = append(b, directLockTag)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(l.Value)))
+		b = append(b, l.Value...)
+	}
+	return b
 }
 
 func DecodeLock(b []byte) (Lock, error) {
@@ -85,9 +110,24 @@ func DecodeLock(b []byte) (Lock, error) {
 		Kind:      Kind(b[16]),
 	}
 	n := int(binary.BigEndian.Uint16(b[17:19]))
-	if len(b) != 19+n {
+	if len(b) < 19+n {
 		return Lock{}, fmt.Errorf("%w: lock claims a %d-byte primary in %d bytes",
 			ErrCorruptRecord, n, len(b))
+	}
+	if rest := b[19+n:]; len(rest) > 0 {
+		if len(rest) < 5 || rest[0] != directLockTag {
+			return Lock{}, fmt.Errorf("%w: lock has a %d-byte trailer this build cannot read",
+				ErrCorruptRecord, len(rest))
+		}
+		vn := binary.BigEndian.Uint32(rest[1:5])
+		if uint64(len(rest)) != 5+uint64(vn) {
+			return Lock{}, fmt.Errorf("%w: direct lock claims a %d-byte value in %d bytes",
+				ErrCorruptRecord, vn, len(rest)-5)
+		}
+		l.Direct = true
+		if vn > 0 {
+			l.Value = append([]byte(nil), rest[5:]...)
+		}
 	}
 	if n == 0 {
 		// A lock with no primary is unresolvable: there is nowhere to ask
@@ -97,7 +137,7 @@ func DecodeLock(b []byte) (Lock, error) {
 	if !l.Kind.valid() {
 		return Lock{}, fmt.Errorf("%w: lock kind %d", ErrCorruptRecord, b[16])
 	}
-	l.Primary = append([]byte(nil), b[19:]...)
+	l.Primary = append([]byte(nil), b[19:19+n]...)
 	return l, nil
 }
 

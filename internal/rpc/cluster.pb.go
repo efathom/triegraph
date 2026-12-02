@@ -37,6 +37,12 @@ const (
 	TxnOp_TXN_OP_CHECK_PRIMARY TxnOp = 4
 	// RESOLVE applies a decided transaction's fate to one of its other keys.
 	TxnOp_TXN_OP_RESOLVE TxnOp = 5
+	// The DIRECT steps commit into the direct keyspace -- the rows Cypher
+	// reads -- rather than into Percolator's data and write families. The
+	// lock carries the staged operation, so commit carries no data.
+	TxnOp_TXN_OP_DIRECT_PREWRITE TxnOp = 6
+	TxnOp_TXN_OP_DIRECT_COMMIT   TxnOp = 7
+	TxnOp_TXN_OP_DIRECT_ROLLBACK TxnOp = 8
 )
 
 // Enum value maps for TxnOp.
@@ -48,14 +54,20 @@ var (
 		3: "TXN_OP_ROLLBACK",
 		4: "TXN_OP_CHECK_PRIMARY",
 		5: "TXN_OP_RESOLVE",
+		6: "TXN_OP_DIRECT_PREWRITE",
+		7: "TXN_OP_DIRECT_COMMIT",
+		8: "TXN_OP_DIRECT_ROLLBACK",
 	}
 	TxnOp_value = map[string]int32{
-		"TXN_OP_UNSPECIFIED":   0,
-		"TXN_OP_PREWRITE":      1,
-		"TXN_OP_COMMIT":        2,
-		"TXN_OP_ROLLBACK":      3,
-		"TXN_OP_CHECK_PRIMARY": 4,
-		"TXN_OP_RESOLVE":       5,
+		"TXN_OP_UNSPECIFIED":     0,
+		"TXN_OP_PREWRITE":        1,
+		"TXN_OP_COMMIT":          2,
+		"TXN_OP_ROLLBACK":        3,
+		"TXN_OP_CHECK_PRIMARY":   4,
+		"TXN_OP_RESOLVE":         5,
+		"TXN_OP_DIRECT_PREWRITE": 6,
+		"TXN_OP_DIRECT_COMMIT":   7,
+		"TXN_OP_DIRECT_ROLLBACK": 8,
 	}
 )
 
@@ -1222,7 +1234,17 @@ type TxnCommand struct {
 	// plays, and distinct from commit_ts above, which is Percolator's own
 	// commit timestamp and is zero for a prewrite. Zero on an unmanaged
 	// store, where it is ignored.
-	StoreTs       uint64 `protobuf:"varint,11,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	StoreTs uint64 `protobuf:"varint,11,opt,name=store_ts,json=storeTs,proto3" json:"store_ts,omitempty"`
+	// DIRECT_PREWRITE: keys the transaction read and depends on (a vertex's
+	// existence). Validated like the mutations -- no other transaction's lock,
+	// no version newer than start_ts -- but never locked.
+	Reads [][]byte `protobuf:"bytes,12,rep,name=reads,proto3" json:"reads,omitempty"`
+	// DIRECT_COMMIT: commutative statistics deltas for this partition, applied
+	// with the commit and never conflict-checked.
+	Counters []*CounterDelta `protobuf:"bytes,13,rep,name=counters,proto3" json:"counters,omitempty"`
+	// DIRECT_COMMIT, DIRECT_ROLLBACK: this partition holds the transaction's
+	// primary key, so the step also records the transaction's decision there.
+	PrimaryHere   bool `protobuf:"varint,14,opt,name=primary_here,json=primaryHere,proto3" json:"primary_here,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1334,6 +1356,80 @@ func (x *TxnCommand) GetStoreTs() uint64 {
 	return 0
 }
 
+func (x *TxnCommand) GetReads() [][]byte {
+	if x != nil {
+		return x.Reads
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetCounters() []*CounterDelta {
+	if x != nil {
+		return x.Counters
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetPrimaryHere() bool {
+	if x != nil {
+		return x.PrimaryHere
+	}
+	return false
+}
+
+// CounterDelta is one statistics counter's change.
+type CounterDelta struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Delta         int64                  `protobuf:"varint,2,opt,name=delta,proto3" json:"delta,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CounterDelta) Reset() {
+	*x = CounterDelta{}
+	mi := &file_proto_cluster_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CounterDelta) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CounterDelta) ProtoMessage() {}
+
+func (x *CounterDelta) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_cluster_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CounterDelta.ProtoReflect.Descriptor instead.
+func (*CounterDelta) Descriptor() ([]byte, []int) {
+	return file_proto_cluster_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *CounterDelta) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *CounterDelta) GetDelta() int64 {
+	if x != nil {
+		return x.Delta
+	}
+	return 0
+}
+
 // TxnMutation is one key's intended change.
 type TxnMutation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1348,7 +1444,7 @@ type TxnMutation struct {
 
 func (x *TxnMutation) Reset() {
 	*x = TxnMutation{}
-	mi := &file_proto_cluster_proto_msgTypes[12]
+	mi := &file_proto_cluster_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1360,7 +1456,7 @@ func (x *TxnMutation) String() string {
 func (*TxnMutation) ProtoMessage() {}
 
 func (x *TxnMutation) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[12]
+	mi := &file_proto_cluster_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1373,7 +1469,7 @@ func (x *TxnMutation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnMutation.ProtoReflect.Descriptor instead.
 func (*TxnMutation) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{12}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TxnMutation) GetKey() []byte {
@@ -1406,7 +1502,7 @@ type TxnStepRequest struct {
 
 func (x *TxnStepRequest) Reset() {
 	*x = TxnStepRequest{}
-	mi := &file_proto_cluster_proto_msgTypes[13]
+	mi := &file_proto_cluster_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1418,7 +1514,7 @@ func (x *TxnStepRequest) String() string {
 func (*TxnStepRequest) ProtoMessage() {}
 
 func (x *TxnStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[13]
+	mi := &file_proto_cluster_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1431,7 +1527,7 @@ func (x *TxnStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnStepRequest.ProtoReflect.Descriptor instead.
 func (*TxnStepRequest) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{13}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TxnStepRequest) GetCmd() *TxnCommand {
@@ -1457,7 +1553,7 @@ type TxnStepResponse struct {
 
 func (x *TxnStepResponse) Reset() {
 	*x = TxnStepResponse{}
-	mi := &file_proto_cluster_proto_msgTypes[14]
+	mi := &file_proto_cluster_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1469,7 +1565,7 @@ func (x *TxnStepResponse) String() string {
 func (*TxnStepResponse) ProtoMessage() {}
 
 func (x *TxnStepResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[14]
+	mi := &file_proto_cluster_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1482,7 +1578,7 @@ func (x *TxnStepResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnStepResponse.ProtoReflect.Descriptor instead.
 func (*TxnStepResponse) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{14}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *TxnStepResponse) GetResult() TxnStepResult {
@@ -1525,7 +1621,7 @@ type TxnCheckPrimaryRequest struct {
 
 func (x *TxnCheckPrimaryRequest) Reset() {
 	*x = TxnCheckPrimaryRequest{}
-	mi := &file_proto_cluster_proto_msgTypes[15]
+	mi := &file_proto_cluster_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1537,7 +1633,7 @@ func (x *TxnCheckPrimaryRequest) String() string {
 func (*TxnCheckPrimaryRequest) ProtoMessage() {}
 
 func (x *TxnCheckPrimaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[15]
+	mi := &file_proto_cluster_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1550,7 +1646,7 @@ func (x *TxnCheckPrimaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnCheckPrimaryRequest.ProtoReflect.Descriptor instead.
 func (*TxnCheckPrimaryRequest) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{15}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *TxnCheckPrimaryRequest) GetPid() uint32 {
@@ -1593,7 +1689,7 @@ type TxnCheckPrimaryResponse struct {
 
 func (x *TxnCheckPrimaryResponse) Reset() {
 	*x = TxnCheckPrimaryResponse{}
-	mi := &file_proto_cluster_proto_msgTypes[16]
+	mi := &file_proto_cluster_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1605,7 +1701,7 @@ func (x *TxnCheckPrimaryResponse) String() string {
 func (*TxnCheckPrimaryResponse) ProtoMessage() {}
 
 func (x *TxnCheckPrimaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[16]
+	mi := &file_proto_cluster_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1618,7 +1714,7 @@ func (x *TxnCheckPrimaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnCheckPrimaryResponse.ProtoReflect.Descriptor instead.
 func (*TxnCheckPrimaryResponse) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{16}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *TxnCheckPrimaryResponse) GetResult() TxnStepResult {
@@ -1660,7 +1756,7 @@ type TxnReadRequest struct {
 
 func (x *TxnReadRequest) Reset() {
 	*x = TxnReadRequest{}
-	mi := &file_proto_cluster_proto_msgTypes[17]
+	mi := &file_proto_cluster_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1672,7 +1768,7 @@ func (x *TxnReadRequest) String() string {
 func (*TxnReadRequest) ProtoMessage() {}
 
 func (x *TxnReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[17]
+	mi := &file_proto_cluster_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1685,7 +1781,7 @@ func (x *TxnReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnReadRequest.ProtoReflect.Descriptor instead.
 func (*TxnReadRequest) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{17}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *TxnReadRequest) GetPid() uint32 {
@@ -1723,7 +1819,7 @@ type TxnReadResponse struct {
 
 func (x *TxnReadResponse) Reset() {
 	*x = TxnReadResponse{}
-	mi := &file_proto_cluster_proto_msgTypes[18]
+	mi := &file_proto_cluster_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1735,7 +1831,7 @@ func (x *TxnReadResponse) String() string {
 func (*TxnReadResponse) ProtoMessage() {}
 
 func (x *TxnReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[18]
+	mi := &file_proto_cluster_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1748,7 +1844,7 @@ func (x *TxnReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TxnReadResponse.ProtoReflect.Descriptor instead.
 func (*TxnReadResponse) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{18}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *TxnReadResponse) GetResult() TxnStepResult {
@@ -1807,7 +1903,7 @@ type CloseCommand struct {
 
 func (x *CloseCommand) Reset() {
 	*x = CloseCommand{}
-	mi := &file_proto_cluster_proto_msgTypes[19]
+	mi := &file_proto_cluster_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1819,7 +1915,7 @@ func (x *CloseCommand) String() string {
 func (*CloseCommand) ProtoMessage() {}
 
 func (x *CloseCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_cluster_proto_msgTypes[19]
+	mi := &file_proto_cluster_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1832,7 +1928,7 @@ func (x *CloseCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseCommand.ProtoReflect.Descriptor instead.
 func (*CloseCommand) Descriptor() ([]byte, []int) {
-	return file_proto_cluster_proto_rawDescGZIP(), []int{19}
+	return file_proto_cluster_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *CloseCommand) GetStoreTs() uint64 {
@@ -1909,7 +2005,7 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\rUnsealCommand\x12\x1d\n" +
 	"\n" +
 	"seal_index\x18\x01 \x01(\x04R\tsealIndex\x12\x19\n" +
-	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\"\xea\x02\n" +
+	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\"\xe3\x03\n" +
 	"\n" +
 	"TxnCommand\x12+\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x1b.triegraph.cluster.v1.TxnOpR\x02op\x12\x10\n" +
@@ -1923,7 +2019,13 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x06now_ms\x18\t \x01(\x04R\x05nowMs\x127\n" +
 	"\x06status\x18\n" +
 	" \x01(\x0e2\x1f.triegraph.cluster.v1.TxnStatusR\x06status\x12\x19\n" +
-	"\bstore_ts\x18\v \x01(\x04R\astoreTs\"E\n" +
+	"\bstore_ts\x18\v \x01(\x04R\astoreTs\x12\x14\n" +
+	"\x05reads\x18\f \x03(\fR\x05reads\x12>\n" +
+	"\bcounters\x18\r \x03(\v2\".triegraph.cluster.v1.CounterDeltaR\bcounters\x12!\n" +
+	"\fprimary_here\x18\x0e \x01(\bR\vprimaryHere\"6\n" +
+	"\fCounterDelta\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
+	"\x05delta\x18\x02 \x01(\x03R\x05delta\"E\n" +
 	"\vTxnMutation\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x10\n" +
 	"\x03val\x18\x02 \x01(\fR\x03val\x12\x12\n" +
@@ -1959,14 +2061,17 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"locked_key\x18\x05 \x01(\fR\tlockedKey\x12\x14\n" +
 	"\x05error\x18\x06 \x01(\tR\x05error\")\n" +
 	"\fCloseCommand\x12\x19\n" +
-	"\bstore_ts\x18\x01 \x01(\x04R\astoreTs*\x8a\x01\n" +
+	"\bstore_ts\x18\x01 \x01(\x04R\astoreTs*\xdc\x01\n" +
 	"\x05TxnOp\x12\x16\n" +
 	"\x12TXN_OP_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fTXN_OP_PREWRITE\x10\x01\x12\x11\n" +
 	"\rTXN_OP_COMMIT\x10\x02\x12\x13\n" +
 	"\x0fTXN_OP_ROLLBACK\x10\x03\x12\x18\n" +
 	"\x14TXN_OP_CHECK_PRIMARY\x10\x04\x12\x12\n" +
-	"\x0eTXN_OP_RESOLVE\x10\x05*Y\n" +
+	"\x0eTXN_OP_RESOLVE\x10\x05\x12\x1a\n" +
+	"\x16TXN_OP_DIRECT_PREWRITE\x10\x06\x12\x18\n" +
+	"\x14TXN_OP_DIRECT_COMMIT\x10\a\x12\x1a\n" +
+	"\x16TXN_OP_DIRECT_ROLLBACK\x10\b*Y\n" +
 	"\tTxnStatus\x12\x16\n" +
 	"\x12TXN_STATUS_PENDING\x10\x00\x12\x18\n" +
 	"\x14TXN_STATUS_COMMITTED\x10\x01\x12\x1a\n" +
@@ -1997,7 +2102,7 @@ func file_proto_cluster_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_cluster_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_proto_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_proto_cluster_proto_goTypes = []any{
 	(TxnOp)(0),                      // 0: triegraph.cluster.v1.TxnOp
 	(TxnStatus)(0),                  // 1: triegraph.cluster.v1.TxnStatus
@@ -2014,14 +2119,15 @@ var file_proto_cluster_proto_goTypes = []any{
 	(*MergeAbortCommand)(nil),       // 12: triegraph.cluster.v1.MergeAbortCommand
 	(*UnsealCommand)(nil),           // 13: triegraph.cluster.v1.UnsealCommand
 	(*TxnCommand)(nil),              // 14: triegraph.cluster.v1.TxnCommand
-	(*TxnMutation)(nil),             // 15: triegraph.cluster.v1.TxnMutation
-	(*TxnStepRequest)(nil),          // 16: triegraph.cluster.v1.TxnStepRequest
-	(*TxnStepResponse)(nil),         // 17: triegraph.cluster.v1.TxnStepResponse
-	(*TxnCheckPrimaryRequest)(nil),  // 18: triegraph.cluster.v1.TxnCheckPrimaryRequest
-	(*TxnCheckPrimaryResponse)(nil), // 19: triegraph.cluster.v1.TxnCheckPrimaryResponse
-	(*TxnReadRequest)(nil),          // 20: triegraph.cluster.v1.TxnReadRequest
-	(*TxnReadResponse)(nil),         // 21: triegraph.cluster.v1.TxnReadResponse
-	(*CloseCommand)(nil),            // 22: triegraph.cluster.v1.CloseCommand
+	(*CounterDelta)(nil),            // 15: triegraph.cluster.v1.CounterDelta
+	(*TxnMutation)(nil),             // 16: triegraph.cluster.v1.TxnMutation
+	(*TxnStepRequest)(nil),          // 17: triegraph.cluster.v1.TxnStepRequest
+	(*TxnStepResponse)(nil),         // 18: triegraph.cluster.v1.TxnStepResponse
+	(*TxnCheckPrimaryRequest)(nil),  // 19: triegraph.cluster.v1.TxnCheckPrimaryRequest
+	(*TxnCheckPrimaryResponse)(nil), // 20: triegraph.cluster.v1.TxnCheckPrimaryResponse
+	(*TxnReadRequest)(nil),          // 21: triegraph.cluster.v1.TxnReadRequest
+	(*TxnReadResponse)(nil),         // 22: triegraph.cluster.v1.TxnReadResponse
+	(*CloseCommand)(nil),            // 23: triegraph.cluster.v1.CloseCommand
 }
 var file_proto_cluster_proto_depIdxs = []int32{
 	5,  // 0: triegraph.cluster.v1.WriteBatch.ops:type_name -> triegraph.cluster.v1.Op
@@ -2032,30 +2138,31 @@ var file_proto_cluster_proto_depIdxs = []int32{
 	14, // 5: triegraph.cluster.v1.ClusterCommand.txn:type_name -> triegraph.cluster.v1.TxnCommand
 	7,  // 6: triegraph.cluster.v1.ClusterCommand.gc:type_name -> triegraph.cluster.v1.GCCommand
 	11, // 7: triegraph.cluster.v1.ClusterCommand.seal:type_name -> triegraph.cluster.v1.SealCommand
-	22, // 8: triegraph.cluster.v1.ClusterCommand.close:type_name -> triegraph.cluster.v1.CloseCommand
+	23, // 8: triegraph.cluster.v1.ClusterCommand.close:type_name -> triegraph.cluster.v1.CloseCommand
 	12, // 9: triegraph.cluster.v1.ClusterCommand.merge_abort:type_name -> triegraph.cluster.v1.MergeAbortCommand
 	13, // 10: triegraph.cluster.v1.ClusterCommand.unseal:type_name -> triegraph.cluster.v1.UnsealCommand
 	9,  // 11: triegraph.cluster.v1.SplitCommand.names:type_name -> triegraph.cluster.v1.CatalogName
 	9,  // 12: triegraph.cluster.v1.MergeCommand.names:type_name -> triegraph.cluster.v1.CatalogName
 	0,  // 13: triegraph.cluster.v1.TxnCommand.op:type_name -> triegraph.cluster.v1.TxnOp
-	15, // 14: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
+	16, // 14: triegraph.cluster.v1.TxnCommand.muts:type_name -> triegraph.cluster.v1.TxnMutation
 	1,  // 15: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
-	14, // 16: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
-	2,  // 17: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	2,  // 18: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	1,  // 19: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
-	2,  // 20: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	16, // 21: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
-	18, // 22: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
-	20, // 23: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
-	17, // 24: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
-	19, // 25: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
-	21, // 26: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
-	24, // [24:27] is the sub-list for method output_type
-	21, // [21:24] is the sub-list for method input_type
-	21, // [21:21] is the sub-list for extension type_name
-	21, // [21:21] is the sub-list for extension extendee
-	0,  // [0:21] is the sub-list for field type_name
+	15, // 16: triegraph.cluster.v1.TxnCommand.counters:type_name -> triegraph.cluster.v1.CounterDelta
+	14, // 17: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
+	2,  // 18: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	2,  // 19: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	1,  // 20: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
+	2,  // 21: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	17, // 22: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
+	19, // 23: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
+	21, // 24: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
+	18, // 25: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
+	20, // 26: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
+	22, // 27: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
+	25, // [25:28] is the sub-list for method output_type
+	22, // [22:25] is the sub-list for method input_type
+	22, // [22:22] is the sub-list for extension type_name
+	22, // [22:22] is the sub-list for extension extendee
+	0,  // [0:22] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }
@@ -2080,7 +2187,7 @@ func file_proto_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_proto_rawDesc), len(file_proto_cluster_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   20,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
