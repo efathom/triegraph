@@ -73,27 +73,27 @@ func ResolveCommand(pid uint32, key []byte, startTS uint64, st Status, commitTS 
 }
 
 // DirectPrewriteCommand stages a partition's mutations in direct mode,
-// validating reads without locking them.
-func DirectPrewriteCommand(pid uint32, muts []Mutation, reads [][]byte, primary []byte, startTS, ttlMillis uint64) *rpc.TxnCommand {
+// validating reads without locking them and storing the partition's counter
+// deltas with its locks.
+func DirectPrewriteCommand(pid uint32, muts []Mutation, reads [][]byte, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) *rpc.TxnCommand {
 	c := PrewriteCommand(pid, muts, primary, startTS, ttlMillis)
 	c.Op = rpc.TxnOp_TXN_OP_DIRECT_PREWRITE
 	c.Reads = reads
+	c.Counters = make([]*rpc.CounterDelta, 0, len(counters))
+	for _, d := range counters {
+		c.Counters = append(c.Counters, &rpc.CounterDelta{Key: d.Key, Delta: d.Delta})
+	}
 	return c
 }
 
 // DirectCommitCommand commits a partition's direct locks. primaryHere marks
 // the partition holding the primary key, whose commit decides the
 // transaction.
-func DirectCommitCommand(pid uint32, keys [][]byte, counters []CounterDelta, primaryHere bool, startTS, commitTS uint64) *rpc.TxnCommand {
-	c := &rpc.TxnCommand{
+func DirectCommitCommand(pid uint32, keys [][]byte, primaryHere bool, startTS, commitTS uint64) *rpc.TxnCommand {
+	return &rpc.TxnCommand{
 		Op: rpc.TxnOp_TXN_OP_DIRECT_COMMIT, Pid: pid,
 		Keys: keys, StartTs: startTS, CommitTs: commitTS, PrimaryHere: primaryHere,
-		Counters: make([]*rpc.CounterDelta, 0, len(counters)),
 	}
-	for _, d := range counters {
-		c.Counters = append(c.Counters, &rpc.CounterDelta{Key: d.Key, Delta: d.Delta})
-	}
-	return c
 }
 
 // DirectRollbackCommand aborts a partition's direct locks.
@@ -115,11 +115,7 @@ func ApplyDirectCommit(x *kv.Txn, pid uint32, c *rpc.TxnCommand) ([]kv.Op, error
 	if c.GetOp() != rpc.TxnOp_TXN_OP_DIRECT_COMMIT {
 		return nil, fmt.Errorf("%w: %v is not a direct commit", ErrMalformedCommand, c.GetOp())
 	}
-	counters := make([]CounterDelta, 0, len(c.GetCounters()))
-	for _, d := range c.GetCounters() {
-		counters = append(counters, CounterDelta{Key: d.GetKey(), Delta: d.GetDelta()})
-	}
-	return DirectCommit(x, pid, c.GetKeys(), counters, c.GetPrimaryHere(),
+	return DirectCommit(x, pid, c.GetKeys(), c.GetPrimaryHere(),
 		c.GetStartTs(), c.GetCommitTs())
 }
 
@@ -181,7 +177,12 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 			// put or a delete.
 			muts = append(muts, Mutation{Key: m.GetKey(), Value: m.GetVal(), Kind: Kind(m.GetKind())})
 		}
-		return DirectPrewrite(x, pid, muts, c.GetReads(), c.GetPrimary(), c.GetStartTs(), c.GetTtlMs())
+		counters := make([]CounterDelta, 0, len(c.GetCounters()))
+		for _, d := range c.GetCounters() {
+			counters = append(counters, CounterDelta{Key: d.GetKey(), Delta: d.GetDelta()})
+		}
+		return DirectPrewrite(x, pid, muts, c.GetReads(), counters, c.GetPrimary(),
+			c.GetStartTs(), c.GetTtlMs())
 	case rpc.TxnOp_TXN_OP_DIRECT_COMMIT:
 		return errDirectCommitNeedsRows
 	case rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:

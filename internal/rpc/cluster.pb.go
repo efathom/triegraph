@@ -1239,8 +1239,9 @@ type TxnCommand struct {
 	// existence). Validated like the mutations -- no other transaction's lock,
 	// no version newer than start_ts -- but never locked.
 	Reads [][]byte `protobuf:"bytes,12,rep,name=reads,proto3" json:"reads,omitempty"`
-	// DIRECT_COMMIT: commutative statistics deltas for this partition, applied
-	// with the commit and never conflict-checked.
+	// DIRECT_PREWRITE: commutative statistics deltas for this partition,
+	// stored on one of its locks and applied by the commit that removes that
+	// lock. Never conflict-checked.
 	Counters []*CounterDelta `protobuf:"bytes,13,rep,name=counters,proto3" json:"counters,omitempty"`
 	// DIRECT_COMMIT, DIRECT_ROLLBACK: this partition holds the transaction's
 	// primary key, so the step also records the transaction's decision there.

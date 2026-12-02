@@ -148,6 +148,13 @@ func CommitKeys(x *kv.Txn, pid uint32, keys [][]byte, startTS, commitTS uint64) 
 			return fmt.Errorf("%w: committing %x for txn %d but it is held by txn %d",
 				ErrKeyLocked, k, startTS, l.StartTS)
 		}
+		if l.Direct {
+			// A direct lock carries its staged row; committing it here would
+			// record the decision and drop the lock while the row never lands
+			// — a committed transaction with a missing write.
+			return fmt.Errorf("%w: %x holds a direct lock for transaction %d",
+				ErrMalformedCommand, k, startTS)
+		}
 		if err := x.Set(kv.WriteKey(pid, k, commitTS),
 			WriteRecord{StartTS: startTS, Kind: l.Kind}.Encode()); err != nil {
 			return err

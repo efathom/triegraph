@@ -51,7 +51,8 @@ func (k Kind) valid() bool { return k >= KindPut && k <= KindRollback }
 // Lock is the in-doubt marker on a key.
 //
 // Layout: | start_ts:8 | ttl_ms:8 | kind:1 | primary_len:2 | primary |
-// followed, for a DIRECT lock only, by | 0x01 | value_len:4 | value |.
+// followed, for a DIRECT lock only, by
+// | 0x01 | value_len:4 | value | n:2 | n x ( key_len:2 | key | delta:8 ) |.
 // A Percolator lock keeps the old bytes exactly, so every lock written
 // before the trailer existed decodes as Direct=false.
 type Lock struct {
@@ -75,6 +76,11 @@ type Lock struct {
 	// Value is a direct put's staged value. Empty for a delete, and always
 	// for a Percolator lock, whose value is staged under DataKey.
 	Value []byte
+	// Counters are the partition's statistics deltas. Exactly one direct
+	// lock per partition carries them, so whichever commit removes that lock
+	// — the coordinator's, or a resolver rolling it forward — applies them,
+	// and nothing else can apply them again.
+	Counters []CounterDelta
 }
 
 // directLockTag opens the direct-lock trailer. A byte rather than nothing
@@ -84,7 +90,10 @@ const directLockTag = 0x01
 func (l Lock) Encode() []byte {
 	n := 19 + len(l.Primary)
 	if l.Direct {
-		n += 5 + len(l.Value)
+		n += 5 + len(l.Value) + 2
+		for _, c := range l.Counters {
+			n += 2 + len(c.Key) + 8
+		}
 	}
 	b := make([]byte, 0, n)
 	b = binary.BigEndian.AppendUint64(b, l.StartTS)
@@ -96,6 +105,12 @@ func (l Lock) Encode() []byte {
 		b = append(b, directLockTag)
 		b = binary.BigEndian.AppendUint32(b, uint32(len(l.Value)))
 		b = append(b, l.Value...)
+		b = binary.BigEndian.AppendUint16(b, uint16(len(l.Counters)))
+		for _, c := range l.Counters {
+			b = binary.BigEndian.AppendUint16(b, uint16(len(c.Key)))
+			b = append(b, c.Key...)
+			b = binary.BigEndian.AppendUint64(b, uint64(c.Delta))
+		}
 	}
 	return b
 }
@@ -120,14 +135,19 @@ func DecodeLock(b []byte) (Lock, error) {
 				ErrCorruptRecord, len(rest))
 		}
 		vn := binary.BigEndian.Uint32(rest[1:5])
-		if uint64(len(rest)) != 5+uint64(vn) {
+		if uint64(len(rest)) < 5+uint64(vn)+2 {
 			return Lock{}, fmt.Errorf("%w: direct lock claims a %d-byte value in %d bytes",
 				ErrCorruptRecord, vn, len(rest)-5)
 		}
 		l.Direct = true
 		if vn > 0 {
-			l.Value = append([]byte(nil), rest[5:]...)
+			l.Value = append([]byte(nil), rest[5:5+vn]...)
 		}
+		counters, err := decodeCounters(rest[5+vn:])
+		if err != nil {
+			return Lock{}, err
+		}
+		l.Counters = counters
 	}
 	if n == 0 {
 		// A lock with no primary is unresolvable: there is nowhere to ask
@@ -139,6 +159,32 @@ func DecodeLock(b []byte) (Lock, error) {
 	}
 	l.Primary = append([]byte(nil), b[19:19+n]...)
 	return l, nil
+}
+
+// decodeCounters reads a direct lock's | n:2 | n x (key_len:2 | key |
+// delta:8) | tail, which must be consumed exactly.
+func decodeCounters(b []byte) ([]CounterDelta, error) {
+	n := int(binary.BigEndian.Uint16(b[0:2]))
+	b = b[2:]
+	var out []CounterDelta
+	for i := 0; i < n; i++ {
+		if len(b) < 2 {
+			return nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
+		}
+		kn := int(binary.BigEndian.Uint16(b[0:2]))
+		if len(b) < 2+kn+8 {
+			return nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
+		}
+		out = append(out, CounterDelta{
+			Key:   append([]byte(nil), b[2:2+kn]...),
+			Delta: int64(binary.BigEndian.Uint64(b[2+kn : 2+kn+8])),
+		})
+		b = b[2+kn+8:]
+	}
+	if len(b) != 0 {
+		return nil, fmt.Errorf("%w: direct lock has %d trailing bytes", ErrCorruptRecord, len(b))
+	}
+	return out, nil
 }
 
 // IsPrimary reports whether this lock's key is its own transaction's primary
