@@ -31,6 +31,10 @@ func (s *Serving) featuresDir() string {
 	return filepath.Join(s.cn.DataDir(), "features")
 }
 
+// groupCheckEvery is how many property rows buildGroups scans between
+// checks of its context.
+const groupCheckEvery = 4096
+
 // buildGroups (re)builds every feature group for pid from its KindVector
 // properties as of the snapshot just built. A group is any property whose
 // values are vectors; its name is the property's name. Caller holds
@@ -39,8 +43,9 @@ func (s *Serving) featuresDir() string {
 // One scan over the partition's property rows. That reads every property
 // of every vertex, not only the vectors -- there is no per-property
 // keyspace to seek to -- so it costs what a rebuild costs, and it runs
-// only when a rebuild does.
-func (s *Serving) buildGroups(p *servedPartition) error {
+// only when a rebuild does. It stops with ctx, checked every
+// groupCheckEvery rows, so Close does not wait out a whole scan.
+func (s *Serving) buildGroups(ctx context.Context, p *servedPartition) error {
 	n := p.node
 	pid := n.PID()
 	gen := uint64(time.Now().UnixNano())
@@ -48,8 +53,15 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 	byProp := map[uint16][]features.Row{}
 	dtypes := map[uint16]exec.VecDType{}
 	dims := map[uint16]int{}
+	seen := 0
 	err := s.cn.Store().ViewAt(ts, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.PartitionTagPrefix(pid, kv.TagVertexProp), func(k, v []byte) error {
+			if seen%groupCheckEvery == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			seen++
 			if len(k) != kv.PropKeyLen || len(v) == 0 || v[0] != exec.VectorTag {
 				return nil
 			}
@@ -84,6 +96,9 @@ func (s *Serving) buildGroups(p *servedPartition) error {
 		return err
 	}
 	for prop, rows := range byProp {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		// An unreachable registry fails the build (the caller's request
 		// errors and the next one rebuilds); skipping the property would
 		// publish a generation without its group, served as empty.

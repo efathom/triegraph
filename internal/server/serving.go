@@ -332,7 +332,7 @@ func (s *Serving) rebuild(ctx context.Context, p *servedPartition) error {
 	if err := p.node.RebuildSnapshotAt(ctx, ts); err != nil {
 		return err
 	}
-	if err := s.buildGroups(p); err != nil {
+	if err := s.buildGroups(ctx, p); err != nil {
 		return err
 	}
 	p.lastBuild = time.Now()

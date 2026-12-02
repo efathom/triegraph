@@ -54,3 +54,11 @@ def as_tensor(arr):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         return torch.from_numpy(arr)
+
+
+def vid_i64(v):
+    """A vid as the int64 view the sidecar's tensors hold: the server's ids
+    are uint64, so ids at or above 2**63 come back negative. Accepts either
+    form."""
+    v = int(v)
+    return v - (1 << 64) if v >= 1 << 63 else v

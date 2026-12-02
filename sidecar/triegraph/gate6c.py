@@ -106,10 +106,7 @@ def refresh_until_done(client, pid, *, budget=900.0, pause=2.0):
 
 
 def _fetch(client, group=GROUP):
-    def f(vids):
-        v, r, _ = client.features(group, vids)
-        return v, r
-    return f
+    return lambda vids: client.features(group, vids)
 
 
 def check_batches(client, seeds, fanout, *, group=GROUP, dims, batches, batch_size, rng_seed):

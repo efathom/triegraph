@@ -128,3 +128,53 @@ def test_count_pass_counts_seeds_and_neighbours_with_the_batches_rng_seeds(fake)
         got = count_pass(c, [1, 4], [2], batch_size=1, rng_seed=7)
     assert got == Counter({1: 1, 4: 1, 2: 2, 3: 2})
     assert [r.seed for k, r in s.calls if k == "sample"] == [7, 8]
+
+
+def test_admission_fetches_without_holding_the_cache():
+    c = cache()
+    served = []
+
+    def slow_fetch(vids):
+        t = threading.Thread(target=lambda: served.append(c.lookup(torch.tensor([1]), at_least=100)[1].tolist()))
+        t.start()
+        t.join(timeout=2)
+        assert not t.is_alive(), "a lookup blocked behind admission's fetch"
+        return fetch(vids)
+
+    c.admit(Counter({1: 5, 2: 3}), slow_fetch, at=120)
+    # Lookups during the fetch were served from the previous admission.
+    assert served == [[True]]
+    assert sorted(c.vids()) == [1, 2] and c.stats()["watermark"] == 120
+
+
+def test_admission_refuses_rows_older_than_its_watermark():
+    def stale_fetch(vids):
+        v, r = fetch(vids)
+        return v, r, [(1, 90, 0, len(v))]  # partition 1 read at 90 < at
+
+    c = cache()
+    with pytest.raises(ValueError):
+        c.admit(Counter({1: 5}), stale_fetch, at=100)
+    assert sorted(c.vids()) == [1, 2, 3]  # the old admission stands
+
+
+def test_admission_accepts_rows_at_or_after_its_watermark():
+    def fresh_fetch(vids):
+        v, r = fetch(vids)
+        return v, r, [(1, 100, 0, len(v))]
+
+    c = cache()
+    assert c.admit(Counter({4: 5}), fresh_fetch, at=100) == 1
+
+
+def test_count_pass_keys_a_big_seed_by_the_int64_view_hops_use(fake):
+    from tests.fake_server import encode_edges, encode_vids
+    from triegraph import Client
+    from triegraph.cache import count_pass
+    from triegraph.rpc import sampling_pb2 as pb
+    big = (1 << 63) + 5
+    s, addr = fake
+    s.blocks = [pb.SampleBlock(hop=0, edges=encode_edges([big], [big], [big], [0], 0), frontier=encode_vids([big]))]
+    with Client(addr) as c:
+        got = count_pass(c, [big], [1], batch_size=1, rng_seed=1)
+    assert got == Counter({big - (1 << 64): 2})
