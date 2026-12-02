@@ -111,3 +111,10 @@ def test_batches_samples_each_slice_with_its_own_rng_seed(fake):
     assert len(got) == 2
     seeds = [r.seed for kind, r in [x for x in s.calls if x[0] == "sample"]]
     assert seeds == [40, 41]
+
+
+def test_a_seed_at_or_above_2_63_is_taken_as_the_int64_view_hops_use():
+    from triegraph.pyg import structure
+    big = (1 << 63) + 5
+    n_id = structure([], [big, big - (1 << 64)])[0]
+    assert n_id.tolist() == [big - (1 << 64)]  # one vertex, in the int64 view

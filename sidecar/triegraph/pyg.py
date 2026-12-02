@@ -22,6 +22,8 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 
+from .blocks import vid_i64
+
 
 def _first_seen(vids):
     """Distinct vids of a 1-D int64 array in first-occurrence order, and for
@@ -71,7 +73,7 @@ def fill_rows(n_id, x, have, hops, group, fetch):
         found |= hit
     rest = np.flatnonzero(~found)
     if len(rest) and fetch is not None:
-        fv, fr = fetch(torch.from_numpy(want[rest]))
+        fv, fr = fetch(torch.from_numpy(want[rest]))[:2]
         fv = fv.numpy() if isinstance(fv, torch.Tensor) else np.asarray(fv, dtype=np.int64)
         if len(fv):
             order = np.argsort(fv)
@@ -87,7 +89,7 @@ def fill_rows(n_id, x, have, hops, group, fetch):
 def structure(hops, seeds):
     """The batch's topology without rows: (n_id, edge_index, batch_size,
     num_sampled_nodes, num_sampled_edges)."""
-    seeds = np.asarray([int(s) for s in seeds], dtype=np.int64)
+    seeds = np.asarray([vid_i64(s) for s in seeds], dtype=np.int64)
     segs = [seeds] + [h.dst.numpy() for h in hops]
     allv = np.concatenate(segs) if segs else seeds
     n_id, first = _first_seen(allv)
@@ -105,7 +107,7 @@ def structure(hops, seeds):
 
 
 def build_batch(hops, seeds, *, group, dims, fetch=None, labels=None, cache=None):
-    """One sample() call's hops as a PyG Data. fetch(vids) -> (vids, rows)
+    """One sample() call's hops as a PyG Data. fetch(vids) -> (vids, rows[, origins])
     reads rows the hops' views do not hold (the last hop's new vertices
     have none); labels maps vid -> class and sets y for the seeds.
 

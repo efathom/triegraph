@@ -281,3 +281,14 @@ def test_features_reports_origins(fake):
     assert got == {(1, 100): [5, 8], (2, 140): [6]}
     assert rows.shape[0] == 3 and vids.shape[0] == 3
     assert c.features("emb", [99])[2] == []
+
+
+def test_sample_sends_vids_at_or_above_2_63_either_way(fake):
+    servicer, addr = fake
+    servicer.blocks = two_hops()
+    c = Client(addr)
+    big = (1 << 63) + 5
+    list(c.sample([big, big - (1 << 64), -1], [1]))
+    _, req = servicer.calls[0]
+    assert list(req.seeds) == [big, big, (1 << 64) - 1]
+    c.close()

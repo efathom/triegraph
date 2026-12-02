@@ -26,6 +26,8 @@ from collections import Counter
 
 import torch
 
+from .blocks import vid_i64
+
 _U64 = (1 << 64) - 1
 
 
@@ -36,7 +38,7 @@ def count_pass(client, seeds, fanout, *, batch_size, rng_seed, etypes=()):
     seeds = list(seeds)
     for i in range((len(seeds) + batch_size - 1) // batch_size):
         part = seeds[i * batch_size:(i + 1) * batch_size]
-        counts.update(int(s) for s in part)
+        counts.update(vid_i64(s) for s in part)
         for h in client.sample(part, fanout, etypes=etypes, seed=rng_seed + i):
             counts.update(h.dst.tolist())
     return counts
@@ -54,32 +56,40 @@ class FeatureCache:
         self._stats = Counter()
 
     def admit(self, counts, fetch, *, at):
-        """Clear, then fill with the `capacity` most frequent vids of counts
-        (ties: smaller vid first) that fetch(vids) -> (vids, rows) finds rows
-        for. `at` is the oldest snapshot those rows were read at; it becomes
-        the watermark. Returns the number of rows admitted."""
+        """Replace the contents with the `capacity` most frequent vids of
+        counts (ties: smaller vid first) that fetch(vids) finds rows for.
+        fetch returns (vids, rows) or (vids, rows, origins) as
+        Client.features does; `at` becomes the watermark. With origins,
+        every row must have been read at a snapshot >= at, else ValueError
+        and the cache is unchanged: a row older than the watermark would
+        skip the changes between the two. Rows are fetched without holding
+        the cache, so lookups keep serving the previous admission until
+        the swap. Returns the number of rows admitted."""
         ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0] & _U64))
-        with self._cond:
-            self._slot.clear()
-            self._free = list(range(self.capacity - 1, -1, -1))
-            taken = 0
-            for start in range(0, len(ranked), max(self.capacity, 1)):
-                if taken >= self.capacity:
+        rows = torch.zeros(self.capacity, self.dims, dtype=self.dtype, device=self.device)
+        slot = {}
+        for start in range(0, len(ranked), max(self.capacity, 1)):
+            if len(slot) >= self.capacity:
+                break
+            want = [vid_i64(v) for v, _ in ranked[start:start + self.capacity]]
+            got_v, got_r, *rest = fetch(torch.tensor(want, dtype=torch.int64))
+            for _pid, ts, _lo, _hi in (rest[0] if rest else ()):
+                if ts < at:
+                    raise ValueError(f"admit: rows read at snapshot {ts}, older than at={at}")
+            got = {int(v): i for i, v in enumerate(got_v.tolist())}
+            for v in want:
+                if len(slot) >= self.capacity:
                     break
-                want = [v for v, _ in ranked[start:start + self.capacity]]
-                vids, rows = fetch(torch.tensor(want, dtype=torch.int64))
-                got = {int(v): i for i, v in enumerate(vids.tolist())}
-                for v in want:
-                    if taken >= self.capacity:
-                        break
-                    if v in got:
-                        s = self._free.pop()
-                        self._rows[s] = rows[got[v]].to(self.device, self.dtype)
-                        self._slot[v] = s
-                        taken += 1
+                if v in got and v not in slot:
+                    s = len(slot)
+                    rows[s] = got_r[got[v]].to(self.device, self.dtype)
+                    slot[v] = s
+        with self._cond:
+            self._rows, self._slot = rows, slot
+            self._free = list(range(self.capacity - 1, len(slot) - 1, -1))
             self.watermark = at
             self._cond.notify_all()
-            return taken
+        return len(slot)
 
     def vids(self):
         with self._cond:

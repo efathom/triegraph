@@ -116,7 +116,7 @@ class Client:
                with_replacement=False, seed=0) -> Iterator[Hop]:
         if policy not in POLICIES:
             raise ValueError(f"policy {policy!r}; want one of {sorted(POLICIES)}")
-        req = pb.SampleRequest(ts=ts, seeds=[int(s) for s in seeds], fanout=[int(k) for k in fanout],
+        req = pb.SampleRequest(ts=ts, seeds=[int(s) & 0xFFFFFFFFFFFFFFFF for s in seeds], fanout=[int(k) for k in fanout],
                                policy=POLICIES[policy], with_replacement=with_replacement,
                                etypes=[int(e) for e in etypes], feature_groups=list(groups), seed=seed)
         return self._stream(req)
