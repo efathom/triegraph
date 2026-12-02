@@ -51,6 +51,8 @@ func run() int {
 		return sample(os.Args[2:])
 	case "stampede":
 		return stampede(os.Args[2:])
+	case "train-host":
+		return trainHostCmd(os.Args[2:])
 	case "ogb":
 		return ogbCmd(os.Args[2:])
 	default:
@@ -70,6 +72,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb fetch --out <dir>")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench ogb load  --input <dir> --data <db-dir> [--batch N] [--workers N] [--managed]")
 	fmt.Fprintln(os.Stderr, "       triegraph-bench stampede --data <db-dir> [--factor 10] [--duration 60s] [--label Product] [--type CO_PURCHASED]")
+	fmt.Fprintln(os.Stderr, "       triegraph-bench train-host --data <db-dir> [--listen 127.0.0.1:0] [--churn-rate N --churn-log FILE] [--ring-bytes B]")
 }
 
 // gen writes a synthetic LDBC-SNB-shaped dataset. It is not LDBC datagen

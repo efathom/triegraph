@@ -82,7 +82,7 @@ race:
 # absent: the Go tests that drive the sidecar do the same.
 sidecar-test:
 	@if command -v uv >/dev/null 2>&1; then \
-	  (cd sidecar && uv run --extra test pytest -q); \
+	  (cd sidecar && uv run --extra test --extra pyg pytest -q); \
 	else \
 	  echo "uv not installed — skipping sidecar tests"; \
 	fi

@@ -47,7 +47,7 @@ jobs:
         with:
           enable-cache: true
       - name: sync the sidecar environment
-        run: uv sync --extra test
+        run: uv sync --extra test --extra pyg
         working-directory: sidecar
 
       # protoc and the two plugins, pinned by the Makefile. Fetched before

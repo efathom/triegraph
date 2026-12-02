@@ -296,11 +296,30 @@ class Client:
         broken stream raises the typed error (Unavailable, ...)."""
         req = pb.DeltaSubscription(since_ts=since_ts, partition_ids=[int(p) for p in partitions],
                                    feature_groups=list(groups))
-        stream = self._stub.SubscribeDeltas(req)  # no deadline: the stream is long-lived
+        it, cancel = self._subscription(req)
         try:
-            for d in stream:
-                yield decode_delta(d)
-        except grpc.RpcError as e:
-            raise status_to_error(e) from None
+            yield from it
         finally:
-            stream.cancel()
+            cancel()
+
+    def subscription(self, since_ts, *, partitions=(), groups=()):
+        """subscribe(), as (iterator of Delta, cancel). cancel() may be
+        called from another thread: it ends the stream, so a reader blocked
+        waiting on the server returns (the iterator raises Cancelled-mapped
+        errors or simply ends). For a long-lived consumer thread."""
+        req = pb.DeltaSubscription(since_ts=since_ts, partition_ids=[int(p) for p in partitions],
+                                   feature_groups=list(groups))
+        return self._subscription(req)
+
+    def _subscription(self, req):
+        stream = self._stub.SubscribeDeltas(req)  # no deadline: the stream is long-lived
+
+        def it():
+            try:
+                for d in stream:
+                    yield decode_delta(d)
+            except grpc.RpcError as e:
+                raise status_to_error(e) from None
+            finally:
+                stream.cancel()
+        return it(), stream.cancel

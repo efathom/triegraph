@@ -48,6 +48,11 @@ type Serving struct {
 
 	mu    sync.Mutex
 	parts map[uint32]*servedPartition
+
+	// life bounds snapshot builds: they run detached from the request
+	// that started them (see detached) and end when the Serving closes.
+	life context.Context
+	stop context.CancelFunc
 }
 
 type servedPartition struct {
@@ -62,6 +67,10 @@ type servedPartition struct {
 	// groups is the current generation of feature groups, by name. Guarded
 	// by Serving.mu; replaced wholesale by buildGroups.
 	groups map[string]*features.Group
+	// flights are the builds queued or running for this partition, by
+	// kind ("ensure", "refresh"): every caller of a kind waits on the one
+	// in flight. Guarded by Serving.mu. See detached.
+	flights map[string]*flight
 	// groupsTS is the snapshot timestamp groups were read at, replaced
 	// with them under Serving.mu so a block's rows and its timestamp
 	// never come from different generations.
@@ -98,6 +107,7 @@ func NewServing(cn *cluster.Node, pc *pd.Client, opts ServingOptions) *Serving {
 	}
 	s := &Serving{cn: cn, pc: pc, opts: opts, parts: map[uint32]*servedPartition{},
 		hub: deltas.NewHub(opts.DeltaRingBytes)}
+	s.life, s.stop = context.WithCancel(context.Background())
 	// Every batch from here on feeds the rings. Changes applied before
 	// this point are not in them, so each hosted partition's ring is born
 	// with its history through now marked lost: a subscriber from an older
@@ -339,17 +349,72 @@ func (s *Serving) ensureSnapshot(ctx context.Context, pid uint32) (*Node, error)
 	if p.built.Load() {
 		return p.node, nil
 	}
-	if err := p.building.lock(ctx); err != nil {
-		return nil, err
-	}
-	defer p.building.unlock()
-	if p.built.Load() {
-		return p.node, nil
-	}
-	if err := s.rebuild(ctx, p); err != nil {
+	if _, err := s.detached(ctx, p, "ensure", func(bctx context.Context) (uint64, error) {
+		if p.built.Load() {
+			return 0, nil
+		}
+		return 0, s.rebuild(bctx, p)
+	}); err != nil {
 		return nil, err
 	}
 	return p.node, nil
+}
+
+// flight is one detached build; done closes when it finishes.
+type flight struct {
+	done chan struct{}
+	ts   uint64
+	err  error
+}
+
+// detached runs fn under p's build lock on its own goroutine, bounded by
+// the Serving's life rather than ctx, and waits for it with ctx. A build
+// must outlive the call that starts it: every RPC is capped at
+// rpc.MaxDeadline (30 s), and a large partition (ogbn-products: about
+// 1.5 min) takes longer than that to build. Cancelled with its caller, it
+// would never finish, and every retry would start over. A caller that
+// gives up gets ctx's error; the build goes on.
+//
+// One flight per kind per partition: a caller finding one queued or
+// running waits on it instead of queuing its own, so callers retrying
+// through a slow or stuck build cost nothing, and their result is that
+// build's.
+func (s *Serving) detached(ctx context.Context, p *servedPartition, kind string,
+	fn func(context.Context) (uint64, error)) (uint64, error) {
+	s.mu.Lock()
+	if p.flights == nil {
+		p.flights = map[string]*flight{}
+	}
+	f := p.flights[kind]
+	if f == nil {
+		f = &flight{done: make(chan struct{})}
+		p.flights[kind] = f
+		go func() {
+			defer close(f.done)
+			defer func() {
+				s.mu.Lock()
+				delete(p.flights, kind)
+				s.mu.Unlock()
+			}()
+			if err := p.building.lock(s.life); err != nil {
+				f.err = err
+				return
+			}
+			defer p.building.unlock()
+			if err := s.life.Err(); err != nil { // the lock won a race with Close
+				f.err = err
+				return
+			}
+			f.ts, f.err = fn(s.life)
+		}()
+	}
+	s.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.ts, f.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 }
 
 // Open implements sampling.Local: a sampler over pid's current snapshot.
@@ -373,25 +438,40 @@ func (s *Serving) Refresh(ctx context.Context, pid uint32) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := p.building.lock(ctx); err != nil {
+	ts, err := s.detached(ctx, p, "refresh", func(bctx context.Context) (uint64, error) {
+		if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
+			return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
+				sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),
+				(s.opts.MinRebuildInterval - since).Round(time.Millisecond))
+		}
+		if err := s.rebuild(bctx, p); err != nil {
+			return 0, err
+		}
+		return p.node.SnapshotTS(), nil
+	})
+	if err != nil && ctx.Err() != nil {
 		return 0, err
 	}
-	defer p.building.unlock()
-	if since := time.Since(p.lastBuild); !p.lastBuild.IsZero() && since < s.opts.MinRebuildInterval {
-		return p.node.SnapshotTS(), fmt.Errorf("%w: partition %d was rebuilt %s ago; next allowed in %s",
-			sampling.ErrRefreshTooSoon, pid, since.Round(time.Millisecond),
-			(s.opts.MinRebuildInterval - since).Round(time.Millisecond))
-	}
-	if err := s.rebuild(ctx, p); err != nil {
-		return 0, err
-	}
-	return p.node.SnapshotTS(), nil
+	return ts, err
 }
 
 // Close closes every attached node and removes its group files: they are
 // derived from the store and rebuilt on the next open. The store belongs
 // to the cluster node and stays open.
 func (s *Serving) Close() {
+	// Detached builds end (rebuild is ctx-aware) and are waited for, so
+	// none touches a closed node. Waited for OUTSIDE mu: a build takes mu.
+	// The build locks stay held: nothing builds on a closed Serving.
+	s.stop()
+	s.mu.Lock()
+	parts := make([]*servedPartition, 0, len(s.parts))
+	for _, p := range s.parts {
+		parts = append(parts, p)
+	}
+	s.mu.Unlock()
+	for _, p := range parts {
+		_ = p.building.lock(context.Background())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for pid, p := range s.parts {

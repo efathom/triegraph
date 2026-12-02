@@ -35,6 +35,7 @@ class Scripted(pbg.SamplingServicer):
         self.origins = {}         # vid -> (partition_id, snapshot_ts); default (1, 100)
         self.deltas = []          # GraphDeltas SubscribeDeltas streams
         self.delta_fail = None    # (StatusCode, message): abort after the deltas
+        self.delta_hold = None    # threading.Event: after the deltas, block until set (or cancelled)
         self.calls = []
 
     def SampleNeighbors(self, request, context):
@@ -69,6 +70,9 @@ class Scripted(pbg.SamplingServicer):
         self.calls.append(("subscribe", request))
         for d in self.deltas:
             yield d
+        if self.delta_hold is not None:
+            while context.is_active() and not self.delta_hold.wait(0.05):
+                pass
         if self.delta_fail:
             context.abort(*self.delta_fail)
 
