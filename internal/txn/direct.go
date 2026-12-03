@@ -40,6 +40,56 @@ import (
 // its primary has committed.
 var ErrNoLock = errors.New("txn: key holds no lock of this transaction")
 
+// The size bound on one partition's share of a direct transaction.
+//
+// A direct commit lands as a handful of Badger commits (see
+// kv.Store.ApplyOpsVersionsFirst): the rows at commit_ts in one, and the
+// lock removal, counters, decision and applied state at the store
+// timestamp in another. Each must fit ONE Badger transaction, because a
+// split one could be torn by a crash -- the lock gone and its counters
+// never applied. The prewrite, which stages every byte the commit will
+// write, is where that is decided, as a verdict at apply (ErrTxnTooLarge):
+// refusing a commit instead would strand a transaction whose prewrite had
+// already succeeded.
+//
+// Badger's single-transaction limit is 15% of the memtable in bytes and
+// that over a skiplist node (96 bytes) in entries: 9.6 MiB and about
+// 104,000 entries at internal/kv's 64 MiB memtable, the size every node
+// opens its data store with. The bounds below are fixed constants, the same
+// on every replica whatever its local options, and sit well inside that:
+// 4 MiB by DirectTxnSize's estimate, which over-counts what any of the
+// batches writes, and 16,384 entries, against at most entries+2 writes in
+// any one of them.
+const (
+	MaxDirectTxnBytes   = 4 << 20
+	MaxDirectTxnEntries = 16 << 10
+)
+
+// directEntryOverhead covers what DirectTxnSize does not count byte by byte
+// for one write: the lock and write-record key prefixes, a lock record's
+// fixed fields, the version Badger appends, and its per-entry metadata.
+const directEntryOverhead = 64
+
+// ErrTxnTooLarge means one partition's share of a direct transaction is
+// over MaxDirectTxnBytes or MaxDirectTxnEntries. A verdict, reached from
+// the command's bytes alone; retrying the same transaction cannot succeed,
+// so the coordinator reports it rather than retrying.
+var ErrTxnTooLarge = errors.New("txn: transaction is too large for one partition")
+
+// DirectTxnSize estimates one partition's share of a direct transaction:
+// the bytes its prewrite stages (and its commit later writes), and how many
+// entries. Each mutation counts its key twice (lock slot and row), its
+// value, and the primary its lock names; each counter its key and value.
+func DirectTxnSize(muts []Mutation, counters []CounterDelta, primary []byte) (bytes, entries int) {
+	for _, m := range muts {
+		bytes += 2*len(m.Key) + len(m.Value) + len(primary) + directEntryOverhead
+	}
+	for _, c := range counters {
+		bytes += 2*len(c.Key) + 8 + directEntryOverhead
+	}
+	return bytes, len(muts) + len(counters)
+}
+
 // CounterDelta is one commutative statistics counter's change. Counters are
 // staged with the prewrite, applied with the commit of the lock carrying
 // them, and never conflict-checked: they would make every pair of creates
@@ -64,13 +114,19 @@ type CounterDelta struct {
 // in a read set and, inside an update transaction, can surface this
 // transaction's own pending writes; checking all first keeps a lock staged
 // for one key from being read back as a version of another, and leaves
-// nothing staged when any key conflicts.
+// nothing staged when any key conflicts. A partition's share over the size
+// bound (MaxDirectTxnBytes, MaxDirectTxnEntries) is refused first, with
+// ErrTxnTooLarge.
 func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error {
 	if len(muts) > 0 && len(primary) == 0 {
 		return fmt.Errorf("%w: direct prewrite names no primary", ErrMalformedCommand)
 	}
 	if len(muts) == 0 && len(counters) > 0 {
 		return fmt.Errorf("%w: direct prewrite carries counters but no mutations", ErrMalformedCommand)
+	}
+	if size, n := DirectTxnSize(muts, counters, primary); size > MaxDirectTxnBytes || n > MaxDirectTxnEntries {
+		return fmt.Errorf("%w: partition %d: %d bytes in %d entries, bound %d bytes and %d entries",
+			ErrTxnTooLarge, pid, size, n, MaxDirectTxnBytes, MaxDirectTxnEntries)
 	}
 	for _, m := range muts {
 		if m.Kind != KindPut && m.Kind != KindDelete {

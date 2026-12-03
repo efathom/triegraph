@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
@@ -243,3 +244,91 @@ func (s *Store) DropPrefix(prefix []byte) error {
 // compile-time guard: the batch path is Badger's write batch, and a change in
 // its availability should fail here rather than at run time.
 var _ = (*badger.WriteBatch)(nil)
+
+// ErrTxnTooBig is Badger's refusal of a batch larger than one transaction
+// may be: 15% of the memtable in bytes, or that over a skiplist node's size
+// in entries. ApplyOpsVersionsFirst returns it rather than split a batch.
+var ErrTxnTooBig = badger.ErrTxnTooBig
+
+// ApplyOpsVersionsFirst writes a batch in which some ops carry their own
+// Version and the rest land at storeTS, on a managed store.
+//
+// It is NOT one atomic commit, and cannot be: Badger keeps a commit
+// together across a crash (its transaction markers) only when every entry
+// in it has the same version. So it is one atomic commit PER VERSION: each
+// versioned group first, in ascending version order, and the unversioned
+// ops at storeTS LAST. A crash part way leaves some versioned groups landed
+// and the unversioned ops not. The caller makes that safe by putting
+// whatever records the batch as applied among the unversioned ops, and by
+// rewriting the same versioned ops on replay -- they then land again with
+// identical bytes at identical versions.
+//
+// Every commit is built before any is made: a group over Badger's
+// single-transaction limit refuses the whole batch with ErrTxnTooBig and
+// lands nothing. It never splits a group into several commits, which is
+// what ApplyVersionedOps's WriteBatch does and what made a large batch land
+// in pieces.
+//
+// Within a group the last op on a key wins, as in ApplyOpsAt.
+//
+// On an unmanaged store versions are meaningless and this is ApplyOps.
+func (s *Store) ApplyOpsVersionsFirst(storeTS uint64, ops []Op) error {
+	if !s.managed {
+		return s.ApplyOps(ops)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	if storeTS == 0 {
+		return fmt.Errorf("kv: versioned apply carries no store timestamp")
+	}
+	groups := map[uint64][]Op{}
+	for _, op := range ops {
+		v := op.Version
+		if v == 0 {
+			v = storeTS
+		}
+		groups[v] = append(groups[v], op)
+	}
+	versions := make([]uint64, 0, len(groups))
+	for v := range groups {
+		if v != storeTS {
+			versions = append(versions, v)
+		}
+	}
+	slices.Sort(versions)
+	if _, ok := groups[storeTS]; ok {
+		versions = append(versions, storeTS) // last: see above
+	}
+	return retryWhileBlocked(func() error {
+		txns := make([]*badger.Txn, 0, len(versions))
+		defer func() {
+			for _, t := range txns {
+				t.Discard()
+			}
+		}()
+		for _, v := range versions {
+			t := s.db.NewTransactionAt(v, true)
+			txns = append(txns, t)
+			for _, op := range groups[v] {
+				var err error
+				if op.Delete {
+					err = t.Delete(op.Key)
+				} else {
+					err = t.Set(op.Key, op.Val)
+				}
+				if err != nil {
+					return fmt.Errorf("kv: versioned apply of %d ops at %d: %w", len(groups[v]), v, err)
+				}
+			}
+		}
+		return s.write(func() error {
+			for i, t := range txns {
+				if err := t.CommitAt(versions[i], nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}

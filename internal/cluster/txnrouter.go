@@ -328,6 +328,8 @@ func stepError(res *rpc.TxnStepResponse) error {
 		return fmt.Errorf("%w: %s", ErrNotHosted, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_NO_LOCK:
 		return fmt.Errorf("%w: %s", txn.ErrNoLock, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_TOO_LARGE:
+		return fmt.Errorf("%w: %s", txn.ErrTxnTooLarge, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_LOCKED:
 		l, err := txn.DecodeLock(res.GetLock())
 		if err != nil {

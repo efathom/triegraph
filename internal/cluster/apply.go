@@ -253,8 +253,15 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // a command that never carried one, which is a proposer bug.
 //
 // An op carrying its own Version keeps it -- a direct commit's rows, at
-// commit_ts -- and the rest land at storeTS, all in ONE batch, so the rows,
-// the lock removal and the applied state cannot be torn apart by a crash.
+// commit_ts -- and the rest land at storeTS. That is two atomic commits,
+// not one (see kv.Store.ApplyOpsVersionsFirst): the rows first, then the
+// lock removal, counters, decision and applied state. A crash between them
+// leaves the rows landed and the entry unapplied; the replay finds the
+// locks still there and writes the same rows at the same commit_ts again,
+// then the rest. Neither commit is ever split: one over Badger's
+// single-transaction limit fails the apply, which stops the group, and
+// txn.MaxDirectTxnBytes, enforced at prewrite, keeps a commit from
+// reaching it.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	var err error
 	switch {
@@ -264,7 +271,7 @@ func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 		return raftx.Reject(fmt.Errorf(
 			"cluster: partition %d: managed apply carries no store timestamp", pid))
 	case hasVersioned(ops):
-		err = n.data.ApplyVersionedOps(stampVersions(ops, storeTS))
+		err = n.data.ApplyOpsVersionsFirst(storeTS, ops)
 	default:
 		err = n.data.ApplyOpsAt(storeTS, ops)
 	}
@@ -285,35 +292,6 @@ func hasVersioned(ops []kv.Op) bool {
 		}
 	}
 	return false
-}
-
-// stampVersions gives every unversioned op the batch's store timestamp, for
-// a managed write batch in which each op names its version.
-//
-// A recorded batch can write one key twice (a counter bumped by two
-// deltas); ApplyOpsAt's transaction keeps the last, and so must this, so
-// only the last op per key and version is kept, in its original place.
-func stampVersions(ops []kv.Op, storeTS uint64) []kv.Op {
-	type version struct {
-		key string
-		ts  uint64
-	}
-	stamped := make([]kv.Op, len(ops))
-	last := make(map[version]int, len(ops))
-	for i, op := range ops {
-		if op.Version == 0 {
-			op.Version = storeTS
-		}
-		stamped[i] = op
-		last[version{string(op.Key), op.Version}] = i
-	}
-	out := make([]kv.Op, 0, len(last))
-	for i, op := range stamped {
-		if last[version{string(op.Key), op.Version}] == i {
-			out = append(out, op)
-		}
-	}
-	return out
 }
 
 // apply is the state machine: it runs on every replica, including the one
@@ -513,8 +491,9 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
-	// land or neither does; a direct commit's rows at commit_ts ride in it
-	// too (see applyOps).
+	// land or neither does. A direct commit's rows at commit_ts land in a
+	// commit of their own just before it; see applyOps for why a crash
+	// between the two is safe.
 	if err := n.landApplied(pid, index, c.GetStoreTs(), ops); err != nil {
 		return err
 	}

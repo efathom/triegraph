@@ -396,9 +396,7 @@ func TestAPrewriteBelowClosedTSDoesNotLowerIt(t *testing.T) {
 }
 
 // Two deltas on one counter key make the commit's batch write that key
-// twice at one version; the last write is the one that counts. (Badger's
-// memtable keeps the last of two such writes anyway; stampVersions does not
-// rely on it, see TestStampVersionsKeepsTheLastWritePerVersion.)
+// twice at one version; the last write is the one that counts.
 func TestACommitAppliesEveryDeltaOnOneCounter(t *testing.T) {
 	n := openManagedNode(t)
 	ctx := directCtx(t)
@@ -436,39 +434,113 @@ func TestAnUnmanagedStoreRefusesDirectSteps(t *testing.T) {
 	}
 }
 
-func TestStampVersionsKeepsTheLastWritePerVersion(t *testing.T) {
-	ops := []kv.Op{
-		{Key: []byte("c"), Val: []byte("1")},
-		{Key: []byte("row"), Val: []byte("r"), Version: 7},
-		{Key: []byte("c"), Val: []byte("3")},
-		{Key: []byte("d"), Delete: true},
-	}
-	got := stampVersions(ops, 20)
-	want := []kv.Op{
-		{Key: []byte("row"), Val: []byte("r"), Version: 7},
-		{Key: []byte("c"), Val: []byte("3"), Version: 20},
-		{Key: []byte("d"), Delete: true, Version: 20},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("stampVersions = %+v, want %+v", got, want)
-	}
-	for i := range want {
-		g, w := got[i], want[i]
-		if string(g.Key) != string(w.Key) || string(g.Val) != string(w.Val) ||
-			g.Delete != w.Delete || g.Version != w.Version {
-			t.Errorf("op %d = %+v, want %+v", i, g, w)
-		}
-	}
-	if ops[0].Version != 0 {
-		t.Error("stampVersions modified its input")
-	}
-}
-
 // A forwarded direct commit's ErrNoLock keeps its class across the wire:
 // the coordinator reads it on a secondary as "already committed there".
 func TestErrNoLockSurvivesTheWire(t *testing.T) {
-	err := fmt.Errorf("apply: %w", txn.ErrNoLock)
-	if got := stepError(stepResponse(err)); !errors.Is(got, txn.ErrNoLock) {
-		t.Errorf("ErrNoLock over the wire = %v, want ErrNoLock", got)
+	for _, want := range []error{txn.ErrNoLock, txn.ErrTxnTooLarge} {
+		err := fmt.Errorf("apply: %w", want)
+		if got := stepError(stepResponse(err)); !errors.Is(got, want) {
+			t.Errorf("%v over the wire = %v", want, got)
+		}
+	}
+}
+
+// A prewrite filled to the size bound commits, and the commit lands all of
+// it: every row at commit_ts, the counter delta applied, and no lock left.
+func TestACommitAtTheBoundLandsWhole(t *testing.T) {
+	n := openManagedNode(t)
+	ctx := directCtx(t)
+	r := &TxnRouter{Node: n}
+	card := kv.LabelCardinalityKey(1, 7)
+	counters := []txn.CounterDelta{{Key: card, Delta: 5}}
+	primary := kv.VertexStubKey(1, 0)
+	val := make([]byte, 4<<10)
+	var muts []txn.Mutation
+	for vid := uint64(0); ; vid++ {
+		next := append(muts, txn.Mutation{Key: kv.VertexStubKey(1, vid), Value: val, Kind: txn.KindPut})
+		size, entries := txn.DirectTxnSize(next, counters, primary)
+		if size > txn.MaxDirectTxnBytes || entries > txn.MaxDirectTxnEntries {
+			break
+		}
+		muts = next
+	}
+	s := mint(t, n, 1)
+	if err := r.DirectPrewrite(ctx, 1, muts, nil, counters, primary, s, 60_000); err != nil {
+		t.Fatalf("prewrite at the bound (%d mutations): %v", len(muts), err)
+	}
+	keys := make([][]byte, len(muts))
+	for i, m := range muts {
+		keys[i] = m.Key
+	}
+	c := mint(t, n, 1)
+	if err := r.DirectCommit(ctx, 1, keys, true, s, c); err != nil {
+		t.Fatalf("commit at the bound: %v", err)
+	}
+	for _, k := range [][]byte{keys[0], keys[len(keys)/2], keys[len(keys)-1]} {
+		if !presentAt(t, n, 1, c, k) {
+			t.Errorf("row %x missing at commit_ts", k)
+		}
+	}
+	if got := readCounter(t, n, card); got != 5 {
+		t.Errorf("counter = %d, want 5", got)
+	}
+	if held := n.HeldLocks(1); len(held) != 0 {
+		t.Errorf("%d locks left after the commit", len(held))
+	}
+}
+
+// An apply handed a versioned batch over the store's single-transaction
+// limit fails loudly and lands nothing; it never splits the batch.
+func TestTheVersionedApplyRefusesRatherThanSplits(t *testing.T) {
+	n := openManagedNode(t)
+	ops := make([]kv.Op, 0, 200_001)
+	for vid := range uint64(200_000) {
+		ops = append(ops, kv.Op{Key: kv.VertexStubKey(1, vid), Val: []byte("v"), Version: 50})
+	}
+	ops = append(ops, kv.Op{Key: kv.LabelCardinalityKey(1, 7), Val: make([]byte, 8)})
+	err := n.applyOps(1, 100, ops)
+	if !errors.Is(err, kv.ErrTxnTooBig) {
+		t.Fatalf("over-limit versioned apply = %v, want kv.ErrTxnTooBig", err)
+	}
+	if keyPresent(t, n, ops[0].Key) || keyPresent(t, n, ops[len(ops)-1].Key) {
+		t.Error("a refused batch landed something")
+	}
+}
+
+// A crash between a direct commit's two Badger commits leaves its rows
+// landed and the entry unapplied. The replay finds the lock still there,
+// writes the same rows again, and applies the counters exactly once.
+func TestADirectCommitReplayedAfterItsRowsLandedFinishesOnce(t *testing.T) {
+	n := openManagedNode(t)
+	ctx := directCtx(t)
+	k := kv.VertexStubKey(1, 10)
+	card := kv.LabelCardinalityKey(1, 7)
+	s := mint(t, n, 1)
+	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil,
+		[]txn.CounterDelta{{Key: card, Delta: 1}}, k, s, 60_000); err != nil {
+		t.Fatalf("prewrite: %v", err)
+	}
+	c := mint(t, n, 1)
+	cmd := txn.DirectCommitCommand(1, [][]byte{k}, true, s, c)
+	cmd.StoreTs = mint(t, n, 1)
+	// The first of the two commits, as if the node died right after it.
+	if err := n.data.ApplyOpsAt(c, []kv.Op{{Key: k, Val: []byte("v")}}); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := n.AppliedIndex(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.applyTxn(1, idx+1, cmd); err != nil {
+		t.Fatalf("replayed commit: %v", err)
+	}
+	if !presentAt(t, n, 1, c, k) || presentAt(t, n, 1, c-1, k) {
+		t.Error("the row is not exactly at commit_ts after the replay")
+	}
+	if got := readCounter(t, n, card); got != 1 {
+		t.Errorf("counter = %d after the replay, want 1", got)
+	}
+	if held := n.HeldLocks(1); len(held) != 0 {
+		t.Errorf("locks after the replay: %+v", held)
 	}
 }

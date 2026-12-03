@@ -167,6 +167,9 @@ const (
 	// committed decision (txn.ErrNoLock). On a secondary after the primary
 	// committed it means an earlier attempt already committed there.
 	TxnStepResult_TXN_STEP_RESULT_NO_LOCK TxnStepResult = 7
+	// TOO_LARGE: a direct prewrite over the per-partition size bound
+	// (txn.ErrTxnTooLarge). Retrying the same transaction cannot succeed.
+	TxnStepResult_TXN_STEP_RESULT_TOO_LARGE TxnStepResult = 8
 )
 
 // Enum value maps for TxnStepResult.
@@ -180,6 +183,7 @@ var (
 		5: "TXN_STEP_RESULT_NOT_HOSTED",
 		6: "TXN_STEP_RESULT_ERROR",
 		7: "TXN_STEP_RESULT_NO_LOCK",
+		8: "TXN_STEP_RESULT_TOO_LARGE",
 	}
 	TxnStepResult_value = map[string]int32{
 		"TXN_STEP_RESULT_OK":                  0,
@@ -190,6 +194,7 @@ var (
 		"TXN_STEP_RESULT_NOT_HOSTED":          5,
 		"TXN_STEP_RESULT_ERROR":               6,
 		"TXN_STEP_RESULT_NO_LOCK":             7,
+		"TXN_STEP_RESULT_TOO_LARGE":           8,
 	}
 )
 
@@ -2082,7 +2087,7 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\tTxnStatus\x12\x16\n" +
 	"\x12TXN_STATUS_PENDING\x10\x00\x12\x18\n" +
 	"\x14TXN_STATUS_COMMITTED\x10\x01\x12\x1a\n" +
-	"\x16TXN_STATUS_ROLLED_BACK\x10\x02*\xfd\x01\n" +
+	"\x16TXN_STATUS_ROLLED_BACK\x10\x02*\x9c\x02\n" +
 	"\rTxnStepResult\x12\x16\n" +
 	"\x12TXN_STEP_RESULT_OK\x10\x00\x12\x1c\n" +
 	"\x18TXN_STEP_RESULT_CONFLICT\x10\x01\x12\x1a\n" +
@@ -2091,7 +2096,8 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"#TXN_STEP_RESULT_ALREADY_ROLLED_BACK\x10\x04\x12\x1e\n" +
 	"\x1aTXN_STEP_RESULT_NOT_HOSTED\x10\x05\x12\x19\n" +
 	"\x15TXN_STEP_RESULT_ERROR\x10\x06\x12\x1b\n" +
-	"\x17TXN_STEP_RESULT_NO_LOCK\x10\a2\xa1\x02\n" +
+	"\x17TXN_STEP_RESULT_NO_LOCK\x10\a\x12\x1d\n" +
+	"\x19TXN_STEP_RESULT_TOO_LARGE\x10\b2\xa1\x02\n" +
 	"\bTxnSteps\x12S\n" +
 	"\x04Step\x12$.triegraph.cluster.v1.TxnStepRequest\x1a%.triegraph.cluster.v1.TxnStepResponse\x12k\n" +
 	"\fCheckPrimary\x12,.triegraph.cluster.v1.TxnCheckPrimaryRequest\x1a-.triegraph.cluster.v1.TxnCheckPrimaryResponse\x12S\n" +

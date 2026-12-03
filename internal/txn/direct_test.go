@@ -555,3 +555,46 @@ func TestPercolatorResolveRefusesADirectLock(t *testing.T) {
 		t.Errorf("direct lock after the refused resolve = %+v", got)
 	}
 }
+
+// A partition's prewrite larger than the bound is refused as a verdict,
+// before anything is staged: its eventual commit batch must fit one Badger
+// transaction, or the apply would have to split it.
+func TestADirectPrewriteOverTheBoundIsRefusedWithNothingStaged(t *testing.T) {
+	cases := map[string]struct {
+		muts     []Mutation
+		counters []CounterDelta
+	}{
+		"bytes": {muts: []Mutation{{Key: []byte("k"), Value: make([]byte, MaxDirectTxnBytes), Kind: KindPut}}},
+		"entries": {muts: func() []Mutation {
+			ms := make([]Mutation, MaxDirectTxnEntries+1)
+			for i := range ms {
+				ms[i] = Mutation{Key: binary.BigEndian.AppendUint32([]byte("k"), uint32(i)), Kind: KindDelete}
+			}
+			return ms
+		}()},
+		"counters": {
+			muts: []Mutation{put("k", "v")},
+			counters: func() []CounterDelta {
+				cs := make([]CounterDelta, MaxDirectTxnEntries)
+				for i := range cs {
+					cs[i] = CounterDelta{Key: binary.BigEndian.AppendUint32([]byte("c"), uint32(i)), Delta: 1}
+				}
+				return cs
+			}(),
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := managedStore(t)
+			err := s.UpdateAt(100, func(x *kv.Txn) error {
+				return DirectPrewrite(x, 1, c.muts, nil, c.counters, c.muts[0].Key, 40, 3000)
+			})
+			if !errors.Is(err, ErrTxnTooLarge) || !IsRejection(err) {
+				t.Fatalf("oversized prewrite = %v, want ErrTxnTooLarge as a rejection", err)
+			}
+			if got := directLocks(t, s, 1); len(got) != 0 {
+				t.Errorf("a refused prewrite left %d locks", len(got))
+			}
+		})
+	}
+}
