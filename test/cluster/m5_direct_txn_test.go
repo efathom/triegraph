@@ -196,3 +196,65 @@ func TestASecondaryIsRolledForwardFromItsCommittedPrimary(t *testing.T) {
 		t.Errorf("partition 2 still holds %+v after settle", held)
 	}
 }
+
+// prewriteAcross stages a transaction with its primary in partition 1 and a
+// secondary in partition 2, and abandons it.
+func (d *directCluster) prewriteAcross(t *testing.T, ttl uint64) (primary, secondary []byte, start uint64) {
+	t.Helper()
+	ctx := testCtx(t)
+	primary = kv.VertexStubKey(1, d.v1)
+	secondary = kv.AdjInKey(2, d.v2, 7, d.v1, 0)
+	start = d.ts(t)
+	if err := d.r.DirectPrewrite(ctx, 1,
+		[]txn.Mutation{{Key: primary, Value: []byte("p"), Kind: txn.KindPut}},
+		nil, nil, primary, start, ttl); err != nil {
+		t.Fatalf("prewrite primary: %v", err)
+	}
+	if err := d.r.DirectPrewrite(ctx, 2,
+		[]txn.Mutation{{Key: secondary, Value: []byte("s"), Kind: txn.KindPut}},
+		nil, nil, primary, start, ttl); err != nil {
+		t.Fatalf("prewrite secondary: %v", err)
+	}
+	return primary, secondary, start
+}
+
+func TestAnExpiredSecondaryWithAnUndecidedPrimaryElsewhereIsRolledBack(t *testing.T) {
+	d := startDirectCluster(t)
+	ctx := testCtx(t)
+	primary, secondary, start := d.prewriteAcross(t, 200)
+
+	if v, ok := d.readAt(t, 2, d.ts(t), secondary); ok {
+		t.Errorf("secondary = %q after settle, want the abandoned write rolled back", v)
+	}
+	st, _, err := d.r.Status(ctx, primary, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st != txn.StatusRolledBack {
+		t.Errorf("status = %v, want rolled back: the reader decides it at the primary", st)
+	}
+	for _, pid := range []uint32{1, 2} {
+		if held := d.c.Node(1).HeldLocks(pid); len(held) != 0 {
+			t.Errorf("partition %d still holds %+v", pid, held)
+		}
+	}
+}
+
+func TestACommittedPrimaryRollsItsSecondaryForwardBeforeTheTTL(t *testing.T) {
+	d := startDirectCluster(t)
+	ctx := testCtx(t)
+	primary, secondary, start := d.prewriteAcross(t, 60_000)
+	commitTS := d.ts(t)
+	if err := d.r.DirectCommit(ctx, 1, [][]byte{primary}, true, start, commitTS); err != nil {
+		t.Fatalf("commit primary: %v", err)
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := d.c.Node(1).Settle(sctx, 2, d.ts(t)); err != nil {
+		t.Fatalf("Settle behind a live secondary whose primary committed: %v", err)
+	}
+	if v, ok := d.readAt(t, 2, commitTS, secondary); !ok || v != "s" {
+		t.Errorf("secondary = %q (found %v) at commitTS, want it rolled forward", v, ok)
+	}
+}

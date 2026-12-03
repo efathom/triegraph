@@ -51,7 +51,18 @@ type DirectCoordinator struct {
 	tso       TSO
 	router    DirectRouter
 	ttlMillis uint64
+	// secondaryBound limits how long Commit waits for its secondaries
+	// (SecondaryCommitBound; a test shortens it).
+	secondaryBound time.Duration
 }
+
+// SecondaryCommitBound is how long Commit waits for its secondaries
+// commits once the primary has decided the transaction. Past it Commit
+// returns success anyway: the decision stands, and a reader held up by a
+// leftover lock rolls it forward from the primary. Without a bound, a
+// caller's context with no deadline and one unreachable secondary would
+// hang a commit that has already happened.
+const SecondaryCommitBound = 10 * time.Second
 
 // NewDirectCoordinator builds a coordinator whose locks expire ttlMillis
 // after their start timestamp (10 s when zero).
@@ -59,7 +70,7 @@ func NewDirectCoordinator(tso TSO, r DirectRouter, ttlMillis uint64) *DirectCoor
 	if ttlMillis == 0 {
 		ttlMillis = 10_000
 	}
-	return &DirectCoordinator{tso: tso, router: r, ttlMillis: ttlMillis}
+	return &DirectCoordinator{tso: tso, router: r, ttlMillis: ttlMillis, secondaryBound: SecondaryCommitBound}
 }
 
 // Begin takes a start timestamp: the snapshot every read of the transaction
@@ -150,7 +161,7 @@ func (t *DirectTxn) Get(pid uint32, key []byte) (val []byte, deleted, buffered b
 	if !ok {
 		return nil, false, false
 	}
-	return m.Value, m.Kind == KindDelete, true
+	return bytes.Clone(m.Value), m.Kind == KindDelete, true
 }
 
 // Buffered lists the buffered writes on pid under prefix, sorted by key, for
@@ -237,8 +248,9 @@ func (t *DirectTxn) freeze() ([]directShare, error) {
 // any rejection rolls back everything prewritten and returns ErrConflict
 // (or ErrTxnTooLarge, which no retry cures). Then a commit timestamp, the
 // primary's partition's commit — the decision — and the secondaries', which
-// are retried until ctx ends and never fail the commit: the decision is
-// made, and a reader held up by a leftover lock rolls it forward.
+// are retried until ctx ends or SecondaryCommitBound passes and never fail
+// the commit: the decision is made, and a reader held up by a leftover lock
+// rolls it forward. A refused primary commit rolls everything back.
 func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	shares, err := t.freeze()
 	if err != nil {
@@ -287,10 +299,12 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	}
 
 	if err := t.commitPrimary(ctx, order[0], commitTS); err != nil {
-		if errors.Is(err, ErrNoLock) {
-			// A resolver found the primary's lock expired and rolled it
-			// back: the transaction is aborted, and the secondaries' locks
-			// go with it.
+		if IsRejection(err) {
+			// Refused, so not committed: ErrNoLock is a resolver having
+			// rolled the primary back after its TTL, anything else a
+			// verdict no retry changes. Release every lock now rather than
+			// hold readers back until the TTL. Safe even if the primary
+			// had somehow committed: DirectRollback refuses then.
 			t.rollbackShares(ctx, order)
 		}
 		return 0, err
@@ -323,9 +337,11 @@ func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, commitTS u
 }
 
 // commitSecondaries commits every other written partition, in parallel,
-// each retried until it applies or ctx ends. ErrNoLock means a resolver got
+// each retried until it applies, ctx ends or SecondaryCommitBound passes. ErrNoLock means a resolver got
 // there first. Nothing here fails the transaction: the primary decided it.
 func (t *DirectTxn) commitSecondaries(ctx context.Context, shares []directShare, commitTS uint64) {
+	ctx, cancel := context.WithTimeout(ctx, t.c.secondaryBound)
+	defer cancel()
 	var wg sync.WaitGroup
 	for _, s := range shares {
 		if len(s.muts) == 0 {

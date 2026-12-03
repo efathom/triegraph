@@ -111,27 +111,46 @@ func (n *Node) Settle(ctx context.Context, pid uint32, ts uint64) error {
 // settlePoll is how often settleLocks re-reads the locks holding L back.
 const settlePoll = 5 * time.Millisecond
 
+// settleProbe is how often settleLocks asks the primary of a lock still
+// inside its TTL whether its transaction has committed: a coordinator that
+// died after its primary commit would otherwise hold readers for the TTL.
+const settleProbe = 100 * time.Millisecond
+
 // settleLocks waits, with raw L already at or past ts, until no lock holds
 // pid's published L below ts.
 //
-// A lock with start <= ts holds it back. While its TTL runs, its
-// coordinator may still commit, and the wait is for that. Once the TTL has
-// run out the coordinator is presumed gone, and the lock is resolved from
-// its primary (resolveDirectLock). Bounded by ctx.
+// A lock with start <= ts holds it back. Once its TTL has run out the
+// coordinator is presumed gone, and the lock is resolved from its primary
+// (resolveDirectLock). While the TTL runs the coordinator may still
+// commit, and the wait is for that -- but every settleProbe the primary is
+// asked anyway, and a decided transaction's lock is finished at once:
+// acting on a recorded decision needs no expiry, only deciding does.
+// Bounded by ctx.
 func (n *Node) settleLocks(ctx context.Context, pid uint32, ts uint64) error {
 	r := &TxnRouter{Node: n, PD: n.pd.Load()}
-	var lastErr error
+	var (
+		lastErr   error
+		lastProbe time.Time
+	)
 	for {
 		l, err := n.ClosedTS(pid)
 		if err != nil || l >= ts {
 			return err
 		}
 		now := uint64(time.Now().UnixMilli())
+		probe := time.Since(lastProbe) >= settleProbe
+		if probe {
+			lastProbe = time.Now()
+		}
 		for _, h := range n.HeldLocks(pid) {
-			if h.Lock.StartTS > ts || !h.Lock.Expired(now) {
+			if h.Lock.StartTS > ts {
 				continue
 			}
-			if err := resolveDirectLock(ctx, r, pid, h); err != nil {
+			expired := h.Lock.Expired(now)
+			if !expired && !probe {
+				continue
+			}
+			if err := resolveDirectLock(ctx, r, pid, h, expired); err != nil {
 				lastErr = err
 			}
 		}
@@ -151,15 +170,16 @@ func (n *Node) settleLocks(ctx context.Context, pid uint32, ts uint64) error {
 	}
 }
 
-// resolveDirectLock finishes an expired direct lock on pid from its
-// transaction's decision, read from the primary: committed rolls the key
-// forward at the recorded commit timestamp, rolled back removes it. An
-// undecided transaction is rolled back at its PRIMARY first -- the record
+// resolveDirectLock finishes a direct lock on pid from its transaction's
+// decision, read from the primary: committed rolls the key forward at the
+// recorded commit timestamp, rolled back removes it. An undecided
+// transaction is left alone unless the lock has expired; then it is
+// rolled back at its PRIMARY first -- the record
 // that makes the abort final, and that its coordinator's commit then
 // cannot get past -- and the decision re-read: the rollback is refused
 // when the primary committed meanwhile. A step that finds the lock already
 // gone (ErrNoLock) has nothing left to do.
-func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock) error {
+func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock, expired bool) error {
 	l := h.Lock
 	keys := [][]byte{h.Key}
 	isPrimary := l.IsPrimary(h.Key)
@@ -183,6 +203,9 @@ func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock
 				return nil
 			}
 			return err
+		}
+		if !expired {
+			return nil // live and undecided: its coordinator may yet commit
 		}
 		ppid, err := r.RouteKey(ctx, l.Primary)
 		if err != nil {

@@ -31,6 +31,8 @@ type fakeDirectRouter struct {
 	prewriteErr map[uint32]error
 	// commitErrs fails a partition's commits, one entry per attempt.
 	commitErrs map[uint32][]error
+	// commitAlways fails every commit of a partition, once commitErrs runs out.
+	commitAlways map[uint32]error
 }
 
 func (f *fakeDirectRouter) DirectPrewrite(_ context.Context, pid uint32, muts []Mutation, reads [][]byte,
@@ -56,7 +58,7 @@ func (f *fakeDirectRouter) DirectCommit(_ context.Context, pid uint32, keys [][]
 		f.commitErrs[pid] = errs[1:]
 		return errs[0]
 	}
-	return nil
+	return f.commitAlways[pid]
 }
 
 func (f *fakeDirectRouter) DirectRollback(_ context.Context, pid uint32, keys [][]byte, primary bool, startTS uint64) error {
@@ -287,5 +289,68 @@ func TestTheBufferReadsBackItsOwnWrites(t *testing.T) {
 	want := []string{"p/a=1b/false", "p/b=2/false", "p/c=/true"}
 	if !slices.Equal(got, want) {
 		t.Errorf("Buffered = %v, want %v", got, want)
+	}
+}
+
+func TestARejectedPrimaryCommitRollsBackEveryPartition(t *testing.T) {
+	for _, cause := range []error{ErrNoLock, ErrMalformedCommand} {
+		t.Run(fmt.Sprint(cause), func(t *testing.T) {
+			f := &fakeDirectRouter{commitErrs: map[uint32][]error{1: {cause}}}
+			tx := beginDirect(t, f)
+			tx.Put(1, []byte("a"), []byte("1"))
+			tx.Put(2, []byte("b"), []byte("2"))
+
+			if _, err := tx.Commit(directCtx(t)); !errors.Is(err, cause) {
+				t.Fatalf("Commit = %v, want %v", err, cause)
+			}
+			rolled := map[uint32]bool{}
+			for _, c := range f.log() {
+				if c.op == "commit" && c.pid != 1 {
+					t.Errorf("secondary partition %d committed after the primary was refused", c.pid)
+				}
+				if c.op == "rollback" {
+					rolled[c.pid] = true
+				}
+			}
+			if !rolled[1] || !rolled[2] {
+				t.Errorf("rolled back %v, want partitions 1 and 2; calls %+v", rolled, f.log())
+			}
+		})
+	}
+}
+
+func TestGetReturnsACopyOfTheBufferedValue(t *testing.T) {
+	tx := beginDirect(t, &fakeDirectRouter{})
+	tx.Put(1, []byte("k"), []byte("abc"))
+	v, _, _ := tx.Get(1, []byte("k"))
+	v[0] = 'X'
+	if v2, _, _ := tx.Get(1, []byte("k")); string(v2) != "abc" {
+		t.Errorf("Get after mutating an earlier result = %q, want the buffer unchanged", v2)
+	}
+}
+
+func TestAnUnreachableSecondaryDoesNotHangTheCommit(t *testing.T) {
+	f := &fakeDirectRouter{commitAlways: map[uint32]error{2: errors.New("unreachable")}}
+	c := NewDirectCoordinator(newFakeTSO(), f, 10_000)
+	c.secondaryBound = 100 * time.Millisecond
+	tx, err := c.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := tx.Commit(context.Background()) // no deadline
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Commit = %v, want success: the primary decided it", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Commit still waiting on an unreachable secondary after 5s")
 	}
 }
