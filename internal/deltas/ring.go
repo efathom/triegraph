@@ -5,7 +5,9 @@
 package deltas
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -115,9 +117,9 @@ func NewRing(capacityBytes int) *Ring {
 	return r
 }
 
-// Append records entries, oldest first, and advances L to the newest of
-// them. Entries must arrive in non-decreasing TS order, which the apply
-// path guarantees.
+// Append records entries, in any TS order, and advances L to the newest
+// of them: L follows the entries, as on a store that reports none. The
+// ring keeps entries in TS order, equal timestamps in arrival order.
 func (r *Ring) Append(es []Entry) {
 	if len(es) == 0 {
 		return
@@ -125,35 +127,90 @@ func (r *Ring) Append(es []Entry) {
 	r.apply(es, 0)
 }
 
-// apply appends es and raises L to l (or to the newest entry, on a store
-// that reports no L), under one lock, so a reader never sees L past an
-// entry it has not been shown.
+// apply records es and raises L to l, under one lock, so a reader never
+// sees L past an entry it has not been shown. l == 0 is a store that
+// reports no L: then L follows the entries. Otherwise an entry may be
+// above l -- a write applied while a transaction's lock holds L back --
+// and is withheld from readers until L reaches it; and an entry may be
+// below entries already held -- that transaction's commit, at commit_ts --
+// and is inserted in TS order. It is never at or below L -- the lock held L
+// below it -- so no cursor has passed it.
 func (r *Ring) apply(es []Entry, l uint64) {
 	r.mu.Lock()
-	r.date(es[0].TS)
+	lo, hi := es[0].TS, es[0].TS
 	for i := range es {
-		r.push(es[i])
-		l = max(l, es[i].TS)
+		lo, hi = min(lo, es[i].TS), max(hi, es[i].TS)
+	}
+	r.date(lo)
+	added := 0
+	for i := range es {
+		if r.push(es[i]) {
+			added++
+		}
+	}
+	r.order(added)
+	if l == 0 {
+		l = hi
 	}
 	r.newestTS = max(r.newestTS, l)
 	r.mu.Unlock()
 	r.wake()
 }
 
+// order puts the last n entries, just pushed in arrival order, into TS
+// order with the rest: the new run is stably sorted, then merged with the
+// held entries newer than its oldest. The common case -- a batch newer
+// than everything held -- moves nothing. Caller holds mu.
+func (r *Ring) order(n int) {
+	n = min(n, len(r.buf)-r.start) // eviction may have taken some
+	if n == 0 {
+		return
+	}
+	end := len(r.buf)
+	tail := r.buf[end-n:]
+	slices.SortStableFunc(tail, func(a, b Entry) int { return cmp.Compare(a.TS, b.TS) })
+	head := r.buf[r.start : end-n]
+	if len(head) == 0 || head[len(head)-1].TS <= tail[0].TS {
+		return
+	}
+	// Held entries at the new run's oldest TS stay before it: arrival order.
+	p, _ := slices.BinarySearchFunc(head, tail[0].TS+1, func(e Entry, ts uint64) int { return cmp.Compare(e.TS, ts) })
+	moved := slices.Clone(head[p:])
+	// Writing at w never overtakes the unread new entry at end-n+j: w is
+	// start+p+i+j and len(head) = p+len(moved) > p+i while moved remains.
+	i, j, w := 0, 0, r.start+p
+	for i < len(moved) && j < n {
+		if moved[i].TS <= r.buf[end-n+j].TS {
+			r.buf[w] = moved[i]
+			i++
+		} else {
+			r.buf[w] = r.buf[end-n+j]
+			j++
+		}
+		w++
+	}
+	copy(r.buf[w:], moved[i:]) // a remaining new run is already in place
+}
+
 // push appends one entry, evicting the oldest until it fits. An entry
 // larger than the whole ring is evicted at once: holding it would break
 // the bound, and its loss is reported like any other.
-func (r *Ring) push(e Entry) {
+//
+// It reports whether e was appended; order then moves it into place.
+// Eviction takes the oldest held entry first, which a run not yet ordered
+// can leave slightly out of TS order; its loss is reported either way.
+func (r *Ring) push(e Entry) bool {
 	c := e.cost()
 	for r.bytes+c > r.cap && r.start < len(r.buf) {
 		r.evictOldest()
 	}
 	if c > r.cap {
 		r.markLost(e.TS)
-		return
+		return false
 	}
 	r.buf = append(r.buf, e)
 	r.bytes += c
+	return true
 }
 
 func (r *Ring) evictOldest() {
@@ -217,10 +274,12 @@ func (r *Ring) Reset(ts uint64) {
 }
 
 // date gives an Undated loss its time when the first batch after it
-// lands at ts: every batch on a partition is newer than the one before,
-// so everything the ring missed is at or before ts-1. A cursor can then
-// skip the loss; left Undated, a cursor moved past it could never be
-// reached by anything that follows. Caller holds mu.
+// lands at ts: a batch is newer than every one before it, so everything
+// the ring missed is at or before ts-1. A cursor can then skip the loss;
+// left Undated, a cursor moved past it could never be reached by anything
+// that follows. The exception is a direct transaction's commit, reported
+// at its commit_ts: below writes applied while it held its lock, which a
+// loss dated by it ends short of. Caller holds mu.
 func (r *Ring) date(ts uint64) {
 	if r.evicted && r.evictedTS == Undated && ts > 0 {
 		r.evictedTS = ts - 1
@@ -240,13 +299,14 @@ func (r *Ring) advance(l uint64) {
 	}
 }
 
-// Since returns entries with TS > since, oldest first, whether since
+// Since returns entries with since < TS <= L, oldest first, whether since
 // predates what the ring holds (resync: the subscriber has missed
-// changes), and the TS to continue from. At most about maxBytes of
-// entries, except that a timestamp's entries are never split across two
-// calls: the cursor is a timestamp, so a split batch would be skipped by
-// the next call. When everything held is returned, next is L, since
-// nothing at or before L can still arrive.
+// changes), and the TS to continue from, never past L. At most about
+// maxBytes of entries, except that a timestamp's entries are never split
+// across two calls: the cursor is a timestamp, so a split batch would be
+// skipped by the next call. When everything through L is returned, next is
+// L, since nothing at or before L can still arrive; an entry above L is
+// withheld, since one below it still can.
 func (r *Ring) Since(since uint64, maxBytes int) ([]Entry, bool, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -257,6 +317,9 @@ func (r *Ring) Since(since uint64, maxBytes int) ([]Entry, bool, uint64) {
 		e := r.buf[i]
 		if e.TS <= since {
 			continue
+		}
+		if e.TS > r.newestTS {
+			break
 		}
 		if size >= maxBytes && e.TS != next {
 			return out, resync, next

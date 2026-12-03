@@ -1339,6 +1339,13 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 	// undatedSent marks a partition whose undated loss has been reported,
 	// so it is not reported again on every pass.
 	undatedSent := map[uint32]bool{}
+	// lossSent is the loss (the ring's EvictedTS) last reported per
+	// partition. A loss can be dated above L -- a snapshot installed, or a
+	// ring born, while a transaction's lock holds L back -- and the cursor
+	// then stays at L, below the loss, because the lock's commit can still
+	// land between them. The subscriber has re-read once for that loss;
+	// it is not told again until the ring loses more.
+	lossSent := map[uint32]uint64{}
 	// goneSince is when each partition was first seen no longer hosted.
 	goneSince := map[uint32]time.Time{}
 	for {
@@ -1355,7 +1362,13 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 			// Each Since reports a resync on its own evidence: reported
 			// again only if the ring lapped the cursor again, which is
 			// exactly when a subscriber must hear it again.
+			// Read before Since: a loss that grows in between is then
+			// reported again, never swallowed.
+			lost := b.Deltas.Ring(pid).EvictedTS()
 			es, resync, next := b.Deltas.Ring(pid).Since(cursors[pid], deltaBatchBytes)
+			if resync && lost != deltas.Undated && lossSent[pid] == lost {
+				resync = false
+			}
 			if len(es) == 0 && !resync {
 				// Time moved (a close) with nothing else to say: tell the
 				// consumer, and take the new cursor, or Wait, which wakes
@@ -1376,15 +1389,13 @@ func (s *Service) nodeDeltas(ctx context.Context, b Binding, req *rpc.DeltaSubsc
 				return err
 			}
 			undatedSent[pid] = undated
-			before := cursors[pid]
-			cursors[pid] = next
-			if resync && len(es) == 0 && !undated {
-				// Nothing held past the loss: continue from the loss
-				// point rather than reporting it forever. An undated loss
-				// has no point to continue from; the cursor stays where
-				// it is until the next batch dates it.
-				cursors[pid] = max(cursors[pid], b.Deltas.Ring(pid).EvictedTS())
+			if resync && !undated {
+				lossSent[pid] = lost
 			}
+			before := cursors[pid]
+			// Never past L, not even past a loss dated above it: a commit
+			// can still land below the loss (see lossSent).
+			cursors[pid] = next
 			if len(es) > 0 || cursors[pid] != before {
 				progressed = true
 			}

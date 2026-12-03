@@ -570,6 +570,44 @@ func TestSubscribeDeltasReportsEveryLoss(t *testing.T) {
 	}
 }
 
+// A loss dated above L -- a snapshot installed, or a ring born, while a
+// transaction's lock holds L back -- is reported once, and the cursor stays
+// at L: the lock's commit can still land below the loss, and must reach the
+// subscriber.
+func TestALossAboveLDoesNotSkipALateCommit(t *testing.T) {
+	hub := deltas.NewHub(16 * deltas.EntryBytes)
+	edge := func(ts, newest, dst uint64) {
+		hub.Apply(deltas.Batch{PID: 1, TS: ts, NewestTS: newest, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, dst, 0)}}})
+	}
+	edge(40, 40, 40)
+	hub.Reset(1, 60) // installed through 60; a lock still holds L at 40
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 40, PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := stream.Recv()
+	if err != nil || !d.GetResync() {
+		t.Fatalf("first delta = %v, %v; want a resync for the loss through 60", d, err)
+	}
+	if d.GetClosedTs() > 40 {
+		t.Fatalf("resync closed_ts = %d, past L=40", d.GetClosedTs())
+	}
+	edge(50, 70, 50) // the held transaction commits at 50
+	d, err = stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins, _ := DecodeEdges(d.GetInserted())
+	if d.GetResync() || d.GetTs() != 50 || len(ins) != 1 || ins[0].Dst != 50 {
+		t.Fatalf("after the resync: %v (ins %v); want the commit at 50, no second resync", d, ins)
+	}
+}
+
 func TestSubscribeDeltasRefusesAnUnmanagedStore(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4 * deltas.EntryBytes), unmanagedTS: true} })
