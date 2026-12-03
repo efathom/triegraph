@@ -168,10 +168,12 @@ func (n *Node) setNewestTS(pid uint32, l uint64) {
 	n.mu.Unlock()
 }
 
-// forgetNewestTS drops the cached L of a partition whose rows are gone.
+// forgetNewestTS drops the cached L, and the published closed timestamp,
+// of a partition whose rows are gone.
 func (n *Node) forgetNewestTS(pid uint32) {
 	n.mu.Lock()
 	delete(n.newest, pid)
+	delete(n.published, pid)
 	n.mu.Unlock()
 }
 

@@ -122,6 +122,15 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// applying it.
 		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
+	// A lock on a row that would move is refused, not moved: the lock
+	// names its row under this partition's key, and a commit re-routed to
+	// the child would land the row there. The index is derived from the
+	// log, so every replica refuses alike. (Once claimed, the split was
+	// accepted and must finish.)
+	if !claimed && n.locks.inRange(pid, splitAt, r.Hi) {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), fmt.Errorf(
+			"%w: partition %d, splitting at %d", ErrLocksHeld, pid, splitAt))
+	}
 
 	// STEP 1: the new partition's rows and its range record, in one batch.
 	// Skipped when the record exists: the rows went in with it, and

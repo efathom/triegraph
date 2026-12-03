@@ -256,87 +256,142 @@ func TestApplyEventCarriesClosedTS(t *testing.T) {
 	}
 }
 
-func TestLocksSurviveARestartAndAMerge(t *testing.T) {
-	t.Run("restart", func(t *testing.T) {
-		raftDir, dataDir := t.TempDir(), t.TempDir()
-		n := openManagedNodeAt(t, raftDir, dataDir)
-		ctx := directCtx(t)
-		k := kv.VertexStubKey(1, 10)
-		s := mint(t, n, 1)
-		if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
-			t.Fatalf("prewrite: %v", err)
-		}
-		if err := n.Close(); err != nil {
-			t.Fatal(err)
-		}
-		n = openManagedNodeAt(t, raftDir, dataDir)
-		held := n.HeldLocks(1)
-		if len(held) != 1 || string(held[0].Key) != string(k) || held[0].Lock.StartTS != s {
-			t.Fatalf("HeldLocks after a restart = %+v, want the lock on %x at %d", held, k, s)
-		}
-		if got := closedTS(t, n, 1); got >= s {
-			t.Errorf("ClosedTS after a restart = %d, want below the held lock's start %d", got, s)
-		}
-	})
-
-	t.Run("merge", func(t *testing.T) {
-		n := openManagedNode(t)
-		seedVertices(t, n, 1, 10, 60)
-		ctx := directCtx(t)
-		if err := n.Split(ctx, 1, 2, 50); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
-		// Two managed partitions need a timestamp source that orders across
-		// them, as PD would.
-		var next atomic.Uint64
-		next.Store(max(rawNewestTS(t, n, 1), rawNewestTS(t, n, 2)))
-		f := func(context.Context) (uint64, error) { return next.Add(1), nil }
-		n.tsFn.Store(&f)
-
-		k := kv.VertexStubKey(2, 60)
-		s := mint(t, n, 2)
-		if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 2, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
-			t.Fatalf("prewrite on the donor: %v", err)
-		}
-		if got := n.HeldLocks(2); len(got) != 1 {
-			t.Fatalf("donor HeldLocks = %+v, want one", got)
-		}
-		if err := n.Merge(ctx, 1, 2); err != nil {
-			t.Fatalf("merge: %v", err)
-		}
-		held := n.HeldLocks(1)
-		if len(held) != 1 || held[0].Lock.StartTS != s {
-			t.Fatalf("acceptor HeldLocks after the merge = %+v, want the donor's lock at %d", held, s)
-		}
-		if got := closedTS(t, n, 1); got >= s {
-			t.Errorf("acceptor ClosedTS after the merge = %d, want below the moved lock's start %d", got, s)
-		}
-	})
-}
-
-// A split moves a locked vertex's lock with it: the child holds it and the
-// parent no longer does.
-func TestASplitMovesALockWithItsVertex(t *testing.T) {
-	n := openManagedNode(t)
-	seedVertices(t, n, 1, 10, 60)
+func TestLocksSurviveARestart(t *testing.T) {
+	raftDir, dataDir := t.TempDir(), t.TempDir()
+	n := openManagedNodeAt(t, raftDir, dataDir)
 	ctx := directCtx(t)
-	k := kv.VertexStubKey(1, 60)
+	k := kv.VertexStubKey(1, 10)
 	s := mint(t, n, 1)
 	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
-	if err := n.Split(ctx, 1, 2, 50); err != nil {
+	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.HeldLocks(1); len(got) != 0 {
-		t.Errorf("parent HeldLocks after the split = %+v, want none", got)
+	n = openManagedNodeAt(t, raftDir, dataDir)
+	held := n.HeldLocks(1)
+	if len(held) != 1 || string(held[0].Key) != string(k) || held[0].Lock.StartTS != s {
+		t.Fatalf("HeldLocks after a restart = %+v, want the lock on %x at %d", held, k, s)
 	}
-	if got := n.HeldLocks(2); len(got) != 1 || got[0].Lock.StartTS != s {
-		t.Errorf("child HeldLocks after the split = %+v, want the moved lock at %d", got, s)
+	if got := closedTS(t, n, 1); got >= s {
+		t.Errorf("ClosedTS after a restart = %d, want below the held lock's start %d", got, s)
 	}
-	if got := closedTS(t, n, 2); got >= s {
-		t.Errorf("child ClosedTS = %d, want below the moved lock's start %d", got, s)
+}
+
+// twoManagedPartitions splits a managed node at 50 and gives it a timestamp
+// source that orders across the two partitions, as PD would.
+func twoManagedPartitions(t *testing.T, vids ...uint64) *Node {
+	t.Helper()
+	n := openManagedNode(t)
+	seedVertices(t, n, 1, vids...)
+	if err := n.Split(directCtx(t), 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
+	var next atomic.Uint64
+	next.Store(max(rawNewestTS(t, n, 1), rawNewestTS(t, n, 2)))
+	f := func(context.Context) (uint64, error) { return next.Add(1), nil }
+	n.tsFn.Store(&f)
+	return n
+}
+
+// A merge would move the donor's locks under keys that still name the
+// donor, so the donor's seal is refused while it holds any: the merge
+// fails without sealing, and succeeds once the lock is gone.
+func TestAMergeIsRefusedWhileTheDonorHoldsALock(t *testing.T) {
+	n := twoManagedPartitions(t, 10, 60)
+	ctx := directCtx(t)
+	r := &TxnRouter{Node: n}
+	k := kv.VertexStubKey(2, 60)
+	s := mint(t, n, 2)
+	if err := r.DirectPrewrite(ctx, 2, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+		t.Fatalf("prewrite on the donor: %v", err)
+	}
+	if err := n.Merge(ctx, 1, 2); !errors.Is(err, ErrLocksHeld) {
+		t.Fatalf("merge while the donor holds a lock = %v, want ErrLocksHeld", err)
+	}
+	if _, sealed, err := n.sealIndex(2); err != nil || sealed {
+		t.Fatalf("donor sealed=%v (err %v) after the refused merge, want unsealed", sealed, err)
+	}
+	if err := r.DirectCommit(ctx, 2, [][]byte{k}, true, s, mint(t, n, 2)); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if err := n.Merge(ctx, 1, 2); err != nil {
+		t.Fatalf("merge after the commit: %v", err)
+	}
+	if got := countVertices(t, n, 1); got != 2 {
+		t.Errorf("the acceptor holds %d vertices after the merge, want 2", got)
+	}
+}
+
+// A split is refused while a row that would move to the child is locked;
+// a lock on a row that stays does not stop it.
+func TestASplitIsRefusedWhileAMovingRowIsLocked(t *testing.T) {
+	n := openManagedNode(t)
+	seedVertices(t, n, 1, 10, 60)
+	ctx := directCtx(t)
+	r := &TxnRouter{Node: n}
+	stays, moves := kv.VertexStubKey(1, 10), kv.VertexStubKey(1, 60)
+	s := mint(t, n, 1)
+	if err := r.DirectPrewrite(ctx, 1, append(putMut(stays, "a"), putMut(moves, "b")...),
+		nil, nil, stays, s, 60_000); err != nil {
+		t.Fatalf("prewrite: %v", err)
+	}
+	if err := n.Split(ctx, 1, 2, 50); !errors.Is(err, ErrLocksHeld) {
+		t.Fatalf("split while a moving row is locked = %v, want ErrLocksHeld", err)
+	}
+	if n.Hosts(2) {
+		t.Fatal("the refused split started the child partition")
+	}
+	if err := r.DirectRollback(ctx, 1, [][]byte{moves}, false, s); err != nil {
+		t.Fatalf("roll back the moving row: %v", err)
+	}
+	if err := n.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatalf("split with only a staying row locked: %v", err)
+	}
+	if got := n.HeldLocks(1); len(got) != 1 || string(got[0].Key) != string(stays) {
+		t.Errorf("parent HeldLocks after the split = %+v, want the staying row's lock", got)
+	}
+}
+
+// Published L never goes back. A prewrite whose start is below it holds it
+// where it is, not lower: its commit_ts is minted after the prewrite
+// applies, so above every L already published.
+func TestAPrewriteBelowClosedTSDoesNotLowerIt(t *testing.T) {
+	n := openManagedNode(t)
+	ctx := directCtx(t)
+	r := &TxnRouter{Node: n}
+	k := kv.VertexStubKey(1, 10)
+	s := mint(t, n, 1)
+	for range 3 {
+		if err := n.proposeClose(ctx, 1, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := closedTS(t, n, 1)
+	if before <= s {
+		t.Fatalf("ClosedTS = %d after closes, want past the start %d", before, s)
+	}
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+		t.Fatalf("prewrite: %v", err)
+	}
+	if got := closedTS(t, n, 1); got != before {
+		t.Errorf("ClosedTS after a prewrite below it = %d, want it unchanged at %d", got, before)
+	}
+	for range 2 {
+		if err := n.proposeClose(ctx, 1, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := closedTS(t, n, 1); got != before {
+		t.Errorf("ClosedTS while the lock is held = %d, want it held at %d", got, before)
+	}
+	c := mint(t, n, 1)
+	if err := r.DirectCommit(ctx, 1, [][]byte{k}, true, s, c); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if got := closedTS(t, n, 1); got < c {
+		t.Errorf("ClosedTS after the commit = %d, want at or above commit_ts %d", got, c)
 	}
 }
 

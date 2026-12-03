@@ -467,6 +467,16 @@ func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
 		return n.rejectTxn(pid, index, c.GetStoreTs(),
 			fmt.Errorf("%w: partition %d is already sealed at %d for %d", ErrSealed, pid, idx, acc))
 	}
+	// A merge moves every row of the donor, its locks included, and a
+	// moved lock still names its row under the donor's key: a commit
+	// re-routed to the acceptor would land the row where no reader looks.
+	// So the donor is not sealed while it holds one, and Merge fails
+	// before sealing, with nothing to recover. The index is derived from
+	// the log, so every replica refuses alike.
+	if held := n.locks.count(pid); held > 0 {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), fmt.Errorf(
+			"%w: partition %d holds %d", ErrLocksHeld, pid, held))
+	}
 	var b [sealRecordLen]byte
 	binary.BigEndian.PutUint64(b[:8], index)
 	binary.BigEndian.PutUint32(b[8:], c.GetAcceptor())

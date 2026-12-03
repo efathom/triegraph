@@ -112,6 +112,9 @@ type Node struct {
 	// locks is each partition's held direct-mode transaction locks, which
 	// hold its published closed timestamp back; see locks.go.
 	locks *lockIndex
+	// published is each partition's highest ClosedTS answered so far,
+	// which ClosedTS never goes below; see closedTS. Guarded by mu.
+	published map[uint32]uint64
 
 	closeOnce sync.Once
 }
@@ -133,6 +136,7 @@ func Open(cfg Config) (*Node, error) {
 		pdStrikes: map[uint32]int{},
 		newest:    map[uint32]uint64{},
 		locks:     newLockIndex(),
+		published: map[uint32]uint64{},
 		gcOff:     make(chan struct{}),
 	}
 

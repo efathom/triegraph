@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -130,6 +131,33 @@ func (ix *lockIndex) held(pid uint32, key []byte) bool {
 	return ok
 }
 
+// count is how many direct locks pid holds.
+func (ix *lockIndex) count(pid uint32) int {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if p, ok := ix.parts[pid]; ok {
+		return len(p.byKey)
+	}
+	return 0
+}
+
+// inRange reports whether pid holds a direct lock on a row owned by a
+// vertex in [lo, hi): a row a split at lo would move.
+func (ix *lockIndex) inRange(pid uint32, lo, hi uint64) bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	p, ok := ix.parts[pid]
+	if !ok {
+		return false
+	}
+	for k := range p.byKey {
+		if vid, ok := kv.OwnerVID([]byte(k)); ok && vid >= lo && vid < hi {
+			return true
+		}
+	}
+	return false
+}
+
 // list returns pid's held locks in key order. The slices are copies.
 func (ix *lockIndex) list(pid uint32) []HeldLock {
 	ix.mu.RLock()
@@ -214,6 +242,14 @@ func (n *Node) rebuildLocks(pid uint32) error {
 // Raw L is read before the locks: apply adds a lock before it advances L
 // and removes one only after the commit's rows have landed, so either order
 // of a concurrent apply leaves this answer safe.
+//
+// It never goes back. A prewrite applied after v was published has a start
+// that may be below v, but its commit_ts is minted after the prewrite
+// applied -- after every entry before it in the log was stamped -- so above
+// v: nothing will ever land at or below a published value, and a reader
+// settled at v need not wait for it. So the published value is the max of
+// every answer given. Kept in memory only: after a restart it starts again
+// from min(raw L, oldest lock - 1), which is as sound.
 func (n *Node) closedTS(pid uint32) (uint64, error) {
 	l, err := n.newestTS(pid)
 	if err != nil {
@@ -222,6 +258,12 @@ func (n *Node) closedTS(pid uint32) (uint64, error) {
 	if oldest, ok := n.locks.oldest(pid); ok && oldest-1 < l {
 		l = oldest - 1
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p := n.published[pid]; p > l {
+		return p, nil
+	}
+	n.published[pid] = l
 	return l, nil
 }
 
@@ -241,3 +283,10 @@ func (n *Node) ClosedTS(pid uint32) (uint64, error) {
 func (n *Node) HeldLocks(pid uint32) []HeldLock {
 	return n.locks.list(pid)
 }
+
+// ErrLocksHeld is the verdict on a split or a merge's seal while a direct
+// transaction holds a lock on a row that would move. A moved lock keeps
+// naming its row under the old partition's key, so a commit re-routed to
+// the new owner would land its row where no reader looks. Retryable: the
+// lock goes when its transaction commits, rolls back or is resolved.
+var ErrLocksHeld = errors.New("cluster: a transaction holds locks on rows that would move; retry once they resolve")
