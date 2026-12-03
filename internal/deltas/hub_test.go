@@ -147,6 +147,20 @@ func TestATopologyBatchIsOneEntry(t *testing.T) {
 	}
 }
 
+// A merged-away donor applies nothing of its own at the merge, so its
+// event's NewestTS is still its L from before, below the merge. Nothing
+// can land on it after: the merge is its last entry, and L must cover it,
+// or a reader never sees the donor finish and its watermark stops.
+func TestAMergedAwayDonorsLastEntryIsReleased(t *testing.T) {
+	h := NewHub(entries(16))
+	h.Apply(Batch{PID: 3, TS: 40, NewestTS: 40, Ops: []kv.Op{{Key: kv.AdjOutKey(3, 1, 1, 2, 0)}}})
+	h.Apply(Batch{PID: 3, TS: 50, NewestTS: 40, Topology: &Topology{Kind: TopologyMergedInto, Other: 2}})
+	out, _, next := h.Ring(3).Since(40, entries(10))
+	if len(out) != 1 || out[0].Topo != TopologyMergedInto || next != 50 {
+		t.Fatalf("since 40: %+v next %d, want the merged-into entry at 50, next 50", out, next)
+	}
+}
+
 // A partition a split creates has no history under its id: its ring
 // starts at the split, and anyone asking for earlier changes resyncs.
 func TestABornPartitionStartsAtTheSplitTimestamp(t *testing.T) {

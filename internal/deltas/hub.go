@@ -144,7 +144,15 @@ func (h *Hub) applyTopology(b Batch, t Topology) {
 		r.advance(b.NewestTS)
 		return
 	}
-	r.apply([]Entry{{TS: b.TS, Kind: KindTopology, Topo: t.Kind, Other: t.Other, At: t.At}}, b.NewestTS)
+	l := b.NewestTS
+	if t.Kind == TopologyMergedInto {
+		// The donor applied nothing of its own at the merge, so NewestTS
+		// is its L from before, below the merge. It was sealed with no
+		// locks on its rows, and nothing lands on it after: the merge is
+		// its last entry, and L covers it, or no reader ever sees it.
+		l = max(l, b.TS)
+	}
+	r.apply([]Entry{{TS: b.TS, Kind: KindTopology, Topo: t.Kind, Other: t.Other, At: t.At}}, l)
 }
 
 // decode decodes a batch's ops. Edges are TagAdjOut only: the in-edge
