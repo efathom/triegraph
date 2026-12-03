@@ -109,6 +109,9 @@ type Node struct {
 	// applied, mirrored from its applied state; see newestTS. Managed
 	// stores only.
 	newest map[uint32]uint64
+	// locks is each partition's held direct-mode transaction locks, which
+	// hold its published closed timestamp back; see locks.go.
+	locks *lockIndex
 
 	closeOnce sync.Once
 }
@@ -129,6 +132,7 @@ func Open(cfg Config) (*Node, error) {
 		pdRemoved: map[uint32]bool{},
 		pdStrikes: map[uint32]int{},
 		newest:    map[uint32]uint64{},
+		locks:     newLockIndex(),
 		gcOff:     make(chan struct{}),
 	}
 
@@ -293,12 +297,17 @@ type Topology struct {
 type ApplyEvent struct {
 	PID uint32
 	// TS is the store timestamp the batch landed at (the log index on an
-	// unmanaged store, so it still orders within a partition).
+	// unmanaged store, so it still orders within a partition). A direct
+	// transaction's commit is reported at its commit_ts instead, where its
+	// rows are: that can be below TS of events already reported, but never
+	// at or below an earlier event's NewestTS.
 	TS uint64
 	// Ops is nil for a topology or close event.
 	Ops []kv.Op
-	// NewestTS is the partition's L after this batch: time on it has
-	// reached this value. Zero on an unmanaged store.
+	// NewestTS is the partition's published closed timestamp after this
+	// batch (ClosedTS): time on it has reached this value, and no
+	// transaction holding a lock on it can still commit at or below it.
+	// Zero on an unmanaged store.
 	NewestTS uint64
 	// Topology is set for split and merge events only.
 	Topology *Topology
@@ -376,7 +385,7 @@ func (n *Node) emit(pid uint32, storeTS, index uint64, ops []kv.Op, topo *Topolo
 		ts = index
 	}
 	// A failed read leaves NewestTS at zero: "no promise", the safe side.
-	l, _ := n.newestTS(pid)
+	l, _ := n.closedTS(pid)
 	ev := ApplyEvent{PID: pid, TS: ts, Ops: ops, NewestTS: l, Topology: topo}
 	for _, fn := range ls {
 		fn(ev)
@@ -452,7 +461,10 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		return err
 	}
 	// L is loaded with the index, before the group can apply anything
-	// against it.
+	// against it, and so are the locks holding it back.
+	if err := n.rebuildLocks(pid); err != nil {
+		return err
+	}
 	n.setNewestTS(pid, newest)
 	g, err := raftx.StartGroup(raftx.GroupConfig{
 		PartitionID: uint64(pid),

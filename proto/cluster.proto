@@ -377,6 +377,10 @@ enum TxnStepResult {
   TXN_STEP_RESULT_ALREADY_ROLLED_BACK = 4;
   TXN_STEP_RESULT_NOT_HOSTED = 5;
   TXN_STEP_RESULT_ERROR = 6;
+  // NO_LOCK: a direct commit found no lock of the transaction and no
+  // committed decision (txn.ErrNoLock). On a secondary after the primary
+  // committed it means an earlier attempt already committed there.
+  TXN_STEP_RESULT_NO_LOCK = 7;
 }
 
 message TxnCheckPrimaryRequest {

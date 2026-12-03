@@ -137,12 +137,19 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
 			return err
 		}
+		if err := n.rebuildLocks(pid); err != nil {
+			return err
+		}
 		return n.installed(pid, index)
 	}
 	// Each row at the version it had on the sender, so this replica's
 	// history matches its peers'.
 	idx.Version = top
 	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
+		return err
+	}
+	// The installed locks hold L back, so they are indexed before L is.
+	if err := n.rebuildLocks(pid); err != nil {
 		return err
 	}
 	// Set, not merely forgotten, once the rows are in: the install runs on

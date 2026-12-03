@@ -175,14 +175,13 @@ func (n *Node) forgetNewestTS(pid uint32) {
 	n.mu.Unlock()
 }
 
-// NewestAppliedTS is pid's L: the newest store timestamp this replica has
-// applied to it, and a promise that nothing it applies later is at or
-// below it. Zero on an unmanaged store.
+// NewestAppliedTS is pid's published L: everything stamped at or below it
+// has applied on this replica, and nothing it applies later -- a direct
+// transaction's rows at commit_ts included -- is at or below it. It is
+// ClosedTS: the raw newest store timestamp, held back below any lock a
+// transaction still holds here. Zero on an unmanaged store.
 func (n *Node) NewestAppliedTS(pid uint32) (uint64, error) {
-	if _, err := n.group(pid); err != nil {
-		return 0, err
-	}
-	return n.newestTS(pid)
+	return n.ClosedTS(pid)
 }
 
 // requireFresh is the rule, and it runs FIRST in every apply function that
@@ -216,12 +215,20 @@ func (n *Node) requireFresh(pid uint32, ts uint64) error {
 // recorded command goes through here -- accepted, or rejected with a
 // verdict other than staleness -- so every recorded command advances L.
 // On an unmanaged store L is written as zero.
+//
+// The lock index is updated between the two: a lock the batch staged is
+// in the index before L moves past the batch, so published L never
+// passes a lock's start, and a lock the batch removed goes only once the
+// rows it guarded have landed.
 func (n *Node) landApplied(pid uint32, index, ts uint64, ops []kv.Op) error {
 	newest := ts
 	if !n.data.Managed() {
 		newest = 0
 	}
 	if err := n.applyOps(pid, ts, append(ops, appliedOp(pid, index, newest))); err != nil {
+		return err
+	}
+	if err := n.locks.note(pid, ops); err != nil {
 		return err
 	}
 	n.setNewestTS(pid, newest)
@@ -242,6 +249,10 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // paths of applySplit and applyMerge included (they record the index at
 // the command's store_ts). Zero reaches here on a managed store only from
 // a command that never carried one, which is a proposer bug.
+//
+// An op carrying its own Version keeps it -- a direct commit's rows, at
+// commit_ts -- and the rest land at storeTS, all in ONE batch, so the rows,
+// the lock removal and the applied state cannot be torn apart by a crash.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	var err error
 	switch {
@@ -250,6 +261,8 @@ func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	case storeTS == 0:
 		return raftx.Reject(fmt.Errorf(
 			"cluster: partition %d: managed apply carries no store timestamp", pid))
+	case hasVersioned(ops):
+		err = n.data.ApplyVersionedOps(stampVersions(ops, storeTS))
 	default:
 		err = n.data.ApplyOpsAt(storeTS, ops)
 	}
@@ -260,6 +273,45 @@ func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 		catalog.NoteWrites(n.data, ops)
 	}
 	return err
+}
+
+// hasVersioned reports whether any op carries its own version.
+func hasVersioned(ops []kv.Op) bool {
+	for _, op := range ops {
+		if op.Version != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// stampVersions gives every unversioned op the batch's store timestamp, for
+// a managed write batch in which each op names its version.
+//
+// A recorded batch can write one key twice (a counter bumped by two
+// deltas); ApplyOpsAt's transaction keeps the last, and so must this, so
+// only the last op per key and version is kept, in its original place.
+func stampVersions(ops []kv.Op, storeTS uint64) []kv.Op {
+	type version struct {
+		key string
+		ts  uint64
+	}
+	stamped := make([]kv.Op, len(ops))
+	last := make(map[version]int, len(ops))
+	for i, op := range ops {
+		if op.Version == 0 {
+			op.Version = storeTS
+		}
+		stamped[i] = op
+		last[version{string(op.Key), op.Version}] = i
+	}
+	out := make([]kv.Op, 0, len(last))
+	for i, op := range stamped {
+		if last[version{string(op.Key), op.Version}] == i {
+			out = append(out, op)
+		}
+	}
+	return out
 }
 
 // apply is the state machine: it runs on every replica, including the one
@@ -335,6 +387,16 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {
+		// A key a transaction has locked is the transaction's until it
+		// commits or rolls back: writing it now would either be overwritten
+		// by the commit's row (a lost update) or land above a row the
+		// commit then places beneath it. A conflict, so Write re-runs its
+		// closure once the lock is gone. In log order, from replicated
+		// state, so every replica refuses alike.
+		if n.locks.held(pid, op.GetKey()) {
+			return n.rejectTxn(pid, index, wb.GetCommitTs(),
+				fmt.Errorf("%w: %x is locked by a transaction", ErrWriteConflict, op.GetKey()))
+		}
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel()})
 	}
 	// The applied index rides in the SAME batch as the data. kv.ApplyOps is
@@ -386,9 +448,28 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	if err := n.requireUnsealed(pid); err != nil {
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
-	var verdict error
+	direct := isDirectStep(c.GetOp())
+	if direct && !n.data.Managed() {
+		// A direct step reads version timestamps (LatestVersion), which an
+		// unmanaged store does not keep. The store's mode is the same on
+		// every replica of a cluster, so this is a verdict like any other.
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d: %v", ErrDirectNeedsManagedStore, pid, c.GetOp()))
+	}
+	var (
+		verdict error
+		// rows is a direct commit's rows, each at Version=commit_ts.
+		rows []kv.Op
+	)
+	// On a managed store Simulate reads at latest (MaxUint64), which is what
+	// the direct steps' version checks need: every committed version, rows
+	// at a commit_ts below raw L included. See docs/snapshot-reads.md.
 	ops, err := n.data.Simulate(func(x *kv.Txn) error {
-		verdict = txn.ApplyCommand(x, pid, c)
+		if c.GetOp() == rpc.TxnOp_TXN_OP_DIRECT_COMMIT {
+			rows, verdict = txn.ApplyDirectCommit(x, pid, c)
+		} else {
+			verdict = txn.ApplyCommand(x, pid, c)
+		}
 		// Returned so Simulate discards the partial effects of a step that
 		// gave up half way through its keys.
 		return verdict
@@ -411,6 +492,9 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	if err != nil {
 		return err
 	}
+	// A direct commit's rows go first, so a listener reads the graph change
+	// before the bookkeeping that came with it.
+	ops = append(rows, ops...)
 	// Same stale-routing guard Write applies, and better placed: here it is
 	// checked against the range as of this entry rather than as of whenever
 	// the proposer happened to look.
@@ -427,12 +511,34 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
-	// land or neither does.
+	// land or neither does; a direct commit's rows at commit_ts ride in it
+	// too (see applyOps).
 	if err := n.landApplied(pid, index, c.GetStoreTs(), ops); err != nil {
 		return err
 	}
-	n.notifyApplied(pid, c.GetStoreTs(), index, ops)
+	// A commit is reported where its rows are, at commit_ts. The event's
+	// NewestTS is published L, which the lock held below start_ts until
+	// this entry, so the event is never below a watermark already given.
+	ts := c.GetStoreTs()
+	if len(rows) > 0 {
+		ts = c.GetCommitTs()
+	}
+	n.notifyApplied(pid, ts, index, ops)
 	return nil
+}
+
+// ErrDirectNeedsManagedStore is the verdict on a direct-mode transaction
+// step applied to an unmanaged store, which keeps no versions to check or
+// to land rows at.
+var ErrDirectNeedsManagedStore = errors.New("cluster: direct-mode transactions need a managed store")
+
+// isDirectStep reports whether op is a direct-mode transaction step.
+func isDirectStep(op rpc.TxnOp) bool {
+	switch op {
+	case rpc.TxnOp_TXN_OP_DIRECT_PREWRITE, rpc.TxnOp_TXN_OP_DIRECT_COMMIT, rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:
+		return true
+	}
+	return false
 }
 
 // rejectTxn records a rejected step's applied index and marks the reason as

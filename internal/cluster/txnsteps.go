@@ -122,6 +122,9 @@ func stepResponse(err error) *rpc.TxnStepResponse {
 	case errors.Is(err, txn.ErrMoved), pd.IsStaleRoute(err):
 		return &rpc.TxnStepResponse{
 			Result: rpc.TxnStepResult_TXN_STEP_RESULT_MOVED, Error: err.Error()}
+	case errors.Is(err, txn.ErrNoLock):
+		return &rpc.TxnStepResponse{
+			Result: rpc.TxnStepResult_TXN_STEP_RESULT_NO_LOCK, Error: err.Error()}
 	}
 	if l, key, ok := txn.IsLocked(err); ok {
 		return &rpc.TxnStepResponse{

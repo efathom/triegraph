@@ -167,6 +167,11 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := catalog.Refresh(n.data, newPID); err != nil {
 			return fmt.Errorf("cluster: split %d: reload catalog: %w", pid, err)
 		}
+		// The moved rows include the locks on them, which hold the child's
+		// L back from the moment it has one.
+		if err := n.rebuildLocks(newPID); err != nil {
+			return err
+		}
 		n.setNewestTS(newPID, childL)
 		// The child is reported here, after its L is set. The parent is
 		// reported once its own applied state has landed (step 5), so its
@@ -208,6 +213,11 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	// an older timestamp.
 	if err := n.data.DeleteRange(pid, splitAt, oldHi, c.GetStoreTs()); err != nil {
 		return fmt.Errorf("cluster: split %d: drop moved range: %w", pid, err)
+	}
+	// The moved locks went with their rows, and no longer hold the
+	// parent's L back.
+	if err := n.rebuildLocks(pid); err != nil {
+		return err
 	}
 	log.Printf("cluster: node %d: partition %d split at %d; partition %d holds [%d,%d)",
 		n.cfg.NodeID, pid, splitAt, newPID, splitAt, oldHi)

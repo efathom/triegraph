@@ -646,6 +646,11 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
+		// The donor's locks moved with its rows and now hold the
+		// acceptor's L back, from before its L passes the merge.
+		if err := n.rebuildLocks(pid); err != nil {
+			return err
+		}
 		// The moved rows carry the donor's ids: the acceptor names them too,
 		// from the command's names (the proposer found no clash).
 		book := []kv.Op{
@@ -749,6 +754,7 @@ func (n *Node) retireDonor(from uint32) error {
 		return fmt.Errorf("drop rows: %w", err)
 	}
 	n.forgetNewestTS(from)
+	n.locks.forget(from)
 	if err := n.raft.DropGroup(uint64(from)); err != nil {
 		return fmt.Errorf("drop raft log: %w", err)
 	}

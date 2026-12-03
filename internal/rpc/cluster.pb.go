@@ -163,6 +163,10 @@ const (
 	TxnStepResult_TXN_STEP_RESULT_ALREADY_ROLLED_BACK TxnStepResult = 4
 	TxnStepResult_TXN_STEP_RESULT_NOT_HOSTED          TxnStepResult = 5
 	TxnStepResult_TXN_STEP_RESULT_ERROR               TxnStepResult = 6
+	// NO_LOCK: a direct commit found no lock of the transaction and no
+	// committed decision (txn.ErrNoLock). On a secondary after the primary
+	// committed it means an earlier attempt already committed there.
+	TxnStepResult_TXN_STEP_RESULT_NO_LOCK TxnStepResult = 7
 )
 
 // Enum value maps for TxnStepResult.
@@ -175,6 +179,7 @@ var (
 		4: "TXN_STEP_RESULT_ALREADY_ROLLED_BACK",
 		5: "TXN_STEP_RESULT_NOT_HOSTED",
 		6: "TXN_STEP_RESULT_ERROR",
+		7: "TXN_STEP_RESULT_NO_LOCK",
 	}
 	TxnStepResult_value = map[string]int32{
 		"TXN_STEP_RESULT_OK":                  0,
@@ -184,6 +189,7 @@ var (
 		"TXN_STEP_RESULT_ALREADY_ROLLED_BACK": 4,
 		"TXN_STEP_RESULT_NOT_HOSTED":          5,
 		"TXN_STEP_RESULT_ERROR":               6,
+		"TXN_STEP_RESULT_NO_LOCK":             7,
 	}
 )
 
@@ -2076,7 +2082,7 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\tTxnStatus\x12\x16\n" +
 	"\x12TXN_STATUS_PENDING\x10\x00\x12\x18\n" +
 	"\x14TXN_STATUS_COMMITTED\x10\x01\x12\x1a\n" +
-	"\x16TXN_STATUS_ROLLED_BACK\x10\x02*\xe0\x01\n" +
+	"\x16TXN_STATUS_ROLLED_BACK\x10\x02*\xfd\x01\n" +
 	"\rTxnStepResult\x12\x16\n" +
 	"\x12TXN_STEP_RESULT_OK\x10\x00\x12\x1c\n" +
 	"\x18TXN_STEP_RESULT_CONFLICT\x10\x01\x12\x1a\n" +
@@ -2084,7 +2090,8 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x15TXN_STEP_RESULT_MOVED\x10\x03\x12'\n" +
 	"#TXN_STEP_RESULT_ALREADY_ROLLED_BACK\x10\x04\x12\x1e\n" +
 	"\x1aTXN_STEP_RESULT_NOT_HOSTED\x10\x05\x12\x19\n" +
-	"\x15TXN_STEP_RESULT_ERROR\x10\x062\xa1\x02\n" +
+	"\x15TXN_STEP_RESULT_ERROR\x10\x06\x12\x1b\n" +
+	"\x17TXN_STEP_RESULT_NO_LOCK\x10\a2\xa1\x02\n" +
 	"\bTxnSteps\x12S\n" +
 	"\x04Step\x12$.triegraph.cluster.v1.TxnStepRequest\x1a%.triegraph.cluster.v1.TxnStepResponse\x12k\n" +
 	"\fCheckPrimary\x12,.triegraph.cluster.v1.TxnCheckPrimaryRequest\x1a-.triegraph.cluster.v1.TxnCheckPrimaryResponse\x12S\n" +

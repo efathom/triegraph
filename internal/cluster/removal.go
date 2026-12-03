@@ -99,7 +99,7 @@ func (n *Node) withdrawRemoval(pid uint32) {
 	if !was {
 		return
 	}
-	ts, err := n.newestTS(pid)
+	ts, err := n.closedTS(pid)
 	if err != nil {
 		ts = 0
 	}

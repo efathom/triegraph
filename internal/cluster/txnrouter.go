@@ -326,6 +326,8 @@ func stepError(res *rpc.TxnStepResponse) error {
 		return fmt.Errorf("%w: %s", txn.ErrMoved, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_NOT_HOSTED:
 		return fmt.Errorf("%w: %s", ErrNotHosted, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_NO_LOCK:
+		return fmt.Errorf("%w: %s", txn.ErrNoLock, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_LOCKED:
 		l, err := txn.DecodeLock(res.GetLock())
 		if err != nil {
@@ -570,4 +572,26 @@ func (r *TxnRouter) readLocal(ctx context.Context, pid uint32, key []byte, readT
 		return nil, false, err
 	}
 	return val, found, gerr
+}
+
+// DirectPrewrite stages a direct-mode transaction's mutations on one
+// partition, validating reads without locking them and storing the
+// partition's counter deltas with one of its locks. See txn.DirectPrewrite.
+func (r *TxnRouter) DirectPrewrite(ctx context.Context, pid uint32, muts []txn.Mutation, reads [][]byte,
+	counters []txn.CounterDelta, primary []byte, startTS, ttl uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectPrewriteCommand(pid, muts, reads, counters, primary, startTS, ttl))
+}
+
+// DirectCommit commits a direct-mode transaction's locks on one partition:
+// its rows land at commitTS, its stored counter deltas and the lock removal
+// at the command's store timestamp. primary marks the partition holding the
+// primary key, whose commit decides the transaction.
+func (r *TxnRouter) DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectCommitCommand(pid, keys, primary, startTS, commitTS))
+}
+
+// DirectRollback aborts a direct-mode transaction's locks on one partition;
+// with primary set it also records the rollback that makes the abort final.
+func (r *TxnRouter) DirectRollback(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectRollbackCommand(pid, keys, primary, startTS))
 }
