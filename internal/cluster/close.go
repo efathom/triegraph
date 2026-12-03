@@ -12,6 +12,7 @@ import (
 
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/txn"
 )
 
 // defaultCloseInterval is how often an idle partition's time is closed
@@ -53,46 +54,150 @@ func (n *Node) proposeClose(ctx context.Context, pid uint32, first uint64) error
 	})
 }
 
-// Settle returns once this replica's L for pid is at or above ts, so a
-// read of pid at ts here is final: nothing stamped at or below ts can
-// still apply. Without it a read at a fresh timestamp is not repeatable --
-// another node's write, stamped just below it and still on its way through
-// the log, is above L and lands after the read -- and a snapshot built at
-// ts would miss a change the delta stream reports at or below ts, which a
-// consumer of "snapshot + every change after it" then never applies.
+// Settle returns once this replica's published L for pid is at or above
+// ts, so a read of pid at ts here is final: nothing stamped at or below ts
+// can still apply, and no transaction that could commit at or below ts
+// still holds a lock here. Without it a read at a fresh timestamp is not
+// repeatable -- another node's write, stamped just below it and still on
+// its way through the log, is above L and lands after the read -- and a
+// snapshot built at ts would miss a change the delta stream reports at or
+// below ts, which a consumer of "snapshot + every change after it" then
+// never applies.
 //
-// When L is already past, it costs nothing. Otherwise it proposes a close
-// from this node (raft forwards a follower's proposal; one dropped for
-// want of a leader is retried until ctx ends): its timestamp is
+// When L is already past, it costs nothing. When raw L is behind, it
+// proposes a close from this node (raft forwards a follower's proposal; one
+// dropped for want of a leader is retried until ctx ends): its timestamp is
 // minted after ts, and ProposeWait returns once THIS replica has applied
 // it. A sealed partition refuses the close but still moves L (see
 // applyClose), so L is checked rather than the verdict.
+//
+// What then holds published L below ts is a direct transaction's lock
+// with a start at or below ts (see closedTS). Settle waits for it, and
+// resolves it once its TTL has run out: see settleLocks.
 func (n *Node) Settle(ctx context.Context, pid uint32, ts uint64) error {
 	if !n.data.Managed() {
 		return nil
 	}
-	if l, err := n.NewestAppliedTS(pid); err != nil || l >= ts {
+	if l, err := n.ClosedTS(pid); err != nil || l >= ts {
 		return err
 	}
-	// Through drops: a partition a split created a moment ago, or one
-	// mid-election, has no leader to forward to yet, and a rebuild is
-	// worth waiting for one.
-	perr := n.proposeThroughDrops(ctx, pid, func(ts uint64) ([]byte, error) {
-		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Close{
-			Close: &rpc.CloseCommand{StoreTs: ts},
-		}})
-	})
-	l, err := n.NewestAppliedTS(pid)
-	switch {
-	case err != nil:
+	raw, err := n.newestTS(pid)
+	if err != nil {
 		return err
-	case l >= ts:
-		return nil
-	case perr != nil:
-		return fmt.Errorf("cluster: partition %d: settle through %d (L %d): %w", pid, ts, l, perr)
-	default:
-		return fmt.Errorf("cluster: partition %d: L is %d after a close, below %d: the timestamp source is behind the read", pid, l, ts)
 	}
+	if raw < ts {
+		// Through drops: a partition a split created a moment ago, or one
+		// mid-election, has no leader to forward to yet, and a rebuild is
+		// worth waiting for one.
+		perr := n.proposeThroughDrops(ctx, pid, func(ts uint64) ([]byte, error) {
+			return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Close{
+				Close: &rpc.CloseCommand{StoreTs: ts},
+			}})
+		})
+		raw, err = n.newestTS(pid)
+		switch {
+		case err != nil:
+			return err
+		case raw >= ts:
+		case perr != nil:
+			return fmt.Errorf("cluster: partition %d: settle through %d (L %d): %w", pid, ts, raw, perr)
+		default:
+			return fmt.Errorf("cluster: partition %d: L is %d after a close, below %d: the timestamp source is behind the read", pid, raw, ts)
+		}
+	}
+	return n.settleLocks(ctx, pid, ts)
+}
+
+// settlePoll is how often settleLocks re-reads the locks holding L back.
+const settlePoll = 5 * time.Millisecond
+
+// settleLocks waits, with raw L already at or past ts, until no lock holds
+// pid's published L below ts.
+//
+// A lock with start <= ts holds it back. While its TTL runs, its
+// coordinator may still commit, and the wait is for that. Once the TTL has
+// run out the coordinator is presumed gone, and the lock is resolved from
+// its primary (resolveDirectLock). Bounded by ctx.
+func (n *Node) settleLocks(ctx context.Context, pid uint32, ts uint64) error {
+	r := &TxnRouter{Node: n, PD: n.pd.Load()}
+	var lastErr error
+	for {
+		l, err := n.ClosedTS(pid)
+		if err != nil || l >= ts {
+			return err
+		}
+		now := uint64(time.Now().UnixMilli())
+		for _, h := range n.HeldLocks(pid) {
+			if h.Lock.StartTS > ts || !h.Lock.Expired(now) {
+				continue
+			}
+			if err := resolveDirectLock(ctx, r, pid, h); err != nil {
+				lastErr = err
+			}
+		}
+		if l, err := n.ClosedTS(pid); err != nil || l >= ts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("cluster: partition %d: settle through %d: held back by a transaction's lock: %w (last resolution: %w)",
+					pid, ts, ctx.Err(), lastErr)
+			}
+			return fmt.Errorf("cluster: partition %d: settle through %d: held back by a transaction's lock: %w",
+				pid, ts, ctx.Err())
+		case <-time.After(settlePoll):
+		}
+	}
+}
+
+// resolveDirectLock finishes an expired direct lock on pid from its
+// transaction's decision, read from the primary: committed rolls the key
+// forward at the recorded commit timestamp, rolled back removes it. An
+// undecided transaction is rolled back at its PRIMARY first -- the record
+// that makes the abort final, and that its coordinator's commit then
+// cannot get past -- and the decision re-read: the rollback is refused
+// when the primary committed meanwhile. A step that finds the lock already
+// gone (ErrNoLock) has nothing left to do.
+func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock) error {
+	l := h.Lock
+	keys := [][]byte{h.Key}
+	isPrimary := l.IsPrimary(h.Key)
+	// Three rounds suffice: an undecided transaction is decided by the
+	// first, and the second acts on the decision.
+	for range 3 {
+		st, commitTS, err := r.Status(ctx, l.Primary, l.StartTS)
+		if err != nil {
+			return err
+		}
+		switch st {
+		case txn.StatusCommitted:
+			err := r.DirectCommit(ctx, pid, keys, isPrimary, l.StartTS, commitTS)
+			if errors.Is(err, txn.ErrNoLock) {
+				return nil
+			}
+			return err
+		case txn.StatusRolledBack:
+			err := r.DirectRollback(ctx, pid, keys, isPrimary, l.StartTS)
+			if errors.Is(err, txn.ErrNoLock) {
+				return nil
+			}
+			return err
+		}
+		ppid, err := r.RouteKey(ctx, l.Primary)
+		if err != nil {
+			return err
+		}
+		err = r.DirectRollback(ctx, ppid, [][]byte{l.Primary}, true, l.StartTS)
+		// Refused because the primary committed meanwhile. Over the wire
+		// ErrAlreadyCommitted arrives as ErrAlreadyRolledBack (one result
+		// class): either way the transaction is decided, so re-read it.
+		if err != nil && !errors.Is(err, txn.ErrAlreadyCommitted) && !errors.Is(err, txn.ErrAlreadyRolledBack) {
+			return err
+		}
+	}
+	return fmt.Errorf("cluster: partition %d: lock on %x of transaction %d is still undecided after a rollback of its primary",
+		pid, h.Key, l.StartTS)
 }
 
 // runCloser proposes a close, every `every`, for each partition this node

@@ -52,7 +52,10 @@ type TxnRouter struct {
 	barriers  map[barrierKey]barrierVal
 }
 
-var _ txn.Router = (*TxnRouter)(nil)
+var (
+	_ txn.Router       = (*TxnRouter)(nil)
+	_ txn.DirectRouter = (*TxnRouter)(nil)
+)
 
 // barrierKey identifies one transaction's barrier on one partition.
 type barrierKey struct {
@@ -177,6 +180,15 @@ func (r *TxnRouter) RouteKey(ctx context.Context, key []byte) (uint32, error) {
 	vid, ok := kv.OwnerVID(key)
 	if !ok {
 		return 0, fmt.Errorf("txn: key %x belongs to no vertex, so it cannot be routed", key)
+	}
+	if r.PD == nil {
+		// No directory. A node without PD runs one partition (a second
+		// would have no timestamps that order across them), so that is
+		// where every key lives.
+		if pids := r.Node.Partitions(); len(pids) == 1 {
+			return pids[0], nil
+		}
+		return 0, fmt.Errorf("txn: key %x cannot be routed: no PD directory on a node hosting several partitions", key)
 	}
 	d, err := r.PD.Directory(ctx)
 	if err != nil {
@@ -462,30 +474,9 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 		return txn.StatusPending, err
 	}
 
-	var (
-		st       txn.Status
-		commitTS uint64
-	)
-	if !r.Node.Hosts(primaryPID) {
-		st, commitTS, err = r.forwardCheckPrimary(ctx, primaryPID, l, nowMillis)
-		if err != nil {
-			return txn.StatusPending, err
-		}
-	} else {
-		if err := r.writeTxn(ctx, primaryPID,
-			txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
-			return txn.StatusPending, err
-		}
-		var serr error
-		if err := r.Node.Read(primaryPID, func(x *kv.Txn) error {
-			st, commitTS, serr = txn.PrimaryStatus(x, primaryPID, l.Primary, l.StartTS)
-			return nil
-		}); err != nil {
-			return txn.StatusPending, err
-		}
-		if serr != nil {
-			return txn.StatusPending, serr
-		}
+	st, commitTS, err := r.checkPrimary(ctx, primaryPID, l, nowMillis)
+	if err != nil {
+		return txn.StatusPending, err
 	}
 	if st == txn.StatusPending {
 		return st, nil
@@ -496,6 +487,51 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 		return st, err
 	}
 	return st, r.writeTxn(ctx, pid, txn.ResolveCommand(pid, key, l.StartTS, st, commitTS))
+}
+
+// checkPrimary applies a CHECK_PRIMARY on the primary's partition and reads
+// the decision back on the node that applied it. See Resolve.
+func (r *TxnRouter) checkPrimary(ctx context.Context, pid uint32, l txn.Lock, nowMillis uint64) (txn.Status, uint64, error) {
+	if !r.Node.Hosts(pid) {
+		return r.forwardCheckPrimary(ctx, pid, l, nowMillis)
+	}
+	if err := r.writeTxn(ctx, pid,
+		txn.CheckPrimaryCommand(pid, l.Primary, l.StartTS, nowMillis)); err != nil {
+		return txn.StatusPending, 0, err
+	}
+	var (
+		st       txn.Status
+		commitTS uint64
+		serr     error
+	)
+	if err := r.Node.Read(pid, func(x *kv.Txn) error {
+		st, commitTS, serr = txn.PrimaryStatus(x, pid, l.Primary, l.StartTS)
+		return nil
+	}); err != nil {
+		return txn.StatusPending, 0, err
+	}
+	if serr != nil {
+		return txn.StatusPending, 0, serr
+	}
+	return st, commitTS, nil
+}
+
+// Status reads a transaction's decision from its primary, deciding nothing:
+// committed (with its commit timestamp), rolled back, or pending while the
+// primary's lock is held.
+//
+// It is a CHECK_PRIMARY at time zero, at which no lock has expired, so the
+// command writes nothing; it is replicated only so that the read-back sees
+// every decision the primary's partition had recorded when it was issued.
+// A direct lock's expiry is judged by the resolver (Node.Settle), which
+// then rolls back with a direct step: CHECK_PRIMARY's own rollback is the
+// Percolator one.
+func (r *TxnRouter) Status(ctx context.Context, primary []byte, startTS uint64) (txn.Status, uint64, error) {
+	pid, err := r.RouteKey(ctx, primary)
+	if err != nil {
+		return txn.StatusPending, 0, err
+	}
+	return r.checkPrimary(ctx, pid, txn.Lock{Primary: primary, StartTS: startTS}, 0)
 }
 
 func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {

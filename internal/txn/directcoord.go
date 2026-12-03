@@ -1,0 +1,378 @@
+package txn
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"triegraph/internal/kv"
+)
+
+// This file is the client side of a DIRECT-mode transaction (see direct.go
+// for the partition side): a write buffer grouped by partition, and the
+// two-phase commit that lands it in the direct keyspace.
+//
+// The caller routes: every write names its partition, read from the
+// directory when the transaction began. Splits and merges are refused while
+// a direct lock sits on a row they would move, so a route taken at begin
+// stays good for the locks this transaction stages.
+
+// ErrConflict means a prewrite was rejected because another transaction
+// wrote or holds one of this transaction's keys. The transaction has been
+// rolled back; retrying it from a new start timestamp may succeed. The
+// cause (ErrWriteConflict or ErrKeyLocked) stays reachable with errors.Is.
+var ErrConflict = errors.New("txn: conflict")
+
+// DirectRouter is how a direct coordinator reaches partitions. Every method
+// but Status is one replicated step; cluster.TxnRouter implements it.
+type DirectRouter interface {
+	// DirectPrewrite stages one partition's share (see txn.DirectPrewrite).
+	DirectPrewrite(ctx context.Context, pid uint32, muts []Mutation, reads [][]byte,
+		counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error
+	// DirectCommit commits one partition's keys at commitTS; primary marks
+	// the partition holding the primary key (see txn.DirectCommit).
+	DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error
+	// DirectRollback aborts one partition's keys; primary records the
+	// rollback that makes the abort final (see txn.DirectRollback).
+	DirectRollback(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS uint64) error
+	// Status reads the transaction's decision from its primary, without
+	// deciding it.
+	Status(ctx context.Context, primary []byte, startTS uint64) (Status, uint64, error)
+}
+
+// DirectCoordinator begins direct-mode transactions. Like Coordinator it
+// holds no durable state: a transaction it abandons is finished by whoever
+// its locks hold up.
+type DirectCoordinator struct {
+	tso       TSO
+	router    DirectRouter
+	ttlMillis uint64
+}
+
+// NewDirectCoordinator builds a coordinator whose locks expire ttlMillis
+// after their start timestamp (10 s when zero).
+func NewDirectCoordinator(tso TSO, r DirectRouter, ttlMillis uint64) *DirectCoordinator {
+	if ttlMillis == 0 {
+		ttlMillis = 10_000
+	}
+	return &DirectCoordinator{tso: tso, router: r, ttlMillis: ttlMillis}
+}
+
+// Begin takes a start timestamp: the snapshot every read of the transaction
+// is made at.
+func (c *DirectCoordinator) Begin(ctx context.Context) (*DirectTxn, error) {
+	ts, err := c.tso.Timestamp(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("txn: begin: %w", err)
+	}
+	return &DirectTxn{c: c, startTS: ts, parts: map[uint32]*directPart{}}, nil
+}
+
+// DirectTxn buffers one direct-mode transaction's writes until Commit.
+// Nothing reaches a partition before Commit, so an uncommitted transaction
+// holds no locks.
+type DirectTxn struct {
+	c       *DirectCoordinator
+	startTS uint64
+
+	mu    sync.Mutex
+	parts map[uint32]*directPart
+	done  bool
+}
+
+// directPart is one partition's share of the buffer.
+type directPart struct {
+	muts     map[string]Mutation // by key: a later write replaces an earlier one
+	counters map[string]int64
+	reads    map[string]bool
+}
+
+func (t *DirectTxn) part(pid uint32) *directPart {
+	p, ok := t.parts[pid]
+	if !ok {
+		p = &directPart{muts: map[string]Mutation{}, counters: map[string]int64{}, reads: map[string]bool{}}
+		t.parts[pid] = p
+	}
+	return p
+}
+
+// StartTS is the transaction's snapshot timestamp.
+func (t *DirectTxn) StartTS() uint64 { return t.startTS }
+
+// Put buffers a row write on pid.
+func (t *DirectTxn) Put(pid uint32, key, val []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.part(pid).muts[string(key)] = Mutation{
+		Key: bytes.Clone(key), Value: append([]byte{}, val...), Kind: KindPut,
+	}
+}
+
+// Delete buffers a row delete on pid.
+func (t *DirectTxn) Delete(pid uint32, key []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.part(pid).muts[string(key)] = Mutation{Key: bytes.Clone(key), Kind: KindDelete}
+}
+
+// AddCounter buffers a commutative counter delta on pid. Deltas to one key
+// add up; they are applied with the commit and never conflict-checked.
+func (t *DirectTxn) AddCounter(pid uint32, key []byte, delta int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.part(pid).counters[string(key)] += delta
+}
+
+// RecordRead notes a key whose value this transaction's writes depend on:
+// prewrite rejects the transaction if it changed after the start, without
+// locking it.
+func (t *DirectTxn) RecordRead(pid uint32, key []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.part(pid).reads[string(key)] = true
+}
+
+// Get reports the buffered write of key on pid, if there is one: its value,
+// or deleted for a buffered delete. buffered is false when the transaction
+// has not written key, and the caller reads the store at StartTS.
+func (t *DirectTxn) Get(pid uint32, key []byte) (val []byte, deleted, buffered bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p, ok := t.parts[pid]
+	if !ok {
+		return nil, false, false
+	}
+	m, ok := p.muts[string(key)]
+	if !ok {
+		return nil, false, false
+	}
+	return m.Value, m.Kind == KindDelete, true
+}
+
+// Buffered lists the buffered writes on pid under prefix, sorted by key, for
+// overlaying a scan of the store at StartTS. A delete is an op with Delete
+// set.
+func (t *DirectTxn) Buffered(pid uint32, prefix []byte) []kv.Op {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p, ok := t.parts[pid]
+	if !ok {
+		return nil
+	}
+	var ops []kv.Op
+	for k, m := range p.muts {
+		if !bytes.HasPrefix([]byte(k), prefix) {
+			continue
+		}
+		ops = append(ops, kv.Op{Key: m.Key, Val: m.Value, Delete: m.Kind == KindDelete})
+	}
+	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
+	return ops
+}
+
+// Rollback abandons the transaction. Nothing is staged before Commit, so
+// there is nothing on any partition to undo.
+func (t *DirectTxn) Rollback(context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.done = true
+	return nil
+}
+
+// directShare is one partition's share, frozen for the commit.
+type directShare struct {
+	pid      uint32
+	muts     []Mutation
+	reads    [][]byte
+	counters []CounterDelta
+}
+
+// freeze takes the buffer for the commit, partitions in pid order and each
+// share's keys sorted, and finishes the transaction.
+func (t *DirectTxn) freeze() ([]directShare, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return nil, errors.New("txn: already finished")
+	}
+	t.done = true
+	shares := make([]directShare, 0, len(t.parts))
+	for pid, p := range t.parts {
+		s := directShare{pid: pid}
+		for _, m := range p.muts {
+			s.muts = append(s.muts, m)
+		}
+		sort.Slice(s.muts, func(i, j int) bool { return bytes.Compare(s.muts[i].Key, s.muts[j].Key) < 0 })
+		for k := range p.reads {
+			s.reads = append(s.reads, []byte(k))
+		}
+		sort.Slice(s.reads, func(i, j int) bool { return bytes.Compare(s.reads[i], s.reads[j]) < 0 })
+		for k, d := range p.counters {
+			if d != 0 {
+				s.counters = append(s.counters, CounterDelta{Key: []byte(k), Delta: d})
+			}
+		}
+		sort.Slice(s.counters, func(i, j int) bool { return bytes.Compare(s.counters[i].Key, s.counters[j].Key) < 0 })
+		if len(s.counters) > 0 && len(s.muts) == 0 {
+			// A partition's deltas ride on one of its locks; with no write
+			// there they would have nothing to be applied with.
+			return nil, fmt.Errorf("txn: partition %d has counter deltas but no writes", pid)
+		}
+		shares = append(shares, s)
+	}
+	sort.Slice(shares, func(i, j int) bool { return shares[i].pid < shares[j].pid })
+	return shares, nil
+}
+
+// Commit makes the transaction's writes visible at the returned commit
+// timestamp, all or nothing.
+//
+// A transaction with no writes commits at its start timestamp and touches
+// nothing. Otherwise: the primary is the smallest key written; every
+// partition is prewritten, the primary's first and the rest in pid order;
+// any rejection rolls back everything prewritten and returns ErrConflict
+// (or ErrTxnTooLarge, which no retry cures). Then a commit timestamp, the
+// primary's partition's commit — the decision — and the secondaries', which
+// are retried until ctx ends and never fail the commit: the decision is
+// made, and a reader held up by a leftover lock rolls it forward.
+func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
+	shares, err := t.freeze()
+	if err != nil {
+		return 0, err
+	}
+	var primary []byte
+	primaryAt := -1
+	for i, s := range shares {
+		if len(s.muts) > 0 && (primary == nil || bytes.Compare(s.muts[0].Key, primary) < 0) {
+			primary, primaryAt = s.muts[0].Key, i
+		}
+	}
+	if primary == nil {
+		return t.startTS, nil // read-only: reads at a snapshot need no validation
+	}
+	// The primary's partition first: a secondary lock must never exist
+	// without the primary's, or a resolver reading the primary would find
+	// nothing and roll the transaction back under its coordinator.
+	order := append([]directShare{shares[primaryAt]}, shares[:primaryAt]...)
+	order = append(order, shares[primaryAt+1:]...)
+
+	r := t.c.router
+	for i, s := range order {
+		err := r.DirectPrewrite(ctx, s.pid, s.muts, s.reads, s.counters, primary, t.startTS, t.c.ttlMillis)
+		if err == nil {
+			continue
+		}
+		// Up to and including the one that failed: a transport error can
+		// hide an applied prewrite, and rolling back a partition that holds
+		// nothing of ours is harmless.
+		t.rollbackShares(ctx, order[:i+1])
+		if errors.Is(err, ErrWriteConflict) || errors.Is(err, ErrKeyLocked) {
+			return 0, fmt.Errorf("%w: partition %d: %w", ErrConflict, s.pid, err)
+		}
+		return 0, err
+	}
+
+	commitTS, err := t.c.tso.Timestamp(ctx)
+	if err == nil && commitTS <= t.startTS {
+		err = fmt.Errorf("txn: commit timestamp %d is not above start timestamp %d — the timestamp oracle went backwards",
+			commitTS, t.startTS)
+	}
+	if err != nil {
+		t.rollbackShares(ctx, order)
+		return 0, fmt.Errorf("txn: commit timestamp: %w", err)
+	}
+
+	if err := t.commitPrimary(ctx, order[0], commitTS); err != nil {
+		if errors.Is(err, ErrNoLock) {
+			// A resolver found the primary's lock expired and rolled it
+			// back: the transaction is aborted, and the secondaries' locks
+			// go with it.
+			t.rollbackShares(ctx, order)
+		}
+		return 0, err
+	}
+	t.commitSecondaries(ctx, order[1:], commitTS)
+	return commitTS, nil
+}
+
+// commitPrimary commits the primary's partition, retrying a failure that
+// is not a verdict: an unanswered commit may or may not have applied, and a
+// retry is idempotent (it finds the decision recorded). It must apply
+// before the transaction can be reported committed.
+func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, commitTS uint64) error {
+	backoff := 5 * time.Millisecond
+	for {
+		err := t.c.router.DirectCommit(ctx, s.pid, keysOf(s.muts), true, t.startTS, commitTS)
+		if err == nil {
+			return nil
+		}
+		if IsRejection(err) {
+			if errors.Is(err, ErrNoLock) {
+				return fmt.Errorf("txn: transaction %d was rolled back before its commit applied: %w", t.startTS, err)
+			}
+			return fmt.Errorf("txn: commit partition %d: %w", s.pid, err)
+		}
+		if werr := sleepCtx(ctx, &backoff); werr != nil {
+			return fmt.Errorf("txn: commit of transaction %d is in doubt: %w (last: %w)", t.startTS, werr, err)
+		}
+	}
+}
+
+// commitSecondaries commits every other written partition, in parallel,
+// each retried until it applies or ctx ends. ErrNoLock means a resolver got
+// there first. Nothing here fails the transaction: the primary decided it.
+func (t *DirectTxn) commitSecondaries(ctx context.Context, shares []directShare, commitTS uint64) {
+	var wg sync.WaitGroup
+	for _, s := range shares {
+		if len(s.muts) == 0 {
+			continue // reads only: nothing was locked
+		}
+		wg.Add(1)
+		go func(s directShare) {
+			defer wg.Done()
+			backoff := 5 * time.Millisecond
+			for {
+				err := t.c.router.DirectCommit(ctx, s.pid, keysOf(s.muts), false, t.startTS, commitTS)
+				if err == nil || IsRejection(err) {
+					return // committed, already resolved, or a verdict a retry cannot change
+				}
+				if sleepCtx(ctx, &backoff) != nil {
+					return
+				}
+			}
+		}(s)
+	}
+	wg.Wait()
+}
+
+// rollbackShares rolls back every written partition among shares, the
+// primary's (first) marked primary so the abort is final before any
+// secondary lock goes. Best effort, on a context that outlives the
+// caller's for a moment: what it misses, a resolver finishes after the TTL.
+func (t *DirectTxn) rollbackShares(ctx context.Context, shares []directShare) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for i, s := range shares {
+		if len(s.muts) == 0 {
+			continue
+		}
+		_ = t.c.router.DirectRollback(rctx, s.pid, keysOf(s.muts), i == 0, t.startTS)
+	}
+}
+
+// sleepCtx waits out a backoff, doubling it up to 250 ms.
+func sleepCtx(ctx context.Context, backoff *time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(*backoff):
+	}
+	if *backoff < 250*time.Millisecond {
+		*backoff *= 2
+	}
+	return nil
+}

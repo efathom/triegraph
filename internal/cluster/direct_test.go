@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/hlc"
 	"triegraph/internal/kv"
 	"triegraph/internal/txn"
 )
@@ -542,5 +543,51 @@ func TestADirectCommitReplayedAfterItsRowsLandedFinishesOnce(t *testing.T) {
 	}
 	if held := n.HeldLocks(1); len(held) != 0 {
 		t.Errorf("locks after the replay: %+v", held)
+	}
+}
+
+func TestSettleWaitsOutALiveLockThenResolvesItWithoutPD(t *testing.T) {
+	n := openManagedNode(t)
+	// Wall-clock timestamps, as PD issues them: a lock's TTL runs from its
+	// start's physical component.
+	var last atomic.Uint64
+	f := func(context.Context) (uint64, error) {
+		for {
+			prev := last.Load()
+			next := max(prev+1, hlc.Encode(time.Now().UnixMilli(), 0))
+			if last.CompareAndSwap(prev, next) {
+				return next, nil
+			}
+		}
+	}
+	n.tsFn.Store(&f)
+	ctx := directCtx(t)
+	r := &TxnRouter{Node: n}
+	k := kv.VertexStubKey(1, 10)
+
+	s := mint(t, n, 1)
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 300); err != nil {
+		t.Fatalf("prewrite: %v", err)
+	}
+	ts := mint(t, n, 1)
+	began := time.Now()
+	if err := n.Settle(ctx, 1, ts); err != nil {
+		t.Fatalf("Settle past an abandoned lock: %v", err)
+	}
+	if waited := time.Since(began); waited < 100*time.Millisecond {
+		t.Errorf("Settle returned after %v, before the lock's TTL could have run out", waited)
+	}
+	if got := closedTS(t, n, 1); got < ts {
+		t.Errorf("ClosedTS = %d after Settle, want at or above %d", got, ts)
+	}
+	if held := n.HeldLocks(1); len(held) != 0 {
+		t.Errorf("HeldLocks after Settle = %+v, want none", held)
+	}
+	if presentAt(t, n, 1, ts, k) {
+		t.Errorf("the abandoned transaction's row is visible at %d", ts)
+	}
+	st, _, err := r.Status(ctx, k, s)
+	if err != nil || st != txn.StatusRolledBack {
+		t.Errorf("Status = %v, %v; want rolled back", st, err)
 	}
 }
