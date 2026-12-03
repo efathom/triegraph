@@ -128,3 +128,30 @@ func TestACommitsBookkeepingIsNotAChange(t *testing.T) {
 		t.Fatalf("entries = %+v, want only the edge 5->9 at 42", es)
 	}
 }
+
+// A loss below one already dated leaves EvictedTS where it was; the loss
+// count Since reports with it still moves, under the same lock, so a
+// reader can tell a new loss from one it has already reported whatever
+// lands between its reads.
+func TestSinceCountsEveryLossEvenOneBelowEvictedTS(t *testing.T) {
+	r := NewRing(entries(2))
+	r.apply([]Entry{{TS: 40}}, 40)
+	r.Reset(60)
+	_, resync, next, before := r.SinceCountingLosses(40, entries(16))
+	if !resync || next != 40 {
+		t.Fatalf("after Reset(60): resync %v next %d, want resync at 40", resync, next)
+	}
+	r.apply([]Entry{{TS: 50}}, 40)
+	r.apply([]Entry{{TS: 61}, {TS: 62}}, 40) // laps the ring: 50 is evicted
+	if r.EvictedTS() != 60 {
+		t.Fatalf("EvictedTS = %d, want 60 still", r.EvictedTS())
+	}
+	_, resync, _, after := r.SinceCountingLosses(40, entries(16))
+	if !resync || after == before {
+		t.Fatalf("resync %v, losses %d -> %d; want a resync with a new loss count", resync, before, after)
+	}
+	_, _, _, again := r.SinceCountingLosses(40, entries(16))
+	if again != after {
+		t.Errorf("losses moved %d -> %d with no new loss", after, again)
+	}
+}

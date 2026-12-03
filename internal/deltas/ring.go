@@ -105,7 +105,11 @@ type Ring struct {
 	// timestamp has missed something.
 	evictedTS uint64
 	evicted   bool
-	notify    func() // the hub's broadcast, when there is one
+	// losses counts every loss, and every dating of an undated one. A loss
+	// below evictedTS leaves evictedTS where it was, so only this tells a
+	// reader that has already reported a loss that there is a new one.
+	losses uint64
+	notify func() // the hub's broadcast, when there is one
 }
 
 func NewRing(capacityBytes int) *Ring {
@@ -231,6 +235,7 @@ func (r *Ring) evictOldest() {
 func (r *Ring) markLost(ts uint64) {
 	r.evictedTS = max(r.evictedTS, ts)
 	r.evicted = true
+	r.losses++
 }
 
 func (r *Ring) wake() {
@@ -283,6 +288,7 @@ func (r *Ring) Reset(ts uint64) {
 func (r *Ring) date(ts uint64) {
 	if r.evicted && r.evictedTS == Undated && ts > 0 {
 		r.evictedTS = ts - 1
+		r.losses++
 	}
 }
 
@@ -308,6 +314,15 @@ func (r *Ring) advance(l uint64) {
 // L, since nothing at or before L can still arrive; an entry above L is
 // withheld, since one below it still can.
 func (r *Ring) Since(since uint64, maxBytes int) ([]Entry, bool, uint64) {
+	es, resync, next, _ := r.SinceCountingLosses(since, maxBytes)
+	return es, resync, next
+}
+
+// SinceCountingLosses is Since, plus the ring's loss count read under the
+// same lock: a reader that reported a resync at one count need not report
+// it again while the count is unchanged, and must once it moves -- even
+// when EvictedTS has not, because the new loss is below it.
+func (r *Ring) SinceCountingLosses(since uint64, maxBytes int) ([]Entry, bool, uint64, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	resync := r.evicted && since < r.evictedTS
@@ -322,13 +337,13 @@ func (r *Ring) Since(since uint64, maxBytes int) ([]Entry, bool, uint64) {
 			break
 		}
 		if size >= maxBytes && e.TS != next {
-			return out, resync, next
+			return out, resync, next, r.losses
 		}
 		out = append(out, e)
 		size += e.cost()
 		next = e.TS
 	}
-	return out, resync, max(next, r.newestTS)
+	return out, resync, max(next, r.newestTS), r.losses
 }
 
 // EvictedTS is the timestamp through which entries have been lost, 0 if

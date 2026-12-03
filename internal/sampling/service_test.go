@@ -608,6 +608,41 @@ func TestALossAboveLDoesNotSkipALateCommit(t *testing.T) {
 	}
 }
 
+// A second loss dated below one already reported -- the held commit,
+// evicted before L let the subscriber read it -- leaves the ring's
+// EvictedTS where it was, and must still be reported.
+func TestALossBelowAReportedLossIsStillReported(t *testing.T) {
+	hub := deltas.NewHub(4 * deltas.EntryBytes)
+	edge := func(ts, newest, dst uint64) {
+		hub.Apply(deltas.Batch{PID: 1, TS: ts, NewestTS: newest, Ops: []kv.Op{{Key: kv.AdjOutKey(1, 1, 3, dst, 0)}}})
+	}
+	edge(40, 40, 40)
+	hub.Reset(1, 60) // installed through 60; a lock still holds L at 40
+	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
+		func(b *Binding) { b.Deltas = fakeDeltas{hub: hub} })
+	cl := startService(t, svc)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.SubscribeDeltas(ctx, &rpc.DeltaSubscription{SinceTs: 40, PartitionIds: []uint32{1}, Local: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, err := stream.Recv(); err != nil || !d.GetResync() {
+		t.Fatalf("first delta = %v, %v; want a resync for the loss through 60", d, err)
+	}
+	// The held transaction commits at 50 while another lock keeps L at 40,
+	// and newer writes lap the 4-entry ring before L moves: 50 is lost.
+	edge(50, 40, 50)
+	for ts := uint64(61); ts <= 64; ts++ {
+		edge(ts, 40, ts)
+	}
+	hub.Apply(deltas.Batch{PID: 1, TS: 100, NewestTS: 100})
+	d, err := stream.Recv()
+	if err != nil || !d.GetResync() {
+		t.Fatalf("after losing the commit at 50: %v, %v; want a second resync", d, err)
+	}
+}
+
 func TestSubscribeDeltasRefusesAnUnmanagedStore(t *testing.T) {
 	svc := newService(fakeLocal{fakeSampler{deg: map[uint64]int{}}}, oneRouter{}, Options{Self: 1},
 		func(b *Binding) { b.Deltas = fakeDeltas{hub: deltas.NewHub(4 * deltas.EntryBytes), unmanagedTS: true} })
