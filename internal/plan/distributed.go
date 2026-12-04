@@ -16,14 +16,21 @@ import (
 // it is ever suspected.
 func compileExpand(t *ExpandOp, in exec.Operator, env Env) exec.Operator {
 	if env.Remote != nil {
+		var e *exec.ExpandRemote
 		switch t.Dir {
 		case cypher.DirIn:
-			return exec.NewExpandRemoteIn(in, env.Remote, t.From, t.To)
+			e = exec.NewExpandRemoteIn(in, env.Remote, t.From, t.To)
 		case cypher.DirBoth:
-			return exec.NewExpandRemoteBoth(in, env.Remote, t.From, t.To)
+			e = exec.NewExpandRemoteBoth(in, env.Remote, t.From, t.To)
 		default:
-			return exec.NewExpandRemote(in, env.Remote, t.From, t.To)
+			e = exec.NewExpandRemote(in, env.Remote, t.From, t.To)
 		}
+		// The query's context, so a cancelled query stops asking. Without
+		// it the requests ran under context.Background.
+		if env.Ctx != nil {
+			e = e.WithContext(env.Ctx)
+		}
+		return e
 	}
 	// The leg's type restriction travels with the operator: the cursor
 	// source underneath carries the plan-wide union, so opening an untyped

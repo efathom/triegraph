@@ -43,8 +43,10 @@ type Store struct {
 
 	// discard is the safe point: no read below it is answered, because
 	// the versions it would need may already have been reclaimed. See
-	// SetDiscardBelow.
-	discard atomic.Uint64
+	// SetDiscardBelow. discardMu orders the setters, so the value only
+	// moves forward; readers load it without the lock.
+	discard   atomic.Uint64
+	discardMu sync.Mutex
 
 	// autoTS is the commit counter UpdateAuto uses on a managed store.
 	// Seeded from MaxVersion at open; see UpdateAuto for why.
@@ -155,6 +157,16 @@ func Open(opts Options) (*Store, error) {
 		err error
 	)
 	if o.Managed {
+		// No Badger conflict detection on a managed store. Every write to
+		// one is ordered elsewhere -- by raft and the transaction locks, or
+		// by UpdateAuto's mutex -- and Badger's conflict bookkeeping asserts
+		// that each commit is at or above the discard timestamp, which a
+		// replicated write need not be: a direct commit lands at its
+		// commitTS, a moved or installed row at the version it had (and a
+		// managed WriteBatch commits at version 0 regardless). With it on,
+		// the first split, merge or snapshot install after a query set the
+		// discard timestamp ended the process.
+		bo = bo.WithDetectConflicts(false)
 		db, err = badger.OpenManaged(bo)
 	} else {
 		db, err = badger.Open(bo)
@@ -701,7 +713,17 @@ var ErrSnapshotTooOld = errors.New("kv: read timestamp is below the discard time
 // The caller owns the safe point. It must be at or below the oldest read
 // timestamp any in-flight or future reader can use, or a reader will ask
 // for a snapshot that no longer exists.
+//
+// It only moves forward: a value at or below the current one is ignored.
+// Lowering it would declare readable a snapshot whose versions compaction
+// may already have reclaimed, and concurrent callers that each computed a
+// safe point must not leave the smaller one standing.
 func (s *Store) SetDiscardBelow(ts uint64) {
+	s.discardMu.Lock()
+	defer s.discardMu.Unlock()
+	if ts <= s.discard.Load() {
+		return
+	}
 	s.discard.Store(ts)
 	s.db.SetDiscardTs(ts)
 }

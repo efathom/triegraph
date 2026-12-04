@@ -182,7 +182,7 @@ type FetchVertexMetaRequest struct {
 	// read_ts is the querying transaction's read timestamp. The server
 	// settles the partition at it before reading, so a commit in flight
 	// below it is waited for rather than half-seen. Zero (unmanaged) settles
-	// nothing. The metadata itself is still read at latest.
+	// nothing. The metadata is read at it too: zero means latest.
 	ReadTs        uint64 `protobuf:"varint,5,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

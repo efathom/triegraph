@@ -20,40 +20,44 @@ import (
 
 // advanceDiscard moves the store's discard timestamp up to the oldest
 // read still in flight -- but never past any hosted partition's published
-// closed timestamp, and never back.
+// closed timestamp (see discardTarget). The store never moves it back.
 //
 // Called when a query registers rather than on a timer: that is exactly
 // when the answer can have changed, and a sweeper goroutine would add a
 // lifecycle to own without making it any fresher. A cluster with no
 // queries running stops advancing, which is correct -- there is nothing
 // to reclaim for.
-//
-// Capped at the closed timestamps because a write can still land BELOW a
-// fresh read timestamp: a direct commit lands its rows at its commitTS,
-// minted before the reader's timestamp and applied after it (the reader's
-// Settle waits for exactly that). Badger refuses a commit below its
-// discard timestamp by asserting, which ends the process, and in any case
-// compaction may already have reclaimed what such a version supersedes.
-// Nothing ever lands at or below a published closed timestamp, so a
-// discard at or below every one of them is safe. Never back, because
-// Badger asserts on that too once it has cleaned up to the higher value.
 func (d *Distributed) advanceDiscard() {
-	min := d.safe.Min()
-	if min == 0 {
-		return
+	if ts := discardTarget(d.safe.Min(), d.cn.Partitions(), d.cn.ClosedTS); ts != 0 {
+		d.cn.Store().SetDiscardBelow(ts)
 	}
-	for _, pid := range d.cn.Partitions() {
-		l, err := d.cn.ClosedTS(pid)
+}
+
+// discardTarget is the discard timestamp to set: the oldest read in flight,
+// capped at every hosted partition's published closed timestamp. Zero means
+// leave it where it is.
+//
+// Capped because a write can still land BELOW a fresh read timestamp: a
+// direct commit lands its rows at its commitTS, minted before the reader's
+// timestamp and applied after it (the reader's Settle waits for exactly
+// that), and a version written under the discard may be one compaction has
+// already decided against. Nothing ever lands at or below a published
+// closed timestamp, so a discard at or below every one of them is safe. A
+// partition whose closed timestamp cannot be read (mid-change) holds the
+// discard where it is until the next query.
+func discardTarget(oldestRead uint64, pids []uint32, closed func(uint32) (uint64, error)) uint64 {
+	if oldestRead == 0 {
+		return 0
+	}
+	target := oldestRead
+	for _, pid := range pids {
+		l, err := closed(pid)
 		if err != nil {
-			return // a partition mid-change: advance next time
+			return 0
 		}
-		if l < min {
-			min = l
-		}
+		target = min(target, l)
 	}
-	if st := d.cn.Store(); min > st.DiscardBelow() {
-		st.SetDiscardBelow(min)
-	}
+	return target
 }
 
 // readTS is the timestamp this query reads every partition at.
@@ -561,6 +565,7 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		// A CALL here runs across the cluster: each partition's vertex work
 		// happens on the node that owns it, and this node only coordinates.
 		Procedures: NewProcedureRunner(d.base, d),
+		Ctx:        ctx,
 	}
 	scan := exec.NewRoutedScanner(ctx, loc, dial,
 		clusterLabels{cn: d.cn, gate: gate, ctx: ctx, readTS: readTS})
@@ -634,8 +639,8 @@ func (c clusterLabels) LabelVertices(pid uint32, label uint16) ([]uint64, error)
 // Each method opens its own short read transaction; the query's own
 // transaction is bound to the base partition, and this reads several.
 //
-// The reads themselves are at latest, as the remote FetchVertexMeta's
-// are: settled, they see everything committed below readTS.
+// The reads are at the timestamp the fetcher passes, the query's readTS,
+// as the remote FetchVertexMeta's are.
 type clusterMeta struct {
 	cn   *cluster.Node
 	gate *settler
@@ -644,23 +649,23 @@ type clusterMeta struct {
 
 var _ exec.LocalMeta = clusterMeta{}
 
-func (c clusterMeta) VertexExists(pid uint32, vid uint64) (bool, error) {
+func (c clusterMeta) VertexExists(ts uint64, pid uint32, vid uint64) (bool, error) {
 	if err := c.gate.once(c.ctx, pid); err != nil {
 		return false, err
 	}
-	return c.cn.VertexExists(pid, vid)
+	return c.cn.VertexExists(ts, pid, vid)
 }
-func (c clusterMeta) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
+func (c clusterMeta) VertexProp(ts uint64, pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
 	if err := c.gate.once(c.ctx, pid); err != nil {
 		return nil, false, err
 	}
-	return c.cn.VertexProp(pid, vid, prop)
+	return c.cn.VertexProp(ts, pid, vid, prop)
 }
-func (c clusterMeta) VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error) {
+func (c clusterMeta) VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error) {
 	if err := c.gate.once(c.ctx, pid); err != nil {
 		return false, err
 	}
-	return c.cn.VertexHasLabel(pid, vid, label)
+	return c.cn.VertexHasLabel(ts, pid, vid, label)
 }
 
 // planSeeksExtID reports whether the plan looks a vertex up by external id,

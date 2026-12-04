@@ -33,12 +33,14 @@ type LocalStore interface {
 	LabelVertices(readTs uint64, pid uint32, label uint16) ([]uint64, error)
 	// VertexExists reports whether the vertex stub (tag 0x04) is here. It
 	// is the only row that says a vertex belongs to this partition at all.
-	VertexExists(pid uint32, vid uint64) (bool, error)
+	//
+	// The three metadata reads below are as of ts; zero means latest.
+	VertexExists(ts uint64, pid uint32, vid uint64) (bool, error)
 	// VertexProp returns a property's stored bytes, still in
 	// exec.EncodeValue's encoding. ok is false when it is unset.
-	VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
+	VertexProp(ts uint64, pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
 	// VertexHasLabel is a point lookup in the label index (tag 0x05).
-	VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error)
+	VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error)
 	// PartitionCounters reads one partition's cardinality counters for the
 	// cost model. The four maps are label id, edge-type id, out-source and
 	// in-source counts; the scalar is the vertex population.
@@ -56,12 +58,14 @@ type LocalStore interface {
 // for the partition to settle at its timestamp.
 //
 // A live transaction's lock holds a partition back for up to its TTL (ten
-// seconds by default), after which the waiting reader resolves it. Three
-// TTLs leaves room for that and for the resolution itself; a wait longer
-// than that is a partition that cannot resolve (no quorum on it or on the
-// transaction's primary), and the reader is told so -- retryably -- rather
-// than left waiting on a context that, for a Bolt session, never ends.
-const ReadGateTimeout = 30 * time.Second
+// seconds by default), after which the waiting reader resolves it. Two and
+// a half TTLs leaves room for that and for the resolution itself; a wait
+// longer than that is a partition that cannot resolve (no quorum on it or
+// on the transaction's primary), and the reader is told so -- retryably --
+// rather than left waiting on a context that, for a Bolt session, never
+// ends. Below MaxDeadline, the longest a unary RPC may run, so a remote
+// read gate answers with its own error before the call's deadline does.
+const ReadGateTimeout = 25 * time.Second
 
 // ErrReadGateTimeout is a read that waited past ReadGateTimeout for its
 // partition to settle. The read can be retried: the lock that held it
@@ -72,11 +76,11 @@ var ErrReadGateTimeout = errors.New("read gate: the partition did not settle in 
 // not host pid and cannot settle it. Zero (unmanaged, or latest) settles
 // nothing.
 //
-// Bounded by ReadGateTimeout, whatever the caller's deadline: a query's
-// context often has none. The status code says what a caller may do: a
-// timeout is DeadlineExceeded and names the read gate, anything else is
-// Unavailable -- either way retryable, and never Internal, which would read
-// as a broken store.
+// Bounded by ReadGateTimeout, or the call's own deadline if that comes
+// first. The status code says what a caller may do: a timeout is
+// DeadlineExceeded and names the read gate, anything else is Unavailable --
+// either way retryable, and never Internal, which would read as a broken
+// store.
 func (s *ExpansionService) settle(ctx context.Context, pid uint32, ts uint64) error {
 	if ts == 0 {
 		return nil
@@ -87,7 +91,7 @@ func (s *ExpansionService) settle(ctx context.Context, pid uint32, ts uint64) er
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
+	case errors.Is(err, context.DeadlineExceeded):
 		return status.Errorf(codes.DeadlineExceeded, "rpc: partition %d at %d: %v: %v",
 			pid, ts, ErrReadGateTimeout, err)
 	default:

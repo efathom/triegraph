@@ -43,8 +43,12 @@ func (s *settleLog) LabelVertices(ts uint64, pid uint32, label uint16) ([]uint64
 	s.note(fmt.Sprintf("read %d@%d", pid, ts))
 	return s.fakeLocal.LabelVertices(ts, pid, label)
 }
-func (s *settleLog) VertexExists(pid uint32, vid uint64) (bool, error) {
-	s.note(fmt.Sprintf("read %d", pid))
+func (s *settleLog) VertexExists(ts uint64, pid uint32, vid uint64) (bool, error) {
+	s.note(fmt.Sprintf("read %d@%d", pid, ts))
+	return true, nil
+}
+func (s *settleLog) VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error) {
+	s.note(fmt.Sprintf("read %d@%d", pid, ts))
 	return true, nil
 }
 
@@ -104,8 +108,11 @@ func TestExpansionRPCsSettleAtTheRequestTSBeforeReading(t *testing.T) {
 			if len(l.events) < 2 || l.events[0] != "settle 2@40" || !strings.HasPrefix(l.events[1], "read 2") {
 				t.Errorf("events %q: want partition 2 settled at 40, then read", l.events)
 			}
-			if name != "FetchVertexMeta" && l.events[len(l.events)-1] != "read 2@40" {
-				t.Errorf("events %q: want the read at the request's timestamp", l.events)
+			for _, e := range l.events[1:] {
+				if e != "read 2@40" {
+					t.Errorf("events %q: want every read at the request's timestamp", l.events)
+					break
+				}
 			}
 
 			// Unmanaged: no timestamp, nothing to settle.

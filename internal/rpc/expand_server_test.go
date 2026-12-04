@@ -32,11 +32,13 @@ func (f *fakeLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map
 // exist only to satisfy LocalStore.
 func (*fakeLocal) Settle(context.Context, uint32, uint64) error { return nil }
 
-func (f *fakeLocal) VertexExists(uint32, uint64) (bool, error) { return false, nil }
-func (f *fakeLocal) VertexProp(uint32, uint64, uint16) ([]byte, bool, error) {
+func (f *fakeLocal) VertexExists(uint64, uint32, uint64) (bool, error) { return false, nil }
+func (f *fakeLocal) VertexProp(uint64, uint32, uint64, uint16) ([]byte, bool, error) {
 	return nil, false, nil
 }
-func (f *fakeLocal) VertexHasLabel(uint32, uint64, uint16) (bool, error) { return false, nil }
+func (f *fakeLocal) VertexHasLabel(uint64, uint32, uint64, uint16) (bool, error) {
+	return false, nil
+}
 
 func (f *fakeLocal) LabelVertices(_ uint64, _ uint32, _ uint16) ([]uint64, error) {
 	if f.err != nil {

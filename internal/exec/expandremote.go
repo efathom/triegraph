@@ -373,9 +373,11 @@ func (r *RoutedBatchExpander) remote(ctx context.Context, cl rpc.ExpansionClient
 	for _, e := range r.etypes {
 		etypes = append(etypes, uint32(e))
 	}
-	resp, err := cl.ExpandBatch(ctx, &rpc.ExpandBatchRequest{
+	cctx, cancel := unaryCallCtx(ctx)
+	resp, err := cl.ExpandBatch(cctx, &rpc.ExpandBatchRequest{
 		Pid: pid, Out: out, Etypes: etypes, Vids: vids, ReadTs: r.readTS,
 	})
+	cancel()
 	if status.Code(err) == codes.ResourceExhausted && len(vids) > 1 {
 		half := len(vids) / 2
 		left, lerr := r.remote(ctx, cl, pid, vids[:half], out)

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,13 +13,15 @@ import (
 )
 
 // countingSettle records how often each partition was settled, and at
-// which timestamp, holding each call long enough that concurrent callers
-// for the same partition overlap it.
+// which timestamp. When gate is set, each call holds until the test closes
+// it, so every concurrent caller for that partition arrives while the
+// first call is still in flight.
 type countingSettle struct {
 	mu    sync.Mutex
 	calls map[uint32]int
 	ts    map[uint32]uint64
 	fail  map[uint32]error
+	gate  chan struct{}
 }
 
 func (c *countingSettle) settle(_ context.Context, pid uint32, ts uint64) error {
@@ -27,14 +30,26 @@ func (c *countingSettle) settle(_ context.Context, pid uint32, ts uint64) error 
 	c.ts[pid] = ts
 	err := c.fail[pid]
 	c.mu.Unlock()
-	time.Sleep(20 * time.Millisecond)
+	if c.gate != nil {
+		<-c.gate
+	}
 	return err
+}
+
+// waiters is how many callers joined pid's settle instead of starting one.
+func (s *settler) waiters(pid uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.calls[pid]; ok {
+		return c.waiters
+	}
+	return 0
 }
 
 func TestEachPartitionIsSettledOncePerQuery(t *testing.T) {
 	boom := errors.New("partition 3 has no quorum")
 	c := &countingSettle{calls: map[uint32]int{}, ts: map[uint32]uint64{},
-		fail: map[uint32]error{3: boom}}
+		fail: map[uint32]error{3: boom}, gate: make(chan struct{})}
 	s := newSettler(77, c.settle)
 
 	var (
@@ -58,6 +73,14 @@ func TestEachPartitionIsSettledOncePerQuery(t *testing.T) {
 			}()
 		}
 	}
+	// Release the settles only once every other caller has joined one
+	// while it was still in flight: 19 waiters on each partition's.
+	for _, pid := range []uint32{1, 2, 3} {
+		for s.waiters(pid) < 19 {
+			runtime.Gosched()
+		}
+	}
+	close(c.gate)
 	wg.Wait()
 	// Again, after every first call has finished: still settled, still
 	// failed, no second call.
@@ -110,5 +133,34 @@ func TestASettleOutlastingTheReadGateIsARetryableTimeout(t *testing.T) {
 	cancel()
 	if err := s.once(ctx, 4); errors.Is(err, rpc.ErrReadGateTimeout) || !errors.Is(err, context.Canceled) {
 		t.Errorf("%v: want the caller's cancellation, not a read-gate timeout", err)
+	}
+}
+
+// The discard timestamp a query sets never passes a hosted partition's
+// published closed timestamp: a commit still in flight below the query's
+// read timestamp lands above that, and must land above the discard too.
+func TestTheDiscardNeverPassesAClosedTimestamp(t *testing.T) {
+	closed := map[uint32]uint64{1: 120, 2: 80, 3: 300}
+	byPID := func(pid uint32) (uint64, error) {
+		if l, ok := closed[pid]; ok {
+			return l, nil
+		}
+		return 0, errors.New("not hosted")
+	}
+	cases := []struct {
+		name       string
+		oldestRead uint64
+		pids       []uint32
+		want       uint64
+	}{
+		{"capped by the slowest partition", 200, []uint32{1, 2, 3}, 80},
+		{"the oldest read when it is lower", 50, []uint32{1, 2, 3}, 50},
+		{"no read in flight", 0, []uint32{1, 2, 3}, 0},
+		{"a partition whose closed timestamp is unknown", 200, []uint32{1, 4}, 0},
+	}
+	for _, c := range cases {
+		if got := discardTarget(c.oldestRead, c.pids, byPID); got != c.want {
+			t.Errorf("%s: discard target %d, want %d", c.name, got, c.want)
+		}
 	}
 }

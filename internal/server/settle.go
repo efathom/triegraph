@@ -45,6 +45,9 @@ type settler struct {
 type settleCall struct {
 	done chan struct{}
 	err  error
+	// waiters counts the callers that found it in flight and waited on
+	// it, rather than starting their own. Guarded by settler.mu.
+	waiters int
 }
 
 func newSettler(readTS uint64, settle func(ctx context.Context, pid uint32, ts uint64) error) *settler {
@@ -64,11 +67,14 @@ func (s *settler) once(ctx context.Context, pid uint32) error {
 	if !ok {
 		c = &settleCall{done: make(chan struct{})}
 		s.calls[pid] = c
+	} else {
+		c.waiters++
 	}
 	s.mu.Unlock()
 	if !ok {
+		// Deferred, so a panicking settle still releases its waiters.
+		defer close(c.done)
 		c.err = s.run(ctx, pid)
-		close(c.done)
 		return c.err
 	}
 	select {

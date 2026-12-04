@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -51,6 +52,10 @@ type Env struct {
 	// procedure — not a panic, and not an empty result, which would read as
 	// "the graph has no vertices".
 	Procedures exec.ProcedureRunner
+	// Ctx is the query's context, for operators that make their own
+	// requests (the batched remote expansion). nil leaves them on
+	// context.Background, which is what a single-partition query wants.
+	Ctx context.Context
 }
 
 // Compile lowers a logical plan to a runnable operator tree.

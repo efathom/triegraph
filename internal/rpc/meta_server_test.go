@@ -30,14 +30,14 @@ func (m *metaLocal) LabelVertices(uint64, uint32, uint16) ([]uint64, error) { re
 
 func (*metaLocal) Settle(context.Context, uint32, uint64) error { return nil }
 
-func (m *metaLocal) VertexExists(_ uint32, vid uint64) (bool, error) {
+func (m *metaLocal) VertexExists(_ uint64, _ uint32, vid uint64) (bool, error) {
 	if m.err != nil {
 		return false, m.err
 	}
 	return m.exists[vid], nil
 }
 
-func (m *metaLocal) VertexProp(_ uint32, vid uint64, prop uint16) ([]byte, bool, error) {
+func (m *metaLocal) VertexProp(_ uint64, _ uint32, vid uint64, prop uint16) ([]byte, bool, error) {
 	if m.err != nil {
 		return nil, false, m.err
 	}
@@ -45,7 +45,7 @@ func (m *metaLocal) VertexProp(_ uint32, vid uint64, prop uint16) ([]byte, bool,
 	return v, ok, nil
 }
 
-func (m *metaLocal) VertexHasLabel(_ uint32, vid uint64, label uint16) (bool, error) {
+func (m *metaLocal) VertexHasLabel(_ uint64, _ uint32, vid uint64, label uint16) (bool, error) {
 	if m.err != nil {
 		return false, m.err
 	}

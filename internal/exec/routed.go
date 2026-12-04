@@ -57,6 +57,22 @@ type VertexScanner interface {
 	ScanLabel(label uint16) ([]uint64, error)
 }
 
+// unaryCallCtx is the context one unary expansion RPC runs under: the
+// query's, with a deadline of rpc.MaxDeadline added when it has none.
+//
+// The expansion server refuses a unary call without a deadline (spec
+// §11.4), and a query's context often has none -- a Bolt session's never
+// does -- so without this every remote scan, batch expansion and metadata
+// fetch of such a query fails. MaxDeadline is also the most the server
+// allows a call, and it leaves the server's read gate (rpc.ReadGateTimeout,
+// shorter) room to answer with its own error first.
+func unaryCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, rpc.MaxDeadline)
+}
+
 // LocalLabels reads a label's vertices from a partition this node serves.
 type LocalLabels interface {
 	LabelVertices(pid uint32, label uint16) ([]uint64, error)
@@ -134,7 +150,9 @@ func (r *RoutedScanner) scanOne(l Location, label uint16) ([]uint64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("exec: reach node %d: %w", l.Node, err)
 	}
-	resp, err := cl.ScanLabel(r.ctx, &rpc.ScanLabelRequest{Pid: l.PID, Label: uint32(label), ReadTs: r.readTS})
+	ctx, cancel := unaryCallCtx(r.ctx)
+	defer cancel()
+	resp, err := cl.ScanLabel(ctx, &rpc.ScanLabelRequest{Pid: l.PID, Label: uint32(label), ReadTs: r.readTS})
 	if err != nil {
 		return nil, fmt.Errorf("exec: scan partition %d on node %d: %w", l.PID, l.Node, err)
 	}
