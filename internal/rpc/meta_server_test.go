@@ -28,6 +28,8 @@ func (m *metaLocal) AdjCursor(uint64, uint32, uint64, uint16, bool) (index.Curso
 }
 func (m *metaLocal) LabelVertices(uint64, uint32, uint16) ([]uint64, error) { return nil, nil }
 
+func (*metaLocal) Settle(context.Context, uint32, uint64) error { return nil }
+
 func (m *metaLocal) VertexExists(_ uint32, vid uint64) (bool, error) {
 	if m.err != nil {
 		return false, m.err

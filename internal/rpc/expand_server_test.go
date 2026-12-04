@@ -30,6 +30,8 @@ func (f *fakeLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map
 
 // No expansion test exercises metadata, so these are zero-value stubs that
 // exist only to satisfy LocalStore.
+func (*fakeLocal) Settle(context.Context, uint32, uint64) error { return nil }
+
 func (f *fakeLocal) VertexExists(uint32, uint64) (bool, error) { return false, nil }
 func (f *fakeLocal) VertexProp(uint32, uint64, uint16) ([]byte, bool, error) {
 	return nil, false, nil

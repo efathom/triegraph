@@ -178,7 +178,12 @@ type FetchVertexMetaRequest struct {
 	// labels are the label ids to TEST, empty for none. The answer says which
 	// of these the vertex carries — not which labels it has, which would need
 	// a scan of a label-major index.
-	Labels        []uint32 `protobuf:"varint,4,rep,packed,name=labels,proto3" json:"labels,omitempty"`
+	Labels []uint32 `protobuf:"varint,4,rep,packed,name=labels,proto3" json:"labels,omitempty"`
+	// read_ts is the querying transaction's read timestamp. The server
+	// settles the partition at it before reading, so a commit in flight
+	// below it is waited for rather than half-seen. Zero (unmanaged) settles
+	// nothing. The metadata itself is still read at latest.
+	ReadTs        uint64 `protobuf:"varint,5,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -239,6 +244,13 @@ func (x *FetchVertexMetaRequest) GetLabels() []uint32 {
 		return x.Labels
 	}
 	return nil
+}
+
+func (x *FetchVertexMetaRequest) GetReadTs() uint64 {
+	if x != nil {
+		return x.ReadTs
+	}
+	return 0
 }
 
 type FetchVertexMetaResponse struct {
@@ -662,7 +674,11 @@ type OpenCursor struct {
 	// etypes restricts which edge types participate. Empty means the planner
 	// did not constrain the type, which this engine rejects rather than
 	// scanning every type.
-	Etypes        []uint32 `protobuf:"varint,4,rep,packed,name=etypes,proto3" json:"etypes,omitempty"`
+	Etypes []uint32 `protobuf:"varint,4,rep,packed,name=etypes,proto3" json:"etypes,omitempty"`
+	// read_ts is the timestamp the cursor reads at, on a managed store: the
+	// server settles the partition at it first, then reads there. Zero means
+	// latest, which is what an unmanaged store has.
+	ReadTs        uint64 `protobuf:"varint,5,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -723,6 +739,13 @@ func (x *OpenCursor) GetEtypes() []uint32 {
 		return x.Etypes
 	}
 	return nil
+}
+
+func (x *OpenCursor) GetReadTs() uint64 {
+	if x != nil {
+		return x.ReadTs
+	}
+	return 0
 }
 
 type ExpandResponse struct {
@@ -1030,12 +1053,13 @@ const file_proto_expand_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1aA\n" +
 	"\x13InSourceCountsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"x\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x91\x01\n" +
 	"\x16FetchVertexMetaRequest\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x16\n" +
 	"\x04vids\x18\x02 \x03(\x04B\x02\x10\x01R\x04vids\x12\x18\n" +
 	"\x05props\x18\x03 \x03(\rB\x02\x10\x01R\x05props\x12\x1a\n" +
-	"\x06labels\x18\x04 \x03(\rB\x02\x10\x01R\x06labels\"n\n" +
+	"\x06labels\x18\x04 \x03(\rB\x02\x10\x01R\x06labels\x12\x17\n" +
+	"\aread_ts\x18\x05 \x01(\x04R\x06readTs\"n\n" +
 	"\x17FetchVertexMetaResponse\x12=\n" +
 	"\bvertices\x18\x01 \x03(\v2!.triegraph.expand.v1.VertexMetaPbR\bvertices\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\"\x92\x01\n" +
@@ -1060,13 +1084,14 @@ const file_proto_expand_proto_rawDesc = "" +
 	"\x04open\x18\x01 \x01(\v2\x1f.triegraph.expand.v1.OpenCursorH\x00R\x04open\x12\x14\n" +
 	"\x04seek\x18\x02 \x01(\x04H\x00R\x04seek\x12\x14\n" +
 	"\x04next\x18\x03 \x01(\bH\x00R\x04nextB\x05\n" +
-	"\x03req\"Z\n" +
+	"\x03req\"s\n" +
 	"\n" +
 	"OpenCursor\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\rR\x03pid\x12\x10\n" +
 	"\x03vid\x18\x02 \x01(\x04R\x03vid\x12\x10\n" +
 	"\x03out\x18\x03 \x01(\bR\x03out\x12\x16\n" +
-	"\x06etypes\x18\x04 \x03(\rR\x06etypes\"O\n" +
+	"\x06etypes\x18\x04 \x03(\rR\x06etypes\x12\x17\n" +
+	"\aread_ts\x18\x05 \x01(\x04R\x06readTs\"O\n" +
 	"\x0eExpandResponse\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x15\n" +
 	"\x06at_end\x18\x02 \x01(\bR\x05atEnd\x12\x14\n" +

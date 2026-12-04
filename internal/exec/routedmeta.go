@@ -47,6 +47,9 @@ type MetaFetcher struct {
 	local LocalMeta
 	keys  MetaKeys
 	cache *MetaCache
+	// readTS is the query's read timestamp, which a remote partition is
+	// settled at before it answers. See SetReadTS.
+	readTS uint64
 }
 
 func NewMetaFetcher(ctx context.Context, loc Locator, dial Dialer, local LocalMeta,
@@ -54,6 +57,10 @@ func NewMetaFetcher(ctx context.Context, loc Locator, dial Dialer, local LocalMe
 	return &MetaFetcher{ctx: ctx, loc: loc, dial: dial, local: local,
 		keys: keys, cache: cache}
 }
+
+// SetReadTS names the query's read timestamp to the nodes serving remote
+// partitions, which settle at it before answering. Zero settles nothing.
+func (f *MetaFetcher) SetReadTS(ts uint64) { f.readTS = ts }
 
 // Lookup returns a vertex's metadata, fetching it if it is not cached.
 func (f *MetaFetcher) Lookup(vid uint64) (VertexMeta, error) {
@@ -171,7 +178,7 @@ func (f *MetaFetcher) fetchRemote(cl rpc.ExpansionClient, g *metaGroup) error {
 		end := min(start+rpc.MaxVertexMetaFetch, len(g.vids))
 		chunk := g.vids[start:end]
 		resp, err := cl.FetchVertexMeta(f.ctx, &rpc.FetchVertexMetaRequest{
-			Pid: g.loc.PID, Vids: chunk, Props: props, Labels: labels,
+			Pid: g.loc.PID, Vids: chunk, Props: props, Labels: labels, ReadTs: f.readTS,
 		})
 		if err != nil {
 			return fmt.Errorf("exec: vertex metadata from partition %d on node %d: %w",

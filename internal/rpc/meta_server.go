@@ -27,6 +27,11 @@ func (s *ExpansionService) FetchVertexMeta(ctx context.Context,
 			"rpc: metadata fetch of %d vertices exceeds the %d cap",
 			len(req.GetVids()), MaxVertexMetaFetch)
 	}
+	// Settled at the query's timestamp, though read at latest: whatever
+	// committed below the query's timestamp is then here to be read.
+	if err := s.settle(ctx, req.GetPid(), req.GetReadTs()); err != nil {
+		return nil, err
+	}
 
 	out := &FetchVertexMetaResponse{
 		Vertices: make([]*VertexMetaPb, 0, len(req.GetVids())),

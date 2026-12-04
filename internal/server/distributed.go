@@ -11,6 +11,7 @@ import (
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
+	"triegraph/internal/index"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/plan"
@@ -18,16 +19,40 @@ import (
 )
 
 // advanceDiscard moves the store's discard timestamp up to the oldest
-// read still in flight.
+// read still in flight -- but never past any hosted partition's published
+// closed timestamp, and never back.
 //
 // Called when a query registers rather than on a timer: that is exactly
 // when the answer can have changed, and a sweeper goroutine would add a
 // lifecycle to own without making it any fresher. A cluster with no
 // queries running stops advancing, which is correct -- there is nothing
 // to reclaim for.
+//
+// Capped at the closed timestamps because a write can still land BELOW a
+// fresh read timestamp: a direct commit lands its rows at its commitTS,
+// minted before the reader's timestamp and applied after it (the reader's
+// Settle waits for exactly that). Badger refuses a commit below its
+// discard timestamp by asserting, which ends the process, and in any case
+// compaction may already have reclaimed what such a version supersedes.
+// Nothing ever lands at or below a published closed timestamp, so a
+// discard at or below every one of them is safe. Never back, because
+// Badger asserts on that too once it has cleaned up to the higher value.
 func (d *Distributed) advanceDiscard() {
-	if min := d.safe.Min(); min != 0 {
-		d.cn.Store().SetDiscardBelow(min)
+	min := d.safe.Min()
+	if min == 0 {
+		return
+	}
+	for _, pid := range d.cn.Partitions() {
+		l, err := d.cn.ClosedTS(pid)
+		if err != nil {
+			return // a partition mid-change: advance next time
+		}
+		if l < min {
+			min = l
+		}
+	}
+	if st := d.cn.Store(); min > st.DiscardBelow() {
+		st.SetDiscardBelow(min)
 	}
 }
 
@@ -154,6 +179,10 @@ type localSources struct {
 	// at latest and its remote ones at a timestamp would be exactly as
 	// inconsistent as one that read everything at latest.
 	readTS uint64
+	// gate settles each partition at readTS before its first read; ctx is
+	// the query's, which bounds the wait.
+	gate *settler
+	ctx  context.Context
 
 	mu    sync.Mutex
 	built map[uint32]*exec.KVCursorSource
@@ -162,6 +191,11 @@ type localSources struct {
 func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 	if !l.hosts(pid) {
 		return nil, false
+	}
+	// Before the lock: a settle can wait out a transaction's lock, and the
+	// other partitions' first touches must not queue behind it.
+	if err := l.gate.once(l.ctx, pid); err != nil {
+		return errSource{err}, true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -172,6 +206,18 @@ func (l *localSources) SourceFor(pid uint32) (exec.CursorSource, bool) {
 	l.built[pid] = s
 	return s, true
 }
+
+// errSource is a partition that could not be read: every cursor it opens
+// reports why. A failed cursor, never an empty one -- an empty one is a
+// valid answer and would silently drop the partition's rows.
+type errSource struct{ err error }
+
+var _ exec.TypedCursorSource = errSource{}
+
+func (e errSource) Out(uint64) index.Cursor                { return index.NewErrCursor(e.err) }
+func (e errSource) In(uint64) index.Cursor                 { return index.NewErrCursor(e.err) }
+func (e errSource) OutTyped(uint64, []uint16) index.Cursor { return index.NewErrCursor(e.err) }
+func (e errSource) InTyped(uint64, []uint16) index.Cursor  { return index.NewErrCursor(e.err) }
 
 // Close releases every source this query built.
 func (l *localSources) Close() {
@@ -473,15 +519,30 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		release = d.safe.Register(readTS)
 		d.advanceDiscard()
 	}
+	// Every partition this node serves is settled at readTS on its first
+	// read; see settler. Remote partitions are settled by the node serving
+	// them, at the readTS each request carries. After the pin: a settle can
+	// wait seconds, and meanwhile readTS must stay readable.
+	gate := newSettler(readTS, d.cn.Settle)
+	// An external-id seek reads the base partition at compile time, below.
+	if planSeeksExtID(lp) {
+		if err := gate.once(ctx, d.base.pid); err != nil {
+			release()
+			return nil, err
+		}
+	}
 
 	local := &localSources{store: d.cn.Store(), hosts: d.cn.Hosts,
-		etypes: etypes, readTS: readTS, built: map[uint32]*exec.KVCursorSource{}}
+		etypes: etypes, readTS: readTS, gate: gate, ctx: ctx,
+		built: map[uint32]*exec.KVCursorSource{}}
 	src := exec.NewRoutedCursorSource(ctx, loc, dial, local, etypes)
+	src.SetReadTS(readTS)
 
 	txn, err := d.cn.Store().NewReadTxn(readTS)
 	if err != nil {
 		src.Close()
 		local.Close()
+		release()
 		return nil, err
 	}
 	// Names through a Reader, as in planWith: a registry that could not
@@ -501,7 +562,10 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		// happens on the node that owns it, and this node only coordinates.
 		Procedures: NewProcedureRunner(d.base, d),
 	}
-	env.Scan = exec.NewRoutedScanner(ctx, loc, dial, clusterLabels{d.cn})
+	scan := exec.NewRoutedScanner(ctx, loc, dial,
+		clusterLabels{cn: d.cn, gate: gate, ctx: ctx, readTS: readTS})
+	scan.SetReadTS(readTS)
+	env.Scan = scan
 	if d.opts.Batched {
 		be := exec.NewRoutedBatchExpander(loc, dial, local, etypes)
 		be.SetReadTS(readTS)
@@ -520,8 +584,10 @@ func (d *Distributed) Run(ctx context.Context, query string,
 	// traversal; the partition-bound sources stay in place and are never
 	// called, which keeps that a no-op rather than a second branch.
 	if keys := plan.CollectMetaKeys(lp, rd); !keys.Empty() {
-		fetcher := exec.NewMetaFetcher(ctx, loc, dial, clusterMeta{d.cn}, keys,
+		fetcher := exec.NewMetaFetcher(ctx, loc, dial,
+			clusterMeta{cn: d.cn, gate: gate, ctx: ctx}, keys,
 			exec.NewMetaCache(d.opts.MetaCacheSize))
+		fetcher.SetReadTS(readTS)
 		env.Props = exec.NewRoutedPropertySource(fetcher)
 		env.Labels = exec.NewRoutedLabelSource(fetcher)
 		env.Prefetch = fetcher
@@ -534,45 +600,85 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		txn.Discard()
 		src.Close()
 		local.Close()
+		release()
 		return nil, err
 	}
 	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols,
 		ctx: ctx, release: release}, nil
 }
 
-// clusterLabels reads a label's vertices from a partition this node serves.
+// clusterLabels reads a label's vertices from a partition this node
+// serves, settled and at the query's read timestamp, as the remote ones
+// are.
 //
 // It opens its own short read transaction per partition rather than reusing
 // the query's: the query's transaction is bound to the base partition's
 // snapshot and, more to the point, Badger transactions are not
 // goroutine-safe — the scanner asks every partition concurrently.
-type clusterLabels struct{ cn *cluster.Node }
+type clusterLabels struct {
+	cn     *cluster.Node
+	gate   *settler
+	ctx    context.Context
+	readTS uint64
+}
 
 func (c clusterLabels) LabelVertices(pid uint32, label uint16) ([]uint64, error) {
-	var out []uint64
-	err := c.cn.Read(pid, func(x *kv.Txn) error {
-		vids, err := x.LabelVertices(pid, label)
-		out = vids
-		return err
-	})
-	return out, err
+	if err := c.gate.once(c.ctx, pid); err != nil {
+		return nil, err
+	}
+	return c.cn.LabelVertices(c.readTS, pid, label)
 }
 
 // clusterMeta reads vertex metadata from whichever partition this node
-// serves. Each method opens its own short read transaction; the query's own
+// serves, once that partition has settled at the query's read timestamp.
+// Each method opens its own short read transaction; the query's own
 // transaction is bound to the base partition, and this reads several.
-type clusterMeta struct{ cn *cluster.Node }
+//
+// The reads themselves are at latest, as the remote FetchVertexMeta's
+// are: settled, they see everything committed below readTS.
+type clusterMeta struct {
+	cn   *cluster.Node
+	gate *settler
+	ctx  context.Context
+}
 
 var _ exec.LocalMeta = clusterMeta{}
 
 func (c clusterMeta) VertexExists(pid uint32, vid uint64) (bool, error) {
+	if err := c.gate.once(c.ctx, pid); err != nil {
+		return false, err
+	}
 	return c.cn.VertexExists(pid, vid)
 }
 func (c clusterMeta) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
+	if err := c.gate.once(c.ctx, pid); err != nil {
+		return nil, false, err
+	}
 	return c.cn.VertexProp(pid, vid, prop)
 }
 func (c clusterMeta) VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error) {
+	if err := c.gate.once(c.ctx, pid); err != nil {
+		return false, err
+	}
 	return c.cn.VertexHasLabel(pid, vid, label)
+}
+
+// planSeeksExtID reports whether the plan looks a vertex up by external id,
+// which Compile does in the base partition, through the query's own
+// transaction, before any operator runs.
+func planSeeksExtID(n plan.Node) bool {
+	if n == nil {
+		return false
+	}
+	if _, ok := n.(*plan.ExtIDSeek); ok {
+		return true
+	}
+	for _, c := range plan.Children(n) {
+		if planSeeksExtID(c) {
+			return true
+		}
+	}
+	return false
 }
 
 // bothSources closes the routed source and the local sources it delegated
