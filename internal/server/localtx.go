@@ -405,11 +405,14 @@ func (t *LocalTx) putExtIDs(vid uint64, labels []uint16, props map[uint16]exec.V
 // new label.
 
 // extIDOf is vid's integer external id, if it has one. The read is
-// validated at commit.
+// validated at commit. The name is registered if it is not yet, so the
+// read has a key to validate: otherwise a label edit made before the
+// store's first `SET n.id` would depend on nothing, and the two would both
+// commit with no entry under the new label.
 func (t *LocalTx) extIDOf(vid uint64) (uint64, bool, error) {
-	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
-	if !ok {
-		return 0, false, nil
+	extProp, err := t.n.cat.EnsureProp(catalog.ExternalIDProp)
+	if err != nil {
+		return 0, false, err
 	}
 	key := kv.VertexPropKey(t.n.pid, vid, extProp)
 	t.buf.recordRead(key)

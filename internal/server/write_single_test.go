@@ -857,3 +857,23 @@ func TestRemoveSeesANameRegisteredEarlierInTheStatement(t *testing.T) {
 		}
 	})
 }
+
+// The first `SET n.id` a store ever sees races a `SET n:L` that ran
+// before the name `id` existed: the label side still depends on the id
+// property, so the two conflict in either commit order.
+func TestFirstEverSetIDAndSetLabelConflict(t *testing.T) {
+	for _, labelFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("labelCommitsFirst=%v", labelFirst), func(t *testing.T) {
+			eachMode(t, func(t *testing.T, n *Node) {
+				tx := begin(t, n)
+				txQuery(t, tx, "CREATE (:P {k: 1})")
+				commit(t, tx)
+				if _, ok := n.Catalog().PropID("id"); ok {
+					t.Fatal("id is registered already")
+				}
+				// The label statement runs while `id` is still unknown.
+				raceCommits(t, n, "MATCH (n:P) SET n:L", "MATCH (n:P) SET n.id = 7", labelFirst)
+			})
+		})
+	}
+}
