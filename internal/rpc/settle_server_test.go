@@ -51,6 +51,14 @@ func (s *settleLog) VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint
 	s.note(fmt.Sprintf("read %d@%d", pid, ts))
 	return true, nil
 }
+func (s *settleLog) RowGet(ts uint64, pid uint32, key []byte) ([]byte, bool, error) {
+	s.note(fmt.Sprintf("read %d@%d", pid, ts))
+	return nil, false, nil
+}
+func (s *settleLog) RowScan(ts uint64, pid uint32, prefix, seek []byte, fn func(k, v []byte) error) error {
+	s.note(fmt.Sprintf("read %d@%d", pid, ts))
+	return nil
+}
 
 // expandStream drives ExpansionService.Expand with a fixed list of requests.
 type expandStream struct {
@@ -92,6 +100,14 @@ func TestExpansionRPCsSettleAtTheRequestTSBeforeReading(t *testing.T) {
 		"FetchVertexMeta": func(s *ExpansionService, ts uint64) error {
 			_, err := s.FetchVertexMeta(ctx, &FetchVertexMetaRequest{Pid: 2, Vids: []uint64{1},
 				Labels: []uint32{3}, ReadTs: ts})
+			return err
+		},
+		"ReadRows keys": func(s *ExpansionService, ts uint64) error {
+			_, err := s.ReadRows(ctx, &ReadRowsRequest{Pid: 2, Keys: [][]byte{{0, 0, 0, 2, 4}}, ReadTs: ts})
+			return err
+		},
+		"ReadRows prefix": func(s *ExpansionService, ts uint64) error {
+			_, err := s.ReadRows(ctx, &ReadRowsRequest{Pid: 2, Prefix: []byte{0, 0, 0, 2}, ReadTs: ts})
 			return err
 		},
 		"Expand": func(s *ExpansionService, ts uint64) error {

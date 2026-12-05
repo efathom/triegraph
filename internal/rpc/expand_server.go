@@ -52,6 +52,12 @@ type LocalStore interface {
 	// every timestamped request passes before reading; see
 	// cluster.Node.Settle.
 	Settle(ctx context.Context, pid uint32, ts uint64) error
+	// RowGet reads one raw row of pid as of ts; ok is false when absent.
+	RowGet(ts uint64, pid uint32, key []byte) ([]byte, bool, error)
+	// RowScan calls fn with every raw row of pid under prefix as of ts, in
+	// key order, from the first key at or after seek (nil: the prefix's
+	// start).
+	RowScan(ts uint64, pid uint32, prefix, seek []byte, fn func(k, v []byte) error) error
 }
 
 // ReadGateTimeout bounds one partition's read gate: how long a read waits

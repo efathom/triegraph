@@ -28,7 +28,11 @@ func (m *metaLocal) AdjCursor(uint64, uint32, uint64, uint16, bool) (index.Curso
 }
 func (m *metaLocal) LabelVertices(uint64, uint32, uint16) ([]uint64, error) { return nil, nil }
 
-func (*metaLocal) Settle(context.Context, uint32, uint64) error { return nil }
+func (*metaLocal) Settle(context.Context, uint32, uint64) error        { return nil }
+func (*metaLocal) RowGet(uint64, uint32, []byte) ([]byte, bool, error) { return nil, false, nil }
+func (*metaLocal) RowScan(uint64, uint32, []byte, []byte, func(k, v []byte) error) error {
+	return nil
+}
 
 func (m *metaLocal) VertexExists(_ uint64, _ uint32, vid uint64) (bool, error) {
 	if m.err != nil {

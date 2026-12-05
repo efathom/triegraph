@@ -111,6 +111,40 @@ func (n *Node) VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (
 	return has, err
 }
 
+// RowGet reads one raw row of pid as of ts (zero: latest). A write
+// transaction on a node that does not host pid reads through it.
+func (n *Node) RowGet(ts uint64, pid uint32, key []byte) ([]byte, bool, error) {
+	if !n.Hosts(pid) {
+		return nil, false, ErrNotHosted
+	}
+	var (
+		out []byte
+		ok  bool
+	)
+	err := n.readAt(ts, pid, func(x *kv.Txn) error {
+		b, err := x.Get(key)
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out, ok = append([]byte(nil), b...), true
+		return nil
+	})
+	return out, ok, err
+}
+
+// RowScan calls fn with every raw row of pid under prefix as of ts (zero:
+// latest), in key order, from the first key at or after seek (nil: the
+// prefix's start).
+func (n *Node) RowScan(ts uint64, pid uint32, prefix, seek []byte, fn func(k, v []byte) error) error {
+	if !n.Hosts(pid) {
+		return ErrNotHosted
+	}
+	return n.readAt(ts, pid, func(x *kv.Txn) error { return x.ScanFrom(prefix, seek, fn) })
+}
+
 // Store exposes the data store for read-only use by the query engine.
 func (n *Node) Store() *kv.Store { return n.data }
 

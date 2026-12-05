@@ -24,6 +24,7 @@ const (
 	Expansion_ScanLabel_FullMethodName       = "/triegraph.expand.v1.Expansion/ScanLabel"
 	Expansion_FetchVertexMeta_FullMethodName = "/triegraph.expand.v1.Expansion/FetchVertexMeta"
 	Expansion_PartitionStats_FullMethodName  = "/triegraph.expand.v1.Expansion/PartitionStats"
+	Expansion_ReadRows_FullMethodName        = "/triegraph.expand.v1.Expansion/ReadRows"
 )
 
 // ExpansionClient is the client API for Expansion service.
@@ -68,6 +69,15 @@ type ExpansionClient interface {
 	// because a bad plan is still a correct answer. Summing across the
 	// directory is what makes the cost model mean what M1-3 claims it means.
 	PartitionStats(ctx context.Context, in *PartitionStatsRequest, opts ...grpc.CallOption) (*PartitionStatsResponse, error)
+	// ReadRows returns one partition's raw rows at a read timestamp: each of
+	// keys that exists, or every row under prefix.
+	//
+	// A write transaction reads a partition this node does not host through
+	// it, and lays its own buffered writes over the answer row by row. The
+	// shaped RPCs above answer in neighbours and attributes, which a buffer
+	// of rows cannot be merged into (a deleted parallel edge, say), and
+	// cannot list what a delete needs (every row a vertex owns).
+	ReadRows(ctx context.Context, in *ReadRowsRequest, opts ...grpc.CallOption) (*ReadRowsResponse, error)
 }
 
 type expansionClient struct {
@@ -131,6 +141,16 @@ func (c *expansionClient) PartitionStats(ctx context.Context, in *PartitionStats
 	return out, nil
 }
 
+func (c *expansionClient) ReadRows(ctx context.Context, in *ReadRowsRequest, opts ...grpc.CallOption) (*ReadRowsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReadRowsResponse)
+	err := c.cc.Invoke(ctx, Expansion_ReadRows_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ExpansionServer is the server API for Expansion service.
 // All implementations must embed UnimplementedExpansionServer
 // for forward compatibility.
@@ -173,6 +193,15 @@ type ExpansionServer interface {
 	// because a bad plan is still a correct answer. Summing across the
 	// directory is what makes the cost model mean what M1-3 claims it means.
 	PartitionStats(context.Context, *PartitionStatsRequest) (*PartitionStatsResponse, error)
+	// ReadRows returns one partition's raw rows at a read timestamp: each of
+	// keys that exists, or every row under prefix.
+	//
+	// A write transaction reads a partition this node does not host through
+	// it, and lays its own buffered writes over the answer row by row. The
+	// shaped RPCs above answer in neighbours and attributes, which a buffer
+	// of rows cannot be merged into (a deleted parallel edge, say), and
+	// cannot list what a delete needs (every row a vertex owns).
+	ReadRows(context.Context, *ReadRowsRequest) (*ReadRowsResponse, error)
 	mustEmbedUnimplementedExpansionServer()
 }
 
@@ -197,6 +226,9 @@ func (UnimplementedExpansionServer) FetchVertexMeta(context.Context, *FetchVerte
 }
 func (UnimplementedExpansionServer) PartitionStats(context.Context, *PartitionStatsRequest) (*PartitionStatsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PartitionStats not implemented")
+}
+func (UnimplementedExpansionServer) ReadRows(context.Context, *ReadRowsRequest) (*ReadRowsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReadRows not implemented")
 }
 func (UnimplementedExpansionServer) mustEmbedUnimplementedExpansionServer() {}
 func (UnimplementedExpansionServer) testEmbeddedByValue()                   {}
@@ -298,6 +330,24 @@ func _Expansion_PartitionStats_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Expansion_ReadRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadRowsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ExpansionServer).ReadRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Expansion_ReadRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ExpansionServer).ReadRows(ctx, req.(*ReadRowsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Expansion_ServiceDesc is the grpc.ServiceDesc for Expansion service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -320,6 +370,10 @@ var Expansion_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "PartitionStats",
 			Handler:    _Expansion_PartitionStats_Handler,
+		},
+		{
+			MethodName: "ReadRows",
+			Handler:    _Expansion_ReadRows_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

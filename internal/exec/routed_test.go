@@ -204,6 +204,13 @@ func (f *fakeExpansionClient) PartitionStats(ctx context.Context, in *rpc.Partit
 	return &rpc.PartitionStatsResponse{}, nil
 }
 
+// Raw rows are a write transaction's (server.ClusterTx); nothing in exec
+// asks for them.
+func (f *fakeExpansionClient) ReadRows(ctx context.Context, in *rpc.ReadRowsRequest,
+	opts ...grpc.CallOption) (*rpc.ReadRowsResponse, error) {
+	return &rpc.ReadRowsResponse{}, nil
+}
+
 func (f *fakeExpansionClient) ScanLabel(ctx context.Context, in *rpc.ScanLabelRequest,
 	opts ...grpc.CallOption) (*rpc.ScanLabelResponse, error) {
 	f.lastPID = in.GetPid()

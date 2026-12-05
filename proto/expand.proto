@@ -47,6 +47,42 @@ service Expansion {
   // directory is what makes the cost model mean what M1-3 claims it means.
   rpc PartitionStats(PartitionStatsRequest) returns (PartitionStatsResponse);
 
+  // ReadRows returns one partition's raw rows at a read timestamp: each of
+  // keys that exists, or every row under prefix.
+  //
+  // A write transaction reads a partition this node does not host through
+  // it, and lays its own buffered writes over the answer row by row. The
+  // shaped RPCs above answer in neighbours and attributes, which a buffer
+  // of rows cannot be merged into (a deleted parallel edge, say), and
+  // cannot list what a delete needs (every row a vertex owns).
+  rpc ReadRows(ReadRowsRequest) returns (ReadRowsResponse);
+}
+
+message ReadRowsRequest {
+  uint32 pid = 1;
+  // read_ts is the transaction's start timestamp. The server settles the
+  // partition at it first, as for every other timestamped read.
+  uint64 read_ts = 2;
+  // keys are point reads; prefix, when set instead, is a scan. Every key
+  // and the prefix must lie in partition pid.
+  repeated bytes keys = 3;
+  bytes prefix = 4;
+  // start_after continues a scan whose answer had more: the scan resumes
+  // at the first key under prefix after it.
+  bytes start_after = 5;
+}
+
+message ReadRowsResponse {
+  // rows in key order: the keys that exist, or the prefix's rows.
+  repeated RowPb rows = 1;
+  // more means a scan stopped at the size bound: ask again with
+  // start_after set to the last row's key.
+  bool more = 2;
+}
+
+message RowPb {
+  bytes key = 1;
+  bytes value = 2;
 }
 
 
