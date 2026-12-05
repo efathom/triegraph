@@ -296,6 +296,10 @@ type Txn struct {
 	// Badger only supports on a managed DB.
 	managed bool
 
+	// overlay, when set, is a write transaction's buffer merged into every
+	// read. See SetOverlay.
+	overlay Overlay
+
 	// deferred, when non-nil, collects counter bumps instead of applying
 	// them. See DeferCounters.
 	deferred map[string]uint64
@@ -583,6 +587,14 @@ func (s *Store) readTxn(ts uint64) *badger.Txn {
 var ErrNotFound = errors.New("kv: not found")
 
 func (x *Txn) Get(key []byte) ([]byte, error) {
+	if x.overlay != nil {
+		if v, deleted, ok := x.overlay.Get(key); ok {
+			if deleted {
+				return nil, ErrNotFound
+			}
+			return append([]byte(nil), v...), nil
+		}
+	}
 	it, err := x.t.Get(key)
 	if errors.Is(err, badger.ErrKeyNotFound) {
 		x.recordRead(key, nil, true)

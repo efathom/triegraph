@@ -479,6 +479,9 @@ type builder struct {
 	stats  Stats
 	bound  map[string]bool
 	serial int
+	// read and wrote place the statement's Eager: before the first write,
+	// when a reading clause came before it. See beforeWrite.
+	read, wrote bool
 }
 
 // col mints a synthetic column name. The space character keeps it out of
@@ -494,6 +497,8 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 	for _, c := range cs {
 		var err error
 		switch t := c.(type) {
+		case *cypher.Create:
+			cur, err = b.create(cur, t)
 		case *cypher.Match:
 			cur, err = b.planMatch(cur, t)
 		case *cypher.Unwind:
@@ -516,9 +521,17 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isReadingClause(c) {
+			b.read = true
+		}
 	}
 	if cur == nil {
 		return nil, fmt.Errorf("plan: statement produced no plan")
+	}
+	if len(cs) > 0 && isWriteClause(cs[len(cs)-1]) {
+		// No RETURN: the statement's rows are pulled for their writes and
+		// none is returned.
+		cur = &EmptyResultOp{Input: cur}
 	}
 	return cur, nil
 }
@@ -592,6 +605,8 @@ func Children(n Node) []Node { return n.children() }
 // Columns returns the output column names of the outermost projection.
 func Columns(n Node) []string {
 	switch t := n.(type) {
+	case nil, *EmptyResultOp:
+		return nil
 	case *ProjectOp:
 		if t.Keep != nil {
 			return append([]string(nil), t.Keep...)

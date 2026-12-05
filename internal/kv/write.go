@@ -400,48 +400,39 @@ var ErrStopScan = errors.New("kv: scan stopped")
 // scan: keys carry complemented timestamps, so seeking to the read
 // timestamp lands on the newest visible version and the caller stops there.
 func (x *Txn) ScanFrom(prefix, seek []byte, fn func(k, v []byte) error) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	it := x.t.NewIterator(opts)
-	defer it.Close()
-	rec := x.newScanRecorder()
-	for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
-		item := it.Item()
-		v, err := item.ValueCopy(nil)
-		if err != nil {
-			return err
-		}
-		rec.visit(item.Key(), v)
-		if err := fn(item.KeyCopy(nil), v); err != nil {
-			x.recordScan(rec, prefix, seek, false)
-			return err
-		}
+	if seek == nil {
+		// nil means "the prefix's start" to mergeIter; to Badger a nil
+		// seek is the empty key, which is the same place under a prefix.
+		seek = []byte{}
 	}
-	x.recordScan(rec, prefix, seek, true)
-	return nil
+	return x.scan(prefix, seek, fn)
 }
 
 // ScanPrefix calls fn for every key/value pair under prefix, in key order.
 // The slices passed to fn are copies and remain valid after it returns.
 func (x *Txn) ScanPrefix(prefix []byte, fn func(k, v []byte) error) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	it := x.t.NewIterator(opts)
-	defer it.Close()
+	return x.scan(prefix, nil, fn)
+}
+
+// scan is ScanFrom and ScanPrefix: a merged walk (see SetOverlay) from
+// seek, or from the prefix's start when seek is nil.
+func (x *Txn) scan(prefix, seek []byte, fn func(k, v []byte) error) error {
+	m := newMergeIter(x.t, prefix, true, x.overlay)
+	defer m.close()
 	rec := x.newScanRecorder()
-	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
-		item := it.Item()
-		v, err := item.ValueCopy(nil)
+	for m.seek(seek); m.valid; m.next() {
+		v, err := m.value()
 		if err != nil {
 			return err
 		}
-		rec.visit(item.Key(), v)
-		if err := fn(item.KeyCopy(nil), v); err != nil {
-			x.recordScan(rec, prefix, nil, false)
+		k := append([]byte(nil), m.key()...)
+		rec.visit(k, v)
+		if err := fn(k, v); err != nil {
+			x.recordScan(rec, prefix, seek, false)
 			return err
 		}
 	}
-	x.recordScan(rec, prefix, nil, true)
+	x.recordScan(rec, prefix, seek, true)
 	return nil
 }
 
@@ -499,6 +490,14 @@ func (x *Txn) LatestVersion(key []byte) (ts uint64, found bool, err error) {
 	if !x.managed {
 		return 0, false, ErrUnmanaged
 	}
+	return x.latestVersion(key)
+}
+
+// latestVersion is LatestVersion without the mode guard. On an unmanaged
+// store the version is Badger's own commit timestamp, comparable with the
+// read timestamp of a transaction on the same store -- which is all
+// CommitTxn asks of it.
+func (x *Txn) latestVersion(key []byte) (ts uint64, found bool, err error) {
 	opts := badger.DefaultIteratorOptions
 	opts.AllVersions = true
 	opts.PrefetchValues = false

@@ -629,7 +629,9 @@ func (r *opResult) Close() {
 	r.done = true
 	r.op.Close()
 	r.src.Close()
-	r.txn.Discard()
+	if r.txn != nil { // nil: a transaction's result, whose read txn is the transaction's
+		r.txn.Discard()
+	}
 	r.closeRelease()
 }
 

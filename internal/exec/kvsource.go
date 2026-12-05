@@ -13,7 +13,10 @@ import (
 // The M1 shape is single-partition. M2-7 replaces this with a routed
 // source that consults the replica directory and fans out ExpandRemote.
 type KVCursorSource struct {
-	store  *kv.Store
+	store *kv.Store
+	// txn, when set, is where cursors come from instead of a fresh read
+	// transaction each: a write transaction's snapshot and overlay.
+	txn    *kv.Txn
 	ts     uint64
 	pid    uint32
 	etypes []uint16
@@ -33,6 +36,13 @@ type KVCursorSource struct {
 func NewKVCursorSource(s *kv.Store, ts uint64, pid uint32, etypes []uint16) *KVCursorSource {
 	return &KVCursorSource{store: s, ts: ts, pid: pid, etypes: etypes,
 		open: map[uint64]index.Cursor{}}
+}
+
+// NewKVTxnCursorSource opens every cursor on x — its snapshot and, when x
+// carries one, its overlay — so a write transaction's expansions see its
+// own writes. x must outlive the source.
+func NewKVTxnCursorSource(x *kv.Txn, pid uint32, etypes []uint16) *KVCursorSource {
+	return &KVCursorSource{txn: x, pid: pid, etypes: etypes, open: map[uint64]index.Cursor{}}
 }
 
 var _ TypedCursorSource = (*KVCursorSource)(nil)
@@ -65,9 +75,12 @@ func (s *KVCursorSource) cursor(vid uint64, out bool, etypes []uint16) index.Cur
 			c   index.Cursor
 			err error
 		)
-		if out {
+		switch {
+		case s.txn != nil:
+			c = s.txn.AdjCursor(s.pid, vid, et, !out)
+		case out:
 			c, err = s.store.NewAdjCursor(s.ts, s.pid, vid, et)
-		} else {
+		default:
 			c, err = s.store.NewAdjInCursor(s.ts, s.pid, vid, et)
 		}
 		if err != nil {

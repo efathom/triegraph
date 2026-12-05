@@ -52,6 +52,13 @@ type Env struct {
 	// procedure — not a panic, and not an empty result, which would read as
 	// "the graph has no vertices".
 	Procedures exec.ProcedureRunner
+	// Writer is the statement's transaction, for write clauses. nil means
+	// a read-only execution, where a write clause fails to compile.
+	Writer exec.TxWriter
+	// Ensure registers the names write clauses introduce. Read clauses
+	// keep resolving through Cat: an unknown label in a MATCH still
+	// matches nothing rather than being created.
+	Ensure exec.NameEnsurer
 	// Ctx is the query's context, for operators that make their own
 	// requests (the batched remote expansion). nil leaves them on
 	// context.Background, which is what a single-partition query wants.
@@ -291,6 +298,23 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 			aliases[i] = y.Alias
 		}
 		return exec.NewProcedure(env.Procedures, req, aliases), nil
+
+	case *CreateOp:
+		return compileCreate(t, env)
+
+	case *EagerOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewEager(in), nil
+
+	case *EmptyResultOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewDrain(in), nil
 
 	case *MergeOp:
 		in, err := Compile(t.Input, env)

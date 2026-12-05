@@ -204,7 +204,6 @@ func TestUnsupportedWritesNameTheConstruct(t *testing.T) {
 	for _, tc := range []struct{ q, want string }{
 		{"MATCH (a:Person) RETURN a UNION MATCH (a:Person) RETURN a", "UNION"},
 		{"MATCH (a:Person) RETURN a UNION ALL MATCH (a:Person) RETURN a", "UNION ALL"},
-		{"CREATE (a:Person) RETURN a", "CREATE"},
 		{"MATCH (a:Person) DELETE a RETURN a", "DELETE"},
 		{"MATCH (a:Person) SET a.name = 'x' RETURN a", "SET"},
 		{"MATCH (a:Person) REMOVE a:Person RETURN a", "REMOVE"},
