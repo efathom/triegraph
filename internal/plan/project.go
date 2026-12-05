@@ -322,6 +322,7 @@ func (b *builder) projection(in Node, items []cypher.ReturnItem, distinct bool,
 // a WITH, only what was projected is in scope.
 func (b *builder) rebind(aliases []string) {
 	b.bound = make(map[string]bool, len(aliases))
+	b.rels = map[string]bool{}
 	for _, a := range aliases {
 		b.bound[a] = true
 	}

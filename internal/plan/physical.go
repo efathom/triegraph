@@ -307,6 +307,15 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	case *CreateOp:
 		return compileCreate(t, env)
 
+	case *SetOp:
+		return compileSet(t, env)
+
+	case *RemoveOp:
+		return compileRemove(t, env)
+
+	case *DeleteOp:
+		return compileDelete(t, env)
+
 	case *EagerOp:
 		in, err := Compile(t.Input, env)
 		if err != nil {

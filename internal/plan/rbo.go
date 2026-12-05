@@ -187,6 +187,7 @@ func (b *builder) planComponent(p *Pattern, comp []int, bound map[string]bool,
 			if r := legs[0].Rel; r != "" {
 				bound[r] = true
 				b.bound[r] = true
+				b.rels[r] = true
 			}
 		default:
 			// Two or more bound neighbours: the intersection of their
@@ -280,6 +281,18 @@ func rewrite(n Node, fn func(Node) Node) Node {
 	case *MergeOp:
 		t.Input = rewrite(t.Input, fn)
 	case *CreateOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *SetOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *RemoveOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *DeleteOp:
 		if t.Input != nil {
 			t.Input = rewrite(t.Input, fn)
 		}

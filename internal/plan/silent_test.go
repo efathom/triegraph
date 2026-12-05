@@ -200,13 +200,10 @@ func TestMergeSetActionsAreRejected(t *testing.T) {
 	}
 }
 
-func TestUnsupportedWritesNameTheConstruct(t *testing.T) {
+func TestUnionNamesTheConstruct(t *testing.T) {
 	for _, tc := range []struct{ q, want string }{
 		{"MATCH (a:Person) RETURN a UNION MATCH (a:Person) RETURN a", "UNION"},
 		{"MATCH (a:Person) RETURN a UNION ALL MATCH (a:Person) RETURN a", "UNION ALL"},
-		{"MATCH (a:Person) DELETE a RETURN a", "DELETE"},
-		{"MATCH (a:Person) SET a.name = 'x' RETURN a", "SET"},
-		{"MATCH (a:Person) REMOVE a:Person RETURN a", "REMOVE"},
 	} {
 		err := buildErr(t, tc.q, "Person")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

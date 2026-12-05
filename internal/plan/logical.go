@@ -460,7 +460,7 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 		}
 		return nil, fmt.Errorf("plan: %s is not supported yet", kind)
 	}
-	b := &builder{cat: cat, stats: s, bound: map[string]bool{}}
+	b := &builder{cat: cat, stats: s, bound: map[string]bool{}, rels: map[string]bool{}}
 	n, err := b.clauses(st.Clauses)
 	if err != nil {
 		return nil, err
@@ -478,9 +478,13 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 }
 
 type builder struct {
-	cat    catalog.Catalog
-	stats  Stats
-	bound  map[string]bool
+	cat   catalog.Catalog
+	stats Stats
+	bound map[string]bool
+	// rels are the bound variables known to be relationships, which SET
+	// and REMOVE refuse. A projection forgets them; the write operators
+	// refuse a relationship they meet at run time too.
+	rels   map[string]bool
 	serial int
 	// read and wrote place the statement's Eager: before the first write,
 	// when a reading clause came before it. See beforeWrite. unread is a
@@ -507,6 +511,12 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		switch t := c.(type) {
 		case *cypher.Create:
 			cur, err = b.create(cur, t)
+		case *cypher.Set:
+			cur, err = b.set(cur, t)
+		case *cypher.Remove:
+			cur, err = b.remove(cur, t)
+		case *cypher.Delete:
+			cur, err = b.delete(cur, t)
 		case *cypher.Match:
 			cur, err = b.planMatch(cur, t)
 		case *cypher.Unwind:

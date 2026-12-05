@@ -94,3 +94,54 @@ func TestAReadAfterAWriteIsEager(t *testing.T) {
 		t.Fatalf("the Eager is not above the CREATE:\n%s", Explain(n))
 	}
 }
+
+// SET, REMOVE and DELETE after a read are writes like CREATE: the read is
+// materialised first, and a statement ending in one returns no rows.
+func TestSetRemoveAndDeleteAfterAMatchAreEager(t *testing.T) {
+	for q, want := range map[string]func(Node) (Node, bool){
+		"MATCH (n:C) SET n.x = n.x + 1": func(n Node) (Node, bool) {
+			s, ok := findNode[*SetOp](n)
+			return s.Input, ok
+		},
+		"MATCH (n:C) REMOVE n:C": func(n Node) (Node, bool) {
+			s, ok := findNode[*RemoveOp](n)
+			return s.Input, ok
+		},
+		"MATCH (n:C) DETACH DELETE n": func(n Node) (Node, bool) {
+			s, ok := findNode[*DeleteOp](n)
+			return s.Input, ok
+		},
+	} {
+		n, err := Build(mustParse(t, q), testCatalog(t, "C"), StaticStats{})
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		in, ok := want(n)
+		if !ok {
+			t.Fatalf("%s: no write operator:\n%s", q, Explain(n))
+		}
+		if _, ok := in.(*EagerOp); !ok {
+			t.Fatalf("%s: write input is %T, want *EagerOp:\n%s", q, in, Explain(n))
+		}
+		if _, ok := n.(*EmptyResultOp); !ok {
+			t.Fatalf("%s: root is %T, want *EmptyResultOp", q, n)
+		}
+	}
+}
+
+func TestWriteClausesRefuseWhatTheyCannotDo(t *testing.T) {
+	for q, want := range map[string]string{
+		"MATCH ()-[r:R]->() SET r.w = 1":     "relationship",
+		"MATCH ()-[r:R]->() SET r = {w: 1}":  "relationship",
+		"MATCH ()-[r:R]->() SET r += {w: 1}": "relationship",
+		"MATCH ()-[r:R]->() REMOVE r.w":      "relationship",
+		"MATCH (n:C) SET m.x = 1":            "not defined",
+		"MATCH (n:C) DELETE m":               "not defined",
+		"MATCH (n:C) REMOVE m:C":             "not defined",
+	} {
+		_, err := Build(mustParse(t, q), testCatalog(t, "C", "R"), StaticStats{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want one containing %q", q, err, want)
+		}
+	}
+}

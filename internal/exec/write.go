@@ -3,6 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // TxWriter is the write seam of a transaction. It is vid-addressed: the
@@ -225,3 +226,306 @@ func (d *Drain) Next() bool {
 func (d *Drain) Row() Row   { return nil }
 func (d *Drain) Err() error { return d.err }
 func (d *Drain) Close()     { d.child.Close() }
+
+// ValueFunc evaluates an expression against a row.
+type ValueFunc func(Row) (Value, error)
+
+// VertexPropertyLister lists every property of a vertex, as the
+// transaction sees it; `SET n = map` removes the ones the map leaves out.
+type VertexPropertyLister interface {
+	VertexProps(vid uint64) (map[uint16]Value, error)
+}
+
+// SetKind discriminates the SET forms.
+type SetKind uint8
+
+const (
+	SetProperty       SetKind = iota // n.p = v
+	ReplaceProperties                // n = map: properties not in the map are removed
+	MergeProperties                  // n += map
+	AddLabels                        // n:L
+)
+
+// SetItem is one resolved SET item: names are ids, values evaluators. In
+// a map, a Null value removes the property (Neo4j semantics), so a Map
+// evaluator keeps nulls.
+type SetItem struct {
+	Kind   SetKind
+	Var    string
+	Prop   uint16    // SetProperty
+	Value  ValueFunc // SetProperty
+	Map    PropsFunc // ReplaceProperties, MergeProperties
+	Labels []uint16  // AddLabels
+}
+
+// RemoveKind discriminates the REMOVE forms.
+type RemoveKind uint8
+
+const (
+	RemoveProperty RemoveKind = iota // REMOVE n.p
+	RemoveLabels                     // REMOVE n:L
+)
+
+// RemoveItem is one resolved REMOVE item. Absent marks a property no
+// graph has ever named: there is nothing to remove, but the target is
+// still checked.
+type RemoveItem struct {
+	Kind   RemoveKind
+	Var    string
+	Prop   uint16
+	Absent bool
+	Labels []uint16
+}
+
+// writeTarget is the vertex a SET or REMOVE item writes, from the row.
+// A null target (an absent optional binding) is skipped, as in Neo4j.
+func writeTarget(clause, v string, row Row) (uint64, bool, error) {
+	val := row[v]
+	if val.IsNull() {
+		return 0, false, nil
+	}
+	if val.Kind() == KindEdge {
+		return 0, false, fmt.Errorf(
+			"exec: %s on a relationship (%q) is not supported yet; only node properties and labels can be written", clause, v)
+	}
+	vid, ok := val.AsVID()
+	if !ok {
+		return 0, false, fmt.Errorf("exec: %s: %q is not a node (%v)", clause, v, val)
+	}
+	return vid, true, nil
+}
+
+// Set applies its items, in order, to each input row and passes the row on.
+type Set struct {
+	child Operator
+	w     TxWriter
+	props VertexPropertyLister
+	items []SetItem
+	row   Row
+	err   error
+}
+
+// NewSet builds a SET. props lists a vertex's properties for
+// `n = map`; it may be nil when no item replaces properties.
+func NewSet(child Operator, w TxWriter, props VertexPropertyLister, items []SetItem) *Set {
+	return &Set{child: child, w: w, props: props, items: items}
+}
+
+func (s *Set) Next() bool {
+	if s.err != nil || !s.child.Next() {
+		return false
+	}
+	row := s.child.Row()
+	for _, it := range s.items {
+		if err := s.apply(it, row); err != nil {
+			s.err = err
+			return false
+		}
+	}
+	s.row = row
+	return true
+}
+
+func (s *Set) apply(it SetItem, row Row) error {
+	vid, ok, err := writeTarget("SET", it.Var, row)
+	if err != nil || !ok {
+		return err
+	}
+	switch it.Kind {
+	case SetProperty:
+		v, err := it.Value(row)
+		if err != nil {
+			return err
+		}
+		return s.w.SetProp(vid, it.Prop, v) // Null removes
+	case AddLabels:
+		return s.w.AddLabels(vid, it.Labels)
+	}
+	m, err := evalProps(it.Map, row)
+	if err != nil {
+		return err
+	}
+	if it.Kind == ReplaceProperties {
+		if s.props == nil {
+			return fmt.Errorf("exec: SET %s = map: the vertex's properties cannot be listed here", it.Var)
+		}
+		cur, err := s.props.VertexProps(vid)
+		if err != nil {
+			return err
+		}
+		for _, p := range sortedProps(cur) {
+			if _, kept := m[p]; !kept {
+				if err := s.w.RemoveProp(vid, p); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, p := range sortedProps(m) {
+		if err := s.w.SetProp(vid, p, m[p]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sortedProps orders a property map's ids, so a statement writes in the
+// same order every run.
+func sortedProps(m map[uint16]Value) []uint16 {
+	out := make([]uint16, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *Set) Row() Row { return s.row }
+func (s *Set) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.child.Err()
+}
+func (s *Set) Close() { s.child.Close() }
+
+// Remove applies its items, in order, to each input row and passes the
+// row on.
+type Remove struct {
+	child Operator
+	w     TxWriter
+	items []RemoveItem
+	row   Row
+	err   error
+}
+
+func NewRemove(child Operator, w TxWriter, items []RemoveItem) *Remove {
+	return &Remove{child: child, w: w, items: items}
+}
+
+func (r *Remove) Next() bool {
+	if r.err != nil || !r.child.Next() {
+		return false
+	}
+	row := r.child.Row()
+	for _, it := range r.items {
+		if err := r.apply(it, row); err != nil {
+			r.err = err
+			return false
+		}
+	}
+	r.row = row
+	return true
+}
+
+func (r *Remove) apply(it RemoveItem, row Row) error {
+	vid, ok, err := writeTarget("REMOVE", it.Var, row)
+	if err != nil || !ok {
+		return err
+	}
+	switch {
+	case it.Kind == RemoveLabels:
+		if len(it.Labels) == 0 {
+			return nil
+		}
+		return r.w.RemoveLabels(vid, it.Labels)
+	case it.Absent:
+		return nil
+	default:
+		return r.w.RemoveProp(vid, it.Prop)
+	}
+}
+
+func (r *Remove) Row() Row { return r.row }
+func (r *Remove) Err() error {
+	if r.err != nil {
+		return r.err
+	}
+	return r.child.Err()
+}
+func (r *Remove) Close() { r.child.Close() }
+
+// Delete removes the nodes and relationships its expressions name, for
+// every input row, then passes the rows on.
+//
+// It runs its whole input before handing on a row: a plain DELETE of a
+// node is checked for relationships once the clause is done with every
+// row, as Neo4j checks it when the statement is done, so the idiom
+// `MATCH (n)-[r]->() DELETE r, n` works for a node with several
+// relationships. Relationships and DETACH deletes happen row by row.
+type Delete struct {
+	child  Operator
+	w      TxWriter
+	exprs  []ValueFunc
+	detach bool
+	rows   []Row
+	pos    int
+	done   bool
+	row    Row
+	err    error
+}
+
+func NewDelete(child Operator, w TxWriter, exprs []ValueFunc, detach bool) *Delete {
+	return &Delete{child: child, w: w, exprs: exprs, detach: detach}
+}
+
+func (d *Delete) Next() bool {
+	if !d.done {
+		d.done = true
+		d.err = d.run()
+	}
+	if d.err != nil || d.pos >= len(d.rows) {
+		return false
+	}
+	d.row = d.rows[d.pos]
+	d.rows[d.pos] = nil
+	d.pos++
+	return true
+}
+
+func (d *Delete) run() error {
+	var vertices []uint64 // plain deletes, made when every row is seen
+	for d.child.Next() {
+		row := d.child.Row().clone()
+		for _, e := range d.exprs {
+			v, err := e(row)
+			if err != nil {
+				return err
+			}
+			if v.IsNull() {
+				continue
+			}
+			if edge, ok := v.AsEdge(); ok {
+				if err := d.w.DeleteEdge(edge); err != nil {
+					return err
+				}
+				continue
+			}
+			vid, ok := v.AsVID()
+			if !ok {
+				return fmt.Errorf("exec: DELETE expects a node or a relationship, got %v", v)
+			}
+			if d.detach {
+				if err := d.w.DeleteVertex(vid, true); err != nil {
+					return err
+				}
+				continue
+			}
+			vertices = append(vertices, vid)
+		}
+		d.rows = append(d.rows, row)
+	}
+	if err := d.child.Err(); err != nil {
+		return err
+	}
+	for _, vid := range vertices {
+		if err := d.w.DeleteVertex(vid, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Delete) Row() Row   { return d.row }
+func (d *Delete) Err() error { return d.err }
+func (d *Delete) Close()     { d.child.Close() }

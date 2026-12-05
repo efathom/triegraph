@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -309,6 +310,375 @@ func TestAStatementDoesNotSeeItsOwnWritesMidExpansion(t *testing.T) {
 		rows := query(t, n, "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN count(r)")
 		if len(rows) != 1 || rows[0][0] != int64(2) {
 			t.Fatalf("edges = %v, want 2", rows)
+		}
+	})
+}
+
+// txQueryP runs one parameterised statement in tx and drains it.
+func txQueryP(t *testing.T, tx *LocalTx, q string, params map[string]any) [][]any {
+	t.Helper()
+	res, err := tx.Run(context.Background(), q, params)
+	return drain(t, res, err)
+}
+
+// txQueryErr runs one statement in tx and returns its failure, whether it
+// fails to plan or while its rows are pulled.
+func txQueryErr(tx *LocalTx, q string) error {
+	res, err := tx.Run(context.Background(), q, nil)
+	if err != nil {
+		return err
+	}
+	defer res.Close()
+	for res.Next() {
+	}
+	return res.Err()
+}
+
+// countPrefix counts the committed rows under one tag of the partition.
+func countPrefix(t *testing.T, n *Node, tag kv.Tag) int {
+	t.Helper()
+	c := 0
+	if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(kv.PartitionTagPrefix(n.PID(), tag), func(_, _ []byte) error {
+			c++
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func labelCard(t *testing.T, n *Node, label string) uint64 {
+	t.Helper()
+	id, ok := n.Catalog().LabelID(label)
+	if !ok {
+		return 0
+	}
+	return counter(t, n, kv.LabelCardinalityKey(n.PID(), id))
+}
+
+func edgeCount(t *testing.T, n *Node, etype string) uint64 {
+	t.Helper()
+	id, ok := n.Catalog().EdgeTypeID(etype)
+	if !ok {
+		return 0
+	}
+	return counter(t, n, kv.EdgeTypeCountKey(n.PID(), id))
+}
+
+func TestSetPropertyMapAndPlusMap(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:M {a: 1, b: 2})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:M) SET n += {b: 3, c: 4}")
+		rows := txQuery(t, tx, "MATCH (n:M) RETURN n.a, n.b, n.c")
+		if len(rows) != 1 || rows[0][0] != int64(1) || rows[0][1] != int64(3) || rows[0][2] != int64(4) {
+			t.Fatalf("after +=: rows = %v, want [[1 3 4]]", rows)
+		}
+		txQuery(t, tx, "MATCH (n:M) SET n = {c: 5, d: 6}")
+		commit(t, tx)
+		rows = query(t, n, "MATCH (n:M) RETURN n.a, n.b, n.c, n.d")
+		if len(rows) != 1 || rows[0][0] != nil || rows[0][1] != nil || rows[0][2] != int64(5) || rows[0][3] != int64(6) {
+			t.Fatalf("after =: rows = %v, want [[<nil> <nil> 5 6]]", rows)
+		}
+		if got := countPrefix(t, n, kv.TagVertexProp); got != 2 {
+			t.Fatalf("property rows = %d, want 2", got)
+		}
+
+		// A map parameter, whose names are known only when it runs.
+		tx = begin(t, n)
+		txQueryP(t, tx, "MATCH (n:M) SET n = $m", map[string]any{"m": map[string]any{"e": int64(7), "fresh": "x"}})
+		txQueryP(t, tx, "MATCH (n:M) SET n += $m", map[string]any{"m": map[string]any{"g": int64(8)}})
+		commit(t, tx)
+		rows = query(t, n, "MATCH (n:M) RETURN n.c, n.d, n.e, n.fresh, n.g")
+		if len(rows) != 1 || rows[0][0] != nil || rows[0][1] != nil || rows[0][2] != int64(7) ||
+			rows[0][3] != "x" || rows[0][4] != int64(8) {
+			t.Fatalf("after $m: rows = %v, want [[<nil> <nil> 7 x 8]]", rows)
+		}
+	})
+}
+
+func TestSetNullRemovesTheProperty(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:N {a: 1, b: 2, c: 3, d: 4})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:N) SET n.a = null")
+		txQuery(t, tx, "MATCH (n:N) SET n += {b: null}")
+		txQuery(t, tx, "MATCH (n:N) REMOVE n.c")
+		commit(t, tx)
+		rows := query(t, n, "MATCH (n:N) RETURN n.a, n.b, n.c, n.d")
+		if len(rows) != 1 || rows[0][0] != nil || rows[0][1] != nil || rows[0][2] != nil || rows[0][3] != int64(4) {
+			t.Fatalf("rows = %v, want [[<nil> <nil> <nil> 4]]", rows)
+		}
+		// Removed, not stored as null.
+		if got := countPrefix(t, n, kv.TagVertexProp); got != 1 {
+			t.Fatalf("property rows = %d, want 1", got)
+		}
+	})
+}
+
+func TestSetAndRemoveLabels(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:A {k: 1}), (:A {k: 2})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:A) SET n:B:C")
+		txQuery(t, tx, "MATCH (n:A) SET n:B") // already there: counted once
+		commit(t, tx)
+		agree := func(label string, want int64) {
+			t.Helper()
+			scan := query(t, n, "MATCH (n:"+label+") RETURN count(n)")
+			check := query(t, n, "MATCH (n) WHERE n:"+label+" RETURN count(n)")
+			if scan[0][0] != want || check[0][0] != want || labelCard(t, n, label) != uint64(want) {
+				t.Fatalf("%s: scan %v, label check %v, cardinality %d; want %d",
+					label, scan, check, labelCard(t, n, label), want)
+			}
+		}
+		agree("A", 2)
+		agree("B", 2)
+		agree("C", 2)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:A) WHERE n.k = 1 REMOVE n:A, n:C")
+		txQuery(t, tx, "MATCH (n:B) REMOVE n:Nope") // a label nobody has
+		commit(t, tx)
+		agree("A", 1)
+		agree("B", 2)
+		agree("C", 1)
+
+		// A rollback changes no counter.
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:B) SET n:D REMOVE n:B")
+		if err := tx.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		agree("B", 2)
+		agree("D", 0)
+	})
+}
+
+func TestDeleteANodeWithRelationshipsFails(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		// The lone node is deletable, and is matched first: a partial
+		// delete would remove it before the connected pair refuses.
+		txQuery(t, tx, "CREATE (:X {k: 0})")
+		txQuery(t, tx, "CREATE (:X {k: 1})-[:R]->(:X {k: 2})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		err := txQueryErr(tx, "MATCH (n:X) DELETE n")
+		if !errors.Is(err, exec.ErrVertexHasEdges) {
+			t.Fatalf("err = %v, want ErrVertexHasEdges", err)
+		}
+		if err := tx.Commit(context.Background()); err == nil {
+			t.Fatal("a commit after the failed DELETE succeeded")
+		}
+		if rows := query(t, n, "MATCH (n:X) RETURN count(n)"); rows[0][0] != int64(3) {
+			t.Fatalf("nodes = %v, want 3", rows)
+		}
+		if rows := query(t, n, "MATCH (:X)-[r:R]->(:X) RETURN count(r)"); rows[0][0] != int64(1) {
+			t.Fatalf("edges = %v, want 1", rows)
+		}
+		if c := labelCard(t, n, "X"); c != 3 {
+			t.Fatalf("cardinality = %d, want 3", c)
+		}
+		if got := countPrefix(t, n, kv.TagVertexStub); got != 3 {
+			t.Fatalf("stubs = %d, want 3", got)
+		}
+	})
+}
+
+// Neo4j checks a deleted node's relationships when the statement is done
+// with it, so the idiom that deletes a node's relationships and the node in
+// one clause works even when the node has several.
+func TestDeletingANodeAndItsRelationshipsInOneClause(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (a:F)-[:R]->(:G), (a)-[:R]->(:G)")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (a:F)-[r]->() DELETE a, r")
+		commit(t, tx)
+		if rows := query(t, n, "MATCH (n) RETURN count(n)"); rows[0][0] != int64(2) {
+			t.Fatalf("nodes = %v, want the 2 G", rows)
+		}
+		if c := edgeCount(t, n, "R"); c != 0 {
+			t.Fatalf("R count = %d, want 0", c)
+		}
+	})
+}
+
+func TestDetachDeleteRemovesBothHalvesOfEveryEdge(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (a:D {k: 1})-[:R]->(b:D {k: 2}), (b)-[:R]->(a), (a)-[:R]->(a), (:D {k: 3})-[:S]->(a)")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:D) WHERE n.k = 1 DETACH DELETE n")
+		commit(t, tx)
+		if got := countPrefix(t, n, kv.TagAdjOut); got != 0 {
+			t.Fatalf("adjacency-out rows = %d, want 0", got)
+		}
+		if got := countPrefix(t, n, kv.TagAdjIn); got != 0 {
+			t.Fatalf("adjacency-in rows = %d, want 0", got)
+		}
+		if rows := query(t, n, "MATCH (n:D) RETURN n.k ORDER BY n.k"); len(rows) != 2 || rows[0][0] != int64(2) || rows[1][0] != int64(3) {
+			t.Fatalf("nodes = %v, want [[2] [3]]", rows)
+		}
+		if r, s, d := edgeCount(t, n, "R"), edgeCount(t, n, "S"), labelCard(t, n, "D"); r != 0 || s != 0 || d != 2 {
+			t.Fatalf("R = %d, S = %d, D = %d; want 0, 0, 2", r, s, d)
+		}
+	})
+}
+
+func TestDeleteARelationship(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (a:E {k: 1})-[:R {w: 1}]->(b:E {k: 2}), (a)-[:R {w: 2}]->(b)")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (:E)-[r:R]->(:E) WHERE r.w = 1 DELETE r")
+		commit(t, tx)
+		if rows := query(t, n, "MATCH (:E)-[r:R]->(:E) RETURN r.w"); len(rows) != 1 || rows[0][0] != int64(2) {
+			t.Fatalf("out: rows = %v, want [[2]]", rows)
+		}
+		if rows := query(t, n, "MATCH (b:E)<-[r:R]-(:E) RETURN b.k"); len(rows) != 1 || rows[0][0] != int64(2) {
+			t.Fatalf("in: rows = %v, want [[2]]", rows)
+		}
+		if c := edgeCount(t, n, "R"); c != 1 {
+			t.Fatalf("R count = %d, want 1", c)
+		}
+
+		// Unlabelled, untyped: every relationship, and the nodes stay.
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH ()-[r]->() DELETE r")
+		commit(t, tx)
+		if got := countPrefix(t, n, kv.TagAdjOut) + countPrefix(t, n, kv.TagAdjIn); got != 0 {
+			t.Fatalf("adjacency rows = %d, want 0", got)
+		}
+		if rows := query(t, n, "MATCH (n:E) RETURN count(n)"); rows[0][0] != int64(2) {
+			t.Fatalf("nodes = %v, want 2", rows)
+		}
+	})
+}
+
+func TestIncrementInOneStatementReadsBeforeWriting(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:C {x: 0}), (:C {x: 10}), (:C {x: 20})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:C) SET n.x = n.x + 1")
+		commit(t, tx)
+		rows := query(t, n, "MATCH (n:C) RETURN n.x ORDER BY n.x")
+		if len(rows) != 3 || rows[0][0] != int64(1) || rows[1][0] != int64(11) || rows[2][0] != int64(21) {
+			t.Fatalf("rows = %v, want [[1] [11] [21]]", rows)
+		}
+	})
+}
+
+// The ext-id dictionary follows the vertex: a deleted vertex leaves no
+// mapping (or `MATCH (n:L {id: k})` would find it, and the id could never be
+// reused), and SET/REMOVE of the id or of a label move it.
+func TestWritesKeepTheExternalIDDictionaryExact(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		count := func(q string) int64 {
+			t.Helper()
+			return query(t, n, q)[0][0].(int64)
+		}
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:P {id: 7})-[:R]->(:P {id: 8})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:P {id: 7}) DETACH DELETE n")
+		txQuery(t, tx, "MATCH (n:P {id: 8}) DELETE n")
+		commit(t, tx)
+		if got := countPrefix(t, n, kv.TagExtID); got != 0 {
+			t.Fatalf("ext-id rows after delete = %d, want 0", got)
+		}
+		if c := count("MATCH (n:P {id: 7}) RETURN count(n)"); c != 0 {
+			t.Fatalf("seek on a deleted id found %d", c)
+		}
+		tx = begin(t, n)
+		txQuery(t, tx, "CREATE (:P {id: 7})") // the id is free again
+		commit(t, tx)
+
+		// SET moves the mapping; a duplicate is refused.
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:P {id: 7}) SET n.id = 9")
+		commit(t, tx)
+		if a, b := count("MATCH (n:P {id: 7}) RETURN count(n)"), count("MATCH (n:P {id: 9}) RETURN count(n)"); a != 0 || b != 1 {
+			t.Fatalf("after SET: id 7 finds %d, id 9 finds %d; want 0, 1", a, b)
+		}
+		tx = begin(t, n)
+		txQuery(t, tx, "CREATE (:P {id: 5})")
+		commit(t, tx)
+		tx = begin(t, n)
+		if err := txQueryErr(tx, "MATCH (n:P {id: 9}) SET n.id = 5"); !errors.Is(err, ErrDuplicateExternalID) {
+			t.Fatalf("SET to a taken id: err = %v, want ErrDuplicateExternalID", err)
+		}
+		_ = tx.Rollback(context.Background())
+
+		// A label added carries the id into its dictionary; one removed
+		// takes it out. REMOVE of the id drops every mapping.
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:P {id: 9}) SET n:Q")
+		commit(t, tx)
+		if c := count("MATCH (n:Q {id: 9}) RETURN count(n)"); c != 1 {
+			t.Fatalf("after SET n:Q: seek finds %d, want 1", c)
+		}
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:Q {id: 9}) REMOVE n:P")
+		commit(t, tx)
+		if c := count("MATCH (n:P {id: 9}) RETURN count(n)"); c != 0 {
+			t.Fatalf("after REMOVE n:P: seek finds %d, want 0", c)
+		}
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH (n:Q {id: 9}) REMOVE n.id")
+		commit(t, tx)
+		if got := countPrefix(t, n, kv.TagExtID); got != 1 { // only P 5
+			t.Fatalf("ext-id rows = %d, want 1", got)
+		}
+	})
+}
+
+// SET and REMOVE of a relationship property are outside this milestone's
+// scope; they are refused by name rather than ignored.
+func TestSetOnARelationshipIsRefused(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:E)-[:R {w: 1}]->(:E)")
+		commit(t, tx)
+		for _, q := range []string{
+			"MATCH ()-[r:R]->() SET r.w = 2",
+			"MATCH ()-[r:R]->() SET r += {w: 2}",
+			"MATCH ()-[r:R]->() REMOVE r.w",
+			"MATCH ()-[r:R]->() WITH r AS x SET x.w = 2",
+		} {
+			tx := begin(t, n)
+			err := txQueryErr(tx, q)
+			if err == nil || !strings.Contains(err.Error(), "relationship") {
+				t.Errorf("%s: err = %v, want a refusal naming relationships", q, err)
+			}
+			_ = tx.Rollback(context.Background())
+		}
+		if rows := query(t, n, "MATCH ()-[r:R]->() RETURN r.w"); len(rows) != 1 || rows[0][0] != int64(1) {
+			t.Fatalf("rows = %v, want [[1]]", rows)
 		}
 	})
 }

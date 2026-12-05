@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -381,6 +382,119 @@ func (t *LocalTx) putExtIDs(vid uint64, labels []uint16, props map[uint16]exec.V
 	return nil
 }
 
+// The ext-id dictionary holds (label, id) -> vid exactly for each label a
+// vertex carries while its external-id property is an integer. Every write
+// that changes either side keeps it so: a stale entry would make
+// `MATCH (n:L {id: k})` find a vertex that was deleted, relabelled or
+// renumbered, and keep the id from being used again.
+
+// extIDOf is vid's integer external id, if it has one.
+func (t *LocalTx) extIDOf(vid uint64) (uint64, bool, error) {
+	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
+	if !ok {
+		return 0, false, nil
+	}
+	v, err := t.read.Get(kv.VertexPropKey(t.n.pid, vid, extProp))
+	if errors.Is(err, kv.ErrNotFound) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	val, err := exec.DecodeValue(v)
+	if err != nil {
+		return 0, false, err
+	}
+	ext, isInt := val.AsInt()
+	return uint64(ext), isInt, nil
+}
+
+// checkExtID refuses ext under label l when another vertex holds it.
+func (t *LocalTx) checkExtID(l uint16, ext, vid uint64) error {
+	holder, taken, err := t.read.LookupExtID(t.n.pid, l, ext)
+	if err != nil {
+		return err
+	}
+	if taken && holder != vid {
+		return fmt.Errorf("server: external id %d is already used by another %s: %w",
+			ext, t.n.cat.LabelName(l), ErrDuplicateExternalID)
+	}
+	return nil
+}
+
+// dropExtID removes vid's entry for ext under l (only vid's: the entry is
+// the dictionary's, and another vertex may hold it).
+func (t *LocalTx) dropExtID(l uint16, ext, vid uint64) error {
+	holder, taken, err := t.read.LookupExtID(t.n.pid, l, ext)
+	if err != nil {
+		return err
+	}
+	if taken && holder == vid {
+		t.buf.del(kv.ExtIDKey(t.n.pid, l, ext))
+	}
+	return nil
+}
+
+// vertexLabels lists the labels vid carries in the transaction's view.
+func (t *LocalTx) vertexLabels(vid uint64) ([]uint16, error) {
+	cands, err := t.labelCandidates()
+	if err != nil {
+		return nil, err
+	}
+	var out []uint16
+	for _, l := range cands {
+		ok, err := t.has(kv.LabelIndexKey(t.n.pid, l, vid))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// moveExtID updates the dictionary for prop on vid becoming v (Null: being
+// removed), before the property row is written. It does nothing unless
+// prop is the external id. A new id another vertex holds is refused before
+// anything is buffered.
+func (t *LocalTx) moveExtID(vid uint64, prop uint16, v exec.Value) error {
+	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
+	if !ok || prop != extProp {
+		return nil
+	}
+	old, hadOld, err := t.extIDOf(vid)
+	if err != nil {
+		return err
+	}
+	next, hasNext := v.AsInt()
+	if hadOld && hasNext && old == uint64(next) {
+		return nil
+	}
+	labels, err := t.vertexLabels(vid)
+	if err != nil {
+		return err
+	}
+	if hasNext {
+		for _, l := range labels {
+			if err := t.checkExtID(l, uint64(next), vid); err != nil {
+				return err
+			}
+		}
+	}
+	for _, l := range labels {
+		if hadOld {
+			if err := t.dropExtID(l, old, vid); err != nil {
+				return err
+			}
+		}
+		if hasNext {
+			t.buf.set(kv.ExtIDKey(t.n.pid, l, uint64(next)), binary.BigEndian.AppendUint64(nil, vid))
+		}
+	}
+	return nil
+}
+
 func (t *LocalTx) setProp(vid uint64, prop uint16, v exec.Value) error {
 	if v.IsNull() {
 		return t.removeProp(vid, prop)
@@ -392,6 +506,9 @@ func (t *LocalTx) setProp(vid uint64, prop uint16, v exec.Value) error {
 		return err
 	}
 	if err := t.depend(vid); err != nil {
+		return err
+	}
+	if err := t.moveExtID(vid, prop, v); err != nil {
 		return err
 	}
 	t.buf.set(kv.VertexPropKey(t.n.pid, vid, prop), exec.EncodeValue(v))
@@ -409,6 +526,9 @@ func (t *LocalTx) removeProp(vid uint64, prop uint16) error {
 	if ok, err := t.has(key); err != nil || !ok {
 		return err
 	}
+	if err := t.moveExtID(vid, prop, exec.Null()); err != nil {
+		return err
+	}
 	t.buf.del(key)
 	return nil
 }
@@ -420,15 +540,34 @@ func (t *LocalTx) addLabels(vid uint64, labels []uint16) error {
 	if err := t.depend(vid); err != nil {
 		return err
 	}
+	var added []uint16
 	for _, l := range labels {
-		key := kv.LabelIndexKey(t.n.pid, l, vid)
-		ok, err := t.has(key)
+		ok, err := t.has(kv.LabelIndexKey(t.n.pid, l, vid))
 		if err != nil {
 			return err
 		}
-		if !ok {
-			t.buf.set(key, nil)
-			t.buf.add(kv.LabelCardinalityKey(t.n.pid, l), 1)
+		if !ok && !slices.Contains(added, l) {
+			added = append(added, l)
+		}
+	}
+	// The external id joins each new label's dictionary, refused before
+	// anything is buffered if another vertex holds it there.
+	ext, hasExt, err := t.extIDOf(vid)
+	if err != nil {
+		return err
+	}
+	if hasExt {
+		for _, l := range added {
+			if err := t.checkExtID(l, ext, vid); err != nil {
+				return err
+			}
+		}
+	}
+	for _, l := range added {
+		t.buf.set(kv.LabelIndexKey(t.n.pid, l, vid), nil)
+		t.buf.add(kv.LabelCardinalityKey(t.n.pid, l), 1)
+		if hasExt {
+			t.buf.set(kv.ExtIDKey(t.n.pid, l, ext), binary.BigEndian.AppendUint64(nil, vid))
 		}
 	}
 	return nil
@@ -441,6 +580,10 @@ func (t *LocalTx) removeLabels(vid uint64, labels []uint16) error {
 	if err := t.depend(vid); err != nil {
 		return err
 	}
+	ext, hasExt, err := t.extIDOf(vid)
+	if err != nil {
+		return err
+	}
 	for _, l := range labels {
 		key := kv.LabelIndexKey(t.n.pid, l, vid)
 		ok, err := t.has(key)
@@ -450,6 +593,11 @@ func (t *LocalTx) removeLabels(vid uint64, labels []uint16) error {
 		if ok {
 			t.buf.del(key)
 			t.buf.add(kv.LabelCardinalityKey(t.n.pid, l), -1)
+			if hasExt {
+				if err := t.dropExtID(l, ext, vid); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

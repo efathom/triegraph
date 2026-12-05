@@ -46,7 +46,31 @@ type EagerOp struct{ Input Node }
 // and returns no rows.
 type EmptyResultOp struct{ Input Node }
 
+// SetOp applies SET items to each input row. Like CreateOp it keeps
+// names; Compile resolves them.
+type SetOp struct {
+	Input Node
+	Items []cypher.SetItem
+}
+
+// RemoveOp applies REMOVE items to each input row.
+type RemoveOp struct {
+	Input Node
+	Items []cypher.RemoveItem
+}
+
+// DeleteOp deletes the nodes and relationships its expressions name, for
+// each input row; see exec.Delete.
+type DeleteOp struct {
+	Input  Node
+	Exprs  []cypher.Expr
+	Detach bool
+}
+
 func (n *CreateOp) children() []Node      { return optional(n.Input) }
+func (n *SetOp) children() []Node         { return optional(n.Input) }
+func (n *RemoveOp) children() []Node      { return optional(n.Input) }
+func (n *DeleteOp) children() []Node      { return optional(n.Input) }
 func (n *EagerOp) children() []Node       { return optional(n.Input) }
 func (n *EmptyResultOp) children() []Node { return optional(n.Input) }
 
@@ -61,6 +85,14 @@ func optional(in Node) []Node {
 
 func (n *CreateOp) String() string {
 	return fmt.Sprintf("Create(nodes=%d, rels=%d)", len(n.Nodes), len(n.Rels))
+}
+func (n *SetOp) String() string    { return fmt.Sprintf("Set(items=%d)", len(n.Items)) }
+func (n *RemoveOp) String() string { return fmt.Sprintf("Remove(items=%d)", len(n.Items)) }
+func (n *DeleteOp) String() string {
+	if n.Detach {
+		return fmt.Sprintf("DetachDelete(exprs=%d)", len(n.Exprs))
+	}
+	return fmt.Sprintf("Delete(exprs=%d)", len(n.Exprs))
 }
 func (n *EagerOp) String() string       { return "Eager" }
 func (n *EmptyResultOp) String() string { return "EmptyResult" }
@@ -79,7 +111,7 @@ func isReadingClause(c cypher.Clause) bool {
 // returns no rows.
 func isWriteClause(c cypher.Clause) bool {
 	switch c.(type) {
-	case *cypher.Create:
+	case *cypher.Create, *cypher.Set, *cypher.Remove, *cypher.Delete:
 		return true
 	}
 	return false
@@ -149,6 +181,7 @@ func (b *builder) create(in Node, c *cypher.Create) (Node, error) {
 				}
 				if r.Variable != "" {
 					local[r.Variable] = true
+					b.rels[r.Variable] = true
 				}
 				op.Rels = append(op.Rels, CreateRelSpec{
 					Var: r.Variable, From: from, To: to, Type: r.Types[0], Props: r.Props,
@@ -240,4 +273,229 @@ func propsFunc(m map[string]cypher.Expr, env Env) (exec.PropsFunc, error) {
 		}
 		return out, nil
 	}, nil
+}
+
+// writeVar checks the variable a SET or REMOVE item writes: bound, and not
+// a relationship (relationship properties are not writable in this
+// milestone; see the M5-1 spec's goals).
+func (b *builder) writeVar(clause, v string) error {
+	switch {
+	case !b.bound[v]:
+		return fmt.Errorf("plan: %s: variable %q is not defined", clause, v)
+	case b.rels[v]:
+		return fmt.Errorf(
+			"plan: %s on a relationship (%q) is not supported yet; only node properties and labels can be written", clause, v)
+	}
+	return nil
+}
+
+// propVar is the variable a property item writes, `v` in `v.p`.
+func propVar(clause string, p *cypher.Property) (string, error) {
+	v, ok := p.Base.(*cypher.Variable)
+	if !ok {
+		return "", fmt.Errorf("plan: %s needs a variable's property, got %s", clause, exprName(p.Base, 0))
+	}
+	return v.Name, nil
+}
+
+// set lowers a SET clause.
+func (b *builder) set(in Node, c *cypher.Set) (Node, error) {
+	for _, it := range c.Items {
+		v := it.Var
+		if it.Kind == cypher.SetProp {
+			var err error
+			if v, err = propVar("SET", it.Prop); err != nil {
+				return nil, err
+			}
+		}
+		if err := b.writeVar("SET", v); err != nil {
+			return nil, err
+		}
+		if it.Kind == cypher.SetVar {
+			switch it.Value.(type) {
+			case *cypher.MapLit, *cypher.Parameter:
+			default:
+				return nil, fmt.Errorf(
+					"plan: SET %s = %s is not supported yet; use a map literal or a map parameter", v, exprName(it.Value, 0))
+			}
+		}
+	}
+	return &SetOp{Input: b.beforeWrite(in), Items: c.Items}, nil
+}
+
+// remove lowers a REMOVE clause.
+func (b *builder) remove(in Node, c *cypher.Remove) (Node, error) {
+	for _, it := range c.Items {
+		v := it.Var
+		if it.Kind == cypher.RemoveProp {
+			var err error
+			if v, err = propVar("REMOVE", it.Prop); err != nil {
+				return nil, err
+			}
+		}
+		if err := b.writeVar("REMOVE", v); err != nil {
+			return nil, err
+		}
+	}
+	return &RemoveOp{Input: b.beforeWrite(in), Items: c.Items}, nil
+}
+
+// delete lowers DELETE and DETACH DELETE.
+func (b *builder) delete(in Node, c *cypher.Delete) (Node, error) {
+	for _, e := range c.Exprs {
+		if v, ok := e.(*cypher.Variable); ok && !b.bound[v.Name] {
+			return nil, fmt.Errorf("plan: DELETE: variable %q is not defined", v.Name)
+		}
+	}
+	return &DeleteOp{Input: b.beforeWrite(in), Exprs: c.Exprs, Detach: c.Detach}, nil
+}
+
+// writeInput compiles a write clause's input, refusing a read-only
+// execution.
+func writeInput(clause string, in Node, env Env) (exec.Operator, error) {
+	if env.Writer == nil || env.Ensure == nil {
+		return nil, fmt.Errorf("plan: %s needs a write transaction", clause)
+	}
+	return Compile(in, env)
+}
+
+// compileSet lowers a SetOp, registering the names it writes.
+func compileSet(t *SetOp, env Env) (exec.Operator, error) {
+	in, err := writeInput("SET", t.Input, env)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (exec.Operator, error) {
+		in.Close()
+		return nil, err
+	}
+	items := make([]exec.SetItem, 0, len(t.Items))
+	for _, it := range t.Items {
+		switch it.Kind {
+		case cypher.SetProp:
+			id, err := env.Ensure.EnsureProp(it.Prop.Prop)
+			if err != nil {
+				return fail(err)
+			}
+			v, _ := propVar("SET", it.Prop)
+			val := it.Value
+			items = append(items, exec.SetItem{Kind: exec.SetProperty, Var: v, Prop: id,
+				Value: func(r exec.Row) (exec.Value, error) { return EvalExpr(val, r, env) }})
+		case cypher.SetVar:
+			m, err := setMapFunc(it.Var, it.Value, env)
+			if err != nil {
+				return fail(err)
+			}
+			kind := exec.ReplaceProperties
+			if it.Add {
+				kind = exec.MergeProperties
+			}
+			items = append(items, exec.SetItem{Kind: kind, Var: it.Var, Map: m})
+		case cypher.SetLabels:
+			ids := make([]uint16, 0, len(it.Labels))
+			for _, l := range it.Labels {
+				id, err := env.Ensure.EnsureLabel(l)
+				if err != nil {
+					return fail(err)
+				}
+				ids = append(ids, id)
+			}
+			items = append(items, exec.SetItem{Kind: exec.AddLabels, Var: it.Var, Labels: ids})
+		}
+	}
+	lister, _ := env.Props.(exec.VertexPropertyLister)
+	return exec.NewSet(in, env.Writer, lister, items), nil
+}
+
+// setMapFunc evaluates the map of `SET v = map` / `SET v += map` per row,
+// keeping nulls (they remove). A literal's names are registered now; a
+// parameter's are known only when it runs.
+func setMapFunc(v string, e cypher.Expr, env Env) (exec.PropsFunc, error) {
+	switch t := e.(type) {
+	case *cypher.MapLit:
+		ids := make([]uint16, len(t.Pairs))
+		for i, p := range t.Pairs {
+			id, err := env.Ensure.EnsureProp(p.Key)
+			if err != nil {
+				return nil, err
+			}
+			ids[i] = id
+		}
+		return func(row exec.Row) (map[uint16]exec.Value, error) {
+			out := make(map[uint16]exec.Value, len(ids))
+			for i, p := range t.Pairs {
+				val, err := EvalExpr(p.Val, row, env)
+				if err != nil {
+					return nil, err
+				}
+				out[ids[i]] = val
+			}
+			return out, nil
+		}, nil
+	case *cypher.Parameter:
+		return func(exec.Row) (map[uint16]exec.Value, error) {
+			raw, ok := env.Params[t.Name].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("exec: SET %s = $%s: parameter is %T, want a map", v, t.Name, env.Params[t.Name])
+			}
+			out := make(map[uint16]exec.Value, len(raw))
+			for k, x := range raw {
+				val := literalValue(x)
+				if val.IsNull() && x != nil {
+					return nil, fmt.Errorf("exec: SET %s = $%s: property %q is a %T, which cannot be stored", v, t.Name, k, x)
+				}
+				id, err := env.Ensure.EnsureProp(k)
+				if err != nil {
+					return nil, err
+				}
+				out[id] = val
+			}
+			return out, nil
+		}, nil
+	}
+	return nil, fmt.Errorf("plan: SET %s = %s is not supported yet; use a map literal or a map parameter", v, exprName(e, 0))
+}
+
+// compileRemove lowers a RemoveOp. Names no graph has used are nothing to
+// remove, so they are looked up, not registered.
+func compileRemove(t *RemoveOp, env Env) (exec.Operator, error) {
+	in, err := writeInput("REMOVE", t.Input, env)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]exec.RemoveItem, 0, len(t.Items))
+	for _, it := range t.Items {
+		switch it.Kind {
+		case cypher.RemoveProp:
+			v, _ := propVar("REMOVE", it.Prop)
+			id, ok := env.Cat.PropID(it.Prop.Prop)
+			items = append(items, exec.RemoveItem{Kind: exec.RemoveProperty, Var: v, Prop: id, Absent: !ok})
+		case cypher.RemoveLabel:
+			var ids []uint16
+			for _, l := range it.Labels {
+				if id, ok := env.Cat.LabelID(l); ok {
+					ids = append(ids, id)
+				}
+			}
+			items = append(items, exec.RemoveItem{Kind: exec.RemoveLabels, Var: it.Var, Labels: ids})
+		}
+	}
+	if err := catalogErr(env.Cat); err != nil {
+		in.Close()
+		return nil, err // "unknown" would be a guess
+	}
+	return exec.NewRemove(in, env.Writer, items), nil
+}
+
+// compileDelete lowers a DeleteOp.
+func compileDelete(t *DeleteOp, env Env) (exec.Operator, error) {
+	in, err := writeInput("DELETE", t.Input, env)
+	if err != nil {
+		return nil, err
+	}
+	exprs := make([]exec.ValueFunc, len(t.Exprs))
+	for i, e := range t.Exprs {
+		exprs[i] = func(r exec.Row) (exec.Value, error) { return EvalExpr(e, r, env) }
+	}
+	return exec.NewDelete(in, env.Writer, exprs, t.Detach), nil
 }
