@@ -115,7 +115,7 @@ func run() int {
 	// an in-memory store) is managed and takes Cypher write transactions;
 	// an existing directory keeps the mode it was created in.
 	inMemory := *dataDir == ""
-	managed, err := kv.ResolveMode(*dataDir, inMemory, nil, true)
+	managed, err := kv.ResolveMode(*dataDir, inMemory, nil, cluster.StoreMode(true))
 	if err != nil {
 		log.Printf("triegraphd: %v", err)
 		return 1

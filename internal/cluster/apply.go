@@ -195,11 +195,14 @@ func (n *Node) NewestAppliedTS(pid uint32) (uint64, error) {
 // (Recording the index instead would have to record L too, and then a
 // stale command would be indistinguishable from an accepted one.)
 //
-// A zero timestamp on a managed store is not judged here: it is a
-// programming error, refused by applyOps with its own message, and a
-// proposer must not read it as "take a fresh timestamp and retry".
+// It first checks that the proposer ran in this replica's mode (sameMode):
+// a mismatch fails the apply outright, never a stale verdict a proposer
+// would retry.
 func (n *Node) requireFresh(pid uint32, ts uint64) error {
-	if !n.data.Managed() || ts == 0 {
+	if err := n.sameMode(pid, ts); err != nil {
+		return err
+	}
+	if !n.data.Managed() {
 		return nil
 	}
 	l, err := n.newestTS(pid)
@@ -264,12 +267,12 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // reaching it.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	var err error
+	if err := n.sameMode(pid, storeTS); err != nil {
+		return err
+	}
 	switch {
 	case !n.data.Managed():
 		err = n.data.ApplyOps(ops)
-	case storeTS == 0:
-		return raftx.Reject(fmt.Errorf(
-			"cluster: partition %d: managed apply carries no store timestamp", pid))
 	case hasVersioned(ops):
 		err = n.data.ApplyOpsVersionsFirst(storeTS, ops)
 	default:
@@ -282,6 +285,30 @@ func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 		catalog.NoteWrites(n.data, ops)
 	}
 	return err
+}
+
+// ErrModeMismatch is a command or snapshot from a replica running in the
+// other store mode (managed_store) reaching this one. The replicas of a
+// partition must share one mode: a managed replica cannot land an
+// unmanaged proposer's rows (they carry no timestamp) and an unmanaged one
+// would land a managed proposer's rows unversioned. Either way they would
+// diverge, so the apply fails -- stopping this replica's group, loudly --
+// rather than reject the command (which the proposer applied) or land it.
+var ErrModeMismatch = errors.New("cluster: replicas of one partition run in different store modes (managed_store)")
+
+// sameMode checks a replicated command's store timestamp against this
+// replica's mode: a managed proposer always stamps one (commitTS), an
+// unmanaged one never does.
+func (n *Node) sameMode(pid uint32, storeTS uint64) error {
+	switch managed := n.data.Managed(); {
+	case managed && storeTS == 0:
+		return fmt.Errorf("%w: partition %d: this replica is managed and the command carries "+
+			"no store timestamp (an unmanaged proposer)", ErrModeMismatch, pid)
+	case !managed && storeTS != 0:
+		return fmt.Errorf("%w: partition %d: this replica is unmanaged and the command carries "+
+			"store timestamp %d (a managed proposer)", ErrModeMismatch, pid, storeTS)
+	}
+	return nil
 }
 
 // hasVersioned reports whether any op carries its own version.

@@ -69,9 +69,12 @@ type Config struct {
 	// able to read one moment rather than each partition's latest, and
 	// what Cypher write transactions commit at.
 	//
-	// Nil chooses (see managedByDefault): a NEW data directory is managed
-	// when a timestamp source exists -- PD, or exactly one partition -- and
-	// unmanaged otherwise. The choice is recorded in the directory's
+	// Nil chooses (see managedByDefault): on a node that is the whole
+	// cluster, a NEW data directory is managed when a timestamp source
+	// exists -- PD, or exactly one partition -- and unmanaged otherwise. A
+	// new directory on a node with peers has no default: it could be
+	// joining a cluster in either mode, so Open refuses it until this is
+	// set. The choice is recorded in the directory's
 	// kv.ModeFile marker at creation, and a reopen follows the marker; an
 	// explicit setting that contradicts it is refused. A directory holding
 	// data without a marker predates it and is unmanaged unless set.
@@ -152,12 +155,45 @@ type Config struct {
 // StoreMode is an explicit ManagedStore setting.
 func StoreMode(managed bool) *bool { return &managed }
 
-// managedByDefault is ManagedStore's default for a new data directory:
-// managed when commit timestamps have a source that orders them -- PD, or
-// a single partition, where the node's local counter has nothing to order
-// against (see commitTS).
-func (c Config) managedByDefault() bool {
-	return len(c.PD) > 0 || c.LinksPD || len(c.Partitions) == 1
+// managedByDefault is ManagedStore's default for a new data directory, or
+// nil when there is none this node can vouch for.
+//
+// The default is managed when commit timestamps have a source that orders
+// them -- PD, or a single partition, where the node's local counter has
+// nothing to order against (see commitTS) -- and unmanaged otherwise.
+//
+// But only a node that is the whole cluster may take it. Every replica of
+// a partition must run in one mode (applyOps and InstallSnapshot refuse a
+// command or snapshot from the other), and a new directory on a node with
+// peers cannot tell bootstrapping a new cluster from joining an existing
+// one -- a replacement replica of a cluster whose stores predate the mode
+// marker, say, which are unmanaged. Choosing from its own config would
+// bring it up in a mode its peers do not share. So it has no default, and
+// Open refuses it until managed_store is set.
+func (c Config) managedByDefault() *bool {
+	if !c.soleMember() {
+		return nil
+	}
+	return StoreMode(len(c.PD) > 0 || c.LinksPD || len(c.Partitions) == 1)
+}
+
+// soleMember reports whether this node is the cluster's only member: the
+// only peer, and the only voter of every partition, with no learners.
+func (c Config) soleMember() bool {
+	if len(c.Peers) > 1 {
+		return false
+	}
+	for _, p := range c.Partitions {
+		if len(p.Learners) > 0 {
+			return false
+		}
+		for _, v := range p.Voters {
+			if v != c.NodeID {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Validate rejects topologies that would produce a node which starts and

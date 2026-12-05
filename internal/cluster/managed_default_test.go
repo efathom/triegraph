@@ -9,6 +9,7 @@ import (
 
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 )
 
 // modeConfig is a one-node config over dataDir hosting parts partitions,
@@ -174,5 +175,121 @@ func TestCypherWritesOnUnmanagedAreRefusedByName(t *testing.T) {
 	m := newNode(t, func(c *Config) { c.ManagedStore = StoreMode(true) })
 	if err := m.WritesSupported(); err != nil {
 		t.Fatalf("WritesSupported on a managed store = %v", err)
+	}
+}
+
+// legacyDir is a data directory as a store created before the mode marker
+// left it: unmanaged data, no marker.
+func legacyDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := kv.Open(kv.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(x *kv.Txn) error { return x.Set([]byte("k"), []byte("v")) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A cluster whose stores predate the marker is unmanaged. A replacement
+// replica on an empty directory must not come up managed beside them: it
+// cannot tell joining them from bootstrapping, so with no explicit setting
+// it refuses to start, naming managed_store; set to the peers' mode it
+// opens in it.
+func TestAnEmptyDirectoryJoiningAnUnmarkedUnmanagedPeerSetNeverRunsManaged(t *testing.T) {
+	peers := map[uint64]string{1: "127.0.0.1:1", 2: "127.0.0.1:2", 3: "127.0.0.1:3"}
+	member := func(id uint64, dir string) Config {
+		return Config{
+			NodeID: id, Addr: "127.0.0.1:0", Peers: peers,
+			Partitions: map[uint32]Partition{1: {Voters: []uint64{1, 2, 3}}},
+			RaftDir:    t.TempDir(), DataDir: dir, TickMS: 5,
+			PD: map[uint64]string{1: "127.0.0.1:9"}, // a timestamp source: managed, were it alone
+		}
+	}
+	for _, id := range []uint64{1, 2} {
+		if openMode(t, member(id, legacyDir(t))) {
+			t.Fatalf("existing member %d reopened managed", id)
+		}
+	}
+
+	fresh := t.TempDir()
+	cfg := member(3, fresh)
+	n, err := Open(cfg)
+	if err == nil {
+		managed := n.Store().Managed()
+		_ = n.Close()
+		t.Fatalf("an empty directory joining peers opened (managed=%v), want a refusal", managed)
+	}
+	if !errors.Is(err, kv.ErrNoMode) || !strings.Contains(err.Error(), "managed_store") {
+		t.Fatalf("refusal = %v, want kv.ErrNoMode naming managed_store", err)
+	}
+	if _, err := os.Stat(filepath.Join(fresh, kv.ModeFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused directory was marked: %v", err)
+	}
+
+	cfg.LinksPD, cfg.PD = true, nil
+	cfg.ManagedStore = StoreMode(false)
+	if openMode(t, cfg) {
+		t.Fatal("an explicit unmanaged replacement opened managed")
+	}
+	if got := marker(t, fresh); got != "unmanaged" {
+		t.Fatalf("%s = %q, want unmanaged", kv.ModeFile, got)
+	}
+}
+
+// Where the two modes meet anyway -- a command or a snapshot from a
+// replica in the other mode -- the apply fails outright (stopping the
+// group), never a rejection the proposer does not share and never a
+// silent landing.
+func TestAModeMismatchFailsTheApplyLoudly(t *testing.T) {
+	managed := newNode(t, func(c *Config) { c.ManagedStore = StoreMode(true) })
+	unmanaged := newNode(t, func(c *Config) { c.ManagedStore = StoreMode(false) })
+	row := []byte("\x00\x00\x00\x01row")
+
+	check := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrModeMismatch) {
+			t.Fatalf("%s = %v, want ErrModeMismatch", what, err)
+		}
+		if raftx.IsRejection(err) {
+			t.Fatalf("%s is a rejection; a mismatch must fail the apply", what)
+		}
+		if !strings.Contains(err.Error(), "managed_store") {
+			t.Fatalf("%s = %v, does not name managed_store", what, err)
+		}
+	}
+	check("a managed replica applying an unstamped command", managed.requireFresh(1, 0))
+	check("a managed replica landing an unstamped batch",
+		managed.applyOps(1, 0, []kv.Op{{Key: row, Val: []byte("v")}}))
+	check("an unmanaged replica applying a stamped command", unmanaged.requireFresh(1, 42))
+	check("an unmanaged replica landing a stamped batch",
+		unmanaged.applyOps(1, 42, []kv.Op{{Key: row, Val: []byte("v")}}))
+
+	plain, err := encodeSnapshotBatch(1, []kv.Op{{Key: row, Val: []byte("v")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("a managed replica installing an unversioned snapshot", managed.InstallSnapshot(1, 10, plain))
+	versioned, err := encodeSnapshotBatch(1, []kv.Op{{Key: row, Val: []byte("v"), Version: 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("an unmanaged replica installing a versioned snapshot", unmanaged.InstallSnapshot(1, 10, versioned))
+
+	// And neither landed anything.
+	for name, n := range map[string]*Node{"managed": managed, "unmanaged": unmanaged} {
+		if err := n.Store().ViewAt(0, func(x *kv.Txn) error {
+			if _, err := x.Get(row); !errors.Is(err, kv.ErrNotFound) {
+				t.Errorf("%s replica holds the mismatched row: %v", name, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

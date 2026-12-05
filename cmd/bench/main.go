@@ -151,7 +151,7 @@ func load(args []string) int {
 		log.Print("--data is required: a load with no storage directory is discarded on exit")
 		return 2
 	}
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, Managed: *managed})
+	n, err := openForLoad(*data, *managed)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -185,11 +185,9 @@ func load(args []string) int {
 	}
 	fmt.Printf("loaded %d vertices, %d edges in %s (vertices %s, edges %s)\n",
 		rep.Vertices, rep.Edges, rep.Elapsed, rep.VertexTime.Round(time.Second), rep.EdgeTime.Round(time.Second))
-	if *managed {
-		if err := os.WriteFile(filepath.Join(*data, managedMarker), nil, 0o644); err != nil {
-			log.Printf("marking the store managed: %v", err)
-			return 1
-		}
+	if err := markLoaded(*data, *managed); err != nil {
+		log.Printf("marking the store's mode: %v", err)
+		return 1
 	}
 
 	// Build the Tier-1 snapshot here so the load's own cost is reported.
@@ -593,7 +591,10 @@ var interactive = []benchQuery{
 // tiered one. Every number this harness produced before this existed was
 // a cold-path number.
 func openForRead(dir string) (*server.Node, error) {
-	managed := storeIsManaged(dir)
+	managed, err := storeIsManaged(dir)
+	if err != nil {
+		return nil, err
+	}
 	n, err := server.Open(server.Options{Dir: dir, PID: 1, InMemory: dir == "", Managed: managed})
 	if err != nil {
 		return nil, err
@@ -633,17 +634,46 @@ func waitWalkTables(n *server.Node) error {
 // A managed and an unmanaged Badger directory are not interchangeable --
 // opening one as the other panics deep in Badger on the first read -- and
 // the caller of a read-only subcommand should not have to remember which
-// flag the load used. `load --managed` leaves a marker file; its presence
-// is the answer.
-func storeIsManaged(dir string) bool {
+// flag the load used. The directory's mode marker (kv.ModeFile, or the
+// MANAGED file loads wrote before it) is the answer, whoever created it:
+// this harness or triegraphd. No marker means unmanaged.
+func storeIsManaged(dir string) (bool, error) {
 	if dir == "" {
-		return false
+		return false, nil
 	}
-	_, err := os.Stat(filepath.Join(dir, managedMarker))
-	return err == nil
+	state, managed, err := kv.StoredMode(dir)
+	if err != nil {
+		return false, err
+	}
+	return state == kv.DirMarked && managed, nil
 }
 
-const managedMarker = "MANAGED"
+// openForLoad opens a directory to load into, in the mode the load asks
+// for. A new directory is marked before Badger opens it; one already
+// marked in the other mode is refused rather than loaded into.
+func openForLoad(dir string, managed bool) (*server.Node, error) {
+	m, err := kv.ResolveMode(dir, false, &managed, &managed)
+	if err != nil {
+		return nil, err
+	}
+	return server.Open(server.Options{Dir: dir, PID: 1, Managed: m})
+}
+
+// markLoaded records a loaded directory's mode: kv.ModeFile, which every
+// reader now consults, and for a managed load the MANAGED file older
+// binaries of this harness look for.
+func markLoaded(dir string, managed bool) error {
+	if err := kv.MarkMode(dir, managed); err != nil {
+		return err
+	}
+	if managed {
+		return os.WriteFile(filepath.Join(dir, managedMarker), nil, 0o644)
+	}
+	return nil
+}
+
+// managedMarker is kv.LegacyManagedFile, still written for older readers.
+const managedMarker = kv.LegacyManagedFile
 
 func query(args []string) int {
 	fs := flag.NewFlagSet("query", flag.ExitOnError)

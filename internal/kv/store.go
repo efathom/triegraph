@@ -156,6 +156,64 @@ func modeName(managed bool) string {
 	return "unmanaged"
 }
 
+// LegacyManagedFile is the marker `triegraph-bench load --managed` wrote
+// before ModeFile existed: present means managed. It is read as a ModeFile
+// saying "managed" wherever a directory's mode is looked up.
+const LegacyManagedFile = "MANAGED"
+
+// ErrNoMode is a new directory with neither an explicit mode nor a default
+// to take: nothing here can say which mode it must be created in.
+var ErrNoMode = errors.New("kv: a new data directory needs an explicit mode")
+
+// DirState is what a data directory says about its mode before it opens.
+type DirState int
+
+const (
+	// DirNew is absent or empty: its mode is still to be chosen.
+	DirNew DirState = iota
+	// DirMarked carries a ModeFile (or a LegacyManagedFile).
+	DirMarked
+	// DirLegacy holds data and no marker: it predates the marker.
+	DirLegacy
+)
+
+// StoredMode reads dir's mode without changing anything: whether it is new,
+// marked (and then managed says which mode) or legacy data without a
+// marker. A marker write that a crash interrupted leaves ModeFile+".tmp"
+// behind; it is ignored here, so the directory still reads as new.
+func StoredMode(dir string) (state DirState, managed bool, err error) {
+	path := filepath.Join(dir, ModeFile)
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		switch m := strings.TrimSpace(string(b)); m {
+		case "managed":
+			return DirMarked, true, nil
+		case "unmanaged":
+			return DirMarked, false, nil
+		default:
+			return 0, false, fmt.Errorf("kv: %s holds %q, want managed or unmanaged", path, m)
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return 0, false, fmt.Errorf("kv: read %s: %w", path, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, LegacyManagedFile)); err == nil {
+		return DirMarked, true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, false, fmt.Errorf("kv: read data directory: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, false, fmt.Errorf("kv: read data directory: %w", err)
+	}
+	for _, e := range entries {
+		if e.Name() != ModeFile+".tmp" {
+			return DirLegacy, false, nil
+		}
+	}
+	return DirNew, false, nil
+}
+
 // ResolveMode decides whether the store in dir opens managed, and on a new
 // directory records the decision in its ModeFile marker.
 //
@@ -163,68 +221,65 @@ func modeName(managed bool) string {
 // a directory's mode is fixed when it is created and the marker, not the
 // configuration, says what it is from then on:
 //
-//   - A new directory (absent, or empty) takes explicit if set and dflt
-//     otherwise, and is marked. The marker is written before Badger opens
-//     the directory, so a store never exists unmarked.
-//   - A marked directory takes its marker's mode. An explicit setting that
-//     contradicts it is refused, naming both.
+//   - A new directory (absent, or empty) takes explicit if set, else dflt,
+//     and is marked. The marker is written before Badger opens the
+//     directory, so a store never exists unmarked. With neither, the
+//     answer is ErrNoMode: the caller had no default it could vouch for.
+//   - A marked directory (ModeFile, or the bench's LegacyManagedFile)
+//     takes its marker's mode. An explicit setting that contradicts it is
+//     refused, naming both.
 //   - A directory holding data without a marker predates the marker: it is
 //     unmanaged unless explicit says otherwise, and is left unmarked, since
 //     nothing here can tell what Badger wrote into it.
 //
 // An in-memory store has no directory: explicit if set, else dflt.
-func ResolveMode(dir string, inMemory bool, explicit *bool, dflt bool) (bool, error) {
-	if inMemory || dir == "" {
-		if explicit != nil {
+func ResolveMode(dir string, inMemory bool, explicit, dflt *bool) (bool, error) {
+	choose := func() (bool, error) {
+		switch {
+		case explicit != nil:
 			return *explicit, nil
+		case dflt != nil:
+			return *dflt, nil
 		}
-		return dflt, nil
+		return false, ErrNoMode
 	}
-	path := filepath.Join(dir, ModeFile)
-	b, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		var marked bool
-		switch m := strings.TrimSpace(string(b)); m {
-		case "managed":
-			marked = true
-		case "unmanaged":
-		default:
-			return false, fmt.Errorf("kv: %s holds %q, want managed or unmanaged", path, m)
-		}
+	if inMemory || dir == "" {
+		return choose()
+	}
+	state, marked, err := StoredMode(dir)
+	if err != nil {
+		return false, err
+	}
+	switch state {
+	case DirMarked:
 		if explicit != nil && *explicit != marked {
 			return false, fmt.Errorf("kv: data directory %s is %s (its %s marker) and the configuration asks for %s; "+
 				"a directory's mode cannot change -- reload the data into a new directory to convert it",
 				dir, modeName(marked), ModeFile, modeName(*explicit))
 		}
 		return marked, nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return false, fmt.Errorf("kv: read %s: %w", path, err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("kv: read data directory: %w", err)
-	}
-	if len(entries) > 0 {
+	case DirLegacy:
 		if explicit != nil {
 			return *explicit, nil
 		}
 		return false, nil
 	}
-	managed := dflt
-	if explicit != nil {
-		managed = *explicit
+	managed, err := choose()
+	if err != nil {
+		return false, err
 	}
-	if err := writeModeFile(dir, managed); err != nil {
+	if err := MarkMode(dir, managed); err != nil {
 		return false, err
 	}
 	return managed, nil
 }
 
-// writeModeFile marks a new directory, durably: written aside, synced,
-// renamed into place, and the directory synced, so a crash leaves either
-// no marker in an empty directory or the whole marker.
-func writeModeFile(dir string, managed bool) error {
+// MarkMode writes dir's ModeFile, durably: written aside, synced, renamed
+// into place, and the directory synced, so a crash leaves either no marker
+// (perhaps a stray ModeFile+".tmp", which StoredMode ignores) or the whole
+// marker. ResolveMode marks a new directory; a loader marks the directory
+// it loaded in the mode it chose.
+func MarkMode(dir string, managed bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("kv: create data directory: %w", err)
 	}

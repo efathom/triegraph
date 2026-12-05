@@ -7,13 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"triegraph/internal/ogb"
-	"triegraph/internal/server"
 )
 
 // ogbCmd dispatches `bench ogb fetch|load`.
@@ -68,7 +66,7 @@ func ogbLoad(args []string) int {
 		log.Print("--input and --data are required")
 		return 2
 	}
-	n, err := server.Open(server.Options{Dir: *data, PID: 1, Managed: *managed})
+	n, err := openForLoad(*data, *managed)
 	if err != nil {
 		log.Printf("open: %v", err)
 		return 1
@@ -101,11 +99,9 @@ func ogbLoad(args []string) int {
 		rep.Vertices, rep.Edges, rep.Elapsed.Round(time.Second),
 		rep.VertexTime.Round(time.Second), rep.EdgeTime.Round(time.Second))
 	fmt.Printf("snapshot: %d out-edges in %s\n", rep.SnapshotEdges, rep.SnapshotTime.Round(time.Second))
-	if *managed {
-		if err := os.WriteFile(filepath.Join(*data, managedMarker), nil, 0o644); err != nil {
-			log.Printf("marking the store managed: %v", err)
-			return 1
-		}
+	if err := markLoaded(*data, *managed); err != nil {
+		log.Printf("marking the store's mode: %v", err)
+		return 1
 	}
 	return 0
 }

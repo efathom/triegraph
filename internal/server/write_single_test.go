@@ -1256,3 +1256,24 @@ func TestCypherWritesOnAnUnmanagedSingleNodeAreRefusedByName(t *testing.T) {
 		t.Fatalf("after the refused write: rows = %v, want [[0]]", rows)
 	}
 }
+
+// A read over Bolt on an unmanaged single node still answers: the session's
+// transaction (auto-commit, here) begins, reads and commits.
+func TestABoltReadOnAnUnmanagedSingleNodeSucceeds(t *testing.T) {
+	n, err := Open(Options{InMemory: true, PID: 1, Managed: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	ctx := context.Background()
+	tx, err := n.Begin(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runIn(t, tx, "MATCH (p) RETURN count(p)"); err != nil {
+		t.Fatalf("a Bolt read on an unmanaged store: %v", err)
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatalf("committing a read on an unmanaged store: %v", err)
+	}
+}

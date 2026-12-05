@@ -26,18 +26,26 @@ func TestAManagedWriteWithoutATimestampIsRefused(t *testing.T) {
 	}
 }
 
-// An unmanaged store ignores the field entirely, so nothing changes for a
-// cluster that has not opted in.
-func TestAnUnmanagedStoreIgnoresTheTimestamp(t *testing.T) {
+// An unmanaged replica never sees a timestamp from a proposer in its own
+// mode, so a command carrying one came from a managed proposer: landing
+// its rows unversioned would diverge from the replicas that versioned
+// them. The apply fails (ErrModeMismatch) and lands nothing.
+func TestAnUnmanagedStoreRefusesATimestampedCommand(t *testing.T) {
 	n := openUnmanagedNode(t)
-	if err := n.applyWrite(1, 1, &rpc.WriteBatch{
+	err := n.applyWrite(1, 1, &rpc.WriteBatch{
 		Pid: 1, CommitTs: 4242,
 		Ops: []*rpc.Op{{Key: kv.VertexStubKey(1, 7), Val: []byte("v")}},
-	}); err != nil {
-		t.Fatalf("an unmanaged store rejected a batch carrying a timestamp: %v", err)
+	})
+	if !errors.Is(err, ErrModeMismatch) {
+		t.Fatalf("an unmanaged store applying a batch carrying a timestamp = %v, want ErrModeMismatch", err)
 	}
-	if got := readKey(t, n, kv.VertexStubKey(1, 7)); string(got) != "v" {
-		t.Errorf("read back %q, want v", got)
+	if err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		if _, err := x.Get(kv.VertexStubKey(1, 7)); !errors.Is(err, kv.ErrNotFound) {
+			t.Errorf("the refused batch landed: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

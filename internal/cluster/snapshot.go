@@ -118,8 +118,12 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 			}
 		}
 		if top == 0 {
-			return fmt.Errorf("cluster: partition %d: managed snapshot carries no versions", pid)
+			return fmt.Errorf("%w: partition %d: this replica is managed and the snapshot carries "+
+				"no versions (an unmanaged sender)", ErrModeMismatch, pid)
 		}
+	} else if hasVersioned(ops) {
+		return fmt.Errorf("%w: partition %d: this replica is unmanaged and the snapshot carries "+
+			"versioned rows (a managed sender)", ErrModeMismatch, pid)
 	}
 	// Dropped only once the payload has been read and checked in full, so
 	// every refusal above leaves this replica's state as it was.

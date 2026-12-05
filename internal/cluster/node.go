@@ -151,6 +151,11 @@ func Open(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	managed, err := kv.ResolveMode(cfg.DataDir, false, cfg.ManagedStore, cfg.managedByDefault())
+	if errors.Is(err, kv.ErrNoMode) {
+		err = fmt.Errorf("%w: node %d has peers, so its new data directory %s may be joining a cluster "+
+			"in either mode; set managed_store to the mode of the cluster's existing stores "+
+			"(false for stores created before the store-mode marker)", err, cfg.NodeID, cfg.DataDir)
+	}
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("cluster: %w", err), n.raft.Close())
 	}
