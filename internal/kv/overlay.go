@@ -255,7 +255,10 @@ func (s *Store) BeginTxn() (*Txn, uint64, error) {
 // and every earlier commit. Unmanaged, it is one Badger Update, and
 // Badger's own conflict detection still applies on top (its ErrConflict
 // is the same sentinel).
-func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []VertexRead, counters map[string]int64) error {
+//
+// It returns the commit timestamp: managed, the tick the commit landed
+// at; unmanaged, where Badger keeps its own, zero.
+func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []VertexRead, counters map[string]int64) (uint64, error) {
 	body := func(x *Txn) error {
 		for _, k := range checkedKeys(ops, reads) {
 			ts, found, err := x.latestVersion(k)
@@ -308,15 +311,18 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []V
 	s.autoMu.Lock()
 	defer s.autoMu.Unlock()
 	if !s.managed {
-		return s.Update(body)
+		return 0, s.Update(body)
 	}
 	commitTS := s.autoTS.Add(1)
 	t := s.db.NewTransactionAt(math.MaxUint64, true)
 	defer t.Discard()
 	if err := body(&Txn{t: t, managed: true}); err != nil {
-		return err
+		return 0, err
 	}
-	return s.write(func() error { return t.CommitAt(commitTS, nil) })
+	if err := s.write(func() error { return t.CommitAt(commitTS, nil) }); err != nil {
+		return 0, err
+	}
+	return commitTS, nil
 }
 
 // VertexRead is a validated read of everything a vertex owns: its stub,

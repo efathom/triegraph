@@ -91,7 +91,7 @@ func (w *writeCluster) engine(t *testing.T, node uint64) *server.Distributed {
 
 func (w *writeCluster) begin(t *testing.T, node uint64) *server.ClusterTx {
 	t.Helper()
-	tx, err := w.engine(t, node).Begin(testCtx(t))
+	tx, err := w.engine(t, node).BeginTx(testCtx(t))
 	if err != nil {
 		t.Fatalf("begin on node %d: %v", node, err)
 	}
@@ -372,7 +372,7 @@ func TestNodeWriteChurnAndCypherDoNotLoseUpdates(t *testing.T) {
 		defer wg.Done()
 		d := w.engine(t, 1)
 		for i := 0; i < each; {
-			tx, err := d.Begin(ctx)
+			tx, err := d.BeginTx(ctx)
 			if err != nil {
 				errs <- err
 				return
@@ -444,7 +444,7 @@ func TestM5MergeBetweenBoundNodesOnTwoPartitions(t *testing.T) {
 func TestM5ATransactionPinsItsStartAgainstTheDiscard(t *testing.T) {
 	w := startWriteCluster(t)
 	d := w.engine(t, 1)
-	tx, err := d.Begin(testCtx(t))
+	tx, err := d.BeginTx(testCtx(t))
 	if err != nil {
 		t.Fatal(err)
 	}

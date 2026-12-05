@@ -31,11 +31,14 @@ import (
 // A LocalTx is used by one caller at a time, like the Bolt session that
 // owns it; a result must be read on the goroutine that ran it.
 type LocalTx struct {
-	n       *Node
-	startTS uint64
-	read    *kv.Txn
-	buf     *localBuffer
-	w       *txWrites
+	n        *Node
+	startTS  uint64
+	readOnly bool
+	// commitTS is what Commit landed at; see CommitTS.
+	commitTS uint64
+	read     *kv.Txn
+	buf      *localBuffer
+	w        *txWrites
 
 	mu      sync.Mutex
 	results []*opResult
@@ -50,7 +53,7 @@ type LocalTx struct {
 	failed error
 }
 
-// Begin starts a write transaction.
+// BeginTx starts a write transaction.
 //
 // Its snapshot is not registered with a safe point, and need not be: on a
 // node opened with Open nothing ever calls SetDiscardBelow (only
@@ -58,7 +61,10 @@ type LocalTx struct {
 // version under a live startTS is reclaimed. BeginTxn refuses a start below
 // the discard point regardless. Task 10's cluster transaction must pin its
 // startTS, as Distributed's queries do.
-func (n *Node) Begin(ctx context.Context) (*LocalTx, error) {
+func (n *Node) BeginTx(ctx context.Context) (*LocalTx, error) { return n.beginTx(ctx, false) }
+
+// beginTx starts a transaction; a read-only one refuses every write.
+func (n *Node) beginTx(ctx context.Context, readOnly bool) (*LocalTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -68,7 +74,7 @@ func (n *Node) Begin(ctx context.Context) (*LocalTx, error) {
 	}
 	buf := newLocalBuffer()
 	x.SetOverlay(buf)
-	t := &LocalTx{n: n, startTS: ts, read: x, buf: buf}
+	t := &LocalTx{n: n, startTS: ts, readOnly: readOnly, read: x, buf: buf}
 	t.w = &txWrites{s: t, cat: n.cat, live: t.live}
 	return t, nil
 }
@@ -98,16 +104,20 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 	src := exec.NewKVTxnCursorSource(t.read, n.pid, planEdgeTypes(lp))
 	props := exec.NewKVPropertySource(t.read, n.pid)
 	rd := n.cat.Reader()
-	op, err := plan.Compile(lp, plan.Env{
+	env := plan.Env{
 		Cursors: src,
 		Props:   props,
 		Labels:  exec.NewKVLabelSource(t.read, n.pid),
 		Txn:     t.read, PID: n.pid, Params: merged, Cat: rd,
 		Procedures: NewProcedureRunner(n, nil),
-		Writer:     t,
-		Ensure:     n.cat,
 		Ctx:        ctx,
-	})
+	}
+	if !t.readOnly {
+		// Without them a write clause fails to compile (exec.ErrReadOnly),
+		// before it registers a name.
+		env.Writer, env.Ensure = t, n.cat
+	}
+	op, err := plan.Compile(lp, env)
 	if rerr := rd.Err(); rerr != nil {
 		err = rerr
 	}
@@ -175,14 +185,26 @@ func (t *LocalTx) Commit(ctx context.Context) error {
 	if len(ops) == 0 {
 		return nil // read-only: nothing to land
 	}
-	if err := t.n.store.CommitTxn(t.startTS, ops, reads, vertices, counters); err != nil {
+	ts, err := t.n.store.CommitTxn(t.startTS, ops, reads, vertices, counters)
+	if err != nil {
 		if errors.Is(err, kv.ErrConflict) {
 			return fmt.Errorf("%w: %w", exec.ErrConflict, err)
 		}
 		return err
 	}
+	t.commitTS = ts
 	t.n.markDirty(t.touched)
 	return nil
+}
+
+// CommitTS is the timestamp a committed transaction landed at: the
+// snapshot it read, if it wrote nothing (or the store is unmanaged and
+// keeps its commit timestamps to itself).
+func (t *LocalTx) CommitTS() uint64 {
+	if t.commitTS != 0 {
+		return t.commitTS
+	}
+	return t.startTS
 }
 
 // Rollback abandons the transaction. Nothing was written, so there is

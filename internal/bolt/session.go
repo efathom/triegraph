@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
+
+	"triegraph/internal/exec"
+	"triegraph/internal/rpc"
 )
 
 // conn is one Bolt session: HELLO, then a RUN/PULL loop, optionally inside
@@ -19,10 +23,16 @@ type conn struct {
 	nc      net.Conn
 	version Version
 
-	res    Result // the streaming result of the last RUN
-	failed bool   // in FAILURE state: everything but RESET is IGNORED
-	inTx   bool   // between BEGIN and COMMIT/ROLLBACK
-	hello  bool   // HELLO has been accepted
+	res Result // the streaming result of the last RUN
+	// failed is the FAILED state: everything but RESET (and, in an
+	// explicit transaction, ROLLBACK) is IGNORED.
+	failed bool
+	hello  bool // HELLO has been accepted
+	// tx is the explicit transaction, between BEGIN and COMMIT/ROLLBACK.
+	tx Tx
+	// auto is the last bare RUN's own transaction, until its result is
+	// drained (and it commits) or abandoned (and it rolls back).
+	auto Tx
 
 	// pending is the one-row lookahead buffered by the previous PULL (see
 	// pull): the peek that proved has_more without consuming the row.
@@ -31,7 +41,12 @@ type conn struct {
 }
 
 func (c *conn) serve() error {
-	defer c.closeResult()
+	// However the session ends -- GOODBYE, a dropped connection, a
+	// protocol error, shutdown -- an open transaction rolls back.
+	defer func() {
+		c.rollbackTx()
+		c.rollbackAuto()
+	}()
 	for {
 		if c.nc != nil {
 			_ = c.nc.SetReadDeadline(time.Now().Add(IdleTimeout))
@@ -47,9 +62,10 @@ func (c *conn) serve() error {
 		if err != nil {
 			return c.fail("Neo.ClientError.Request.Invalid", err.Error())
 		}
-		if c.failed && sig != sigRESET && sig != sigGOODBYE {
+		if c.failed && !c.acceptedWhenFailed(sig) {
 			// Bolt requires everything after a failure to be ignored until
-			// the client resets; answering normally would desynchronize it.
+			// the client resets (or, in a transaction, rolls back), as
+			// Neo4j does; answering normally would desynchronize it.
 			if err := c.send(sigIGNORED); err != nil {
 				return err
 			}
@@ -73,15 +89,16 @@ func (c *conn) serve() error {
 		case sigDISCARD:
 			err = c.pull(fields, false)
 		case sigBEGIN:
-			err = c.begin()
+			err = c.begin(fields)
 		case sigCOMMIT:
 			err = c.commit()
 		case sigROLLBACK:
 			err = c.rollback()
 		case sigRESET:
-			c.closeResult()
+			c.releaseResult()
+			c.rollbackTx()
+			c.rollbackAuto()
 			c.failed = false
-			c.inTx = false
 			err = c.send(sigSUCCESS, map[string]any{})
 		case sigGOODBYE:
 			return nil
@@ -95,70 +112,77 @@ func (c *conn) serve() error {
 	}
 }
 
-// explicitTxWarning is sent in the SUCCESS metadata of BEGIN and COMMIT.
-// Explicit transactions are accepted so driver managed-transaction APIs
-// work, but statements inside them auto-commit one at a time: reads are
-// per-statement snapshots and COMMIT acknowledges without atomicity.
-const explicitTxWarning = "accepted but not atomic: statements auto-commit one at a time; see server docs"
+// acceptedWhenFailed reports whether the FAILED state answers sig rather
+// than ignoring it: RESET, GOODBYE, and ROLLBACK of a transaction.
+func (c *conn) acceptedWhenFailed(sig byte) bool {
+	switch sig {
+	case sigRESET, sigGOODBYE:
+		return true
+	case sigROLLBACK:
+		return c.tx != nil
+	}
+	return false
+}
 
-// begin opens an explicit transaction.
-//
-// It is a NO-OP, and that is a known false promise rather than an oversight.
-// Accepting BEGIN matters: the driver APIs everyone actually uses
-// (executeRead, executeWrite, readTransaction, the managed-transaction
-// helpers) send it, and rejecting it makes the server reachable only through
-// bare auto-commit run(). So it is accepted and nothing happens.
-//
-// What that costs, stated plainly:
-//
-//   - Reads inside an explicit transaction are per-statement snapshots, not
-//     one snapshot. Two reads of the same key in one transaction can differ.
-//   - Writes inside an explicit transaction are auto-committed one statement
-//     at a time, and COMMIT then reports success for an atomicity that was
-//     never provided. A driver's managed write transaction is acknowledged
-//     as having committed atomically; it did not.
-//
-// M2-5 built real snapshot isolation and Percolator 2PC, but this surface
-// cannot reach them yet, and two owned gaps are why. internal/exec still
-// reads the DIRECT keyspace rather than txn's, so there is no transactional
-// read to scope; and in cluster mode a query reads remote partitions live at
-// each replica's own applied index, so even pinning a local snapshot would
-// scope only the base partition. Both are recorded in
-// IMPLEMENTATION-STATUS.md as unclaimed. Closing either one alone does not
-// make an honest transaction here; closing both does.
-//
-// Until then the wire is explicit: BEGIN and COMMIT carry a
-// triegraph_explicit_tx warning in their SUCCESS metadata, so a client that
-// inspects what it was told never mistakes this for atomicity. Drivers
-// ignore unknown metadata keys, which is what makes the warning safe to
-// send; the code comment above is what makes it honest to keep.
-func (c *conn) begin() error {
-	if c.inTx {
+// begin opens an explicit transaction: every RUN until COMMIT or ROLLBACK
+// runs in it. BEGIN's metadata mode "r" makes it read-only.
+func (c *conn) begin(fields []any) error {
+	if c.tx != nil {
 		return c.fail("Neo.ClientError.Request.Invalid", "already in a transaction")
 	}
-	c.closeResult()
-	c.inTx = true
-	return c.send(sigSUCCESS, map[string]any{"triegraph_explicit_tx": explicitTxWarning})
-}
-
-func (c *conn) commit() error {
-	if !c.inTx {
-		return c.fail("Neo.ClientError.Request.Invalid", "COMMIT outside a transaction")
+	c.releaseResult()
+	c.rollbackAuto()
+	tx, err := c.ex.Begin(c.ctx, readOnly(fields, 0))
+	if err != nil {
+		return c.fail(classify(err), err.Error())
 	}
-	c.closeResult()
-	c.inTx = false
-	return c.send(sigSUCCESS, map[string]any{"triegraph_explicit_tx": explicitTxWarning})
-}
-
-func (c *conn) rollback() error {
-	if !c.inTx {
-		return c.fail("Neo.ClientError.Request.Invalid", "ROLLBACK outside a transaction")
-	}
-	c.closeResult()
-	c.inTx = false
+	c.tx = tx
 	return c.send(sigSUCCESS, map[string]any{})
 }
 
+// commit lands the explicit transaction. Its SUCCESS is sent only once
+// the commit is decided, and carries the commit's bookmark. A failed
+// commit committed nothing (or, ErrCommitUnknown, cannot say), and the
+// transaction is over either way.
+func (c *conn) commit() error {
+	if c.tx == nil {
+		return c.fail("Neo.ClientError.Request.Invalid", "COMMIT outside a transaction")
+	}
+	c.releaseResult()
+	tx := c.tx
+	c.tx = nil
+	bookmark, err := tx.Commit(c.ctx)
+	if err != nil {
+		return c.fail(classify(err), err.Error())
+	}
+	return c.send(sigSUCCESS, map[string]any{"bookmark": bookmark})
+}
+
+// rollback abandons the explicit transaction. It is the one message, with
+// RESET, that a failed transaction accepts, and it clears the failure.
+func (c *conn) rollback() error {
+	if c.tx == nil {
+		return c.fail("Neo.ClientError.Request.Invalid", "ROLLBACK outside a transaction")
+	}
+	c.releaseResult()
+	c.rollbackTx()
+	c.failed = false
+	return c.send(sigSUCCESS, map[string]any{})
+}
+
+// readOnly reports whether the metadata map at fields[i] asks for mode
+// "r", as BEGIN's and an auto-commit RUN's do.
+func readOnly(fields []any, i int) bool {
+	if len(fields) <= i {
+		return false
+	}
+	m, _ := fields[i].(map[string]any)
+	return m["mode"] == "r"
+}
+
+// run executes a statement: in the explicit transaction if there is one,
+// otherwise in an auto-commit transaction of its own, committed when its
+// result is fully consumed (see pull).
 func (c *conn) run(fields []any) error {
 	if len(fields) < 1 {
 		return c.fail("Neo.ClientError.Request.Invalid", "RUN needs a query")
@@ -173,8 +197,20 @@ func (c *conn) run(fields []any) error {
 			params = m
 		}
 	}
-	c.closeResult()
-	res, err := c.ex.Run(c.ctx, q, params)
+	c.releaseResult()
+	tx := c.tx
+	if tx == nil {
+		// The previous auto-commit's result was abandoned undrained, so it
+		// never reached its commit point.
+		c.rollbackAuto()
+		auto, err := c.ex.Begin(c.ctx, readOnly(fields, 2))
+		if err != nil {
+			return c.fail(classify(err), err.Error())
+		}
+		c.auto = auto
+		tx = auto
+	}
+	res, err := tx.Run(c.ctx, q, params)
 	if err != nil {
 		return c.fail(classify(err), err.Error())
 	}
@@ -231,7 +267,7 @@ func (c *conn) pull(fields []any, emit bool) error {
 	}
 	if err := c.res.Err(); err != nil {
 		// A mid-stream failure must not look like a clean end of results.
-		return c.fail("Neo.DatabaseError.Statement.ExecutionFailed", err.Error())
+		return c.fail(classify(err), err.Error())
 	}
 	// A PULL(n) that fills its quota cannot tell "exactly n rows" from "n
 	// of many" without looking one row further — and reporting has_more on
@@ -246,22 +282,56 @@ func (c *conn) pull(fields []any, emit bool) error {
 			hasMore = true
 		}
 		if err := c.res.Err(); err != nil {
-			return c.fail("Neo.DatabaseError.Statement.ExecutionFailed", err.Error())
+			return c.fail(classify(err), err.Error())
 		}
 	}
+	meta := map[string]any{"has_more": hasMore}
 	if !hasMore {
-		c.closeResult()
+		c.releaseResult()
+		// An auto-commit's result is drained: its commit point, before
+		// the SUCCESS that tells the client the statement is done.
+		if auto := c.auto; auto != nil {
+			c.auto = nil
+			bookmark, err := auto.Commit(c.ctx)
+			if err != nil {
+				return c.fail(classify(err), err.Error())
+			}
+			meta["bookmark"] = bookmark
+		}
 	}
-	return c.send(sigSUCCESS, map[string]any{"has_more": hasMore})
+	return c.send(sigSUCCESS, meta)
 }
 
 // classify maps an executor error onto the Bolt status code a driver keys
 // its retry logic on. Reporting a storage failure as a syntax error tells
 // the driver not to retry something it should, and reporting a syntax error
 // as a database error makes it retry something that will never succeed.
+//
+// The drivers retry every TransientError (the Go driver bar Terminated and
+// LockClientStopped) and no DatabaseError or ClientError beyond a few
+// cluster-routing codes.
 func classify(err error) string {
 	msg := err.Error()
 	switch {
+	case errors.Is(err, exec.ErrCommitUnknown):
+		// First: whatever else it wraps, a commit that may have landed
+		// must not be retried blindly, or it could apply twice. A
+		// DatabaseError is retried by no driver.
+		return "Neo.DatabaseError.Transaction.TransactionCommitFailed"
+	case errors.Is(err, exec.ErrConflict):
+		return "Neo.TransientError.Transaction.DeadlockDetected"
+	case errors.Is(err, rpc.ErrReadGateTimeout), strings.Contains(msg, rpc.ErrReadGateTimeout.Error()):
+		// A remote read gate's timeout crosses the wire as a gRPC status
+		// whose text carries the sentinel's, not the sentinel.
+		return "Neo.TransientError.Transaction.LockAcquisitionTimeout"
+	case errors.Is(err, exec.ErrTransient):
+		return "Neo.TransientError.Transaction.Outdated"
+	case errors.Is(err, exec.ErrTxnTooLarge):
+		return "Neo.ClientError.General.TransactionOutOfMemoryError"
+	case errors.Is(err, exec.ErrWritesUnsupported):
+		return "Neo.ClientError.Statement.NotSupported"
+	case errors.Is(err, exec.ErrReadOnly):
+		return "Neo.ClientError.Statement.AccessMode"
 	case strings.Contains(msg, "cypher:"):
 		return "Neo.ClientError.Statement.SyntaxError"
 	case strings.Contains(msg, "plan:"):
@@ -271,9 +341,13 @@ func classify(err error) string {
 	}
 }
 
+// fail answers FAILURE and moves the session to FAILED. An auto-commit
+// transaction ends with it, rolled back; an explicit one stays open,
+// failed, until ROLLBACK or RESET.
 func (c *conn) fail(code, msg string) error {
 	c.failed = true
-	c.closeResult()
+	c.releaseResult()
+	c.rollbackAuto()
 	return c.send(sigFAILURE, map[string]any{"code": code, "message": msg})
 }
 
@@ -288,13 +362,29 @@ func (c *conn) send(sig byte, fields ...any) error {
 	return c.rw.Flush()
 }
 
-func (c *conn) closeResult() {
-	if c.res != nil {
-		c.res.Close()
-		c.res = nil
-	}
-	// A buffered lookahead belongs to the closed result; replaying it under
-	// the next RUN would duplicate a row from a previous query.
+// releaseResult lets go of the streaming result. It is not closed here:
+// its transaction owns it, and a commit drains what nobody pulled.
+func (c *conn) releaseResult() {
+	c.res = nil
+	// A buffered lookahead belongs to the released result; replaying it
+	// under the next RUN would duplicate a row from a previous query.
 	c.pending = nil
 	c.havePending = false
+}
+
+// rollbackTx and rollbackAuto end the explicit and the auto-commit
+// transaction, if any. They run under a context that outlives the
+// server's: a session cut off by shutdown still releases what it holds.
+func (c *conn) rollbackTx() {
+	if c.tx != nil {
+		_ = c.tx.Rollback(context.WithoutCancel(c.ctx))
+		c.tx = nil
+	}
+}
+
+func (c *conn) rollbackAuto() {
+	if c.auto != nil {
+		_ = c.auto.Rollback(context.WithoutCancel(c.ctx))
+		c.auto = nil
+	}
 }

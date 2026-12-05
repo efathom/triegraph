@@ -55,7 +55,7 @@ func BenchmarkUnwindCreate160k(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		tx, err := n.Begin(context.Background())
+		tx, err := n.BeginTx(context.Background())
 		if err != nil {
 			b.Fatal(err)
 		}

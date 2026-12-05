@@ -178,10 +178,10 @@ func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
 		}
 		x1.Discard()
 		x2.Discard()
-		if err := s.CommitTxn(ts1, []Op{{Key: k, Val: []byte("a")}}, nil, nil, map[string]int64{string(ctr): 2}); err != nil {
+		if _, err := s.CommitTxn(ts1, []Op{{Key: k, Val: []byte("a")}}, nil, nil, map[string]int64{string(ctr): 2}); err != nil {
 			t.Fatalf("managed=%v: first commit: %v", managed, err)
 		}
-		err = s.CommitTxn(ts2, []Op{{Key: k, Val: []byte("b")}}, nil, nil, map[string]int64{string(ctr): 5})
+		_, err = s.CommitTxn(ts2, []Op{{Key: k, Val: []byte("b")}}, nil, nil, map[string]int64{string(ctr): 5})
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("managed=%v: second commit err = %v, want ErrConflict", managed, err)
 		}
@@ -192,10 +192,10 @@ func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
 			t.Fatal(err)
 		}
 		x3.Discard()
-		if err := s.CommitTxn(ts3, []Op{{Key: k, Val: []byte("c")}}, nil, nil, nil); err != nil {
+		if _, err := s.CommitTxn(ts3, []Op{{Key: k, Val: []byte("c")}}, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		err = s.CommitTxn(ts3, []Op{{Key: VertexPropKey(1, 2, 1), Val: []byte("d")}}, [][]byte{k}, nil, nil)
+		_, err = s.CommitTxn(ts3, []Op{{Key: VertexPropKey(1, 2, 1), Val: []byte("d")}}, [][]byte{k}, nil, nil)
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("managed=%v: read-set commit err = %v, want ErrConflict", managed, err)
 		}
@@ -244,10 +244,10 @@ func TestCommitTxnValidatesAVertexRead(t *testing.T) {
 					t.Fatal(err)
 				}
 				x.Discard()
-				if err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
+				if _, err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
 					t.Fatalf("%s: setup commit: %v", name, err)
 				}
-				err = s.CommitTxn(ts, []Op{{Key: VertexStubKey(1, 7), Delete: true}}, nil, []VertexRead{v}, nil)
+				_, err = s.CommitTxn(ts, []Op{{Key: VertexStubKey(1, 7), Delete: true}}, nil, []VertexRead{v}, nil)
 				if got := errors.Is(err, ErrConflict); got != c.conflict {
 					t.Fatalf("%s: err = %v, want conflict=%v", name, err, c.conflict)
 				}
@@ -282,10 +282,10 @@ func TestCommitTxnValidatesALabelsOnlyVertexRead(t *testing.T) {
 					t.Fatal(err)
 				}
 				x.Discard()
-				if err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
+				if _, err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
 					t.Fatalf("%s: setup commit: %v", name, err)
 				}
-				err = s.CommitTxn(ts, []Op{{Key: VertexPropKey(1, 7, 9), Val: []byte{0}}}, nil, []VertexRead{v}, nil)
+				_, err = s.CommitTxn(ts, []Op{{Key: VertexPropKey(1, 7, 9), Val: []byte{0}}}, nil, []VertexRead{v}, nil)
 				if got := errors.Is(err, ErrConflict); got != c.conflict {
 					t.Fatalf("%s: err = %v, want conflict=%v", name, err, c.conflict)
 				}

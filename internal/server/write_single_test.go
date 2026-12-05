@@ -34,7 +34,7 @@ func eachMode(t *testing.T, fn func(t *testing.T, n *Node)) {
 
 func begin(t *testing.T, n *Node) *LocalTx {
 	t.Helper()
-	tx, err := n.Begin(context.Background())
+	tx, err := n.BeginTx(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

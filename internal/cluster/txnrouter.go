@@ -308,7 +308,7 @@ func (r *TxnRouter) forward(ctx context.Context, pid uint32,
 			last = err
 			continue
 		}
-		retry, err := call(ctx, peer)
+		retry, err := callPeer(ctx, peer, call)
 		if err == nil {
 			return nil
 		}
@@ -321,6 +321,20 @@ func (r *TxnRouter) forward(ctx context.Context, pid uint32,
 		return r.notHostedError(ctx, pid)
 	}
 	return fmt.Errorf("%w: partition %d: %w", ErrNotHosted, pid, last)
+}
+
+// callPeer makes one forwarded call. The server refuses a unary call
+// without a deadline (spec §11.4), and a transaction's context often has
+// none -- a Bolt session's never does -- so one without gets rpc.MaxDeadline,
+// the most the server allows a call. A deadline the caller set is kept.
+func callPeer(ctx context.Context, p *rpc.Peer,
+	call func(ctx context.Context, p *rpc.Peer) (bool, error)) (bool, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, rpc.MaxDeadline)
+		defer cancel()
+	}
+	return call(ctx, p)
 }
 
 // stepError reconstructs the step's error from the wire. The classes are

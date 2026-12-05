@@ -71,6 +71,13 @@ var (
 	// ErrTxnTooLarge is a transaction whose writes to one partition pass
 	// the size one commit can carry. Retrying it cannot succeed; split it.
 	ErrTxnTooLarge = errors.New("exec: the transaction is too large to commit; split it into smaller transactions")
+	// ErrReadOnly is a write statement in a read-only execution: a
+	// read-only transaction, or a query run outside any transaction.
+	ErrReadOnly = errors.New("exec: a write in a read-only transaction")
+	// ErrWritesUnsupported is a write statement on a store that cannot
+	// take Cypher writes: one not in Badger's managed mode (the
+	// managed_store setting), which has no timestamps to commit at.
+	ErrWritesUnsupported = errors.New("exec: Cypher writes need a managed store (managed_store)")
 )
 
 // PropsFunc evaluates a pattern element's property map against a row.

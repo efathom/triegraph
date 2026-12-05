@@ -50,13 +50,16 @@ import (
 // A ClusterTx is used by one caller at a time, like the Bolt session that
 // owns it; a result must be read on the goroutine that ran it.
 type ClusterTx struct {
-	d       *Distributed
-	dtx     *txn.DirectTxn
-	startTS uint64
-	dir     *pd.Directory
-	loc     *pdLocator
-	dial    peerDialer
-	gate    *settler
+	d        *Distributed
+	dtx      *txn.DirectTxn
+	startTS  uint64
+	readOnly bool
+	// commitTS is what Commit landed at; see CommitTS.
+	commitTS uint64
+	dir      *pd.Directory
+	loc      *pdLocator
+	dial     peerDialer
+	gate     *settler
 	// local reads every partition this node hosts at startTS through the
 	// buffer. It is the transaction's, and outlives every result.
 	local   *kv.Txn
@@ -79,8 +82,11 @@ type ClusterTx struct {
 	failed error
 }
 
-// Begin starts a write transaction across the cluster.
-func (d *Distributed) Begin(ctx context.Context) (*ClusterTx, error) {
+// BeginTx starts a write transaction across the cluster.
+func (d *Distributed) BeginTx(ctx context.Context) (*ClusterTx, error) { return d.beginTx(ctx, false) }
+
+// beginTx starts a transaction; a read-only one refuses every write.
+func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, error) {
 	if !d.cn.Store().Managed() {
 		return nil, fmt.Errorf("server: Cypher writes need a managed store; this node's data directory is unmanaged")
 	}
@@ -110,7 +116,7 @@ func (d *Distributed) Begin(ctx context.Context) (*ClusterTx, error) {
 	}
 	local.SetOverlay(dtx.Overlay())
 	t := &ClusterTx{
-		d: d, dtx: dtx, startTS: start, dir: dir,
+		d: d, dtx: dtx, startTS: start, readOnly: readOnly, dir: dir,
 		loc:   &pdLocator{dir: dir, self: d.cn.ID()},
 		dial:  peerDialer{reg: d.cn.Peers()},
 		gate:  newSettler(start, d.cn.Settle),
@@ -216,7 +222,7 @@ func (t *ClusterTx) Run(ctx context.Context, query string, params map[string]any
 	}
 	view := clusterView{t}
 	rd := d.base.cat.Reader()
-	op, err := plan.Compile(lp, plan.Env{
+	env := plan.Env{
 		Cursors:  view,
 		Props:    view,
 		Labels:   view,
@@ -224,10 +230,14 @@ func (t *ClusterTx) Run(ctx context.Context, query string, params map[string]any
 		Edges:    view,
 		PID:      d.base.pid, Params: merged, Cat: rd,
 		Procedures: NewProcedureRunner(d.base, d),
-		Writer:     t,
-		Ensure:     d.base.cat,
 		Ctx:        ctx,
-	})
+	}
+	if !t.readOnly {
+		// Without them a write clause fails to compile (exec.ErrReadOnly),
+		// before it registers a name.
+		env.Writer, env.Ensure = t, d.base.cat
+	}
+	op, err := plan.Compile(lp, env)
 	if rerr := rd.Err(); rerr != nil {
 		err = rerr
 	}
@@ -312,9 +322,17 @@ func (t *ClusterTx) Commit(ctx context.Context) error {
 		_ = t.dtx.Rollback(ctx)
 		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
-	_, err := t.dtx.Commit(ctx)
-	return commitError(err)
+	ts, err := t.dtx.Commit(ctx)
+	if err != nil {
+		return commitError(err)
+	}
+	t.commitTS = ts
+	return nil
 }
+
+// CommitTS is the timestamp a committed transaction landed at: its start,
+// if it wrote nothing.
+func (t *ClusterTx) CommitTS() uint64 { return t.commitTS }
 
 // commitError maps the coordinator's outcome to what a client acts on.
 func commitError(err error) error {

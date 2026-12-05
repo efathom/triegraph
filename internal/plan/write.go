@@ -205,7 +205,7 @@ func (b *builder) create(in Node, c *cypher.Create) (Node, error) {
 // compileCreate lowers a CreateOp, registering its names.
 func compileCreate(t *CreateOp, env Env) (exec.Operator, error) {
 	if env.Writer == nil || env.Ensure == nil {
-		return nil, fmt.Errorf("plan: CREATE needs a write transaction")
+		return nil, fmt.Errorf("plan: CREATE needs a write transaction: %w", exec.ErrReadOnly)
 	}
 	// The input first: a statement that fails to compile registers no names.
 	in, err := Compile(t.Input, env)
@@ -367,7 +367,7 @@ func (b *builder) delete(in Node, c *cypher.Delete) (Node, error) {
 // execution.
 func writeInput(clause string, in Node, env Env) (exec.Operator, error) {
 	if env.Writer == nil || env.Ensure == nil {
-		return nil, fmt.Errorf("plan: %s needs a write transaction", clause)
+		return nil, fmt.Errorf("plan: %s needs a write transaction: %w", clause, exec.ErrReadOnly)
 	}
 	return Compile(in, env)
 }
