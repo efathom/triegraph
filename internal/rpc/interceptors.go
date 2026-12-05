@@ -96,8 +96,8 @@ func DialOptions() []grpc.DialOption {
 			grpc.MaxCallRecvMsgSize(MaxMessageBytes),
 			grpc.MaxCallSendMsgSize(MaxMessageBytes),
 		),
-		grpc.WithChainUnaryInterceptor(injectTraceUnary()),
-		grpc.WithChainStreamInterceptor(injectTraceStream()),
+		grpc.WithChainUnaryInterceptor(injectTraceUnary(), fromWireUnary()),
+		grpc.WithChainStreamInterceptor(injectTraceStream(), fromWireStream()),
 	}
 }
 

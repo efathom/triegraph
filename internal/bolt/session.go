@@ -150,7 +150,14 @@ func (c *conn) commit() error {
 	}
 	c.releaseResult()
 	tx := c.tx
+	// Out of the session before it commits: whatever happens next, the
+	// session's teardown must not roll back a commit that may be landing.
 	c.tx = nil
+	// Deliberately run to its decision. c.ctx is the server's context,
+	// which a dropped connection does not cancel: once COMMIT has begun
+	// to lock rows, abandoning it midway would leave them locked until
+	// their TTL, so a client that goes away now gets an outcome it never
+	// hears, as with any commit whose reply is lost.
 	bookmark, err := tx.Commit(c.ctx)
 	if err != nil {
 		return c.fail(classify(err), err.Error())
@@ -320,9 +327,9 @@ func classify(err error) string {
 		return "Neo.DatabaseError.Transaction.TransactionCommitFailed"
 	case errors.Is(err, exec.ErrConflict):
 		return "Neo.TransientError.Transaction.DeadlockDetected"
-	case errors.Is(err, rpc.ErrReadGateTimeout), strings.Contains(msg, rpc.ErrReadGateTimeout.Error()):
-		// A remote read gate's timeout crosses the wire as a gRPC status
-		// whose text carries the sentinel's, not the sentinel.
+	case errors.Is(err, rpc.ErrReadGateTimeout):
+		// A remote read gate's timeout matches too: rpc.FromWire restores
+		// the sentinel from its status detail on this side of the wire.
 		return "Neo.TransientError.Transaction.LockAcquisitionTimeout"
 	case errors.Is(err, exec.ErrTransient):
 		return "Neo.TransientError.Transaction.Outdated"

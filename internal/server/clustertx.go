@@ -88,7 +88,7 @@ func (d *Distributed) BeginTx(ctx context.Context) (*ClusterTx, error) { return 
 // beginTx starts a transaction; a read-only one refuses every write.
 func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, error) {
 	if !d.cn.Store().Managed() {
-		return nil, fmt.Errorf("server: Cypher writes need a managed store; this node's data directory is unmanaged")
+		return nil, fmt.Errorf("server: this node's data directory is unmanaged: %w", exec.ErrWritesUnsupported)
 	}
 	dtx, err := d.coord.Begin(ctx)
 	if err != nil {

@@ -1,12 +1,14 @@
 package clustertest
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"triegraph/internal/exec"
+	"triegraph/internal/server"
 )
 
 // M5-1 over the wire: a Bolt session's BEGIN/RUN/COMMIT and its bare RUNs
@@ -127,9 +129,11 @@ func TestM5BoltAutoCommitWrites(t *testing.T) {
 	}
 }
 
-// Review focus 4: a connection closed mid-transaction, after a write ran,
-// rolls back. Nothing becomes visible, and nothing is left holding the
-// rows it wrote: a later transaction writes them at once.
+// A connection closed mid-transaction, after a write statement ran, rolls
+// back: nothing becomes visible, and a later transaction writes the same
+// rows at once. A transaction's writes are buffered until COMMIT, so no
+// lock exists yet here; a drop during COMMIT, the window that does hold
+// locks, is internal/bolt's TestADropDuringCommitLetsItDecide.
 func TestM5BoltADroppedConnectionRollsBack(t *testing.T) {
 	w := startWriteCluster(t)
 	w.seed(t, 2, 10, w.person, map[uint16]exec.Value{w.name: exec.Str("b")})
@@ -185,5 +189,18 @@ func TestM5BoltAConflictIsTransient(t *testing.T) {
 	}
 	if got := w.query(t, 1, "MATCH (n:Person {name: 'b'}) RETURN n.n"); len(got) != 1 || got[0][0] != int64(1) {
 		t.Errorf("b.n = %v, want [[1]]", got)
+	}
+}
+
+// A write transaction on an unmanaged store is refused by name, as the
+// error Bolt reports as NotSupported.
+func TestM5BeginTxOnAnUnmanagedStoreIsWritesUnsupported(t *testing.T) {
+	c, p := expandCluster(t, 2)
+	d, err := server.NewDistributed(c.Node(1), p.Client(), server.DistributedOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.BeginTx(testCtx(t)); !errors.Is(err, exec.ErrWritesUnsupported) {
+		t.Fatalf("BeginTx on an unmanaged store = %v, want ErrWritesUnsupported", err)
 	}
 }

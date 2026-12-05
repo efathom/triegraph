@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"triegraph/internal/exec"
 	"triegraph/internal/rpc"
 )
@@ -23,6 +27,10 @@ type fakeExec struct {
 	err       error // every statement fails with it
 	commitErr error // every commit fails with it
 	log       *txLog
+	// commitStarted, when set, is closed as a commit begins, which then
+	// waits for commitGate.
+	commitStarted chan struct{}
+	commitGate    chan struct{}
 }
 
 func (f fakeExec) Run(context.Context, string, map[string]any) (Result, error) {
@@ -93,6 +101,10 @@ func (t *fakeTx) Run(_ context.Context, q string, _ map[string]any) (Result, err
 }
 
 func (t *fakeTx) Commit(context.Context) (string, error) {
+	if t.ex.commitStarted != nil {
+		close(t.ex.commitStarted)
+		<-t.ex.commitGate
+	}
 	defer t.lock()()
 	if t.ex.commitErr != nil {
 		t.rolledBack = true
@@ -641,10 +653,13 @@ func TestClassifyMapsTransactionErrors(t *testing.T) {
 		{wrap(exec.ErrConflict), "Neo.TransientError.Transaction.DeadlockDetected"},
 		{wrap(exec.ErrTransient), "Neo.TransientError.Transaction.Outdated"},
 		{wrap(rpc.ErrReadGateTimeout), "Neo.TransientError.Transaction.LockAcquisitionTimeout"},
-		// A remote read gate's timeout arrives as a gRPC status, its
-		// sentinel only in the text.
-		{fmt.Errorf("server: read partition 2 on node 2: rpc error: code = DeadlineExceeded desc = rpc: partition 2 at 9: %v: context deadline exceeded",
-			rpc.ErrReadGateTimeout), "Neo.TransientError.Transaction.LockAcquisitionTimeout"},
+		// A remote read gate's timeout, as it arrives: a gRPC status whose
+		// detail marks it, decoded on this side of the wire.
+		{fmt.Errorf("server: read partition 2 on node 2: %w", rpc.FromWire(readGateWire(t))),
+			"Neo.TransientError.Transaction.LockAcquisitionTimeout"},
+		// The same text without the detail is not one.
+		{fmt.Errorf("server: %w", status.Error(codes.DeadlineExceeded, rpc.ErrReadGateTimeout.Error())),
+			"Neo.DatabaseError.Statement.ExecutionFailed"},
 		{wrap(exec.ErrCommitUnknown), "Neo.DatabaseError.Transaction.TransactionCommitFailed"},
 		{wrap(exec.ErrTxnTooLarge), "Neo.ClientError.General.TransactionOutOfMemoryError"},
 		{wrap(exec.ErrWritesUnsupported), "Neo.ClientError.Statement.NotSupported"},
@@ -660,6 +675,17 @@ func TestClassifyMapsTransactionErrors(t *testing.T) {
 	}
 }
 
+// readGateWire is a read-gate timeout as a serving node sends it.
+func readGateWire(t *testing.T) error {
+	t.Helper()
+	st, err := status.New(codes.DeadlineExceeded, "rpc: partition 2 at 9: read gate timed out").
+		WithDetails(&errdetails.ErrorInfo{Reason: rpc.ReadGateReason, Domain: "triegraph"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Err()
+}
+
 // BEGIN and COMMIT no longer carry the old not-atomic warning: the
 // transaction is real.
 func TestNoExplicitTxWarningIsSent(t *testing.T) {
@@ -672,5 +698,117 @@ func TestNoExplicitTxWarningIsSent(t *testing.T) {
 	writeMsg(t, c, sigCOMMIT)
 	if m := meta(t, c, sigSUCCESS); m["triegraph_explicit_tx"] != nil {
 		t.Errorf("COMMIT metadata = %v, still warns", m)
+	}
+}
+
+// waitFor polls the log until cond holds of its single transaction.
+func waitFor(t *testing.T, log *txLog, what string, cond func(fakeTx) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		txs := log.snapshot()
+		if len(txs) == 1 && cond(txs[0]) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("txs = %+v: %s", txs, what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A connection dropped while COMMIT is deciding does not interrupt it:
+// the commit runs to its decision, and nothing rolls it back afterwards.
+// Writes are buffered until COMMIT, so this -- not a drop between
+// statements -- is the window in which a transaction holds locks.
+func TestADropDuringCommitLetsItDecide(t *testing.T) {
+	log := &txLog{}
+	started, gate := make(chan struct{}), make(chan struct{})
+	c, done := hello(t, fakeExec{log: log, commitStarted: started, commitGate: gate})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	<-started
+	_ = c.Close()
+	close(gate)
+
+	waitFor(t, log, "the commit did not complete", func(tx fakeTx) bool { return tx.committed })
+	// Give the session time to notice the closed connection and end.
+	time.Sleep(100 * time.Millisecond)
+	if tx := log.snapshot()[0]; tx.rolledBack {
+		t.Errorf("tx = %+v: rolled back after its commit", tx)
+	}
+}
+
+// An auto-commit whose result was not drained never reached its commit
+// point: a new RUN, or RESET, rolls it back.
+func TestAnAbandonedAutoCommitRollsBack(t *testing.T) {
+	for _, next := range []byte{sigRUN, sigRESET} {
+		t.Run(fmt.Sprintf("%#x", next), func(t *testing.T) {
+			log := &txLog{}
+			c, done := hello(t, fakeExec{log: log})
+			defer done()
+			writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+			expectSig(t, c, sigSUCCESS)
+			writeMsg(t, c, sigPULL, map[string]any{"n": int64(1)})
+			expectSig(t, c, sigRECORD)
+			if m := meta(t, c, sigSUCCESS); m["has_more"] != true {
+				t.Fatalf("PULL 1 = %v, want has_more", m)
+			}
+			if next == sigRUN {
+				writeMsg(t, c, sigRUN, "RETURN 1", map[string]any{}, map[string]any{})
+			} else {
+				writeMsg(t, c, sigRESET)
+			}
+			expectSig(t, c, sigSUCCESS)
+			txs := log.snapshot()
+			if len(txs) == 0 || txs[0].committed || !txs[0].rolledBack {
+				t.Errorf("txs = %+v: the abandoned auto-commit was not rolled back", txs)
+			}
+		})
+	}
+}
+
+// GOODBYE mid-transaction rolls it back.
+func TestGoodbyeRollsBack(t *testing.T) {
+	log := &txLog{}
+	c, done := hello(t, fakeExec{log: log})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigGOODBYE)
+	waitFor(t, log, "GOODBYE did not roll back", func(tx fakeTx) bool { return tx.rolledBack && !tx.committed })
+}
+
+// In FAILED with no transaction open, ROLLBACK is IGNORED like anything
+// else but RESET.
+func TestRollbackOutsideATransactionIsIgnoredWhenFailed(t *testing.T) {
+	c, done := hello(t, fakeExec{})
+	defer done()
+	writeMsg(t, c, sigRUN, "BAD", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigFAILURE)
+	writeMsg(t, c, sigROLLBACK)
+	expectSig(t, c, sigIGNORED)
+	writeMsg(t, c, sigRESET)
+	expectSig(t, c, sigSUCCESS)
+}
+
+// A commit whose outcome is unknown is a DatabaseError, which no driver
+// retries: a retry could apply it twice.
+func TestAnUnknownCommitOutcomeIsNotRetryable(t *testing.T) {
+	c, done := hello(t, fakeExec{commitErr: fmt.Errorf("server: %w", exec.ErrCommitUnknown)})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.DatabaseError.Transaction.TransactionCommitFailed" {
+		t.Errorf("COMMIT FAILURE = %v", m)
 	}
 }

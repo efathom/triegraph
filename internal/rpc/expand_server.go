@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -84,7 +85,8 @@ var ErrReadGateTimeout = errors.New("read gate: the partition did not settle in 
 //
 // Bounded by ReadGateTimeout, or the call's own deadline if that comes
 // first. The status code says what a caller may do: a timeout is
-// DeadlineExceeded and names the read gate, anything else is Unavailable --
+// DeadlineExceeded and carries ReadGateReason, which FromWire turns back
+// into ErrReadGateTimeout on the calling node; anything else is Unavailable --
 // either way retryable, and never Internal, which would read as a broken
 // store.
 func (s *ExpansionService) settle(ctx context.Context, pid uint32, ts uint64) error {
@@ -98,8 +100,8 @@ func (s *ExpansionService) settle(ctx context.Context, pid uint32, ts uint64) er
 	case err == nil:
 		return nil
 	case errors.Is(err, context.DeadlineExceeded):
-		return status.Errorf(codes.DeadlineExceeded, "rpc: partition %d at %d: %v: %v",
-			pid, ts, ErrReadGateTimeout, err)
+		return readGateStatus(fmt.Sprintf("rpc: partition %d at %d: %v: %v",
+			pid, ts, ErrReadGateTimeout, err))
 	default:
 		return status.Errorf(codes.Unavailable, "rpc: settle partition %d at %d: %v", pid, ts, err)
 	}
