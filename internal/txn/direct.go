@@ -135,9 +135,11 @@ func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, vert
 			return fmt.Errorf("%w: carried row %x is not a catalog row of partition %d", ErrMalformedCommand, r.Key, pid)
 		}
 	}
-	if size, n := DirectTxnSize(muts, counters, primary); size+carriedSize(carried) > MaxDirectTxnBytes || n+len(carried) > MaxDirectTxnEntries {
-		return fmt.Errorf("%w: partition %d: %d bytes in %d entries, bound %d bytes and %d entries",
-			ErrTxnTooLarge, pid, size, n, MaxDirectTxnBytes, MaxDirectTxnEntries)
+	size, n := DirectTxnSize(muts, counters, primary)
+	size, n = size+carriedSize(carried), n+len(carried)
+	if size > MaxDirectTxnBytes || n > MaxDirectTxnEntries {
+		return fmt.Errorf("%w: partition %d: %d bytes in %d entries (%d of them carried catalog rows), bound %d bytes and %d entries",
+			ErrTxnTooLarge, pid, size, n, len(carried), MaxDirectTxnBytes, MaxDirectTxnEntries)
 	}
 	for _, m := range muts {
 		if m.Kind != KindPut && m.Kind != KindDelete {

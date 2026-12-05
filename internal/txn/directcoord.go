@@ -310,9 +310,6 @@ func (t *DirectTxn) freeze() ([]directShare, error) {
 			}
 		}
 		sort.Slice(s.counters, func(i, j int) bool { return bytes.Compare(s.counters[i].Key, s.counters[j].Key) < 0 })
-		if len(s.muts) > 0 && t.carry != nil {
-			s.carried = t.carry(pid)
-		}
 		if len(s.counters) > 0 && len(s.muts) == 0 {
 			// A partition's deltas ride on one of its locks; with no write
 			// there they would have nothing to be applied with.
@@ -342,6 +339,16 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	shares, err := t.freeze()
 	if err != nil {
 		return 0, err
+	}
+	// Outside the buffer's lock: the hook may read the buffer (what the
+	// partition's rows name).
+	t.mu.Lock()
+	carry := t.carry
+	t.mu.Unlock()
+	for i := range shares {
+		if carry != nil && len(shares[i].muts) > 0 {
+			shares[i].carried = carry(shares[i].pid)
+		}
 	}
 	var primary []byte
 	primaryAt := -1

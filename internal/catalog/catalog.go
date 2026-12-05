@@ -41,3 +41,10 @@ const (
 	nsEType ns = 2
 	nsProp  ns = 3
 )
+
+// The namespaces as Entry.NS carries them.
+const (
+	NSLabel    = uint8(nsLabel)
+	NSEdgeType = uint8(nsEType)
+	NSProp     = uint8(nsProp)
+)

@@ -69,10 +69,7 @@ type ClusterTx struct {
 	ctx     context.Context
 	results []*opResult
 	counted map[uint32]map[uint16]bool
-	// carriedDone marks each partition's carried names as logged, once the
-	// commit carrying them is decided. Filled by Commit's freeze.
-	carriedDone []func()
-	done        bool
+	done    bool
 	// finishing is set while finish drains open results, so a second
 	// Commit or Rollback cannot start alongside it.
 	finishing bool
@@ -121,20 +118,79 @@ func (d *Distributed) Begin(ctx context.Context) (*ClusterTx, error) {
 		counted: map[uint32]map[uint16]bool{},
 	}
 	t.w = &txWrites{s: t, cat: d.base.cat, live: t.live}
-	// Each written partition's commit lands the catalog names this node
-	// has learned and that partition's log may not carry yet -- the names
-	// first registered in this transaction among them -- so a reader of
-	// the partition's own catalog (the delta stream, features, a split)
-	// can name every id its rows hold. Marked carried only once the
-	// commit is decided.
-	dtx.SetCarried(func(pid uint32) []kv.Op {
-		ops, done := catalog.Unlogged(d.cn.Store(), pid)
-		if done != nil {
-			t.carriedDone = append(t.carriedDone, done)
-		}
-		return ops
-	})
+	// Each written partition's commit lands the names of the labels, edge
+	// types and properties its rows use, so a reader of the partition's
+	// own catalog (the delta stream, features, a split) can name every id
+	// they hold. Only those: what this node has learned besides can be
+	// more than one commit may carry.
+	dtx.SetCarried(t.namesUsed)
 	return t, nil
+}
+
+// namesUsed is the catalog rows naming every id this transaction's writes
+// to pid hold: labels (label-index and ext-id rows), edge types (adjacency
+// rows) and property keys (vertex properties, and those in an edge's
+// property map). Idempotent rows of names the registry already holds.
+func (t *ClusterTx) namesUsed(pid uint32) []kv.Op {
+	seen := map[[2]uint16]bool{}
+	var entries []catalog.Entry
+	cat := t.d.base.cat
+	use := func(ns uint8, id uint16) {
+		key := [2]uint16{uint16(ns), id}
+		if id == 0 || seen[key] {
+			return
+		}
+		seen[key] = true
+		var (
+			name string
+			err  error
+		)
+		switch ns {
+		case catalog.NSLabel:
+			name, err = cat.LabelNameErr(id)
+		case catalog.NSEdgeType:
+			name, err = cat.EdgeTypeNameErr(id)
+		default:
+			name, err = cat.PropNameErr(id)
+		}
+		if err == nil && name != "" {
+			entries = append(entries, catalog.Entry{NS: ns, ID: id, Name: name})
+		}
+	}
+	for _, op := range t.dtx.Buffered(pid, kv.PartitionPrefix(pid)) {
+		k := op.Key
+		if op.Delete || len(k) <= kv.HdrLen {
+			continue // a removed row names nothing that stays
+		}
+		switch kv.Tag(k[kv.PIDLen]) {
+		case kv.TagLabelIndex, kv.TagExtID:
+			if len(k) >= kv.HdrLen+2 {
+				use(catalog.NSLabel, binary.BigEndian.Uint16(k[kv.HdrLen:]))
+			}
+		case kv.TagVertexProp:
+			if len(k) == kv.PropKeyLen {
+				use(catalog.NSProp, binary.BigEndian.Uint16(k[kv.HdrLen+8:]))
+			}
+		case kv.TagAdjOut, kv.TagAdjIn:
+			if len(k) == kv.AdjKeyLen {
+				use(catalog.NSEdgeType, binary.BigEndian.Uint16(k[kv.HdrLen+8:]))
+			}
+			if kv.Tag(k[kv.PIDLen]) == kv.TagAdjOut {
+				if props, err := exec.DecodePropMap(op.Val); err == nil {
+					for p := range props {
+						use(catalog.NSProp, p)
+					}
+				}
+			}
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].NS != entries[j].NS {
+			return entries[i].NS < entries[j].NS
+		}
+		return entries[i].ID < entries[j].ID
+	})
+	return catalog.EntryOps(pid, entries)
 }
 
 // StartTS is the snapshot every read of the transaction is made at.
@@ -257,11 +313,6 @@ func (t *ClusterTx) Commit(ctx context.Context) error {
 		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
 	_, err := t.dtx.Commit(ctx)
-	if err == nil {
-		for _, done := range t.carriedDone {
-			done()
-		}
-	}
 	return commitError(err)
 }
 

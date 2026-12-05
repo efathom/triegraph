@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -633,10 +634,48 @@ func TestM5NamesFirstUsedInATransactionLandWithItsCommit(t *testing.T) {
 		return false
 	}
 	Eventually(t, "partition 2's own catalog to name FRESHLY", func() bool { return named(2, "FRESHLY") })
-	if !named(2, "since") {
-		t.Error("partition 2's catalog lacks the new property name")
-	}
+	// The property lives in the out-half, on partition 1, and is named
+	// there; partition 2 holds no row that uses it.
+	Eventually(t, "partition 1's own catalog to name since", func() bool { return named(1, "since") })
 	// A split carries the parent's own catalog to the child.
 	w.c.SplitPartition(t, 2, 3, b+1)
 	Eventually(t, "the split child to name FRESHLY", func() bool { return named(3, "FRESHLY") })
+}
+
+// A node that has learned more names than one commit can carry still
+// commits a small transaction to a remote partition: the commit carries the
+// names its rows use, not everything the node knows.
+func TestM5ACommitCarriesOnlyTheNamesItUses(t *testing.T) {
+	w := startWriteCluster(t)
+	w.seed(t, 2, 10, w.person, map[uint16]exec.Value{w.name: exec.Str("b")})
+	cat, err := catalog.Open(w.c.Node(1).Store(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Over txn.MaxDirectTxnBytes together, learned on node 1 alone.
+	pad := strings.Repeat("x", 4000)
+	for i := 0; i < 1100; i++ {
+		if _, err := cat.EnsureProp(fmt.Sprintf("junk%04d-%s", i, pad)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx := w.begin(t, 1)
+	txRun(t, tx, "MATCH (b:Person {name: 'b'}) CREATE (:Person {name: 'x'})-[:USES {w: 1}]->(b)", nil)
+	if err := tx.Commit(testCtx(t)); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	entries, err := catalog.Entries(w.c.Node(2).Store(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uses bool
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name, "junk") {
+			t.Fatalf("partition 2 was carried %q, which none of its rows uses", e.Name[:8])
+		}
+		uses = uses || e.Name == "USES"
+	}
+	if !uses {
+		t.Error("partition 2's catalog lacks USES, which its in-half uses")
+	}
 }

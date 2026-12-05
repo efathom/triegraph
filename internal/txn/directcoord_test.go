@@ -533,3 +533,21 @@ func TestCarriedRowsRideOnEachWrittenPartition(t *testing.T) {
 		}
 	}
 }
+
+// The carry hook may read the transaction's own buffer.
+func TestTheCarryHookMayReadTheBuffer(t *testing.T) {
+	f := &fakeDirectRouter{}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.SetCarried(func(pid uint32) []kv.Op { return tx.Buffered(pid, nil) })
+	done := make(chan error, 1)
+	go func() { _, err := tx.Commit(directCtx(t)); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Commit deadlocked on a hook that reads the buffer")
+	}
+}
