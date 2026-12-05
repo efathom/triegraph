@@ -178,10 +178,10 @@ func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
 		}
 		x1.Discard()
 		x2.Discard()
-		if err := s.CommitTxn(ts1, []Op{{Key: k, Val: []byte("a")}}, nil, map[string]int64{string(ctr): 2}); err != nil {
+		if err := s.CommitTxn(ts1, []Op{{Key: k, Val: []byte("a")}}, nil, nil, map[string]int64{string(ctr): 2}); err != nil {
 			t.Fatalf("managed=%v: first commit: %v", managed, err)
 		}
-		err = s.CommitTxn(ts2, []Op{{Key: k, Val: []byte("b")}}, nil, map[string]int64{string(ctr): 5})
+		err = s.CommitTxn(ts2, []Op{{Key: k, Val: []byte("b")}}, nil, nil, map[string]int64{string(ctr): 5})
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("managed=%v: second commit err = %v, want ErrConflict", managed, err)
 		}
@@ -192,10 +192,10 @@ func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
 			t.Fatal(err)
 		}
 		x3.Discard()
-		if err := s.CommitTxn(ts3, []Op{{Key: k, Val: []byte("c")}}, nil, nil); err != nil {
+		if err := s.CommitTxn(ts3, []Op{{Key: k, Val: []byte("c")}}, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		err = s.CommitTxn(ts3, []Op{{Key: VertexPropKey(1, 2, 1), Val: []byte("d")}}, [][]byte{k}, nil)
+		err = s.CommitTxn(ts3, []Op{{Key: VertexPropKey(1, 2, 1), Val: []byte("d")}}, [][]byte{k}, nil, nil)
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("managed=%v: read-set commit err = %v, want ErrConflict", managed, err)
 		}
@@ -212,5 +212,46 @@ func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
 		}
 		x4.Discard()
 		_ = s.Close()
+	}
+}
+
+// A vertex read validates every row the vertex owns: anything of it
+// written after the start fails the commit, a new label row included;
+// another vertex's rows do not.
+func TestCommitTxnValidatesAVertexRead(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("managed=%v", managed), func(t *testing.T) {
+			s, err := Open(Options{InMemory: true, Managed: managed})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			v := VertexRead{PID: 1, VID: 7}
+			for name, c := range map[string]struct {
+				ops      []Op
+				counters map[string]int64
+				conflict bool
+			}{
+				"in-edge":         {ops: []Op{{Key: AdjInKey(1, 7, 2, 9, 1)}}, conflict: true},
+				"out-edge":        {ops: []Op{{Key: AdjOutKey(1, 7, 2, 9, 1)}}, conflict: true},
+				"prop":            {ops: []Op{{Key: VertexPropKey(1, 7, 3), Val: []byte{0}}}, conflict: true},
+				"new label":       {ops: []Op{{Key: LabelIndexKey(1, 44, 7)}}, counters: map[string]int64{string(LabelCardinalityKey(1, 44)): 1}, conflict: true},
+				"another vertex":  {ops: []Op{{Key: VertexPropKey(1, 8, 3), Val: []byte{0}}, {Key: LabelIndexKey(1, 44, 8)}}},
+				"another's edges": {ops: []Op{{Key: AdjOutKey(1, 8, 2, 9, 1)}}},
+			} {
+				x, ts, err := s.BeginTxn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				x.Discard()
+				if err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
+					t.Fatalf("%s: setup commit: %v", name, err)
+				}
+				err = s.CommitTxn(ts, []Op{{Key: VertexStubKey(1, 7), Delete: true}}, nil, []VertexRead{v}, nil)
+				if got := errors.Is(err, ErrConflict); got != c.conflict {
+					t.Fatalf("%s: err = %v, want conflict=%v", name, err, c.conflict)
+				}
+			}
+		})
 	}
 }

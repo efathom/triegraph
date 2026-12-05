@@ -260,10 +260,74 @@ func TestALocalBufferRangesInKeyOrder(t *testing.T) {
 	if len(got) != 3 || string(got[0].Key) != "p/a" || !got[1].Delete || string(got[2].Key) != "p/c" {
 		t.Fatalf("Range = %+v", got)
 	}
-	ops, _ := b.freeze()
+	ops, _, _, _ := b.freeze(1)
 	for i := 1; i < len(ops); i++ {
 		if string(ops[i-1].Key) >= string(ops[i].Key) {
 			t.Fatalf("freeze out of order: %q before %q", ops[i-1].Key, ops[i].Key)
 		}
 	}
+}
+
+// Edge creates on one vertex (a supernode) depend on it existing but do
+// not write anything of it: concurrent ones all commit.
+func TestConcurrentEdgeCreatesOnOneVertexBothCommit(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:P {name:'hub'}), (:P {name:'a'}), (:P {name:'b'})")
+		commit(t, tx)
+		hub, a, b := vidByName(t, n, "hub"), vidByName(t, n, "a"), vidByName(t, n, "b")
+		et, _ := n.Catalog().EnsureEdgeType("R")
+
+		t1, t2 := begin(t, n), begin(t, n)
+		if _, err := t1.CreateEdge(a, hub, et, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := t2.CreateEdge(hub, b, et, nil); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, t1)
+		commit(t, t2)
+		if rows := query(t, n, "MATCH (x:P)-[r:R]->(y:P) RETURN count(r)"); rows[0][0] != int64(2) {
+			t.Fatalf("edges = %v, want 2", rows)
+		}
+	})
+}
+
+// SETs of different properties of one vertex write different keys and
+// both commit; two SETs of the same property still conflict.
+func TestConcurrentSetsOnDifferentPropsOfOneVertexBothCommit(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:P {name:'v'})")
+		commit(t, tx)
+		v := vidByName(t, n, "v")
+		x, _ := n.Catalog().EnsureProp("x")
+		y, _ := n.Catalog().EnsureProp("y")
+
+		t1, t2 := begin(t, n), begin(t, n)
+		if err := t1.SetProp(v, x, exec.Int(1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := t2.SetProp(v, y, exec.Int(2)); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, t1)
+		commit(t, t2)
+		rows := query(t, n, "MATCH (p:P) RETURN p.x, p.y")
+		if len(rows) != 1 || rows[0][0] != int64(1) || rows[0][1] != int64(2) {
+			t.Fatalf("rows = %v, want [[1 2]]", rows)
+		}
+
+		t1, t2 = begin(t, n), begin(t, n)
+		if err := t1.SetProp(v, x, exec.Int(3)); err != nil {
+			t.Fatal(err)
+		}
+		if err := t2.SetProp(v, x, exec.Int(4)); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, t1)
+		if err := t2.Commit(context.Background()); !errors.Is(err, exec.ErrConflict) {
+			t.Fatalf("same-prop second commit: err = %v, want ErrConflict", err)
+		}
+	})
 }

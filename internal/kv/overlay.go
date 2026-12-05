@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sort"
@@ -237,8 +238,9 @@ func (s *Store) BeginTxn() (*Txn, uint64, error) {
 }
 
 // CommitTxn lands a write transaction that read at startTS: ops are its
-// row writes, reads the keys its writes depend on but do not write, and
-// counters the statistics deltas it accumulated.
+// row writes, reads the keys its writes depend on but do not write,
+// vertices the vertices whose every row it depends on (a vertex delete:
+// see VertexRead), and counters the statistics deltas it accumulated.
 //
 // First committer wins. A key in ops or reads with a version newer than
 // startTS was written by somebody who committed after this transaction
@@ -253,7 +255,7 @@ func (s *Store) BeginTxn() (*Txn, uint64, error) {
 // and every earlier commit. Unmanaged, it is one Badger Update, and
 // Badger's own conflict detection still applies on top (its ErrConflict
 // is the same sentinel).
-func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, counters map[string]int64) error {
+func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []VertexRead, counters map[string]int64) error {
 	body := func(x *Txn) error {
 		for _, k := range checkedKeys(ops, reads) {
 			ts, found, err := x.latestVersion(k)
@@ -262,6 +264,11 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, counters map
 			}
 			if found && ts > startTS {
 				return fmt.Errorf("kv: key written at %d after the transaction's start %d: %w", ts, startTS, ErrConflict)
+			}
+		}
+		for _, v := range vertices {
+			if err := x.checkVertex(v, startTS); err != nil {
+				return err
 			}
 		}
 		for _, op := range ops {
@@ -310,6 +317,72 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, counters map
 		return err
 	}
 	return s.write(func() error { return t.CommitAt(commitTS, nil) })
+}
+
+// VertexRead is a validated read of everything a vertex owns: its stub,
+// properties, both adjacency halves it holds, and its label-index rows.
+//
+// A vertex delete needs it. The delete removes the rows it can see, and
+// a concurrent transaction may ADD rows the delete cannot see -- an edge to
+// the vertex, a property, a label -- writing keys the delete never wrote.
+// Such a write checks the vertex's stub (a read), which catches a delete
+// that committed first; this catches the other order, where the dependent
+// write committed first and the delete would otherwise leave its rows
+// dangling. Concurrent dependent writes do not conflict with each other.
+type VertexRead struct {
+	PID uint32
+	VID uint64
+}
+
+// checkVertex fails with ErrConflict if any row v owns has a version
+// newer than startTS.
+func (x *Txn) checkVertex(v VertexRead, startTS uint64) error {
+	for _, tag := range []Tag{TagVertexStub, TagVertexProp, TagAdjOut, TagAdjIn} {
+		prefix := binary.BigEndian.AppendUint64(PartitionTagPrefix(v.PID, tag), v.VID)
+		if err := x.newerUnder(prefix, startTS); err != nil {
+			return err
+		}
+	}
+	// The label index is keyed by label first, so it is checked per label:
+	// every label the partition has a cardinality for, read now -- under
+	// the commit lock, so a label another transaction just gave the vertex
+	// is counted already, its counter landing with its row.
+	var labels []uint16
+	if err := x.ForEachLabelCount(v.PID, func(l uint16, _ uint64) error {
+		labels = append(labels, l)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, l := range labels {
+		ts, found, err := x.latestVersion(LabelIndexKey(v.PID, l, v.VID))
+		if err != nil {
+			return err
+		}
+		if found && ts > startTS {
+			return fmt.Errorf("kv: vertex %d gained or lost label %d at %d after the transaction's start %d: %w",
+				v.VID, l, ts, startTS, ErrConflict)
+		}
+	}
+	return nil
+}
+
+// newerUnder fails with ErrConflict if any version of any key under
+// prefix is newer than startTS, tombstones included.
+func (x *Txn) newerUnder(prefix []byte, startTS uint64) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = true
+	opts.PrefetchValues = false
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
+		if ts := it.Item().Version(); ts > startTS {
+			return fmt.Errorf("kv: %x written at %d after the transaction's start %d: %w",
+				it.Item().KeyCopy(nil), ts, startTS, ErrConflict)
+		}
+	}
+	return nil
 }
 
 // checkedKeys is every key a commit conflict-checks, each once.

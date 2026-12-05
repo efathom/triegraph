@@ -158,11 +158,11 @@ func (t *LocalTx) Commit(ctx context.Context) error {
 		}
 		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
-	ops, counters := t.buf.freeze()
+	ops, reads, vertices, counters := t.buf.freeze(t.n.pid)
 	if len(ops) == 0 {
 		return nil // read-only: nothing to land
 	}
-	if err := t.n.store.CommitTxn(t.startTS, ops, nil, counters); err != nil {
+	if err := t.n.store.CommitTxn(t.startTS, ops, reads, vertices, counters); err != nil {
 		if errors.Is(err, kv.ErrConflict) {
 			return fmt.Errorf("%w: %w", exec.ErrConflict, err)
 		}
@@ -234,23 +234,23 @@ func (t *LocalTx) exists(vid uint64) (bool, error) {
 	return true, nil
 }
 
-// depend requires vid to exist and rewrites its stub with the value it
-// has. A write that depends on the vertex (an edge to or from it, a
-// property, a label) then shares a written key with any concurrent delete
-// of it, and the commit's write-write check lets only the first of the two
-// land. A read of the stub would not do: the delete cannot see the rows
-// the other transaction adds, so neither would conflict with the other
-// when the dependent write commits first, and its rows would dangle.
+// depend requires vid to exist and records a validated read of its stub:
+// the commit fails if the stub changed after the start, which is how a
+// write that depends on the vertex (an edge to or from it, a property, a
+// label) loses to a delete of it that committed first. It writes nothing
+// of the vertex, so concurrent dependent writes -- two edges onto one
+// supernode, SETs of different properties -- do not conflict. The other
+// order, the dependent write committing first, is the delete's to catch:
+// see deleteVertex.
 func (t *LocalTx) depend(vid uint64) error {
-	key := kv.VertexStubKey(t.n.pid, vid)
-	val, err := t.read.Get(key)
-	switch {
-	case errors.Is(err, kv.ErrNotFound):
-		return fmt.Errorf("%w: %d", exec.ErrNoVertex, vid)
-	case err != nil:
+	ok, err := t.exists(vid)
+	if err != nil {
 		return err
 	}
-	t.buf.set(key, val)
+	if !ok {
+		return fmt.Errorf("%w: %d", exec.ErrNoVertex, vid)
+	}
+	t.buf.recordRead(kv.VertexStubKey(t.n.pid, vid))
 	return nil
 }
 
@@ -510,6 +510,10 @@ func (t *LocalTx) deleteVertex(vid uint64, detach bool) error {
 	if len(edges) > 0 && !detach {
 		return exec.ErrVertexHasEdges
 	}
+	// Every row the vertex owns is validated at commit, not only the ones
+	// seen here: a concurrent transaction that added an edge, property or
+	// label to it and committed first wrote rows this delete never saw.
+	t.buf.readVertex(vid)
 	for _, e := range edges {
 		if err := t.deleteEdge(e); err != nil {
 			return err
@@ -567,7 +571,8 @@ func (t *LocalTx) touch(vids ...uint64) {
 }
 
 // localBuffer is a LocalTx's writes: row ops by key (a later write to a
-// key replaces an earlier one) and counter deltas. It is the transaction's
+// key replaces an earlier one), counter deltas, and what its writes depend
+// on (stub reads, deleted vertices' rows). It is the transaction's
 // kv.Overlay.
 //
 // The keys are also kept sorted, so Range -- asked on every merged scan
@@ -578,10 +583,25 @@ type localBuffer struct {
 	ops      map[string]kv.Op
 	keys     []string // the keys of ops, ascending
 	counters map[string]int64
+	reads    map[string]bool
+	vertices map[uint64]bool
 }
 
 func newLocalBuffer() *localBuffer {
-	return &localBuffer{ops: map[string]kv.Op{}, counters: map[string]int64{}}
+	return &localBuffer{ops: map[string]kv.Op{}, counters: map[string]int64{},
+		reads: map[string]bool{}, vertices: map[uint64]bool{}}
+}
+
+func (b *localBuffer) recordRead(key []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.reads[string(key)] = true
+}
+
+func (b *localBuffer) readVertex(vid uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.vertices[vid] = true
 }
 
 var _ kv.Overlay = (*localBuffer)(nil)
@@ -652,14 +672,27 @@ func (b *localBuffer) countedLabels(pid uint32) []uint16 {
 	return out
 }
 
-// freeze hands the buffer to the commit: ops sorted by key, and the
-// counters.
-func (b *localBuffer) freeze() ([]kv.Op, map[string]int64) {
+// freeze hands the buffer to the commit: ops sorted by key, the read set
+// less what the transaction writes (a written key is checked as a write),
+// the deleted vertices, and the counters.
+func (b *localBuffer) freeze(pid uint32) ([]kv.Op, [][]byte, []kv.VertexRead, map[string]int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ops := make([]kv.Op, 0, len(b.keys))
 	for _, k := range b.keys {
 		ops = append(ops, b.ops[k])
 	}
-	return ops, b.counters
+	var reads [][]byte
+	for k := range b.reads {
+		if _, written := b.ops[k]; !written {
+			reads = append(reads, []byte(k))
+		}
+	}
+	sort.Slice(reads, func(i, j int) bool { return bytes.Compare(reads[i], reads[j]) < 0 })
+	var vertices []kv.VertexRead
+	for v := range b.vertices {
+		vertices = append(vertices, kv.VertexRead{PID: pid, VID: v})
+	}
+	sort.Slice(vertices, func(i, j int) bool { return vertices[i].VID < vertices[j].VID })
+	return ops, reads, vertices, b.counters
 }
