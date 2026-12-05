@@ -2,10 +2,14 @@ package rpc
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"triegraph/internal/kv"
 )
 
 func TestReadRowsAnswersKeysAndPrefixesOfItsPartition(t *testing.T) {
@@ -78,6 +82,14 @@ func TestReadRowsAnswersKeysAndPrefixesOfItsPartition(t *testing.T) {
 	}
 	if got != 20 {
 		t.Errorf("the parts held %d rows, want 20", got)
+	}
+
+	// A read below the store's discard point is a retryable abort that
+	// names it, never an empty or Internal answer.
+	tooOld := NewExpansionService(&fakeLocal{err: fmt.Errorf("kv: read at ts 5: %w", kv.ErrSnapshotTooOld)})
+	_, err = tooOld.ReadRows(ctx, &ReadRowsRequest{Pid: 2, Prefix: k(2, "")})
+	if status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "snapshot too old") {
+		t.Errorf("a read below the discard point = %v, want Aborted naming the snapshot too old", err)
 	}
 
 	failing := NewExpansionService(&fakeLocal{err: errBoom})

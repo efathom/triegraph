@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"triegraph/internal/exec"
 	"triegraph/internal/txn"
@@ -42,5 +46,20 @@ func TestACommitsOutcomeMapsToWhatTheClientCanDo(t *testing.T) {
 	}
 	if commitError(nil) != nil {
 		t.Error("a clean commit maps to an error")
+	}
+}
+
+// A remote read refused as too old for the serving node's store is a
+// retryable transient error that names it, never data.
+func TestARemoteReadPastTheDiscardIsTransient(t *testing.T) {
+	err := remoteReadError(2, 3, status.Error(codes.Aborted, "rpc: partition 2: snapshot too old: kv: read at ts 5"))
+	if !errors.Is(err, exec.ErrTransient) || !strings.Contains(err.Error(), "snapshot too old") {
+		t.Errorf("remoteReadError = %v, want exec.ErrTransient naming the snapshot too old", err)
+	}
+	if err := remoteReadError(2, 3, status.Error(codes.Internal, "boom")); errors.Is(err, exec.ErrTransient) {
+		t.Errorf("an internal failure maps to transient: %v", err)
+	}
+	if !errors.Is(commitError(fmt.Errorf("%w: partition 1: reset", txn.ErrAborted)), exec.ErrTransient) {
+		t.Error("an aborted commit is not transient")
 	}
 }

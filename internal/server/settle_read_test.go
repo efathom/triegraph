@@ -164,3 +164,24 @@ func TestTheDiscardNeverPassesAClosedTimestamp(t *testing.T) {
 		}
 	}
 }
+
+// A settle cut off by its caller's own context is not the partition's
+// outcome: it is not remembered, and the next read settles again.
+func TestACancelledSettleIsNotCached(t *testing.T) {
+	var calls atomic.Int32
+	s := newSettler(77, func(ctx context.Context, pid uint32, ts uint64) error {
+		calls.Add(1)
+		return ctx.Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.once(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("settle on a cancelled context = %v, want context.Canceled", err)
+	}
+	if err := s.once(context.Background(), 1); err != nil {
+		t.Fatalf("the next settle = %v, want it to settle again and succeed", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("settle ran %d times, want 2", n)
+	}
+}

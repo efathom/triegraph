@@ -62,6 +62,12 @@ var (
 	// is neither a success nor a failure to retry blindly; the client must
 	// check.
 	ErrCommitUnknown = errors.New("exec: the transaction's commit outcome is unknown")
+	// ErrTransient is a transaction that failed for a reason that is no
+	// conflict and no fault of its own -- a read refused as below a
+	// node's discard point, a commit aborted by a transport failure --
+	// and that committed nothing. Running it again from a new start may
+	// succeed.
+	ErrTransient = errors.New("exec: transient failure; the transaction can be retried")
 	// ErrTxnTooLarge is a transaction whose writes to one partition pass
 	// the size one commit can carry. Retrying it cannot succeed; split it.
 	ErrTxnTooLarge = errors.New("exec: the transaction is too large to commit; split it into smaller transactions")

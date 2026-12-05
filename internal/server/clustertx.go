@@ -10,7 +10,11 @@ import (
 	"sort"
 	"sync"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"triegraph/internal/bolt"
+	"triegraph/internal/catalog"
 	"triegraph/internal/exec"
 	"triegraph/internal/index"
 	"triegraph/internal/kv"
@@ -65,7 +69,10 @@ type ClusterTx struct {
 	ctx     context.Context
 	results []*opResult
 	counted map[uint32]map[uint16]bool
-	done    bool
+	// carriedDone marks each partition's carried names as logged, once the
+	// commit carrying them is decided. Filled by Commit's freeze.
+	carriedDone []func()
+	done        bool
 	// finishing is set while finish drains open results, so a second
 	// Commit or Rollback cannot start alongside it.
 	finishing bool
@@ -114,6 +121,19 @@ func (d *Distributed) Begin(ctx context.Context) (*ClusterTx, error) {
 		counted: map[uint32]map[uint16]bool{},
 	}
 	t.w = &txWrites{s: t, cat: d.base.cat, live: t.live}
+	// Each written partition's commit lands the catalog names this node
+	// has learned and that partition's log may not carry yet -- the names
+	// first registered in this transaction among them -- so a reader of
+	// the partition's own catalog (the delta stream, features, a split)
+	// can name every id its rows hold. Marked carried only once the
+	// commit is decided.
+	dtx.SetCarried(func(pid uint32) []kv.Op {
+		ops, done := catalog.Unlogged(d.cn.Store(), pid)
+		if done != nil {
+			t.carriedDone = append(t.carriedDone, done)
+		}
+		return ops
+	})
 	return t, nil
 }
 
@@ -237,6 +257,11 @@ func (t *ClusterTx) Commit(ctx context.Context) error {
 		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
 	_, err := t.dtx.Commit(ctx)
+	if err == nil {
+		for _, done := range t.carriedDone {
+			done()
+		}
+	}
 	return commitError(err)
 }
 
@@ -254,8 +279,21 @@ func commitError(err error) error {
 		return fmt.Errorf("%w: %w", exec.ErrConflict, err)
 	case errors.Is(err, txn.ErrTxnTooLarge):
 		return fmt.Errorf("%w: %w", exec.ErrTxnTooLarge, err)
+	case errors.Is(err, txn.ErrAborted):
+		return fmt.Errorf("%w: %w", exec.ErrTransient, err)
 	}
 	return err
+}
+
+// remoteReadError reports a failed remote read. A read the serving node
+// refused as below its discard point -- this transaction's start is pinned
+// only on its own node -- is transient: retried from a new start it reads
+// a version that is still there.
+func remoteReadError(pid uint32, node uint64, err error) error {
+	if status.Code(err) == codes.Aborted {
+		return fmt.Errorf("%w: read partition %d on node %d: %w", exec.ErrTransient, pid, node, err)
+	}
+	return fmt.Errorf("server: read partition %d on node %d: %w", pid, node, err)
 }
 
 // Rollback abandons the transaction. Nothing was staged on any partition,
@@ -349,10 +387,20 @@ var _ txStore = (*ClusterTx)(nil)
 func pidOf(key []byte) uint32 { return binary.BigEndian.Uint32(key) }
 
 // hosted settles pid at startTS once and reports whether this node reads
-// it locally.
+// it locally: whether the directory read at Begin, which routes every
+// remote read too, names this node a voter of it.
 func (t *ClusterTx) hosted(pid uint32) (bool, error) {
-	if !t.d.cn.Hosts(pid) {
+	l, err := t.loc.locatePartition(pid)
+	if err != nil {
+		return false, err
+	}
+	if !l.Local {
 		return false, nil
+	}
+	if !t.d.cn.Hosts(pid) {
+		// The partition left this node after the transaction began; its
+		// snapshot here is gone, and a new start routes afresh.
+		return false, fmt.Errorf("%w: partition %d left this node during the transaction", exec.ErrTransient, pid)
 	}
 	if err := t.gate.once(t.context(), pid); err != nil {
 		return false, err
@@ -464,7 +512,7 @@ func (t *ClusterTx) readRows(pid uint32, req *rpc.ReadRowsRequest) (*rpc.ReadRow
 	}
 	resp, err := cl.ReadRows(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("server: read partition %d on node %d: %w", pid, l.Node, err)
+		return nil, remoteReadError(pid, l.Node, err)
 	}
 	return resp, nil
 }

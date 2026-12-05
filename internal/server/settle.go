@@ -75,6 +75,15 @@ func (s *settler) once(ctx context.Context, pid uint32) error {
 		// Deferred, so a panicking settle still releases its waiters.
 		defer close(c.done)
 		c.err = s.run(ctx, pid)
+		if c.err != nil && ctx.Err() != nil {
+			// Cut off by this caller's own context: that is no outcome of
+			// the partition's, so the next read settles again.
+			s.mu.Lock()
+			if s.calls[pid] == c {
+				delete(s.calls, pid)
+			}
+			s.mu.Unlock()
+		}
 		return c.err
 	}
 	select {

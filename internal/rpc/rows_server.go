@@ -7,6 +7,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"triegraph/internal/kv"
 )
 
 // MaxReadRowsBytes bounds one ReadRows answer, keys and values together,
@@ -93,6 +95,12 @@ func (s *ExpansionService) ReadRows(ctx context.Context, req *ReadRowsRequest) (
 func rowsError(pid uint32, err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
+	}
+	if errors.Is(err, kv.ErrSnapshotTooOld) {
+		// The read timestamp fell below this node's discard point, which
+		// another node's transaction does not pin here. Retryable from a
+		// new start, and said so -- never answered from what survived.
+		return status.Errorf(codes.Aborted, "rpc: partition %d: snapshot too old: %v", pid, err)
 	}
 	return status.Errorf(codes.Internal, "rpc: read rows of partition %d: %v", pid, err)
 }

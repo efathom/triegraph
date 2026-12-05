@@ -222,9 +222,11 @@ func (w *txWrites) lookupExtID(pid uint32, l uint16, ext uint64) (uint64, bool, 
 }
 
 // checkExtID refuses ext under label l when another vertex holds it, in
-// any partition's dictionary. Each entry it read is validated at commit, so
-// two transactions that give one id to two vertices -- in one partition or
-// in two -- do not both commit.
+// any partition's dictionary. Each entry it read is recorded, and the
+// commit validates every recorded read only once all of the transaction's
+// write locks are in place (txn.DirectTxn.Commit): of two transactions that
+// give one id to two vertices -- in one partition or in two -- the later
+// validator meets the other's lock or commit, so they do not both commit.
 func (w *txWrites) checkExtID(l uint16, ext, vid uint64) error {
 	pids, err := w.s.partitions()
 	if err != nil {

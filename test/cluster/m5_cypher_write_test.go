@@ -163,7 +163,7 @@ func (w *writeCluster) adjacency(t *testing.T, pid uint32, vid uint64) []string 
 	return out
 }
 
-func TestACypherTransactionSpanningPartitionsCommitsAtomically(t *testing.T) {
+func TestM5ACypherTransactionSpanningPartitionsCommitsAtomically(t *testing.T) {
 	w := startWriteCluster(t)
 	b := w.seed(t, 2, 10, w.person, map[uint16]exec.Value{w.name: exec.Str("b")})
 
@@ -448,9 +448,17 @@ func TestM5ATransactionPinsItsStartAgainstTheDiscard(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := tx.StartTS()
-	// Long enough for every partition's closed timestamp to pass start,
-	// so only the pin can hold the discard below it.
-	time.Sleep(2500 * time.Millisecond)
+	// Until every partition node 1 hosts has closed past start, so only
+	// the pin can hold the discard below it.
+	n1 := w.c.Node(1)
+	Eventually(t, "node 1's partitions closed past the transaction's start", func() bool {
+		for _, pid := range n1.Partitions() {
+			if l, err := n1.ClosedTS(pid); err != nil || l <= start {
+				return false
+			}
+		}
+		return true
+	})
 	for i := 0; i < 3; i++ {
 		res, err := d.Run(testCtx(t), "MATCH (n:Person) RETURN n", nil)
 		if err != nil {
@@ -563,7 +571,9 @@ func TestM5ExternalIDsAcrossPartitions(t *testing.T) {
 	}
 
 	// Two transactions giving one new id to two vertices, on partitions
-	// of their own, do not both commit.
+	// of their own, do not both commit. Here they commit one after the
+	// other; TestM5CrossingExternalIDsDoNotBothCommit interleaves their
+	// prewrites.
 	t1 := w.begin(t, 1)
 	txRun(t, t1, "MATCH (n:Person {name: 'b'}) SET n.id = 8", nil)
 	t2 := w.begin(t, 1)
@@ -595,4 +605,38 @@ func TestM5AStatementDoesNotSeeItsOwnWritesMidRead(t *testing.T) {
 	if got := txRun(t, tx, "CREATE (:Person {name: 'later'}) WITH 1 AS x MATCH (n:Person) RETURN count(n)", nil); got[0][0] != int64(5) {
 		t.Errorf("a read after a write in one statement = %v, want 5", got)
 	}
+}
+
+// A name a cluster transaction registers reaches the catalog of every
+// partition it writes, with its commit: what a reader of that partition's
+// own catalog (the delta stream, features, a split's carried names) uses.
+func TestM5NamesFirstUsedInATransactionLandWithItsCommit(t *testing.T) {
+	w := startWriteCluster(t)
+	b := w.seed(t, 2, 10, w.person, map[uint16]exec.Value{w.name: exec.Str("b")})
+	tx := w.begin(t, 1)
+	// The edge type is new; its in-half lands on partition 2, which node
+	// 1 does not host and no Node.Write of this transaction touches.
+	txRun(t, tx, "MATCH (b:Person {name: 'b'}) CREATE (:Fresh)-[:FRESHLY {since: 1}]->(b)", nil)
+	if err := tx.Commit(testCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	named := func(pid uint32, name string) bool {
+		entries, err := catalog.Entries(w.c.Node(2).Store(), pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	Eventually(t, "partition 2's own catalog to name FRESHLY", func() bool { return named(2, "FRESHLY") })
+	if !named(2, "since") {
+		t.Error("partition 2's catalog lacks the new property name")
+	}
+	// A split carries the parent's own catalog to the child.
+	w.c.SplitPartition(t, 2, 3, b+1)
+	Eventually(t, "the split child to name FRESHLY", func() bool { return named(3, "FRESHLY") })
 }
