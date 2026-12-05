@@ -244,6 +244,10 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 		// Fast heartbeats, so a requested split reaches the leader
 		// within the nemesis's period rather than several periods later.
 		"heartbeat_interval": int64(time.Second), // nanoseconds: the field is a time.Duration
+		// The bank runs on the Percolator keyspace over an unmanaged
+		// store, as it always has: explicit, so the managed default for a
+		// new directory (the workers link PD) does not change it.
+		"managed_store": false,
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

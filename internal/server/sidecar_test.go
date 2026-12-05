@@ -48,6 +48,8 @@ func TestPythonSidecarReadsFeaturesZeroCopy(t *testing.T) {
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
 		RaftDir: t.TempDir(), DataDir: t.TempDir(),
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
+		// As written; one partition defaults to managed.
+		ManagedStore: cluster.StoreMode(false),
 		RegisterServices: []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) { svc.Register(gs) },
 		},

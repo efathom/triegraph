@@ -35,7 +35,7 @@ func countCloses(n *Node) *atomic.Int64 {
 
 func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = 50 * time.Millisecond
 	})
 	l0 := newestTS(t, n, 1)
@@ -46,7 +46,7 @@ func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 // runner cannot make the partition look idle for a whole interval.
 func TestABusyPartitionIsNotClosed(t *testing.T) {
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = 300 * time.Millisecond
 	})
 	closes := countCloses(n)
@@ -78,7 +78,7 @@ func TestCloseIsOffOnAnUnmanagedStore(t *testing.T) {
 
 func TestNegativeIntervalDisablesClose(t *testing.T) {
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = -1
 	})
 	closes := countCloses(n)
@@ -126,7 +126,7 @@ func TestACloseOnASealedPartitionIsRejectedButRecorded(t *testing.T) {
 func twoPartitions(t *testing.T, interval time.Duration) *Node {
 	t.Helper()
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = interval
 		c.Partitions[2] = Partition{Voters: []uint64{1}}
 	})

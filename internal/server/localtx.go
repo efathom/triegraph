@@ -79,6 +79,16 @@ func (n *Node) beginTx(ctx context.Context, readOnly bool) (*LocalTx, error) {
 	return t, nil
 }
 
+// WritesSupported reports whether this node's store takes Cypher write
+// transactions: nil, or an error matching exec.ErrWritesUnsupported that
+// names the managed_store setting.
+func (n *Node) WritesSupported() error {
+	if n.store.Managed() {
+		return nil
+	}
+	return fmt.Errorf("%w: this node's store is unmanaged", exec.ErrWritesUnsupported)
+}
+
 // StartTS is the snapshot every read of the transaction is made at.
 func (t *LocalTx) StartTS() uint64 { return t.startTS }
 
@@ -112,7 +122,12 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 		Procedures: NewProcedureRunner(n, nil),
 		Ctx:        ctx,
 	}
-	if !t.readOnly {
+	// An unmanaged store takes no Cypher writes: its statements compile
+	// read-only, so a write clause is refused at its first write, before
+	// it registers a name, and reported as the store's limit rather than
+	// the client's access mode.
+	unsupported := n.WritesSupported()
+	if !t.readOnly && unsupported == nil {
 		// Without them a write clause fails to compile (exec.ErrReadOnly),
 		// before it registers a name.
 		env.Writer, env.Ensure = t, n.cat
@@ -120,6 +135,9 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 	op, err := plan.Compile(lp, env)
 	if rerr := rd.Err(); rerr != nil {
 		err = rerr
+	}
+	if !t.readOnly && unsupported != nil && errors.Is(err, exec.ErrReadOnly) {
+		err = fmt.Errorf("%w (%w)", unsupported, err)
 	}
 	if err != nil {
 		src.Close()

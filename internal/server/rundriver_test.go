@@ -67,6 +67,8 @@ func startPieCluster(t *testing.T, n int) []*pieNode {
 			NodeID: uint64(i + 1), Addr: peers[uint64(i+1)], Listener: lis[i],
 			Peers: peers, Partitions: parts,
 			RaftDir: t.TempDir(), DataDir: t.TempDir(),
+			// As written; a one-node run is one partition, managed by default.
+			ManagedStore: cluster.StoreMode(false),
 			RegisterServices: []func(*grpc.Server, *cluster.Node){
 				func(gs *grpc.Server, n *cluster.Node) {
 					// The hook is handed the node, so the service is built

@@ -7,7 +7,11 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -140,6 +144,123 @@ var (
 	// timestamp on a Store opened with Options.Managed.
 	ErrManaged = errors.New("kv: store is in managed mode (use UpdateAt)")
 )
+
+// ModeFile is the marker recording a data directory's mode: "managed" or
+// "unmanaged". See ResolveMode.
+const ModeFile = "store-mode"
+
+func modeName(managed bool) string {
+	if managed {
+		return "managed"
+	}
+	return "unmanaged"
+}
+
+// ResolveMode decides whether the store in dir opens managed, and on a new
+// directory records the decision in its ModeFile marker.
+//
+// A managed and an unmanaged Badger directory are not interchangeable, so
+// a directory's mode is fixed when it is created and the marker, not the
+// configuration, says what it is from then on:
+//
+//   - A new directory (absent, or empty) takes explicit if set and dflt
+//     otherwise, and is marked. The marker is written before Badger opens
+//     the directory, so a store never exists unmarked.
+//   - A marked directory takes its marker's mode. An explicit setting that
+//     contradicts it is refused, naming both.
+//   - A directory holding data without a marker predates the marker: it is
+//     unmanaged unless explicit says otherwise, and is left unmarked, since
+//     nothing here can tell what Badger wrote into it.
+//
+// An in-memory store has no directory: explicit if set, else dflt.
+func ResolveMode(dir string, inMemory bool, explicit *bool, dflt bool) (bool, error) {
+	if inMemory || dir == "" {
+		if explicit != nil {
+			return *explicit, nil
+		}
+		return dflt, nil
+	}
+	path := filepath.Join(dir, ModeFile)
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		var marked bool
+		switch m := strings.TrimSpace(string(b)); m {
+		case "managed":
+			marked = true
+		case "unmanaged":
+		default:
+			return false, fmt.Errorf("kv: %s holds %q, want managed or unmanaged", path, m)
+		}
+		if explicit != nil && *explicit != marked {
+			return false, fmt.Errorf("kv: data directory %s is %s (its %s marker) and the configuration asks for %s; "+
+				"a directory's mode cannot change -- reload the data into a new directory to convert it",
+				dir, modeName(marked), ModeFile, modeName(*explicit))
+		}
+		return marked, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return false, fmt.Errorf("kv: read %s: %w", path, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("kv: read data directory: %w", err)
+	}
+	if len(entries) > 0 {
+		if explicit != nil {
+			return *explicit, nil
+		}
+		return false, nil
+	}
+	managed := dflt
+	if explicit != nil {
+		managed = *explicit
+	}
+	if err := writeModeFile(dir, managed); err != nil {
+		return false, err
+	}
+	return managed, nil
+}
+
+// writeModeFile marks a new directory, durably: written aside, synced,
+// renamed into place, and the directory synced, so a crash leaves either
+// no marker in an empty directory or the whole marker.
+func writeModeFile(dir string, managed bool) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("kv: create data directory: %w", err)
+	}
+	path := filepath.Join(dir, ModeFile)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("kv: write %s: %w", path, err)
+	}
+	_, err = f.WriteString(modeName(managed) + "\n")
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("kv: write %s: %w", path, err)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("kv: sync data directory: %w", err)
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("kv: sync data directory: %w", err)
+	}
+	return nil
+}
 
 func Open(opts Options) (*Store, error) {
 	o := opts.withDefaults()

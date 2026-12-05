@@ -95,7 +95,8 @@ func TestRangeSurvivesRestart(t *testing.T) {
 		return Config{
 			NodeID: 1, Addr: "127.0.0.1:0", Peers: map[uint64]string{1: "127.0.0.1:0"},
 			RaftDir: raftDir, DataDir: dir, TickMS: 20,
-			Partitions: map[uint32]Partition{1: {Voters: []uint64{1}}},
+			Partitions:   map[uint32]Partition{1: {Voters: []uint64{1}}},
+			ManagedStore: StoreMode(false), // as written; one partition defaults to managed
 		}
 	}
 	n, err := Open(mk())

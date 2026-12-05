@@ -39,6 +39,9 @@ func singleClusterNodeWith(t *testing.T, tweak func(*cluster.Config)) *cluster.N
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
 		RaftDir: t.TempDir(), DataDir: t.TempDir(),
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
+		// Explicit: these tests were written against an unmanaged store,
+		// and one partition defaults to managed.
+		ManagedStore: cluster.StoreMode(false),
 	}
 	if tweak != nil {
 		tweak(&cfg)

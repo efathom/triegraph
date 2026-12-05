@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/catalog"
+	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/raftdb"
@@ -149,7 +150,11 @@ func Open(cfg Config) (*Node, error) {
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
 		return nil, err
 	}
-	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: cfg.ManagedStore}); err != nil {
+	managed, err := kv.ResolveMode(cfg.DataDir, false, cfg.ManagedStore, cfg.managedByDefault())
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("cluster: %w", err), n.raft.Close())
+	}
+	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: managed}); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
 	}
 	// Seed the fallback timestamp counter above whatever the store already
@@ -683,6 +688,17 @@ func (n *Node) proposeFreshFrom(ctx context.Context, pid uint32, first uint64, e
 // at most one partition is hosted and the local counter is sound.
 func (n *Node) hasTimestampSource() bool {
 	return n.tsFn.Load() != nil || n.pd.Load() != nil || n.partitionCount() <= 1
+}
+
+// WritesSupported reports whether this node's store takes Cypher write
+// transactions: nil, or an error matching exec.ErrWritesUnsupported that
+// names the managed_store setting.
+func (n *Node) WritesSupported() error {
+	if n.data.Managed() {
+		return nil
+	}
+	return fmt.Errorf("%w: this node's data directory is unmanaged; "+
+		"managed_store is fixed when a data directory is created", exec.ErrWritesUnsupported)
 }
 
 // partitionCount is how many partitions this node hosts.

@@ -13,14 +13,15 @@ import (
 	"triegraph/internal/kv"
 )
 
-// eachMode runs a test against a managed and an unmanaged single node: the
-// two commit paths differ (a local counter and our own version check, or
-// Badger's oracle), and both must give the same answers.
+// eachMode runs a test against every single node that takes Cypher
+// writes: a managed one. An unmanaged node refuses them by name (see
+// TestCypherWritesOnAnUnmanagedSingleNodeAreRefusedByName), so its commit
+// path -- Badger's oracle -- is no longer one a Cypher write reaches.
 func eachMode(t *testing.T, fn func(t *testing.T, n *Node)) {
 	for _, m := range []struct {
 		name    string
 		managed bool
-	}{{"managed", true}, {"unmanaged", false}} {
+	}{{"managed", true}} {
 		t.Run(m.name, func(t *testing.T) {
 			n, err := Open(Options{InMemory: true, PID: 1, Managed: m.managed})
 			if err != nil {
@@ -1218,4 +1219,40 @@ func TestMergeOfAnIDHeldByANonMatchingNodeFails(t *testing.T) {
 			t.Fatalf("P = %d, want 1", got)
 		}
 	})
+}
+
+// An unmanaged single node has no timestamps to commit at: its Cypher
+// write statements are refused by the setting's name, before the write
+// registers a name, and its reads keep working.
+func TestCypherWritesOnAnUnmanagedSingleNodeAreRefusedByName(t *testing.T) {
+	n, err := Open(Options{InMemory: true, PID: 1, Managed: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	if err := n.WritesSupported(); !errors.Is(err, exec.ErrWritesUnsupported) {
+		t.Fatalf("WritesSupported = %v, want ErrWritesUnsupported", err)
+	}
+
+	tx := begin(t, n)
+	if rows := txQuery(t, tx, "MATCH (p) RETURN count(p)"); len(rows) != 1 {
+		t.Fatalf("read: rows = %v, want one", rows)
+	}
+	res, err := tx.Run(context.Background(), "CREATE (:Person {name:'A'})", nil)
+	if err == nil {
+		for res.Next() {
+		}
+		err = res.Err()
+		res.Close()
+	}
+	if !errors.Is(err, exec.ErrWritesUnsupported) || !strings.Contains(err.Error(), "managed_store") {
+		t.Fatalf("CREATE on an unmanaged store = %v, want ErrWritesUnsupported naming managed_store", err)
+	}
+	_ = tx.Rollback(context.Background())
+	if _, ok := n.Catalog().LabelID("Person"); ok {
+		t.Error("a refused write registered its label")
+	}
+	if rows := query(t, n, "MATCH (p) RETURN count(p)"); len(rows) != 1 || rows[0][0] != int64(0) {
+		t.Fatalf("after the refused write: rows = %v, want [[0]]", rows)
+	}
 }

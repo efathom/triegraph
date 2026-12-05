@@ -51,13 +51,13 @@ func (n *Node) Begin(ctx context.Context, readOnly bool) (bolt.Tx, error) {
 
 // Begin opens a Bolt session's transaction across the cluster.
 //
-// An unmanaged store has no timestamps, so no snapshot to hold a
-// transaction to, and takes no Cypher writes: there each statement reads
-// at latest, as a query outside a transaction always has, and a write
-// statement is refused.
+// A store that takes no Cypher writes (cluster.Node.WritesSupported: an
+// unmanaged one) has no timestamps either, so no snapshot to hold a
+// transaction to: there each statement reads at latest, as a query
+// outside a transaction always has, and a write statement is refused.
 func (d *Distributed) Begin(ctx context.Context, readOnly bool) (bolt.Tx, error) {
-	if !d.cn.Store().Managed() {
-		return &latestTx{d: d, readOnly: readOnly}, nil
+	if unsupported := d.cn.WritesSupported(); unsupported != nil {
+		return &latestTx{d: d, readOnly: readOnly, unsupported: unsupported}, nil
 	}
 	t, err := d.beginTx(ctx, readOnly)
 	if err != nil {
@@ -71,7 +71,9 @@ func (d *Distributed) Begin(ctx context.Context, readOnly bool) (bolt.Tx, error)
 type latestTx struct {
 	d        *Distributed
 	readOnly bool
-	results  []bolt.Result
+	// unsupported is why a write statement is refused: WritesSupported's.
+	unsupported error
+	results     []bolt.Result
 }
 
 func (t *latestTx) Run(ctx context.Context, query string, params map[string]any) (bolt.Result, error) {
@@ -79,7 +81,7 @@ func (t *latestTx) Run(ctx context.Context, query string, params map[string]any)
 	if err != nil {
 		if !t.readOnly && errors.Is(err, exec.ErrReadOnly) {
 			// Not the client's access mode: the store's.
-			return nil, fmt.Errorf("%w: %w", exec.ErrWritesUnsupported, err)
+			return nil, fmt.Errorf("%w (%w)", t.unsupported, err)
 		}
 		return nil, err
 	}

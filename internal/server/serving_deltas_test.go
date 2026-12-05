@@ -24,7 +24,7 @@ func managedClusterNode(t *testing.T) *cluster.Node {
 	addr := lis.Addr().String()
 	cn, err := cluster.Open(cluster.Config{
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
-		RaftDir: t.TempDir(), DataDir: t.TempDir(), ManagedStore: true,
+		RaftDir: t.TempDir(), DataDir: t.TempDir(), ManagedStore: cluster.StoreMode(true),
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
 	})
 	if err != nil {

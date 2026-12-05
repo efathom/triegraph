@@ -84,7 +84,7 @@ func TestTheSameCommandProducesTheSameVersionsOnEveryReplica(t *testing.T) {
 
 func openManagedNode(t *testing.T) *Node {
 	t.Helper()
-	return newNode(t, func(c *Config) { c.ManagedStore = true })
+	return newNode(t, func(c *Config) { c.ManagedStore = StoreMode(true) })
 }
 
 func openUnmanagedNode(t *testing.T) *Node { return singleNode(t) }

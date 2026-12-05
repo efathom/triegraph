@@ -30,6 +30,9 @@ func newNode(t *testing.T, tweak func(*Config)) *Node {
 			1: {Voters: []uint64{1}},
 		},
 		TickMS: 5,
+		// Explicit: what every test using this helper was written
+		// against. A one-partition directory is managed by default.
+		ManagedStore: StoreMode(false),
 	}
 	if tweak != nil {
 		tweak(&cfg)

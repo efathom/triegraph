@@ -113,7 +113,7 @@ func openTrainHost(cfg trainHostConfig) (*trainHost, error) {
 	h.node, err = cluster.Open(cluster.Config{
 		NodeID: 1, Addr: addr, Listener: lis, Peers: map[uint64]string{1: addr},
 		Partitions: map[uint32]cluster.Partition{trainPID: {Voters: []uint64{1}}},
-		RaftDir:    cfg.RaftDir, DataDir: cfg.DataDir, TickMS: 100, ManagedStore: true,
+		RaftDir:    cfg.RaftDir, DataDir: cfg.DataDir, TickMS: 100, ManagedStore: cluster.StoreMode(true),
 		CloseInterval: cfg.CloseInterval,
 		RegisterServices: []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, _ *cluster.Node) { svc.Register(gs) },

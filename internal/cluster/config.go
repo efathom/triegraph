@@ -66,12 +66,24 @@ type Config struct {
 	// ManagedStore opens the data store in Badger's managed mode, where
 	// every write carries an explicit commit timestamp and a read can ask
 	// for a specific one. It is what makes a traversal spanning partitions
-	// able to read one moment rather than each partition's latest.
+	// able to read one moment rather than each partition's latest, and
+	// what Cypher write transactions commit at.
 	//
-	// Off by default: a managed write needs a timestamp that orders across
-	// partitions, which means PD, and today a cluster can write without
-	// one.
-	ManagedStore bool `json:"managed_store,omitempty"`
+	// Nil chooses (see managedByDefault): a NEW data directory is managed
+	// when a timestamp source exists -- PD, or exactly one partition -- and
+	// unmanaged otherwise. The choice is recorded in the directory's
+	// kv.ModeFile marker at creation, and a reopen follows the marker; an
+	// explicit setting that contradicts it is refused. A directory holding
+	// data without a marker predates it and is unmanaged unless set.
+	//
+	// An unmanaged store serves reads and Go-API writes, and refuses Cypher
+	// write statements (Node.WritesSupported).
+	ManagedStore *bool `json:"managed_store,omitempty"`
+	// LinksPD says the caller will link this node to PD (StartPDLink)
+	// though PD above is empty -- triegraphd's --pd flag. It counts as a
+	// timestamp source for ManagedStore's default and nothing else. Not
+	// serialisable; a config file names PD in PD.
+	LinksPD bool `json:"-"`
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`
@@ -135,6 +147,17 @@ type Config struct {
 	// by this point; its raft groups are not, and nothing a service does at
 	// registration time may touch them.
 	RegisterServices []func(*grpc.Server, *Node) `json:"-"`
+}
+
+// StoreMode is an explicit ManagedStore setting.
+func StoreMode(managed bool) *bool { return &managed }
+
+// managedByDefault is ManagedStore's default for a new data directory:
+// managed when commit timestamps have a source that orders them -- PD, or
+// a single partition, where the node's local counter has nothing to order
+// against (see commitTS).
+func (c Config) managedByDefault() bool {
+	return len(c.PD) > 0 || c.LinksPD || len(c.Partitions) == 1
 }
 
 // Validate rejects topologies that would produce a node which starts and

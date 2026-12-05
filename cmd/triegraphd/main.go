@@ -26,6 +26,7 @@ import (
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
+	"triegraph/internal/kv"
 	"triegraph/internal/obs"
 	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
@@ -110,7 +111,16 @@ func run() int {
 		})
 	}
 
-	node, err := server.Open(server.Options{Dir: *dataDir, PID: 1, InMemory: *dataDir == ""})
+	// One partition is its own timestamp source, so a new directory (and
+	// an in-memory store) is managed and takes Cypher write transactions;
+	// an existing directory keeps the mode it was created in.
+	inMemory := *dataDir == ""
+	managed, err := kv.ResolveMode(*dataDir, inMemory, nil, true)
+	if err != nil {
+		log.Printf("triegraphd: %v", err)
+		return 1
+	}
+	node, err := server.Open(server.Options{Dir: *dataDir, PID: 1, InMemory: inMemory, Managed: managed})
 	if err != nil {
 		log.Printf("triegraphd: open node: %v", err)
 		return 1
@@ -223,6 +233,9 @@ func runCluster(opts clusterOptions) int {
 	// inside cluster.Open, so it is registered through the hook -- unbound,
 	// answering UNAVAILABLE -- and bound below once the node and PD client
 	// exist. Without PD it stays unbound: a hop cannot be routed.
+	// --pd links the node to PD, a timestamp source: a new data directory
+	// is managed by default (cluster.Config.ManagedStore).
+	cfg.LinksPD = opts.pdList != ""
 	samplingSvc := sampling.NewService(sampling.Options{Self: cfg.NodeID})
 	cfg.RegisterServices = append(cfg.RegisterServices, func(g *grpc.Server, _ *cluster.Node) {
 		samplingSvc.Register(g)

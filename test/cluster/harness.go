@@ -241,7 +241,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// that kills a FOLLOWER saw the leader step down anyway.
 			TickMS:          100,
 			SnapshotEntries: 64,
-			ManagedStore:    o.managed,
+			ManagedStore:    cluster.StoreMode(o.managed),
 		}
 		if o.services != nil {
 			cfg := c.cfgs[id]

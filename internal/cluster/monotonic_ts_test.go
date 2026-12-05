@@ -24,7 +24,7 @@ func openManagedNodeAt(t *testing.T, raftDir, dataDir string) *Node {
 	t.Helper()
 	n, err := Open(Config{
 		NodeID: 1, Addr: "127.0.0.1:0", Peers: map[uint64]string{1: "127.0.0.1:0"},
-		RaftDir: raftDir, DataDir: dataDir, TickMS: 5, ManagedStore: true,
+		RaftDir: raftDir, DataDir: dataDir, TickMS: 5, ManagedStore: StoreMode(true),
 		Partitions: map[uint32]Partition{1: {Voters: []uint64{1}}},
 	})
 	if err != nil {
