@@ -287,6 +287,11 @@ message TxnCommand {
   // on its stub, properties, adjacency halves or label-index rows. Never
   // locked.
   repeated VertexReadPb vertices = 15;
+  // DIRECT_PREWRITE: rows the commit lands unlocked and unchecked with the
+  // partition's counter deltas: the catalog names this partition's rows may
+  // use that its log may not carry yet. Blind, idempotent writes of values
+  // every replica agrees on; stored with the deltas on one lock.
+  repeated TxnMutation carried = 16;
 }
 
 // VertexReadPb is one validated read of a vertex's rows; see

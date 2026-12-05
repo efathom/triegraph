@@ -1263,7 +1263,12 @@ type TxnCommand struct {
 	// range: no version newer than start_ts and no other transaction's lock
 	// on its stub, properties, adjacency halves or label-index rows. Never
 	// locked.
-	Vertices      []*VertexReadPb `protobuf:"bytes,15,rep,name=vertices,proto3" json:"vertices,omitempty"`
+	Vertices []*VertexReadPb `protobuf:"bytes,15,rep,name=vertices,proto3" json:"vertices,omitempty"`
+	// DIRECT_PREWRITE: rows the commit lands unlocked and unchecked with the
+	// partition's counter deltas: the catalog names this partition's rows may
+	// use that its log may not carry yet. Blind, idempotent writes of values
+	// every replica agrees on; stored with the deltas on one lock.
+	Carried       []*TxnMutation `protobuf:"bytes,16,rep,name=carried,proto3" json:"carried,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1399,6 +1404,13 @@ func (x *TxnCommand) GetPrimaryHere() bool {
 func (x *TxnCommand) GetVertices() []*VertexReadPb {
 	if x != nil {
 		return x.Vertices
+	}
+	return nil
+}
+
+func (x *TxnCommand) GetCarried() []*TxnMutation {
+	if x != nil {
+		return x.Carried
 	}
 	return nil
 }
@@ -2085,7 +2097,7 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\rUnsealCommand\x12\x1d\n" +
 	"\n" +
 	"seal_index\x18\x01 \x01(\x04R\tsealIndex\x12\x19\n" +
-	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\"\xa3\x04\n" +
+	"\bstore_ts\x18\x02 \x01(\x04R\astoreTs\"\xe0\x04\n" +
 	"\n" +
 	"TxnCommand\x12+\n" +
 	"\x02op\x18\x01 \x01(\x0e2\x1b.triegraph.cluster.v1.TxnOpR\x02op\x12\x10\n" +
@@ -2103,7 +2115,8 @@ const file_proto_cluster_proto_rawDesc = "" +
 	"\x05reads\x18\f \x03(\fR\x05reads\x12>\n" +
 	"\bcounters\x18\r \x03(\v2\".triegraph.cluster.v1.CounterDeltaR\bcounters\x12!\n" +
 	"\fprimary_here\x18\x0e \x01(\bR\vprimaryHere\x12>\n" +
-	"\bvertices\x18\x0f \x03(\v2\".triegraph.cluster.v1.VertexReadPbR\bvertices\"A\n" +
+	"\bvertices\x18\x0f \x03(\v2\".triegraph.cluster.v1.VertexReadPbR\bvertices\x12;\n" +
+	"\acarried\x18\x10 \x03(\v2!.triegraph.cluster.v1.TxnMutationR\acarried\"A\n" +
 	"\fVertexReadPb\x12\x10\n" +
 	"\x03vid\x18\x01 \x01(\x04R\x03vid\x12\x1f\n" +
 	"\vlabels_only\x18\x02 \x01(\bR\n" +
@@ -2236,22 +2249,23 @@ var file_proto_cluster_proto_depIdxs = []int32{
 	1,  // 15: triegraph.cluster.v1.TxnCommand.status:type_name -> triegraph.cluster.v1.TxnStatus
 	16, // 16: triegraph.cluster.v1.TxnCommand.counters:type_name -> triegraph.cluster.v1.CounterDelta
 	15, // 17: triegraph.cluster.v1.TxnCommand.vertices:type_name -> triegraph.cluster.v1.VertexReadPb
-	14, // 18: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
-	2,  // 19: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	2,  // 20: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	1,  // 21: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
-	2,  // 22: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
-	18, // 23: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
-	20, // 24: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
-	22, // 25: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
-	19, // 26: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
-	21, // 27: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
-	23, // 28: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
-	26, // [26:29] is the sub-list for method output_type
-	23, // [23:26] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	17, // 18: triegraph.cluster.v1.TxnCommand.carried:type_name -> triegraph.cluster.v1.TxnMutation
+	14, // 19: triegraph.cluster.v1.TxnStepRequest.cmd:type_name -> triegraph.cluster.v1.TxnCommand
+	2,  // 20: triegraph.cluster.v1.TxnStepResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	2,  // 21: triegraph.cluster.v1.TxnCheckPrimaryResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	1,  // 22: triegraph.cluster.v1.TxnCheckPrimaryResponse.status:type_name -> triegraph.cluster.v1.TxnStatus
+	2,  // 23: triegraph.cluster.v1.TxnReadResponse.result:type_name -> triegraph.cluster.v1.TxnStepResult
+	18, // 24: triegraph.cluster.v1.TxnSteps.Step:input_type -> triegraph.cluster.v1.TxnStepRequest
+	20, // 25: triegraph.cluster.v1.TxnSteps.CheckPrimary:input_type -> triegraph.cluster.v1.TxnCheckPrimaryRequest
+	22, // 26: triegraph.cluster.v1.TxnSteps.Read:input_type -> triegraph.cluster.v1.TxnReadRequest
+	19, // 27: triegraph.cluster.v1.TxnSteps.Step:output_type -> triegraph.cluster.v1.TxnStepResponse
+	21, // 28: triegraph.cluster.v1.TxnSteps.CheckPrimary:output_type -> triegraph.cluster.v1.TxnCheckPrimaryResponse
+	23, // 29: triegraph.cluster.v1.TxnSteps.Read:output_type -> triegraph.cluster.v1.TxnReadResponse
+	27, // [27:30] is the sub-list for method output_type
+	24, // [24:27] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_proto_cluster_proto_init() }

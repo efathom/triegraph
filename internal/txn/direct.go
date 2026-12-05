@@ -107,8 +107,9 @@ type CounterDelta struct {
 // of each vertex in vertices (see checkDirectVertex), whose PID this
 // partition overrides. The partition's
 // counter deltas are stored on the lock of the first mutated key in key
-// order; they need a lock to ride on, so deltas with no mutations are
-// refused. Reads are
+// order, as are the carried rows (this partition's catalog names), which
+// the commit that removes that lock writes blind; both need a lock to ride
+// on, so either with no mutations is refused. Reads are
 // validated and never locked — that is what lets concurrent edge creates on
 // one vertex proceed while a delete of it conflicts with each of them.
 //
@@ -119,14 +120,22 @@ type CounterDelta struct {
 // nothing staged when any key conflicts. A partition's share over the size
 // bound (MaxDirectTxnBytes, MaxDirectTxnEntries) is refused first, with
 // ErrTxnTooLarge.
-func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error {
+func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttlMillis uint64) error {
 	if len(muts) > 0 && len(primary) == 0 {
 		return fmt.Errorf("%w: direct prewrite names no primary", ErrMalformedCommand)
 	}
-	if len(muts) == 0 && len(counters) > 0 {
-		return fmt.Errorf("%w: direct prewrite carries counters but no mutations", ErrMalformedCommand)
+	if len(muts) == 0 && (len(counters) > 0 || len(carried) > 0) {
+		return fmt.Errorf("%w: direct prewrite carries counters or rows but no mutations", ErrMalformedCommand)
 	}
-	if size, n := DirectTxnSize(muts, counters, primary); size > MaxDirectTxnBytes || n > MaxDirectTxnEntries {
+	for _, r := range carried {
+		// Only this partition's catalog rows (statistics-family keys):
+		// they land unlocked and unchecked, so nothing a reader or
+		// another transaction contends may ride here.
+		if len(r.Key) <= kv.HdrLen || binary.BigEndian.Uint32(r.Key) != pid || kv.Tag(r.Key[kv.PIDLen]) != kv.TagStats {
+			return fmt.Errorf("%w: carried row %x is not a catalog row of partition %d", ErrMalformedCommand, r.Key, pid)
+		}
+	}
+	if size, n := DirectTxnSize(muts, counters, primary); size+carriedSize(carried) > MaxDirectTxnBytes || n+len(carried) > MaxDirectTxnEntries {
 		return fmt.Errorf("%w: partition %d: %d bytes in %d entries, bound %d bytes and %d entries",
 			ErrTxnTooLarge, pid, size, n, MaxDirectTxnBytes, MaxDirectTxnEntries)
 	}
@@ -179,12 +188,22 @@ func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, vert
 		l := locks[k]
 		if i == 0 {
 			l.Counters = counters
+			l.Carried = carried
 		}
 		if err := x.Set(kv.LockKey(pid, []byte(k)), l.Encode()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// carriedSize is carried rows' share of DirectTxnSize's estimate.
+func carriedSize(carried []kv.Op) int {
+	n := 0
+	for _, r := range carried {
+		n += 2*len(r.Key) + len(r.Val) + directEntryOverhead
+	}
+	return n
 }
 
 // checkDirectKey is prewrite's per-key conflict check.
@@ -360,6 +379,11 @@ func DirectCommit(x *kv.Txn, pid uint32, keys [][]byte, primary bool, startTS, c
 		}
 		for _, c := range l.Counters {
 			if err := addCounter(x, c); err != nil {
+				return nil, err
+			}
+		}
+		for _, r := range l.Carried {
+			if err := x.Set(r.Key, r.Val); err != nil {
 				return nil, err
 			}
 		}

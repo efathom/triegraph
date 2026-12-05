@@ -131,6 +131,29 @@ func (ix *lockIndex) held(pid uint32, key []byte) bool {
 	return ok
 }
 
+// deleting reports whether key is a row a vertex owns (its stub, a
+// property, an adjacency half, a label-index row) whose vertex's stub holds
+// a transaction's delete lock.
+func (ix *lockIndex) deleting(pid uint32, key []byte) bool {
+	vid, ok := kv.OwnerVID(key)
+	if !ok {
+		return false
+	}
+	switch kv.Tag(key[kv.PIDLen]) {
+	case kv.TagVertexStub, kv.TagVertexProp, kv.TagAdjOut, kv.TagAdjIn, kv.TagLabelIndex:
+	default:
+		return false
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	p, ok := ix.parts[pid]
+	if !ok {
+		return false
+	}
+	l, ok := p.byKey[string(kv.VertexStubKey(pid, vid))]
+	return ok && l.Kind == txn.KindDelete
+}
+
 // count is how many direct locks pid holds.
 func (ix *lockIndex) count(pid uint32) int {
 	ix.mu.RLock()

@@ -377,6 +377,13 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 			return n.rejectTxn(pid, index, wb.GetCommitTs(),
 				fmt.Errorf("%w: %x is locked by a transaction", ErrWriteConflict, op.GetKey()))
 		}
+		// Likewise a row of a vertex a transaction is deleting: the
+		// delete validated the vertex's rows at its prewrite and removes
+		// only those, so a row added now would dangle once it commits.
+		if n.locks.deleting(pid, op.GetKey()) {
+			return n.rejectTxn(pid, index, wb.GetCommitTs(),
+				fmt.Errorf("%w: %x belongs to a vertex a transaction is deleting", ErrWriteConflict, op.GetKey()))
+		}
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel()})
 	}
 	// The applied index rides in the SAME batch as the data. kv.ApplyOps is

@@ -34,12 +34,18 @@ var ErrConflict = errors.New("txn: conflict")
 // primary either way.
 var ErrCommitInDoubt = errors.New("txn: commit outcome in doubt")
 
+// ErrAborted means Commit gave up before deciding, for a reason that is no
+// verdict on the transaction (a transport failure, an unreachable timestamp
+// oracle). Everything it staged was rolled back and nothing committed, so
+// retrying it from a new start is safe.
+var ErrAborted = errors.New("txn: aborted before commit")
+
 // DirectRouter is how a direct coordinator reaches partitions. Every method
 // but Status is one replicated step; cluster.TxnRouter implements it.
 type DirectRouter interface {
 	// DirectPrewrite stages one partition's share (see txn.DirectPrewrite).
 	DirectPrewrite(ctx context.Context, pid uint32, muts []Mutation, reads [][]byte,
-		vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error
+		vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttlMillis uint64) error
 	// DirectCommit commits one partition's keys at commitTS; primary marks
 	// the partition holding the primary key (see txn.DirectCommit).
 	DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error
@@ -100,6 +106,20 @@ type DirectTxn struct {
 	mu    sync.Mutex
 	parts map[uint32]*directPart
 	done  bool
+	// carry names the rows each written partition's commit lands blind
+	// with its counters (see SetCarried).
+	carry func(pid uint32) []kv.Op
+}
+
+// SetCarried has Commit ask carry, once per partition it writes, for rows
+// to land with that partition's commit: written blind, unlocked and
+// unchecked, never part of the conflict set -- the catalog names the
+// partition's rows may use and its log may not carry yet. Only catalog
+// rows of the partition are accepted (txn.DirectPrewrite).
+func (t *DirectTxn) SetCarried(carry func(pid uint32) []kv.Op) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.carry = carry
 }
 
 // directPart is one partition's share of the buffer.
@@ -251,6 +271,7 @@ type directShare struct {
 	reads    [][]byte
 	vertices []kv.VertexRead
 	counters []CounterDelta
+	carried  []kv.Op
 }
 
 // freeze takes the buffer for the commit, partitions in pid order and each
@@ -289,6 +310,9 @@ func (t *DirectTxn) freeze() ([]directShare, error) {
 			}
 		}
 		sort.Slice(s.counters, func(i, j int) bool { return bytes.Compare(s.counters[i].Key, s.counters[j].Key) < 0 })
+		if len(s.muts) > 0 && t.carry != nil {
+			s.carried = t.carry(pid)
+		}
 		if len(s.counters) > 0 && len(s.muts) == 0 {
 			// A partition's deltas ride on one of its locks; with no write
 			// there they would have nothing to be applied with.
@@ -305,9 +329,11 @@ func (t *DirectTxn) freeze() ([]directShare, error) {
 //
 // A transaction with no writes commits at its start timestamp and touches
 // nothing. Otherwise: the primary is the smallest key written; every
-// partition is prewritten, the primary's first and the rest in pid order;
-// any rejection rolls back everything prewritten and returns ErrConflict
-// (or ErrTxnTooLarge, which no retry cures). Then a commit timestamp, the
+// written partition is prewritten, the primary's first and the rest in pid
+// order, and only then is every recorded read validated (see below); any
+// rejection rolls back everything prewritten and returns ErrConflict (or
+// ErrTxnTooLarge, which no retry cures, or ErrAborted for a failure that is
+// no verdict). Then a commit timestamp, the
 // primary's partition's commit — the decision — and the secondaries', which
 // are retried until ctx ends or SecondaryCommitBound passes and never fail
 // the commit: the decision is made, and a reader held up by a leftover lock
@@ -333,20 +359,61 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	order := append([]directShare{shares[primaryAt]}, shares[:primaryAt]...)
 	order = append(order, shares[primaryAt+1:]...)
 
+	// Writes first, every partition's, the primary's before the rest; then
+	// every recorded read, validated only once all of the writes are
+	// locked. A read validated earlier could pass before a crossing
+	// transaction locks the key it read, while that transaction's own read
+	// passed before this one locked its write -- and both would commit.
+	// Validated after, of two crossing transactions the later validator
+	// meets the other's lock or commit. The last write prewrite carries
+	// its own partition's reads, since every other lock is in place by
+	// the time it applies; the rest go in a step of their own.
+	var writes, readOnly []directShare
+	for _, s := range order {
+		if len(s.muts) > 0 {
+			writes = append(writes, s)
+		}
+	}
+	last := writes[len(writes)-1].pid
+	for _, s := range order {
+		if s.pid != last && (len(s.reads) > 0 || len(s.vertices) > 0) {
+			readOnly = append(readOnly, s)
+		}
+	}
 	r := t.c.router
-	for i, s := range order {
-		err := r.DirectPrewrite(ctx, s.pid, s.muts, s.reads, s.vertices, s.counters, primary, t.startTS, t.c.ttlMillis)
+	refused := func(s directShare, err error) error {
+		if errors.Is(err, ErrWriteConflict) || errors.Is(err, ErrKeyLocked) {
+			return fmt.Errorf("%w: partition %d: %w", ErrConflict, s.pid, err)
+		}
+		if !IsRejection(err) {
+			// Not a verdict -- a transport failure, say. Everything was
+			// rolled back and nothing committed, so a retry is safe.
+			return fmt.Errorf("%w: partition %d: %w", ErrAborted, s.pid, err)
+		}
+		return err
+	}
+	for i, s := range writes {
+		var reads [][]byte
+		var vertices []kv.VertexRead
+		if s.pid == last {
+			reads, vertices = s.reads, s.vertices
+		}
+		err := r.DirectPrewrite(ctx, s.pid, s.muts, reads, vertices, s.counters, s.carried, primary, t.startTS, t.c.ttlMillis)
 		if err == nil {
 			continue
 		}
 		// Up to and including the one that failed: a transport error can
 		// hide an applied prewrite, and rolling back a partition that holds
 		// nothing of ours is harmless.
-		t.rollbackShares(ctx, order[:i+1])
-		if errors.Is(err, ErrWriteConflict) || errors.Is(err, ErrKeyLocked) {
-			return 0, fmt.Errorf("%w: partition %d: %w", ErrConflict, s.pid, err)
+		t.rollbackShares(ctx, writes[:i+1])
+		return 0, refused(s, err)
+	}
+	for _, s := range readOnly {
+		// No mutations: the step only validates, and stages nothing.
+		if err := r.DirectPrewrite(ctx, s.pid, nil, s.reads, s.vertices, nil, nil, primary, t.startTS, t.c.ttlMillis); err != nil {
+			t.rollbackShares(ctx, writes)
+			return 0, refused(s, err)
 		}
-		return 0, err
 	}
 
 	commitTS, err := t.c.tso.Timestamp(ctx)
@@ -356,7 +423,7 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	}
 	if err != nil {
 		t.rollbackShares(ctx, order)
-		return 0, fmt.Errorf("txn: commit timestamp: %w", err)
+		return 0, fmt.Errorf("%w: commit timestamp: %w", ErrAborted, err)
 	}
 
 	if err := t.commitPrimary(ctx, order[0], commitTS); err != nil {

@@ -107,7 +107,7 @@ func TestDirectPrewriteConflictsOnANewerVersion(t *testing.T) {
 	// other is checked first and is clean: a conflict later in the batch
 	// must still leave nothing staged for it.
 	err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("other", "o"), put("k", "v")}, nil, nil, nil, other, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("other", "o"), put("k", "v")}, nil, nil, nil, nil, other, 40, 3000)
 	})
 	if !errors.Is(err, ErrWriteConflict) {
 		t.Fatalf("prewrite over a newer version = %v, want ErrWriteConflict", err)
@@ -121,12 +121,12 @@ func TestDirectPrewriteConflictsOnAnotherLock(t *testing.T) {
 	s := managedStore(t)
 	k := []byte("k")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "a")}, nil, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "a")}, nil, nil, nil, nil, k, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	err := s.UpdateAt(101, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "b")}, nil, nil, nil, k, 45, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "b")}, nil, nil, nil, nil, k, 45, 3000)
 	})
 	if !errors.Is(err, ErrKeyLocked) {
 		t.Fatalf("second prewrite = %v, want ErrKeyLocked", err)
@@ -136,7 +136,7 @@ func TestDirectPrewriteConflictsOnAnotherLock(t *testing.T) {
 	}
 	// Retrying our own prewrite is not a conflict with ourselves.
 	if err := s.UpdateAt(102, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "a")}, nil, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "a")}, nil, nil, nil, nil, k, 40, 3000)
 	}); err != nil {
 		t.Errorf("re-applying our own prewrite = %v", err)
 	}
@@ -152,7 +152,7 @@ func TestDirectPrewriteValidatesReadsWithoutLockingThem(t *testing.T) {
 	setAt(t, s, 50, r, []byte("exists"))
 
 	err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, [][]byte{r}, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, [][]byte{r}, nil, nil, nil, k, 40, 3000)
 	})
 	if !errors.Is(err, ErrWriteConflict) {
 		t.Fatalf("read versioned after start = %v, want ErrWriteConflict", err)
@@ -162,7 +162,7 @@ func TestDirectPrewriteValidatesReadsWithoutLockingThem(t *testing.T) {
 	}
 
 	if err := s.UpdateAt(101, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, [][]byte{r}, nil, nil, k, 60, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, [][]byte{r}, nil, nil, nil, k, 60, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestDirectPrewriteValidatesReadsWithoutLockingThem(t *testing.T) {
 
 	// A read of a key another transaction holds is a conflict too.
 	err = s.UpdateAt(102, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("z", "v")}, [][]byte{k}, nil, nil, []byte("z"), 70, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("z", "v")}, [][]byte{k}, nil, nil, nil, []byte("z"), 70, 3000)
 	})
 	if !errors.Is(err, ErrKeyLocked) {
 		t.Errorf("read of a locked key = %v, want ErrKeyLocked", err)
@@ -192,7 +192,8 @@ func TestDirectCommitReturnsRowsAtCommitTSAndDropsLocks(t *testing.T) {
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
 		return DirectPrewrite(x, 1, []Mutation{put("k1", "v1"), {Key: k2, Kind: KindDelete}},
 			nil, nil,
-			[]CounterDelta{{Key: c1, Delta: -2}, {Key: c2, Delta: 3}}, k1, 40, 3000)
+			[]CounterDelta{{Key: c1, Delta: -2}, {Key: c2, Delta: 3}}, nil,
+			k1, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +246,8 @@ func TestDirectCommitIsIdempotent(t *testing.T) {
 	k1, k2, c := []byte("k1"), []byte("k2"), []byte("c")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
 		return DirectPrewrite(x, 1, []Mutation{put("k1", "a"), put("k2", "b")}, nil, nil,
-			[]CounterDelta{{Key: c, Delta: 1}}, k1, 40, 3000)
+			[]CounterDelta{{Key: c, Delta: 1}}, nil,
+			k1, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +290,7 @@ func TestDirectCommitRefusesAPrimaryFlagThatDisagreesWithTheLocks(t *testing.T) 
 	s := managedStore(t)
 	k := []byte("k")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, nil, k, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +309,7 @@ func TestDirectRollbackRecordsTheDecisionOnThePrimary(t *testing.T) {
 	s := managedStore(t)
 	k1, k2 := []byte("k1"), []byte("k2")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k1", "a"), put("k2", "b")}, nil, nil, nil, k1, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k1", "a"), put("k2", "b")}, nil, nil, nil, nil, k1, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +345,7 @@ func TestDirectRollbackRecordsTheDecisionOnThePrimary(t *testing.T) {
 	// The record is final: a prewrite of the same transaction retried after
 	// it must not stage the primary again.
 	err := s.UpdateAt(102, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k1", "a")}, nil, nil, nil, k1, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k1", "a")}, nil, nil, nil, nil, k1, 40, 3000)
 	})
 	if !errors.Is(err, ErrAlreadyRolledBack) {
 		t.Errorf("prewrite after rollback = %v, want ErrAlreadyRolledBack", err)
@@ -362,7 +364,7 @@ func TestDirectRollbackRefusesACommittedTransaction(t *testing.T) {
 	s := managedStore(t)
 	k := []byte("k")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, nil, k, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +389,8 @@ func TestDirectCommandsApply(t *testing.T) {
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
 		return ApplyCommand(x, 1, DirectPrewriteCommand(1, []Mutation{put("k", "v")},
 			[][]byte{r}, nil,
-			[]CounterDelta{{Key: c, Delta: 2}}, k, 40, 3000))
+			[]CounterDelta{{Key: c, Delta: 2}}, nil,
+			k, 40, 3000))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +423,7 @@ func TestDirectCommandsApply(t *testing.T) {
 	// Rollback of a second transaction through its command.
 	k2 := []byte("k2")
 	if err := s.UpdateAt(103, func(x *kv.Txn) error {
-		return ApplyCommand(x, 1, DirectPrewriteCommand(1, []Mutation{put("k2", "v")}, nil, nil, nil, k2, 80, 3000))
+		return ApplyCommand(x, 1, DirectPrewriteCommand(1, []Mutation{put("k2", "v")}, nil, nil, nil, nil, k2, 80, 3000))
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +451,8 @@ func prewriteWithCounters(t *testing.T, s *kv.Store, c1, c2 []byte) {
 	setAt(t, s, 10, c1, binary.BigEndian.AppendUint64(nil, 10))
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
 		return DirectPrewrite(x, 1, []Mutation{put("k3", "c"), put("k1", "a"), put("k2", "b")}, nil, nil,
-			[]CounterDelta{{Key: c1, Delta: -4}, {Key: c2, Delta: 2}}, []byte("k2"), 40, 3000)
+			[]CounterDelta{{Key: c1, Delta: -4}, {Key: c2, Delta: 2}}, nil,
+			[]byte("k2"), 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +534,7 @@ func TestDirectRollbackDiscardsCounters(t *testing.T) {
 func TestDirectPrewriteRefusesCountersWithoutMutations(t *testing.T) {
 	s := managedStore(t)
 	err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, nil, nil, nil, []CounterDelta{{Key: []byte("c"), Delta: 1}}, []byte("p"), 40, 3000)
+		return DirectPrewrite(x, 1, nil, nil, nil, []CounterDelta{{Key: []byte("c"), Delta: 1}}, nil, []byte("p"), 40, 3000)
 	})
 	if !errors.Is(err, ErrMalformedCommand) {
 		t.Errorf("counters with nothing to lock = %v, want ErrMalformedCommand", err)
@@ -543,7 +547,7 @@ func TestPercolatorResolveRefusesADirectLock(t *testing.T) {
 	s := managedStore(t)
 	k := []byte("k")
 	if err := s.UpdateAt(100, func(x *kv.Txn) error {
-		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, k, 40, 3000)
+		return DirectPrewrite(x, 1, []Mutation{put("k", "v")}, nil, nil, nil, nil, k, 40, 3000)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +593,7 @@ func TestADirectPrewriteOverTheBoundIsRefusedWithNothingStaged(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := managedStore(t)
 			err := s.UpdateAt(100, func(x *kv.Txn) error {
-				return DirectPrewrite(x, 1, c.muts, nil, nil, c.counters, c.muts[0].Key, 40, 3000)
+				return DirectPrewrite(x, 1, c.muts, nil, nil, c.counters, nil, c.muts[0].Key, 40, 3000)
 			})
 			if !errors.Is(err, ErrTxnTooLarge) || !IsRejection(err) {
 				t.Fatalf("oversized prewrite = %v, want ErrTxnTooLarge as a rejection", err)
@@ -633,7 +637,7 @@ func TestDirectPrewriteValidatesAVertexRead(t *testing.T) {
 			m = Mutation{Key: kv.ExtIDKey(pid, label, 5), Value: []byte("vid"), Kind: KindPut}
 		}
 		return s.UpdateAt(at, func(x *kv.Txn) error {
-			return DirectPrewrite(x, pid, []Mutation{m}, nil, []kv.VertexRead{v}, nil, m.Key, start, 3000)
+			return DirectPrewrite(x, pid, []Mutation{m}, nil, []kv.VertexRead{v}, nil, nil, m.Key, start, 3000)
 		})
 	}
 	full := kv.VertexRead{PID: pid, VID: vid}
@@ -688,7 +692,7 @@ func TestDirectPrewriteValidatesAVertexRead(t *testing.T) {
 			// stub as a dependent write would.
 			if err := s.UpdateAt(90, func(x *kv.Txn) error {
 				return DirectPrewrite(x, pid, []Mutation{{Key: c.key, Value: []byte{}, Kind: KindPut}},
-					nil, nil, nil, c.key, 30, 3000)
+					nil, nil, nil, nil, c.key, 30, 3000)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -712,7 +716,7 @@ func TestDirectPrewriteValidatesAVertexRead(t *testing.T) {
 		if err := s.UpdateAt(90, func(x *kv.Txn) error {
 			k := kv.AdjInKey(pid, other, et, vid, 1)
 			return DirectPrewrite(x, pid, []Mutation{{Key: k, Value: []byte{}, Kind: KindPut}},
-				nil, nil, nil, k, 30, 3000)
+				nil, nil, nil, nil, k, 30, 3000)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -730,7 +734,8 @@ func TestDirectPrewriteValidatesAVertexRead(t *testing.T) {
 		setAt(t, s, 50, kv.AdjInKey(pid, vid, et, 99, 1), []byte{})
 		err := s.UpdateAt(100, func(x *kv.Txn) error {
 			return ApplyCommand(x, pid, DirectPrewriteCommand(pid, []Mutation{{Key: stub, Kind: KindDelete}},
-				nil, []kv.VertexRead{full}, nil, stub, start, 3000))
+				nil, []kv.VertexRead{full}, nil, nil,
+				stub, start, 3000))
 		})
 		if !errors.Is(err, ErrWriteConflict) {
 			t.Errorf("prewrite command = %v, want ErrWriteConflict", err)
@@ -739,4 +744,77 @@ func TestDirectPrewriteValidatesAVertexRead(t *testing.T) {
 			t.Errorf("a rejected prewrite left locks: %v", got)
 		}
 	})
+}
+
+// Carried rows (a partition's catalog names) ride on the counters' lock and
+// land, blind, with the commit that removes it; a rollback drops them.
+func TestCarriedRowsLandWithTheCommit(t *testing.T) {
+	const pid uint32 = 1
+	name := append(kv.PartitionTagPrefix(pid, kv.TagStats), 0, 3, 1, 0, 7) // a catalog name row
+	k1, k2 := []byte("\x00\x00\x00\x01\x04a"), []byte("\x00\x00\x00\x01\x04b")
+	carried := []kv.Op{{Key: name, Val: []byte("Fresh")}}
+
+	l := Lock{Primary: k1, StartTS: 7, Kind: KindPut, Direct: true, Value: []byte("v"),
+		Counters: []CounterDelta{{Key: []byte("c"), Delta: 1}}, Carried: carried}
+	if out, err := DecodeLock(l.Encode()); err != nil || len(out.Carried) != 1 ||
+		!bytes.Equal(out.Carried[0].Key, name) || string(out.Carried[0].Val) != "Fresh" || len(out.Counters) != 1 {
+		t.Fatalf("lock round-tripped to %+v, %v", out, err)
+	}
+
+	for _, bad := range [][]byte{
+		append(kv.PartitionTagPrefix(2, kv.TagStats), 0, 3, 1, 0, 7), // another partition's
+		kv.VertexStubKey(pid, 9),                                     // a graph row
+	} {
+		s := managedStore(t)
+		err := s.UpdateAt(100, func(x *kv.Txn) error {
+			return DirectPrewrite(x, pid, []Mutation{{Key: k1, Value: []byte("v"), Kind: KindPut}}, nil, nil, nil,
+				[]kv.Op{{Key: bad, Val: []byte("x")}}, k1, 40, 3000)
+		})
+		if !errors.Is(err, ErrMalformedCommand) {
+			t.Errorf("carrying %x = %v, want ErrMalformedCommand", bad, err)
+		}
+	}
+
+	for _, commit := range []bool{true, false} {
+		s := managedStore(t)
+		if err := s.UpdateAt(100, func(x *kv.Txn) error {
+			return ApplyCommand(x, pid, DirectPrewriteCommand(pid,
+				[]Mutation{{Key: k1, Value: []byte("1"), Kind: KindPut}, {Key: k2, Value: []byte("2"), Kind: KindPut}},
+				nil, nil, nil, carried, k1, 40, 3000))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := directLocks(t, s, pid); len(got[string(k1)].Carried) != 1 || len(got[string(k2)].Carried) != 0 {
+			t.Fatalf("locks %+v: want the rows on the first key's lock alone", got)
+		}
+		if commit {
+			if err := s.UpdateAt(101, func(x *kv.Txn) error {
+				_, err := DirectCommit(x, pid, [][]byte{k1, k2}, true, 40, 70)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := s.UpdateAt(101, func(x *kv.Txn) error {
+			return DirectRollback(x, pid, [][]byte{k1, k2}, true, 40)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		if err := s.ViewAt(0, func(x *kv.Txn) error {
+			v, err := x.Get(name)
+			if errors.Is(err, kv.ErrNotFound) {
+				return nil
+			}
+			got = v
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if commit && string(got) != "Fresh" {
+			t.Errorf("after the commit the name row = %q, want Fresh", got)
+		}
+		if !commit && got != nil {
+			t.Errorf("after the rollback the name row = %q, want none", got)
+		}
+	}
 }

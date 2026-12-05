@@ -120,10 +120,10 @@ func TestAQueryWaitsForACommitInFlightBelowItsReadTS(t *testing.T) {
 			// and whose primary commit has not applied yet. A long TTL, so
 			// the reader waits for it rather than rolling it back.
 			start := ts()
-			if err := r.DirectPrewrite(ctx, 2, put(keys, vals), nil, nil, nil, stub, start, 60_000); err != nil {
+			if err := r.DirectPrewrite(ctx, 2, put(keys, vals), nil, nil, nil, nil, stub, start, 60_000); err != nil {
 				t.Fatalf("prewrite: %v", err)
 			}
-			if err := r.DirectPrewrite(ctx, 1, put([][]byte{in}, [][]byte{{}}), nil, nil, nil, stub, start, 60_000); err != nil {
+			if err := r.DirectPrewrite(ctx, 1, put([][]byte{in}, [][]byte{{}}), nil, nil, nil, nil, stub, start, 60_000); err != nil {
 				t.Fatalf("prewrite secondary: %v", err)
 			}
 			commitTS := ts()

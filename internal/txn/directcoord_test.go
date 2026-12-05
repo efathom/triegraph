@@ -21,6 +21,7 @@ type directCall struct {
 	reads    []string
 	counters []CounterDelta
 	vertices []kv.VertexRead
+	carried  []kv.Op
 	primary  bool   // commit/rollback: marked primary
 	prim     string // prewrite: the primary it names
 	commitTS uint64
@@ -40,10 +41,10 @@ type fakeDirectRouter struct {
 }
 
 func (f *fakeDirectRouter) DirectPrewrite(_ context.Context, pid uint32, muts []Mutation, reads [][]byte,
-	vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttl uint64) error {
+	vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttl uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := directCall{op: "prewrite", pid: pid, prim: string(primary), counters: counters, vertices: vertices}
+	c := directCall{op: "prewrite", pid: pid, prim: string(primary), counters: counters, vertices: vertices, carried: carried}
 	for _, m := range muts {
 		c.keys = append(c.keys, string(m.Key))
 	}
@@ -430,5 +431,105 @@ func TestAnUnansweredPrimaryCommitIsInDoubt(t *testing.T) {
 	}
 	if errors.Is(err, ErrConflict) {
 		t.Errorf("an in-doubt commit reads as a conflict: %v", err)
+	}
+}
+
+// Every recorded read is validated only once ALL of the transaction's write
+// locks are in place: the last write prewrite carries its partition's
+// reads, and every other partition's reads go in a validation step after
+// it. Validated earlier, a read could pass before a crossing transaction
+// locks the key, while that transaction's own read passes before this one
+// locks its write -- and both would commit.
+func TestReadsAreValidatedAfterEveryWriteIsLocked(t *testing.T) {
+	f := &fakeDirectRouter{}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1")) // primary
+	tx.RecordRead(1, []byte("r1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+	tx.RecordRead(2, []byte("r2"))
+	tx.RecordRead(3, []byte("r3")) // a partition read, never written
+	tx.RecordVertex(1, 7, false)
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, c := range f.log() {
+		if c.op != "prewrite" {
+			continue
+		}
+		steps = append(steps, fmt.Sprintf("%d keys=%v reads=%v vertices=%d", c.pid, c.keys, c.reads, len(c.vertices)))
+	}
+	want := []string{
+		"1 keys=[a] reads=[] vertices=0",
+		"2 keys=[b] reads=[r2] vertices=0", // the last write: every other lock is in place
+		"1 keys=[] reads=[r1] vertices=1",
+		"3 keys=[] reads=[r3] vertices=0",
+	}
+	if !slices.Equal(steps, want) {
+		t.Errorf("prewrite steps\n %v\nwant\n %v", steps, want)
+	}
+
+	// A read that fails validation rolls back every written partition.
+	f = &fakeDirectRouter{}
+	tx = beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+	tx.RecordRead(3, []byte("r3"))
+	f.prewriteErr = map[uint32]error{3: ErrWriteConflict}
+	if _, err := tx.Commit(directCtx(t)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Commit = %v, want ErrConflict", err)
+	}
+	rolled := map[uint32]bool{}
+	for _, c := range f.log() {
+		if c.op == "commit" {
+			t.Errorf("committed partition %d after a failed read", c.pid)
+		}
+		if c.op == "rollback" {
+			rolled[c.pid] = true
+		}
+	}
+	if !rolled[1] || !rolled[2] {
+		t.Errorf("rolled back %v, want partitions 1 and 2", rolled)
+	}
+}
+
+// A prewrite that fails for no verdict (a transport error) aborts the
+// transaction retryably: everything was rolled back.
+func TestAPrewriteThatFailsForNoVerdictAborts(t *testing.T) {
+	f := &fakeDirectRouter{prewriteErr: map[uint32]error{2: errors.New("connection reset")}}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+	_, err := tx.Commit(directCtx(t))
+	if !errors.Is(err, ErrAborted) || errors.Is(err, ErrConflict) {
+		t.Fatalf("Commit = %v, want ErrAborted", err)
+	}
+}
+
+// SetCarried's rows go with each written partition's write prewrite, never
+// with a read-only validation step.
+func TestCarriedRowsRideOnEachWrittenPartition(t *testing.T) {
+	f := &fakeDirectRouter{}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+	tx.RecordRead(3, []byte("r"))
+	tx.SetCarried(func(pid uint32) []kv.Op {
+		return []kv.Op{{Key: []byte(fmt.Sprintf("name@%d", pid)), Val: []byte("n")}}
+	})
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.log() {
+		if c.op != "prewrite" {
+			continue
+		}
+		want := 0
+		if len(c.keys) > 0 {
+			want = 1
+		}
+		if len(c.carried) != want || (want == 1 && string(c.carried[0].Key) != fmt.Sprintf("name@%d", c.pid)) {
+			t.Errorf("partition %d prewrite (keys %v) carried %+v", c.pid, c.keys, c.carried)
+		}
 	}
 }

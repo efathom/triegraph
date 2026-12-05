@@ -76,12 +76,15 @@ func ResolveCommand(pid uint32, key []byte, startTS uint64, st Status, commitTS 
 // validating reads and vertex reads without locking them and storing the
 // partition's counter deltas with its locks. A vertex read's PID is the
 // command's.
-func DirectPrewriteCommand(pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) *rpc.TxnCommand {
+func DirectPrewriteCommand(pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttlMillis uint64) *rpc.TxnCommand {
 	c := PrewriteCommand(pid, muts, primary, startTS, ttlMillis)
 	c.Op = rpc.TxnOp_TXN_OP_DIRECT_PREWRITE
 	c.Reads = reads
 	for _, v := range vertices {
 		c.Vertices = append(c.Vertices, &rpc.VertexReadPb{Vid: v.VID, LabelsOnly: v.LabelsOnly})
+	}
+	for _, r := range carried {
+		c.Carried = append(c.Carried, &rpc.TxnMutation{Key: r.Key, Val: r.Val, Kind: uint32(KindPut)})
 	}
 	c.Counters = make([]*rpc.CounterDelta, 0, len(counters))
 	for _, d := range counters {
@@ -189,7 +192,11 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 		for _, v := range c.GetVertices() {
 			vertices = append(vertices, kv.VertexRead{PID: pid, VID: v.GetVid(), LabelsOnly: v.GetLabelsOnly()})
 		}
-		return DirectPrewrite(x, pid, muts, c.GetReads(), vertices, counters, c.GetPrimary(),
+		carried := make([]kv.Op, 0, len(c.GetCarried()))
+		for _, r := range c.GetCarried() {
+			carried = append(carried, kv.Op{Key: r.GetKey(), Val: r.GetVal()})
+		}
+		return DirectPrewrite(x, pid, muts, c.GetReads(), vertices, counters, carried, c.GetPrimary(),
 			c.GetStartTs(), c.GetTtlMs())
 	case rpc.TxnOp_TXN_OP_DIRECT_COMMIT:
 		return errDirectCommitNeedsRows

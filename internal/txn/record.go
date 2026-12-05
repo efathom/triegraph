@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"triegraph/internal/hlc"
+	"triegraph/internal/kv"
 )
 
 // ErrCorruptRecord means a stored record does not decode. It is never
@@ -52,7 +53,9 @@ func (k Kind) valid() bool { return k >= KindPut && k <= KindRollback }
 //
 // Layout: | start_ts:8 | ttl_ms:8 | kind:1 | primary_len:2 | primary |
 // followed, for a DIRECT lock only, by
-// | 0x01 | value_len:4 | value | n:2 | n x ( key_len:2 | key | delta:8 ) |.
+// | 0x01 | value_len:4 | value | n:2 | n x ( key_len:2 | key | delta:8 ) |,
+// and, when it carries rows, | 0x02 | n:2 | n x ( key_len:2 | key |
+// val_len:4 | val ) |.
 // A Percolator lock keeps the old bytes exactly, so every lock written
 // before the trailer existed decodes as Direct=false.
 type Lock struct {
@@ -81,11 +84,19 @@ type Lock struct {
 	// — the coordinator's, or a resolver rolling it forward — applies them,
 	// and nothing else can apply them again.
 	Counters []CounterDelta
+	// Carried are rows the commit of this lock writes blind, unlocked and
+	// unchecked: the catalog names the partition's rows may use. They ride
+	// with the counters, on the same one lock.
+	Carried []kv.Op
 }
 
 // directLockTag opens the direct-lock trailer. A byte rather than nothing
 // so a future trailer can be told apart instead of misread as this one.
 const directLockTag = 0x01
+
+// carriedTag opens the carried rows' trailer, after the counters. Absent
+// when there are none, so a lock written before it existed reads the same.
+const carriedTag = 0x02
 
 func (l Lock) Encode() []byte {
 	n := 19 + len(l.Primary)
@@ -93,6 +104,12 @@ func (l Lock) Encode() []byte {
 		n += 5 + len(l.Value) + 2
 		for _, c := range l.Counters {
 			n += 2 + len(c.Key) + 8
+		}
+		if len(l.Carried) > 0 {
+			n += 3
+			for _, r := range l.Carried {
+				n += 6 + len(r.Key) + len(r.Val)
+			}
 		}
 	}
 	b := make([]byte, 0, n)
@@ -110,6 +127,16 @@ func (l Lock) Encode() []byte {
 			b = binary.BigEndian.AppendUint16(b, uint16(len(c.Key)))
 			b = append(b, c.Key...)
 			b = binary.BigEndian.AppendUint64(b, uint64(c.Delta))
+		}
+		if len(l.Carried) > 0 {
+			b = append(b, carriedTag)
+			b = binary.BigEndian.AppendUint16(b, uint16(len(l.Carried)))
+			for _, r := range l.Carried {
+				b = binary.BigEndian.AppendUint16(b, uint16(len(r.Key)))
+				b = append(b, r.Key...)
+				b = binary.BigEndian.AppendUint32(b, uint32(len(r.Val)))
+				b = append(b, r.Val...)
+			}
 		}
 	}
 	return b
@@ -143,11 +170,14 @@ func DecodeLock(b []byte) (Lock, error) {
 		if vn > 0 {
 			l.Value = append([]byte(nil), rest[5:5+vn]...)
 		}
-		counters, err := decodeCounters(rest[5+vn:])
+		counters, tail, err := decodeCounters(rest[5+vn:])
 		if err != nil {
 			return Lock{}, err
 		}
 		l.Counters = counters
+		if l.Carried, err = decodeCarried(tail); err != nil {
+			return Lock{}, err
+		}
 	}
 	if n == 0 {
 		// A lock with no primary is unresolvable: there is nowhere to ask
@@ -162,24 +192,57 @@ func DecodeLock(b []byte) (Lock, error) {
 }
 
 // decodeCounters reads a direct lock's | n:2 | n x (key_len:2 | key |
-// delta:8) | tail, which must be consumed exactly.
-func decodeCounters(b []byte) ([]CounterDelta, error) {
+// delta:8) |, returning what follows it.
+func decodeCounters(b []byte) ([]CounterDelta, []byte, error) {
 	n := int(binary.BigEndian.Uint16(b[0:2]))
 	b = b[2:]
 	var out []CounterDelta
 	for i := 0; i < n; i++ {
 		if len(b) < 2 {
-			return nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
+			return nil, nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
 		}
 		kn := int(binary.BigEndian.Uint16(b[0:2]))
 		if len(b) < 2+kn+8 {
-			return nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
+			return nil, nil, fmt.Errorf("%w: direct lock's counter %d is truncated", ErrCorruptRecord, i)
 		}
 		out = append(out, CounterDelta{
 			Key:   append([]byte(nil), b[2:2+kn]...),
 			Delta: int64(binary.BigEndian.Uint64(b[2+kn : 2+kn+8])),
 		})
 		b = b[2+kn+8:]
+	}
+	return out, b, nil
+}
+
+// decodeCarried reads the carried rows' trailer, if any, which must
+// consume the lock exactly.
+func decodeCarried(b []byte) ([]kv.Op, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	if len(b) < 3 || b[0] != carriedTag {
+		return nil, fmt.Errorf("%w: direct lock has %d trailing bytes", ErrCorruptRecord, len(b))
+	}
+	n := int(binary.BigEndian.Uint16(b[1:3]))
+	b = b[3:]
+	out := make([]kv.Op, 0, n)
+	for i := 0; i < n; i++ {
+		if len(b) < 2 {
+			return nil, fmt.Errorf("%w: direct lock's carried row %d is truncated", ErrCorruptRecord, i)
+		}
+		kn := int(binary.BigEndian.Uint16(b[0:2]))
+		if len(b) < 2+kn+4 {
+			return nil, fmt.Errorf("%w: direct lock's carried row %d is truncated", ErrCorruptRecord, i)
+		}
+		vn := int(binary.BigEndian.Uint32(b[2+kn : 2+kn+4]))
+		if len(b) < 2+kn+4+vn {
+			return nil, fmt.Errorf("%w: direct lock's carried row %d is truncated", ErrCorruptRecord, i)
+		}
+		out = append(out, kv.Op{
+			Key: append([]byte(nil), b[2:2+kn]...),
+			Val: append([]byte(nil), b[2+kn+4:2+kn+4+vn]...),
+		})
+		b = b[2+kn+4+vn:]
 	}
 	if len(b) != 0 {
 		return nil, fmt.Errorf("%w: direct lock has %d trailing bytes", ErrCorruptRecord, len(b))
