@@ -6,12 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"sync"
 
 	"triegraph/internal/bolt"
-	"triegraph/internal/catalog"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/plan"
@@ -37,6 +35,7 @@ type LocalTx struct {
 	startTS uint64
 	read    *kv.Txn
 	buf     *localBuffer
+	w       *txWrites
 
 	mu      sync.Mutex
 	results []*opResult
@@ -69,7 +68,9 @@ func (n *Node) Begin(ctx context.Context) (*LocalTx, error) {
 	}
 	buf := newLocalBuffer()
 	x.SetOverlay(buf)
-	return &LocalTx{n: n, startTS: ts, read: x, buf: buf}, nil
+	t := &LocalTx{n: n, startTS: ts, read: x, buf: buf}
+	t.w = &txWrites{s: t, cat: n.cat, live: t.live}
+	return t, nil
 }
 
 // StartTS is the snapshot every read of the transaction is made at.
@@ -234,559 +235,76 @@ func (t *LocalTx) allocate() (uint64, error) {
 	return id, err
 }
 
-// exists reports whether vid is a vertex in the transaction's view.
-func (t *LocalTx) exists(vid uint64) (bool, error) {
-	_, err := t.read.Get(kv.VertexStubKey(t.n.pid, vid))
-	switch {
-	case errors.Is(err, kv.ErrNotFound):
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	return true, nil
-}
-
-// depend requires vid to exist and records a validated read of its stub:
-// the commit fails if the stub changed after the start, which is how a
-// write that depends on the vertex (an edge to or from it, a property, a
-// label) loses to a delete of it that committed first. It writes nothing
-// of the vertex, so concurrent dependent writes -- two edges onto one
-// supernode, SETs of different properties -- do not conflict. The other
-// order, the dependent write committing first, is the delete's to catch:
-// see deleteVertex.
-func (t *LocalTx) depend(vid uint64) error {
-	ok, err := t.exists(vid)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: %d", exec.ErrNoVertex, vid)
-	}
-	t.buf.recordRead(kv.VertexStubKey(t.n.pid, vid))
-	return nil
-}
-
-func (t *LocalTx) has(key []byte) (bool, error) {
-	_, err := t.read.Get(key)
-	switch {
-	case errors.Is(err, kv.ErrNotFound):
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	return true, nil
-}
-
-// The TxWriter methods. Each reports its failure through fail, which
-// leaves the transaction failed: a write that fails partway may have
-// buffered part of itself.
+// The TxWriter methods: the rules are txWrites', over this transaction as
+// its txStore. Each reports its failure through fail, which leaves the
+// transaction failed: a write that fails partway may have buffered part
+// of itself.
 
 func (t *LocalTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
-	vid, err := t.createVertex(labels, props)
+	vid, err := t.w.createVertex(labels, props)
 	return vid, t.fail(err)
 }
 
 func (t *LocalTx) SetProp(vid uint64, prop uint16, v exec.Value) error {
-	return t.fail(t.setProp(vid, prop, v))
+	return t.fail(t.w.setProp(vid, prop, v))
 }
 
-func (t *LocalTx) RemoveProp(vid uint64, prop uint16) error { return t.fail(t.removeProp(vid, prop)) }
+func (t *LocalTx) RemoveProp(vid uint64, prop uint16) error { return t.fail(t.w.removeProp(vid, prop)) }
 
 func (t *LocalTx) AddLabels(vid uint64, labels []uint16) error {
-	return t.fail(t.addLabels(vid, labels))
+	return t.fail(t.w.addLabels(vid, labels))
 }
 
 func (t *LocalTx) RemoveLabels(vid uint64, labels []uint16) error {
-	return t.fail(t.removeLabels(vid, labels))
+	return t.fail(t.w.removeLabels(vid, labels))
 }
 
 func (t *LocalTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
-	e, err := t.createEdge(src, dst, etype, props)
+	e, err := t.w.createEdge(src, dst, etype, props)
 	return e, t.fail(err)
 }
 
-func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error { return t.fail(t.deleteEdge(e)) }
+func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error { return t.fail(t.w.deleteEdge(e)) }
 
 func (t *LocalTx) SetEdgeProp(e exec.EdgeRef, prop uint16, v exec.Value) error {
-	return t.fail(t.setEdgeProp(e, prop, v))
+	return t.fail(t.w.setEdgeProp(e, prop, v))
 }
 
 func (t *LocalTx) RemoveEdgeProp(e exec.EdgeRef, prop uint16) error {
-	return t.fail(t.setEdgeProp(e, prop, exec.Null()))
+	return t.fail(t.w.setEdgeProp(e, prop, exec.Null()))
 }
 
 func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
-	return t.fail(t.deleteVertex(vid, detach))
+	return t.fail(t.w.deleteVertex(vid, detach))
 }
 
-// storable refuses a value that cannot be a property.
-func storable(v exec.Value) error {
-	if v.Kind() == exec.KindEdge {
-		return fmt.Errorf("server: a relationship cannot be stored as a property")
-	}
-	return nil
+// LocalTx is its own txStore: one partition, read through its snapshot
+// and buffer.
+var _ txStore = (*LocalTx)(nil)
+
+func (t *LocalTx) get(key []byte) ([]byte, error) { return t.read.Get(key) }
+func (t *LocalTx) scan(prefix []byte, fn func(k, v []byte) error) error {
+	return t.read.ScanPrefix(prefix, fn)
 }
-
-func (t *LocalTx) createVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
-	if err := t.live(); err != nil {
-		return 0, err
-	}
-	for _, v := range props {
-		if err := storable(v); err != nil {
-			return 0, err
-		}
-	}
-	pid := t.n.pid
-	vid, err := t.allocate()
-	if err != nil {
-		return 0, err
-	}
-	// The external id first: it can refuse, and should before anything
-	// of this vertex is buffered.
-	if err := t.putExtIDs(vid, labels, props); err != nil {
-		return 0, err
-	}
-	t.buf.set(kv.VertexStubKey(pid, vid), nil)
-	seen := map[uint16]bool{}
-	for _, l := range labels {
-		if seen[l] {
-			continue
-		}
-		seen[l] = true
-		t.buf.set(kv.LabelIndexKey(pid, l, vid), nil)
-		t.buf.add(kv.LabelCardinalityKey(pid, l), 1)
-	}
-	for p, v := range props {
-		if !v.IsNull() {
-			t.buf.set(kv.VertexPropKey(pid, vid, p), exec.EncodeValue(v))
-		}
-	}
-	return vid, nil
-}
-
-// putExtIDs records an integer external id in the ext-id dictionary under
-// each label, as every writer that stores it must (see writer.VertexValue):
-// the planner seeks `v.id = k` there instead of scanning.
-func (t *LocalTx) putExtIDs(vid uint64, labels []uint16, props map[uint16]exec.Value) error {
-	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
-	if !ok {
-		return nil
-	}
-	ext, isInt := props[extProp].AsInt()
-	if !isInt {
-		return nil
-	}
-	for _, l := range labels {
-		_, taken, err := t.read.LookupExtID(t.n.pid, l, uint64(ext))
-		if err != nil {
-			return err
-		}
-		if taken {
-			return fmt.Errorf("server: external id %d is already used by another %s: %w",
-				ext, t.n.cat.LabelName(l), ErrDuplicateExternalID)
-		}
-		t.buf.set(kv.ExtIDKey(t.n.pid, l, uint64(ext)), binary.BigEndian.AppendUint64(nil, vid))
-	}
-	return nil
-}
-
-// The ext-id dictionary holds (label, id) -> vid exactly for each label a
-// vertex carries while its external-id property is an integer. Every write
-// that changes either side keeps it so: a stale entry would make
-// `MATCH (n:L {id: k})` find a vertex that was deleted, relabelled or
-// renumbered, and keep the id from being used again.
-
-// The dictionary depends on both the id property and the label rows, so
-// each side records a validated read of what it consulted on the other:
-// extIDOf of the id property, vertexLabels of every label row the vertex
-// has at commit (a labels-only vertex read, so a label no vertex had when
-// this ran is covered too). A concurrent `SET n.id` and `SET n:Q` then
-// conflict instead of both landing with an entry for the old id under the
-// new label.
-
-// extIDOf is vid's integer external id, if it has one. The read is
-// validated at commit. The name is registered if it is not yet, so the
-// read has a key to validate: otherwise a label edit made before the
-// store's first `SET n.id` would depend on nothing, and the two would both
-// commit with no entry under the new label.
-func (t *LocalTx) extIDOf(vid uint64) (uint64, bool, error) {
-	extProp, err := t.n.cat.EnsureProp(catalog.ExternalIDProp)
-	if err != nil {
-		return 0, false, err
-	}
-	key := kv.VertexPropKey(t.n.pid, vid, extProp)
-	t.buf.recordRead(key)
-	v, err := t.read.Get(key)
-	if errors.Is(err, kv.ErrNotFound) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	val, err := exec.DecodeValue(v)
-	if err != nil {
-		return 0, false, err
-	}
-	ext, isInt := val.AsInt()
-	return uint64(ext), isInt, nil
-}
-
-// checkExtID refuses ext under label l when another vertex holds it.
-func (t *LocalTx) checkExtID(l uint16, ext, vid uint64) error {
-	holder, taken, err := t.read.LookupExtID(t.n.pid, l, ext)
-	if err != nil {
-		return err
-	}
-	if taken && holder != vid {
-		return fmt.Errorf("server: external id %d is already used by another %s: %w",
-			ext, t.n.cat.LabelName(l), ErrDuplicateExternalID)
-	}
-	return nil
-}
-
-// dropExtID removes vid's entry for ext under l (only vid's: the entry is
-// the dictionary's, and another vertex may hold it).
-func (t *LocalTx) dropExtID(l uint16, ext, vid uint64) error {
-	holder, taken, err := t.read.LookupExtID(t.n.pid, l, ext)
-	if err != nil {
-		return err
-	}
-	if taken && holder == vid {
-		t.buf.del(kv.ExtIDKey(t.n.pid, l, ext))
-	}
-	return nil
-}
-
-// vertexLabels lists the labels vid carries in the transaction's view.
-// The vertex's label rows are validated at commit, so a label added or
-// removed concurrently conflicts.
-func (t *LocalTx) vertexLabels(vid uint64) ([]uint16, error) {
-	t.buf.readLabels(vid)
-	cands, err := t.labelCandidates()
-	if err != nil {
-		return nil, err
-	}
-	var out []uint16
-	for _, l := range cands {
-		key := kv.LabelIndexKey(t.n.pid, l, vid)
-		ok, err := t.has(key)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out = append(out, l)
-		}
-	}
-	return out, nil
-}
-
-// moveExtID updates the dictionary for prop on vid becoming v (Null: being
-// removed), before the property row is written. It does nothing unless
-// prop is the external id. A new id another vertex holds is refused before
-// anything is buffered.
-func (t *LocalTx) moveExtID(vid uint64, prop uint16, v exec.Value) error {
-	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
-	if !ok || prop != extProp {
-		return nil
-	}
-	old, hadOld, err := t.extIDOf(vid)
-	if err != nil {
-		return err
-	}
-	next, hasNext := v.AsInt()
-	if hadOld && hasNext && old == uint64(next) {
-		return nil
-	}
-	labels, err := t.vertexLabels(vid)
-	if err != nil {
-		return err
-	}
-	if hasNext {
-		for _, l := range labels {
-			if err := t.checkExtID(l, uint64(next), vid); err != nil {
-				return err
-			}
-		}
-	}
-	for _, l := range labels {
-		if hadOld {
-			if err := t.dropExtID(l, old, vid); err != nil {
-				return err
-			}
-		}
-		if hasNext {
-			t.buf.set(kv.ExtIDKey(t.n.pid, l, uint64(next)), binary.BigEndian.AppendUint64(nil, vid))
-		}
-	}
-	return nil
-}
-
-func (t *LocalTx) setProp(vid uint64, prop uint16, v exec.Value) error {
-	if v.IsNull() {
-		return t.removeProp(vid, prop)
-	}
-	if err := t.live(); err != nil {
-		return err
-	}
-	if err := storable(v); err != nil {
-		return err
-	}
-	if err := t.depend(vid); err != nil {
-		return err
-	}
-	if err := t.moveExtID(vid, prop, v); err != nil {
-		return err
-	}
-	t.buf.set(kv.VertexPropKey(t.n.pid, vid, prop), exec.EncodeValue(v))
-	return nil
-}
-
-func (t *LocalTx) removeProp(vid uint64, prop uint16) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	if err := t.depend(vid); err != nil {
-		return err
-	}
-	key := kv.VertexPropKey(t.n.pid, vid, prop)
-	if ok, err := t.has(key); err != nil || !ok {
-		return err
-	}
-	if err := t.moveExtID(vid, prop, exec.Null()); err != nil {
-		return err
-	}
-	t.buf.del(key)
-	return nil
-}
-
-func (t *LocalTx) addLabels(vid uint64, labels []uint16) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	if err := t.depend(vid); err != nil {
-		return err
-	}
-	var added []uint16
-	for _, l := range labels {
-		ok, err := t.has(kv.LabelIndexKey(t.n.pid, l, vid))
-		if err != nil {
-			return err
-		}
-		if !ok && !slices.Contains(added, l) {
-			added = append(added, l)
-		}
-	}
-	// The external id joins each new label's dictionary, refused before
-	// anything is buffered if another vertex holds it there.
-	ext, hasExt, err := t.extIDOf(vid)
-	if err != nil {
-		return err
-	}
-	if hasExt {
-		for _, l := range added {
-			if err := t.checkExtID(l, ext, vid); err != nil {
-				return err
-			}
-		}
-	}
-	for _, l := range added {
-		t.buf.set(kv.LabelIndexKey(t.n.pid, l, vid), nil)
-		t.buf.add(kv.LabelCardinalityKey(t.n.pid, l), 1)
-		if hasExt {
-			t.buf.set(kv.ExtIDKey(t.n.pid, l, ext), binary.BigEndian.AppendUint64(nil, vid))
-		}
-	}
-	return nil
-}
-
-func (t *LocalTx) removeLabels(vid uint64, labels []uint16) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	if err := t.depend(vid); err != nil {
-		return err
-	}
-	ext, hasExt, err := t.extIDOf(vid)
-	if err != nil {
-		return err
-	}
-	for _, l := range labels {
-		key := kv.LabelIndexKey(t.n.pid, l, vid)
-		ok, err := t.has(key)
-		if err != nil {
-			return err
-		}
-		if ok {
-			t.buf.del(key)
-			t.buf.add(kv.LabelCardinalityKey(t.n.pid, l), -1)
-			if hasExt {
-				if err := t.dropExtID(l, ext, vid); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (t *LocalTx) createEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
-	if err := t.live(); err != nil {
-		return exec.EdgeRef{}, err
-	}
-	for _, v := range props {
-		if err := storable(v); err != nil {
-			return exec.EdgeRef{}, err
-		}
-	}
-	if err := t.depend(src); err != nil {
-		return exec.EdgeRef{}, err
-	}
-	if err := t.depend(dst); err != nil {
-		return exec.EdgeRef{}, err
-	}
-	seq, err := t.allocate()
-	if err != nil {
-		return exec.EdgeRef{}, err
-	}
-	pid := t.n.pid
-	t.buf.set(kv.AdjOutKey(pid, src, etype, dst, seq), exec.EncodePropMap(props))
-	t.buf.set(kv.AdjInKey(pid, dst, etype, src, seq), nil)
-	t.buf.add(kv.EdgeTypeCountKey(pid, etype), 1)
-	t.touch(src, dst)
-	return exec.EdgeRef{Src: src, Dst: dst, EType: etype, Seq: seq}, nil
-}
-
-func (t *LocalTx) deleteEdge(e exec.EdgeRef) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	pid := t.n.pid
-	out := kv.AdjOutKey(pid, e.Src, e.EType, e.Dst, e.Seq)
-	ok, err := t.has(out)
-	if err != nil || !ok {
-		return err // already gone: idempotent, like kv.DeleteEdgeOut
-	}
-	t.buf.del(out)
-	t.buf.del(kv.AdjInKey(pid, e.Dst, e.EType, e.Src, e.Seq))
-	t.buf.add(kv.EdgeTypeCountKey(pid, e.EType), -1)
-	t.touch(e.Src, e.Dst)
-	return nil
-}
-
-// setEdgeProp sets (Null: removes) one property of an edge. The
-// properties live in the edge's adjacency-out row, which is rewritten
-// whole, so two writes to one edge, or a write and a delete of it, share a
-// written key and the first committer wins. A removal that finds nothing
-// to remove writes nothing, but still requires the edge to exist at
-// commit, through a validated read of the row.
-func (t *LocalTx) setEdgeProp(e exec.EdgeRef, prop uint16, v exec.Value) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	if err := storable(v); err != nil {
-		return err
-	}
-	out := kv.AdjOutKey(t.n.pid, e.Src, e.EType, e.Dst, e.Seq)
-	row, err := t.read.Get(out)
-	if errors.Is(err, kv.ErrNotFound) {
-		return fmt.Errorf("%w: %d->%d", exec.ErrNoEdge, e.Src, e.Dst)
-	}
-	if err != nil {
-		return err
-	}
-	t.buf.recordRead(out)
-	props, err := exec.DecodePropMap(row)
-	if err != nil {
-		return err
-	}
-	if _, had := props[prop]; v.IsNull() && !had {
-		return nil
-	}
-	if v.IsNull() {
-		delete(props, prop)
+func (t *LocalTx) put(key, val []byte)                { t.buf.set(key, val) }
+func (t *LocalTx) del(key []byte)                     { t.buf.del(key) }
+func (t *LocalTx) addCounter(key []byte, delta int64) { t.buf.add(key, delta) }
+func (t *LocalTx) recordRead(key []byte)              { t.buf.recordRead(key) }
+func (t *LocalTx) readVertex(_ uint32, vid uint64, labelsOnly bool) {
+	if labelsOnly {
+		t.buf.readLabels(vid)
 	} else {
-		props[prop] = v
+		t.buf.readVertex(vid)
 	}
-	t.buf.set(out, exec.EncodePropMap(props))
-	t.touch(e.Src, e.Dst)
-	return nil
 }
-
-func (t *LocalTx) deleteVertex(vid uint64, detach bool) error {
-	if err := t.live(); err != nil {
-		return err
-	}
-	pid := t.n.pid
-	if ok, err := t.exists(vid); err != nil || !ok {
-		return err // deleting what is not there is a no-op, as in Neo4j
-	}
-	var edges []exec.EdgeRef
-	if err := t.read.VertexEdges(pid, vid, func(out bool, et uint16, other, seq uint64) error {
-		if out {
-			edges = append(edges, exec.EdgeRef{Src: vid, Dst: other, EType: et, Seq: seq})
-		} else {
-			edges = append(edges, exec.EdgeRef{Src: other, Dst: vid, EType: et, Seq: seq})
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	if len(edges) > 0 && !detach {
-		return exec.ErrVertexHasEdges
-	}
-	// Every row the vertex owns is validated at commit, not only the ones
-	// seen here: a concurrent transaction that added an edge, property or
-	// label to it and committed first wrote rows this delete never saw.
-	t.buf.readVertex(vid)
-	for _, e := range edges {
-		if err := t.deleteEdge(e); err != nil {
-			return err
-		}
-	}
-	labels, err := t.labelCandidates()
-	if err != nil {
-		return err
-	}
-	if err := t.removeLabels(vid, labels); err != nil {
-		return err
-	}
-	var props [][]byte
-	prefix := binary.BigEndian.AppendUint64(kv.PartitionTagPrefix(pid, kv.TagVertexProp), vid)
-	if err := t.read.ScanPrefix(prefix, func(k, _ []byte) error {
-		props = append(props, k)
-		return nil
-	}); err != nil {
-		return err
-	}
-	for _, k := range props {
-		t.buf.del(k)
-	}
-	t.buf.del(kv.VertexStubKey(pid, vid))
-	return nil
+func (t *LocalTx) countedLabels(pid uint32) []uint16 { return t.buf.countedLabels(pid) }
+func (t *LocalTx) route(uint64) (uint32, error)      { return t.n.pid, nil }
+func (t *LocalTx) newVertex() (uint32, uint64, error) {
+	vid, err := t.allocate()
+	return t.n.pid, vid, err
 }
-
-// labelCandidates is every label some vertex of the partition may carry
-// in this transaction's view: those with a stored cardinality, and those
-// this transaction has counted. A vertex's labels are not keyed by
-// vertex, so deleting one checks each.
-func (t *LocalTx) labelCandidates() ([]uint16, error) {
-	set := map[uint16]bool{}
-	if err := t.read.ForEachLabelCount(t.n.pid, func(l uint16, _ uint64) error {
-		set[l] = true
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	for _, l := range t.buf.countedLabels(t.n.pid) {
-		set[l] = true
-	}
-	out := make([]uint16, 0, len(set))
-	for l := range set {
-		out = append(out, l)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out, nil
-}
+func (t *LocalTx) newSeq() (uint64, error)       { return t.allocate() }
+func (t *LocalTx) partitions() ([]uint32, error) { return []uint32{t.n.pid}, nil }
 
 func (t *LocalTx) touch(vids ...uint64) {
 	t.mu.Lock()
