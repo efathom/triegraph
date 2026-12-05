@@ -414,3 +414,21 @@ func TestTheOverlayReadsEachPartitionsShare(t *testing.T) {
 		t.Errorf("Range(everything) = %+v, want both writes in key order", ops)
 	}
 }
+
+// A primary commit that is never answered before the context ends leaves
+// the outcome unknown, and says so with its own sentinel: the transaction
+// may have committed, so it is no plain failure.
+func TestAnUnansweredPrimaryCommitIsInDoubt(t *testing.T) {
+	f := &fakeDirectRouter{commitAlways: map[uint32]error{1: errors.New("unreachable")}}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := tx.Commit(ctx)
+	if !errors.Is(err, ErrCommitInDoubt) {
+		t.Fatalf("Commit = %v, want ErrCommitInDoubt", err)
+	}
+	if errors.Is(err, ErrConflict) {
+		t.Errorf("an in-doubt commit reads as a conflict: %v", err)
+	}
+}

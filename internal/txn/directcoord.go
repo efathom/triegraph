@@ -28,6 +28,12 @@ import (
 // cause (ErrWriteConflict or ErrKeyLocked) stays reachable with errors.Is.
 var ErrConflict = errors.New("txn: conflict")
 
+// ErrCommitInDoubt means Commit could not learn whether the primary's
+// commit applied before its context ended: the transaction may have
+// committed. Its locks are left for resolution, which settles it from the
+// primary either way.
+var ErrCommitInDoubt = errors.New("txn: commit outcome in doubt")
+
 // DirectRouter is how a direct coordinator reaches partitions. Every method
 // but Status is one replicated step; cluster.TxnRouter implements it.
 type DirectRouter interface {
@@ -386,7 +392,7 @@ func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, commitTS u
 			return fmt.Errorf("txn: commit partition %d: %w", s.pid, err)
 		}
 		if werr := sleepCtx(ctx, &backoff); werr != nil {
-			return fmt.Errorf("txn: commit of transaction %d is in doubt: %w (last: %w)", t.startTS, werr, err)
+			return fmt.Errorf("%w: transaction %d: %w (last: %w)", ErrCommitInDoubt, t.startTS, werr, err)
 		}
 	}
 }

@@ -51,14 +51,19 @@ func compileExpand(t *ExpandOp, in exec.Operator, env Env) exec.Operator {
 }
 
 // compileExpandEdges lowers an ExpandOp that binds its relationship. It
-// reads edge rows from the query's own transaction, so it is
-// single-partition only: the routed and batched sources yield neighbours,
-// not edges, and a cluster plan that needs one is refused by name.
+// reads edge rows from env.Edges (a cluster write transaction's) or the
+// query's own transaction. A read-only cluster plan has neither -- the
+// routed and batched sources yield neighbours, not edges -- and is refused
+// by name.
 func compileExpandEdges(t *ExpandOp, in exec.Operator, env Env) (exec.Operator, error) {
-	if env.Remote != nil || env.Scan != nil || env.Txn == nil {
+	src := env.Edges
+	if src == nil && (env.Remote != nil || env.Scan != nil || env.Txn == nil) {
 		in.Close()
 		return nil, fmt.Errorf(
 			"plan: relationship variable %q is not supported on a partitioned graph yet", t.Rel)
+	}
+	if src == nil {
+		src = exec.NewKVEdgeSource(env.Txn, env.PID)
 	}
 	dir := exec.ExpandOut
 	switch t.Dir {
@@ -67,7 +72,6 @@ func compileExpandEdges(t *ExpandOp, in exec.Operator, env Env) (exec.Operator, 
 	case cypher.DirBoth:
 		dir = exec.ExpandBoth
 	}
-	src := exec.NewKVEdgeSource(env.Txn, env.PID)
 	return exec.NewExpandEdges(in, src, t.From, t.Rel, t.To, append([]uint16(nil), t.Types...), dir), nil
 }
 

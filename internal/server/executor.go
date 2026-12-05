@@ -530,7 +530,9 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 
 // relationshipOf renders a bound relationship for Bolt: its type name
 // from the catalog, its properties from its own adjacency row.
-func relationshipOf(ps *exec.KVPropertySource, cat catalog.Catalog) func(exec.EdgeRef) (bolt.Relationship, error) {
+func relationshipOf(ps interface {
+	EdgeProps(exec.EdgeRef) (map[uint16]exec.Value, error)
+}, cat catalog.Catalog) func(exec.EdgeRef) (bolt.Relationship, error) {
 	return func(e exec.EdgeRef) (bolt.Relationship, error) {
 		props, err := ps.EdgeProps(e)
 		if err != nil {

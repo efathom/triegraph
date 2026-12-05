@@ -57,6 +57,14 @@ var (
 	// ErrNoEdge is a write to a relationship that does not exist (any
 	// more) in the transaction's view.
 	ErrNoEdge = errors.New("exec: no such relationship")
+	// ErrCommitUnknown is a commit whose outcome is not known: it was
+	// still deciding when it was cut off, and it may have committed. It
+	// is neither a success nor a failure to retry blindly; the client must
+	// check.
+	ErrCommitUnknown = errors.New("exec: the transaction's commit outcome is unknown")
+	// ErrTxnTooLarge is a transaction whose writes to one partition pass
+	// the size one commit can carry. Retrying it cannot succeed; split it.
+	ErrTxnTooLarge = errors.New("exec: the transaction is too large to commit; split it into smaller transactions")
 )
 
 // PropsFunc evaluates a pattern element's property map against a row.

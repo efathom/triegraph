@@ -63,6 +63,13 @@ type Env struct {
 	// requests (the batched remote expansion). nil leaves them on
 	// context.Background, which is what a single-partition query wants.
 	Ctx context.Context
+	// Vertices and Edges, when set, read every partition of a partitioned
+	// graph through a write transaction's own view (a cluster write
+	// transaction): anchor scans, labelled or not, external-id seeks and
+	// MERGE's matching read Vertices, relationship variables and MERGE
+	// Edges. nil reads Txn's partition, or Scan across the cluster.
+	Vertices exec.VertexFinder
+	Edges    exec.EdgeSource
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -74,6 +81,16 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	}
 	switch t := n.(type) {
 	case *Scan:
+		if env.Vertices != nil {
+			return inWriteTxn(env, func() (exec.Operator, error) {
+				var vids []uint64
+				err := env.Vertices.LabelVertices(t.Label, func(vid uint64) error {
+					vids = append(vids, vid)
+					return nil
+				})
+				return exec.NewVertexScan(t.Var, vids), err
+			})
+		}
 		// Single-partition scans STREAM. env.Scan is the cluster-wide
 		// scanner and still materialises — see scanVIDs — so this is the
 		// path that a large label no longer allocates whole.
@@ -106,6 +123,15 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 			// That is a legitimate empty result, not an error: the scan
 			// and filter this replaced would have returned the same.
 			return exec.NewVertexScan(t.Var, nil), nil
+		}
+		if env.Vertices != nil {
+			return inWriteTxn(env, func() (exec.Operator, error) {
+				vid, found, err := env.Vertices.ExtIDVertex(t.Label, uint64(id))
+				if err != nil || !found {
+					return exec.NewVertexScan(t.Var, nil), err
+				}
+				return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+			})
 		}
 		if env.Txn == nil {
 			return nil, fmt.Errorf("plan: seeking %q by external id needs a transaction", t.Var)

@@ -1,0 +1,766 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"sync"
+
+	"triegraph/internal/bolt"
+	"triegraph/internal/exec"
+	"triegraph/internal/index"
+	"triegraph/internal/kv"
+	"triegraph/internal/pd"
+	"triegraph/internal/plan"
+	"triegraph/internal/rpc"
+	"triegraph/internal/txn"
+)
+
+// ClusterTx is a Cypher write transaction across a cluster's partitions
+// (spec "Transaction lifecycle"). Its writes are buffered by partition in
+// a txn.DirectTxn and land through the direct two-phase commit at Commit,
+// all or nothing.
+//
+// Every read is at StartTS, each partition settled there once (the read
+// gate), with the transaction's own writes laid over what is read: a
+// partition this node hosts is read from its store through the buffer as
+// a kv.Overlay, and one it does not host through the ReadRows RPC, the
+// buffered rows merged into the answer. So a statement sees every earlier
+// statement's writes, on any partition. Nothing is locked before Commit,
+// so a read never waits on this transaction's own locks.
+//
+// The write rules are txWrites', as LocalTx's are; ClusterTx is the
+// storage under them. New vertex ids and edge sequence numbers come from
+// the vertex counter of this node's base partition through Node.Write,
+// outside the transaction: an id from a partition's counter lies in that
+// partition's range, so it is unique across the cluster, and an abort
+// leaves a gap. New vertices live in the base partition.
+//
+// The start timestamp is pinned against the store's discard point for the
+// transaction's life, as a query's read timestamp is.
+//
+// A ClusterTx is used by one caller at a time, like the Bolt session that
+// owns it; a result must be read on the goroutine that ran it.
+type ClusterTx struct {
+	d       *Distributed
+	dtx     *txn.DirectTxn
+	startTS uint64
+	dir     *pd.Directory
+	loc     *pdLocator
+	dial    peerDialer
+	gate    *settler
+	// local reads every partition this node hosts at startTS through the
+	// buffer. It is the transaction's, and outlives every result.
+	local   *kv.Txn
+	release func()
+	w       *txWrites
+
+	mu sync.Mutex
+	// ctx is the running statement's (or the commit's): what allocation
+	// and remote reads run under.
+	ctx     context.Context
+	results []*opResult
+	counted map[uint32]map[uint16]bool
+	done    bool
+	// finishing is set while finish drains open results, so a second
+	// Commit or Rollback cannot start alongside it.
+	finishing bool
+	// failed is the first failure of a statement or a write: the
+	// transaction may hold part of what failed in its buffer, so it can
+	// only be rolled back.
+	failed error
+}
+
+// Begin starts a write transaction across the cluster.
+func (d *Distributed) Begin(ctx context.Context) (*ClusterTx, error) {
+	if !d.cn.Store().Managed() {
+		return nil, fmt.Errorf("server: Cypher writes need a managed store; this node's data directory is unmanaged")
+	}
+	dtx, err := d.coord.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	start := dtx.StartTS()
+	// Pinned before anything reads at start, for the transaction's life;
+	// released once, by whichever of Commit and Rollback ends it.
+	unpin := d.safe.Register(start)
+	var once sync.Once
+	release := func() { once.Do(unpin) }
+	d.advanceDiscard()
+	fail := func(err error) (*ClusterTx, error) {
+		_ = dtx.Rollback(ctx)
+		release()
+		return nil, err
+	}
+	dir, err := d.pc.Directory(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	local, err := d.cn.Store().NewReadTxn(start)
+	if err != nil {
+		return fail(err)
+	}
+	local.SetOverlay(dtx.Overlay())
+	t := &ClusterTx{
+		d: d, dtx: dtx, startTS: start, dir: dir,
+		loc:   &pdLocator{dir: dir, self: d.cn.ID()},
+		dial:  peerDialer{reg: d.cn.Peers()},
+		gate:  newSettler(start, d.cn.Settle),
+		local: local, release: release, ctx: ctx,
+		counted: map[uint32]map[uint16]bool{},
+	}
+	t.w = &txWrites{s: t, cat: d.base.cat, live: t.live}
+	return t, nil
+}
+
+// StartTS is the snapshot every read of the transaction is made at.
+func (t *ClusterTx) StartTS() uint64 { return t.startTS }
+
+// Run executes one statement inside the transaction.
+func (t *ClusterTx) Run(ctx context.Context, query string, params map[string]any) (bolt.Result, error) {
+	if err := t.live(); err != nil {
+		return nil, err
+	}
+	t.setCtx(ctx)
+	d := t.d
+	lp, lit, err := d.base.planWith(query, d.statsProvider(ctx))
+	if err != nil {
+		return nil, t.fail(err)
+	}
+	merged := make(map[string]any, len(lit)+len(params))
+	for k, v := range lit {
+		merged[k] = v
+	}
+	for k, v := range params {
+		merged[k] = v
+	}
+	view := clusterView{t}
+	rd := d.base.cat.Reader()
+	op, err := plan.Compile(lp, plan.Env{
+		Cursors:  view,
+		Props:    view,
+		Labels:   view,
+		Vertices: view,
+		Edges:    view,
+		PID:      d.base.pid, Params: merged, Cat: rd,
+		Procedures: NewProcedureRunner(d.base, d),
+		Writer:     t,
+		Ensure:     d.base.cat,
+		Ctx:        ctx,
+	})
+	if rerr := rd.Err(); rerr != nil {
+		err = rerr
+	}
+	if err != nil {
+		return nil, t.fail(err)
+	}
+	// No txn and no pin of its own: both are the transaction's, and
+	// outlive every result it runs.
+	res := &opResult{op: op, src: noClose{}, cols: plan.Columns(lp), ctx: ctx, rel: relationshipOf(view, rd)}
+	t.mu.Lock()
+	t.results = append(t.results, res)
+	t.mu.Unlock()
+	return res, nil
+}
+
+type noClose struct{}
+
+func (noClose) Close() {}
+
+func (t *ClusterTx) setCtx(ctx context.Context) {
+	t.mu.Lock()
+	t.ctx = ctx
+	t.mu.Unlock()
+}
+
+func (t *ClusterTx) context() context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ctx
+}
+
+// finish ends the transaction: results still open are drained first when
+// drain is set (a commit includes every write its statements would make),
+// then closed, and the read snapshot released. The start timestamp stays
+// pinned until the caller releases it.
+func (t *ClusterTx) finish(drain bool) error {
+	t.mu.Lock()
+	if t.done || t.finishing {
+		t.mu.Unlock()
+		return errTxFinished
+	}
+	t.finishing = true
+	results := t.results
+	t.results = nil
+	t.mu.Unlock()
+	// Drain BEFORE the transaction is marked done: a statement nobody
+	// pulled writes as it is drained, through the TxWriter methods, which
+	// refuse a finished transaction.
+	for _, r := range results {
+		if drain && !r.done {
+			for r.Next() {
+			}
+		}
+	}
+	t.mu.Lock()
+	t.done = true
+	first := t.failed
+	t.mu.Unlock()
+	for _, r := range results {
+		if err := r.Err(); err != nil && first == nil {
+			first = err
+		}
+		r.Close()
+	}
+	t.local.Discard()
+	return first
+}
+
+// Commit lands the transaction across every partition it wrote, all or
+// nothing. A conflict -- another transaction wrote or holds a key this one
+// wrote or depends on -- returns an error matching exec.ErrConflict, and
+// nothing was written; so does a commit a resolver rolled back after its
+// locks' TTL. A commit cut off while deciding returns exec.ErrCommitUnknown:
+// it may have committed.
+func (t *ClusterTx) Commit(ctx context.Context) error {
+	t.setCtx(ctx)
+	defer t.release()
+	if err := t.finish(true); err != nil {
+		if errors.Is(err, errTxFinished) {
+			return err
+		}
+		_ = t.dtx.Rollback(ctx)
+		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
+	}
+	_, err := t.dtx.Commit(ctx)
+	return commitError(err)
+}
+
+// commitError maps the coordinator's outcome to what a client acts on.
+func commitError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, txn.ErrCommitInDoubt):
+		return fmt.Errorf("%w: %w", exec.ErrCommitUnknown, err)
+	case errors.Is(err, txn.ErrConflict), errors.Is(err, txn.ErrNoLock), errors.Is(err, txn.ErrMoved):
+		// Each is retryable from a new start: a conflict; a resolver
+		// that rolled the transaction back past its TTL; a partition that
+		// moved under a stale route, which a new start routes afresh.
+		return fmt.Errorf("%w: %w", exec.ErrConflict, err)
+	case errors.Is(err, txn.ErrTxnTooLarge):
+		return fmt.Errorf("%w: %w", exec.ErrTxnTooLarge, err)
+	}
+	return err
+}
+
+// Rollback abandons the transaction. Nothing was staged on any partition,
+// so there is nothing to undo. Rolling back a finished transaction is a
+// no-op.
+func (t *ClusterTx) Rollback(ctx context.Context) error {
+	if err := t.finish(false); errors.Is(err, errTxFinished) {
+		return nil
+	}
+	_ = t.dtx.Rollback(ctx)
+	t.release()
+	return nil
+}
+
+var _ exec.TxWriter = (*ClusterTx)(nil)
+
+// live refuses work on a finished or failed transaction.
+func (t *ClusterTx) live() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.done {
+		return errTxFinished
+	}
+	if t.failed != nil {
+		return fmt.Errorf("server: transaction failed; only a rollback is possible: %w", t.failed)
+	}
+	return nil
+}
+
+// fail records err as the transaction's failure, if it is the first.
+func (t *ClusterTx) fail(err error) error {
+	if err == nil {
+		return nil
+	}
+	t.mu.Lock()
+	if t.failed == nil {
+		t.failed = err
+	}
+	t.mu.Unlock()
+	return err
+}
+
+// The TxWriter methods: txWrites' rules over this transaction. Each
+// reports its failure through fail.
+
+func (t *ClusterTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
+	vid, err := t.w.createVertex(labels, props)
+	return vid, t.fail(err)
+}
+
+func (t *ClusterTx) SetProp(vid uint64, prop uint16, v exec.Value) error {
+	return t.fail(t.w.setProp(vid, prop, v))
+}
+
+func (t *ClusterTx) RemoveProp(vid uint64, prop uint16) error {
+	return t.fail(t.w.removeProp(vid, prop))
+}
+
+func (t *ClusterTx) AddLabels(vid uint64, labels []uint16) error {
+	return t.fail(t.w.addLabels(vid, labels))
+}
+
+func (t *ClusterTx) RemoveLabels(vid uint64, labels []uint16) error {
+	return t.fail(t.w.removeLabels(vid, labels))
+}
+
+func (t *ClusterTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
+	e, err := t.w.createEdge(src, dst, etype, props)
+	return e, t.fail(err)
+}
+
+func (t *ClusterTx) DeleteEdge(e exec.EdgeRef) error { return t.fail(t.w.deleteEdge(e)) }
+
+func (t *ClusterTx) SetEdgeProp(e exec.EdgeRef, prop uint16, v exec.Value) error {
+	return t.fail(t.w.setEdgeProp(e, prop, v))
+}
+
+func (t *ClusterTx) RemoveEdgeProp(e exec.EdgeRef, prop uint16) error {
+	return t.fail(t.w.setEdgeProp(e, prop, exec.Null()))
+}
+
+func (t *ClusterTx) DeleteVertex(vid uint64, detach bool) error {
+	return t.fail(t.w.deleteVertex(vid, detach))
+}
+
+// ClusterTx is the txStore under its write rules: every partition, each
+// read at startTS through the buffer, each write buffered under the
+// partition its key names.
+var _ txStore = (*ClusterTx)(nil)
+
+func pidOf(key []byte) uint32 { return binary.BigEndian.Uint32(key) }
+
+// hosted settles pid at startTS once and reports whether this node reads
+// it locally.
+func (t *ClusterTx) hosted(pid uint32) (bool, error) {
+	if !t.d.cn.Hosts(pid) {
+		return false, nil
+	}
+	if err := t.gate.once(t.context(), pid); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (t *ClusterTx) get(key []byte) ([]byte, error) {
+	if len(key) < kv.PIDLen {
+		return nil, fmt.Errorf("server: key %x names no partition", key)
+	}
+	pid := pidOf(key)
+	local, err := t.hosted(pid)
+	if err != nil {
+		return nil, err
+	}
+	if local {
+		return t.local.Get(key)
+	}
+	if v, deleted, ok := t.dtx.Get(pid, key); ok {
+		if deleted {
+			return nil, kv.ErrNotFound
+		}
+		return v, nil
+	}
+	resp, err := t.readRows(pid, &rpc.ReadRowsRequest{Pid: pid, ReadTs: t.startTS, Keys: [][]byte{key}})
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range resp.GetRows() {
+		if bytes.Equal(r.GetKey(), key) {
+			return r.GetValue(), nil
+		}
+	}
+	return nil, kv.ErrNotFound
+}
+
+func (t *ClusterTx) scan(prefix []byte, fn func(k, v []byte) error) error {
+	if len(prefix) < kv.PIDLen {
+		return fmt.Errorf("server: prefix %x names no partition", prefix)
+	}
+	pid := pidOf(prefix)
+	local, err := t.hosted(pid)
+	if err != nil {
+		return err
+	}
+	if local {
+		return t.local.ScanPrefix(prefix, fn)
+	}
+	// The partition's rows, in key order, with the buffer's laid over
+	// them: a buffered put replaces or adds a row, a buffered delete
+	// hides one.
+	ov := t.dtx.Buffered(pid, prefix)
+	oi := 0
+	emitOverlay := func(upTo []byte) error {
+		for ; oi < len(ov) && (upTo == nil || bytes.Compare(ov[oi].Key, upTo) < 0); oi++ {
+			if !ov[oi].Delete {
+				if err := fn(ov[oi].Key, ov[oi].Val); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	var after []byte
+	for {
+		resp, err := t.readRows(pid, &rpc.ReadRowsRequest{Pid: pid, ReadTs: t.startTS,
+			Prefix: prefix, StartAfter: after})
+		if err != nil {
+			return err
+		}
+		for _, r := range resp.GetRows() {
+			k := r.GetKey()
+			if err := emitOverlay(k); err != nil {
+				return err
+			}
+			if oi < len(ov) && bytes.Equal(ov[oi].Key, k) {
+				continue // the buffer's version, emitted (or hidden) next
+			}
+			if err := fn(k, r.GetValue()); err != nil {
+				return err
+			}
+		}
+		rows := resp.GetRows()
+		if !resp.GetMore() || len(rows) == 0 {
+			break
+		}
+		after = rows[len(rows)-1].GetKey()
+	}
+	return emitOverlay(nil)
+}
+
+// readRows asks the node serving pid for raw rows at startTS; that node
+// settles pid there first.
+func (t *ClusterTx) readRows(pid uint32, req *rpc.ReadRowsRequest) (*rpc.ReadRowsResponse, error) {
+	l, err := t.loc.locatePartition(pid)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := t.dial.Expansion(l.Node)
+	if err != nil {
+		return nil, err
+	}
+	ctx := t.context()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, rpc.MaxDeadline)
+		defer cancel()
+	}
+	resp, err := cl.ReadRows(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("server: read partition %d on node %d: %w", pid, l.Node, err)
+	}
+	return resp, nil
+}
+
+func (t *ClusterTx) put(key, val []byte) { t.dtx.Put(pidOf(key), key, val) }
+func (t *ClusterTx) del(key []byte)      { t.dtx.Delete(pidOf(key), key) }
+
+func (t *ClusterTx) addCounter(key []byte, delta int64) {
+	pid := pidOf(key)
+	// A label's cardinality counter: remember the label, which a vertex
+	// delete must check even before its counter lands.
+	if len(key) == kv.HdrLen+4 && kv.Tag(key[kv.PIDLen]) == kv.TagStats &&
+		binary.BigEndian.Uint16(key[kv.HdrLen:]) == 2 {
+		t.mu.Lock()
+		if t.counted[pid] == nil {
+			t.counted[pid] = map[uint16]bool{}
+		}
+		t.counted[pid][binary.BigEndian.Uint16(key[kv.HdrLen+2:])] = true
+		t.mu.Unlock()
+	}
+	t.dtx.AddCounter(pid, key, delta)
+}
+
+func (t *ClusterTx) recordRead(key []byte) { t.dtx.RecordRead(pidOf(key), key) }
+
+func (t *ClusterTx) readVertex(pid uint32, vid uint64, labelsOnly bool) {
+	t.dtx.RecordVertex(pid, vid, labelsOnly)
+}
+
+func (t *ClusterTx) countedLabels(pid uint32) []uint16 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]uint16, 0, len(t.counted[pid]))
+	for l := range t.counted[pid] {
+		out = append(out, l)
+	}
+	return out
+}
+
+func (t *ClusterTx) route(vid uint64) (uint32, error) {
+	p, err := t.dir.Route(vid)
+	if err != nil {
+		return 0, err
+	}
+	return p.ID, nil
+}
+
+// allocate takes a fresh id from the base partition's vertex counter, in
+// its range: its own committed write, outside the transaction.
+func (t *ClusterTx) allocate() (uint64, error) {
+	pid := t.d.base.pid
+	r, err := t.d.cn.Range(pid)
+	if err != nil {
+		return 0, err
+	}
+	var id uint64
+	err = t.d.cn.Write(t.context(), pid, func(x *kv.Txn) error {
+		var err error
+		id, err = x.NextVertexIDIn(pid, r)
+		return err
+	})
+	return id, err
+}
+
+func (t *ClusterTx) newVertex() (uint32, uint64, error) {
+	vid, err := t.allocate()
+	if err != nil {
+		return 0, 0, err
+	}
+	pid, err := t.route(vid)
+	return pid, vid, err
+}
+
+func (t *ClusterTx) newSeq() (uint64, error) { return t.allocate() }
+
+func (t *ClusterTx) partitions() ([]uint32, error) {
+	out := make([]uint32, 0, len(t.dir.Partitions))
+	for _, l := range t.loc.Partitions() {
+		out = append(out, l.PID)
+	}
+	return out, nil
+}
+
+func (t *ClusterTx) touch(...uint64) {}
+
+// clusterView is a ClusterTx's reads, as the exec sources a statement
+// compiles against: adjacency, properties, labels, edges and vertex
+// lookups, each routed to the partition that owns the vertex and read
+// through the transaction's view (get and scan).
+//
+// Each answer is materialised when it is asked for, so what a statement
+// reads is the buffer as it stood then; an Eager between a write and a
+// later read keeps a statement from reading its own writes mid-scan.
+type clusterView struct{ t *ClusterTx }
+
+var (
+	_ exec.TypedCursorSource  = clusterView{}
+	_ exec.PropertySource     = clusterView{}
+	_ exec.EdgePropertySource = clusterView{}
+	_ exec.PropertyLister     = clusterView{}
+	_ exec.LabelSource        = clusterView{}
+	_ exec.EdgeSource         = clusterView{}
+	_ exec.VertexFinder       = clusterView{}
+)
+
+func (v clusterView) Out(vid uint64) index.Cursor { return v.neighbours(vid, true, nil) }
+func (v clusterView) In(vid uint64) index.Cursor  { return v.neighbours(vid, false, nil) }
+func (v clusterView) OutTyped(vid uint64, types []uint16) index.Cursor {
+	return v.neighbours(vid, true, types)
+}
+func (v clusterView) InTyped(vid uint64, types []uint16) index.Cursor {
+	return v.neighbours(vid, false, types)
+}
+
+// neighbours is vid's out- or in-neighbours over types (empty: every
+// type), sorted and each once, as a cursor.
+func (v clusterView) neighbours(vid uint64, out bool, types []uint16) index.Cursor {
+	edges, err := v.Edges(vid, out, types)
+	if err != nil {
+		return index.NewErrCursor(err)
+	}
+	keys := make([]uint64, 0, len(edges))
+	for _, e := range edges {
+		if out {
+			keys = append(keys, e.Dst)
+		} else {
+			keys = append(keys, e.Src)
+		}
+	}
+	slices.Sort(keys)
+	return index.NewSliceCursor(slices.Compact(keys))
+}
+
+func (v clusterView) Edges(vid uint64, out bool, types []uint16) ([]exec.EdgeRef, error) {
+	pid, err := v.t.route(vid)
+	if err != nil {
+		return nil, err
+	}
+	tag := kv.TagAdjIn
+	if out {
+		tag = kv.TagAdjOut
+	}
+	var prefixes [][]byte
+	if len(types) == 0 {
+		prefixes = [][]byte{binary.BigEndian.AppendUint64(kv.PartitionTagPrefix(pid, tag), vid)}
+	}
+	for _, et := range types {
+		if out {
+			prefixes = append(prefixes, kv.AdjOutPrefix(pid, vid, et))
+		} else {
+			prefixes = append(prefixes, kv.AdjInPrefix(pid, vid, et))
+		}
+	}
+	var refs []exec.EdgeRef
+	for _, prefix := range prefixes {
+		if err := v.t.scan(prefix, func(k, _ []byte) error {
+			if len(k) != kv.AdjKeyLen {
+				return fmt.Errorf("server: adjacency key is %d bytes, want %d", len(k), kv.AdjKeyLen)
+			}
+			_, _, src, et, dst, seq := kv.ParseAdjKey(k)
+			refs = append(refs, exec.EdgeRef{Src: src, Dst: dst, EType: et, Seq: seq})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
+func (v clusterView) Prop(vid uint64, prop uint16) (exec.Value, error) {
+	pid, err := v.t.route(vid)
+	if err != nil {
+		return exec.Null(), err
+	}
+	b, err := v.t.get(kv.VertexPropKey(pid, vid, prop))
+	if errors.Is(err, kv.ErrNotFound) {
+		return exec.Null(), nil
+	}
+	if err != nil {
+		return exec.Null(), err
+	}
+	return exec.DecodeValue(b)
+}
+
+func (v clusterView) VertexProps(vid uint64) (map[uint16]exec.Value, error) {
+	pid, err := v.t.route(vid)
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint16]exec.Value{}
+	prefix := binary.BigEndian.AppendUint64(kv.PartitionTagPrefix(pid, kv.TagVertexProp), vid)
+	err = v.t.scan(prefix, func(k, b []byte) error {
+		if len(k) != len(prefix)+2 {
+			return fmt.Errorf("server: property key is %d bytes, want %d", len(k), len(prefix)+2)
+		}
+		val, err := exec.DecodeValue(b)
+		if err != nil {
+			return err
+		}
+		if !val.IsNull() {
+			out[binary.BigEndian.Uint16(k[len(prefix):])] = val
+		}
+		return nil
+	})
+	return out, err
+}
+
+// edgeRow reads an edge's adjacency-out row, where its properties live.
+func (v clusterView) edgeRow(e exec.EdgeRef) ([]byte, bool, error) {
+	pid, err := v.t.route(e.Src)
+	if err != nil {
+		return nil, false, err
+	}
+	b, err := v.t.get(kv.AdjOutKey(pid, e.Src, e.EType, e.Dst, e.Seq))
+	if errors.Is(err, kv.ErrNotFound) {
+		return nil, false, nil
+	}
+	return b, err == nil, err
+}
+
+func (v clusterView) EdgeProps(e exec.EdgeRef) (map[uint16]exec.Value, error) {
+	b, ok, err := v.edgeRow(e)
+	if err != nil || !ok {
+		return map[uint16]exec.Value{}, err
+	}
+	return exec.DecodePropMap(b)
+}
+
+func (v clusterView) EdgeProp(e exec.EdgeRef, prop uint16) (exec.Value, error) {
+	props, err := v.EdgeProps(e)
+	if err != nil {
+		return exec.Null(), err
+	}
+	if val, ok := props[prop]; ok {
+		return val, nil
+	}
+	return exec.Null(), nil
+}
+
+func (v clusterView) HasLabel(vid uint64, label uint16) (bool, error) {
+	pid, err := v.t.route(vid)
+	if err != nil {
+		return false, err
+	}
+	_, err = v.t.get(kv.LabelIndexKey(pid, label, vid))
+	if errors.Is(err, kv.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// LabelVertices lists label's vertices (0: every vertex) in every
+// partition, in partition order. Each partition's list is read whole
+// before fn sees any of it, so fn may write.
+func (v clusterView) LabelVertices(label uint16, fn func(vid uint64) error) error {
+	pids, err := v.t.partitions()
+	if err != nil {
+		return err
+	}
+	for _, pid := range pids {
+		prefix := kv.LabelIndexPrefix(pid, label)
+		if label == 0 {
+			prefix = kv.PartitionTagPrefix(pid, kv.TagVertexStub)
+		}
+		var vids []uint64
+		if err := v.t.scan(prefix, func(k, _ []byte) error {
+			if len(k) < 8 {
+				return fmt.Errorf("server: index key is %d bytes", len(k))
+			}
+			vids = append(vids, binary.BigEndian.Uint64(k[len(k)-8:]))
+			return nil
+		}); err != nil {
+			return err
+		}
+		sort.Slice(vids, func(i, j int) bool { return vids[i] < vids[j] })
+		for _, vid := range vids {
+			if err := fn(vid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ExtIDVertex looks ext up in every partition's dictionary (each entry
+// lives with its vertex) and returns the first holder.
+func (v clusterView) ExtIDVertex(label uint16, ext uint64) (uint64, bool, error) {
+	pids, err := v.t.partitions()
+	if err != nil {
+		return 0, false, err
+	}
+	for _, pid := range pids {
+		vid, ok, err := v.t.w.lookupExtID(pid, label, ext)
+		if err != nil || ok {
+			return vid, ok, err
+		}
+	}
+	return 0, false, nil
+}

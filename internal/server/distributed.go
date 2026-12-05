@@ -16,6 +16,7 @@ import (
 	"triegraph/internal/pd"
 	"triegraph/internal/plan"
 	"triegraph/internal/rpc"
+	"triegraph/internal/txn"
 )
 
 // advanceDiscard moves the store's discard timestamp up to the oldest
@@ -93,6 +94,22 @@ func (l *pdLocator) Locate(vid uint64) (exec.Location, error) {
 	if err != nil {
 		return exec.Location{}, err
 	}
+	return l.serve(p)
+}
+
+// locatePartition names the node that serves partition pid, as Locate
+// does for a vertex.
+func (l *pdLocator) locatePartition(pid uint32) (exec.Location, error) {
+	p, ok := l.dir.Partitions[pid]
+	if !ok {
+		return exec.Location{}, fmt.Errorf("server: partition %d is not in the directory", pid)
+	}
+	return l.serve(p)
+}
+
+// serve picks the node a read of p goes to: this one if it hosts p, else
+// the leader, else the lowest voter.
+func (l *pdLocator) serve(p pd.PartitionMeta) (exec.Location, error) {
 	if p.HasVoter(l.self) {
 		return exec.Location{PID: p.ID, Node: l.self, Local: true}, nil
 	}
@@ -285,6 +302,10 @@ type Distributed struct {
 	// query is still reading. See SafePoint.
 	safe *SafePoint
 
+	// coord commits write transactions (Begin) through the direct
+	// two-phase commit.
+	coord *txn.DirectCoordinator
+
 	// statsMu guards the summed cluster statistics and when they were taken.
 	statsMu sync.Mutex
 	stats   plan.Stats
@@ -318,7 +339,8 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 		// is generous because a legitimate analytics run holds its
 		// timestamp for minutes, and expiring one of those early costs a
 		// retry where expiring none at all costs the disk.
-		safe: NewSafePoint(30 * time.Minute),
+		safe:  NewSafePoint(30 * time.Minute),
+		coord: txn.NewDirectCoordinator(pc, &cluster.TxnRouter{Node: cn, PD: pc}, 0),
 	}, nil
 }
 

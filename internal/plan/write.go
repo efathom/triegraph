@@ -573,8 +573,16 @@ func compileMerge(t *MergeOp, env Env) (exec.Operator, error) {
 		in.Close()
 		return nil, err
 	}
-	if env.Txn == nil || env.Scan != nil || env.Remote != nil {
-		return fail(fmt.Errorf("plan: MERGE is not supported on a partitioned graph yet"))
+	reads := exec.MergeReads{Vertices: env.Vertices, Labels: env.Labels, Props: env.Props, Edges: env.Edges}
+	if reads.Vertices == nil {
+		// Single-partition: the transaction's own partition, through
+		// its buffer. A partitioned graph read-only has no write
+		// transaction to read, and writeInput refused it already.
+		if env.Txn == nil || env.Scan != nil || env.Remote != nil {
+			return fail(fmt.Errorf("plan: MERGE needs a write transaction that can read every partition"))
+		}
+		reads.Vertices = exec.NewKVVertexFinder(env.Txn, env.PID)
+		reads.Edges = exec.NewKVEdgeSource(env.Txn, env.PID)
 	}
 	pat := exec.MergePattern{}
 	for _, n := range t.Nodes {
@@ -618,12 +626,6 @@ func compileMerge(t *MergeOp, env Env) (exec.Operator, error) {
 	onCreate, err := setItems(t.OnCreate, env)
 	if err != nil {
 		return fail(err)
-	}
-	reads := exec.MergeReads{
-		Vertices: exec.NewKVVertexFinder(env.Txn, env.PID),
-		Labels:   env.Labels,
-		Props:    env.Props,
-		Edges:    exec.NewKVEdgeSource(env.Txn, env.PID),
 	}
 	if err := reads.Check(pat, onMatch, onCreate); err != nil {
 		return fail(err)
