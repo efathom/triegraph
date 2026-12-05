@@ -331,3 +331,37 @@ func TestConcurrentSetsOnDifferentPropsOfOneVertexBothCommit(t *testing.T) {
 		}
 	})
 }
+
+// A write statement nobody pulled still lands on commit: drivers commonly
+// run a CREATE and commit without reading its (empty) result.
+func TestACommitLandsAnUnpulledWrite(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		if _, err := tx.Run(context.Background(), "CREATE (:Zq)", nil); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, tx)
+		tx = begin(t, n)
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if rows := txQuery(t, tx, "MATCH (z:Zq) RETURN count(z)"); rows[0][0] != int64(1) {
+			t.Fatalf("Zq = %v, want 1", rows)
+		}
+	})
+}
+
+// A statement that fails only when commit drains it still refuses the
+// commit, and lands nothing.
+func TestACommitRefusesAnUnpulledStatementThatFails(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		if _, err := tx.Run(context.Background(), "CREATE (:Q)-[:R]->(:Q {n: count(*)})", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(context.Background()); err == nil || !strings.Contains(err.Error(), "failed") {
+			t.Fatalf("commit err = %v, want the statement's failure", err)
+		}
+		if rows := query(t, n, "MATCH (q:Q) RETURN count(q)"); rows[0][0] != int64(0) {
+			t.Fatalf("Q = %v, want 0", rows)
+		}
+	})
+}

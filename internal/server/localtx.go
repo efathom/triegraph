@@ -41,6 +41,9 @@ type LocalTx struct {
 	results []*opResult
 	touched []uint64
 	done    bool
+	// finishing is set while finish drains open results, so a second
+	// Commit or Rollback cannot start alongside it.
+	finishing bool
 	// failed is the first failure of a statement or a write: the
 	// transaction may hold part of what failed in its buffer, so it can
 	// only be rolled back (Neo4j's failed transaction).
@@ -124,20 +127,28 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 // then closed, and the read snapshot released.
 func (t *LocalTx) finish(drain bool) error {
 	t.mu.Lock()
-	if t.done {
+	if t.done || t.finishing {
 		t.mu.Unlock()
 		return errTxFinished
 	}
-	t.done = true
+	t.finishing = true
 	results := t.results
 	t.results = nil
 	t.mu.Unlock()
-	first := t.failed
+	// Drain BEFORE the transaction is marked done: a statement nobody
+	// pulled writes as it is drained, through the TxWriter methods, which
+	// refuse a finished transaction.
 	for _, r := range results {
 		if drain && !r.done {
 			for r.Next() {
 			}
 		}
+	}
+	t.mu.Lock()
+	t.done = true
+	first := t.failed
+	t.mu.Unlock()
+	for _, r := range results {
 		// A result the caller already closed still remembers its failure,
 		// and a failed statement may have buffered part of its writes.
 		if err := r.Err(); err != nil && first == nil {
@@ -570,25 +581,21 @@ func (t *LocalTx) touch(vids ...uint64) {
 	t.mu.Unlock()
 }
 
-// localBuffer is a LocalTx's writes: row ops by key (a later write to a
-// key replaces an earlier one), counter deltas, and what its writes depend
-// on (stub reads, deleted vertices' rows). It is the transaction's
+// localBuffer is a LocalTx's writes: row ops in key order (a later write
+// to a key replaces an earlier one; kv.OpBuffer, so a bulk write buffers in
+// O(N log N) and Range is a seek), counter deltas, and what its writes
+// depend on (stub reads, deleted vertices' rows). It is the transaction's
 // kv.Overlay.
-//
-// The keys are also kept sorted, so Range -- asked on every merged scan
-// and every adjacency cursor the transaction opens -- is a binary search
-// and a walk of the matching keys, not a sort of the whole buffer.
 type localBuffer struct {
 	mu       sync.Mutex
-	ops      map[string]kv.Op
-	keys     []string // the keys of ops, ascending
+	ops      *kv.OpBuffer
 	counters map[string]int64
 	reads    map[string]bool
 	vertices map[uint64]bool
 }
 
 func newLocalBuffer() *localBuffer {
-	return &localBuffer{ops: map[string]kv.Op{}, counters: map[string]int64{},
+	return &localBuffer{ops: kv.NewOpBuffer(), counters: map[string]int64{},
 		reads: map[string]bool{}, vertices: map[uint64]bool{}}
 }
 
@@ -606,28 +613,16 @@ func (b *localBuffer) readVertex(vid uint64) {
 
 var _ kv.Overlay = (*localBuffer)(nil)
 
-// put records op, keeping keys sorted. Callers hold mu.
-func (b *localBuffer) put(op kv.Op) {
-	k := string(op.Key)
-	if _, ok := b.ops[k]; !ok {
-		i := sort.SearchStrings(b.keys, k)
-		b.keys = append(b.keys, "")
-		copy(b.keys[i+1:], b.keys[i:])
-		b.keys[i] = k
-	}
-	b.ops[k] = op
-}
-
 func (b *localBuffer) set(key, val []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.put(kv.Op{Key: bytes.Clone(key), Val: append([]byte{}, val...)})
+	b.ops.Put(kv.Op{Key: bytes.Clone(key), Val: append([]byte{}, val...)})
 }
 
 func (b *localBuffer) del(key []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.put(kv.Op{Key: bytes.Clone(key), Delete: true})
+	b.ops.Put(kv.Op{Key: bytes.Clone(key), Delete: true})
 }
 
 func (b *localBuffer) add(key []byte, delta int64) {
@@ -639,7 +634,7 @@ func (b *localBuffer) add(key []byte, delta int64) {
 func (b *localBuffer) Get(key []byte) ([]byte, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	op, ok := b.ops[string(key)]
+	op, ok := b.ops.Get(key)
 	if !ok {
 		return nil, false, false
 	}
@@ -649,12 +644,7 @@ func (b *localBuffer) Get(key []byte) ([]byte, bool, bool) {
 func (b *localBuffer) Range(prefix []byte) []kv.Op {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	p := string(prefix)
-	var out []kv.Op
-	for i := sort.SearchStrings(b.keys, p); i < len(b.keys) && len(b.keys[i]) >= len(p) && b.keys[i][:len(p)] == p; i++ {
-		out = append(out, b.ops[b.keys[i]])
-	}
-	return out
+	return b.ops.Range(prefix)
 }
 
 // countedLabels lists the labels whose cardinality this buffer changed.
@@ -678,13 +668,10 @@ func (b *localBuffer) countedLabels(pid uint32) []uint16 {
 func (b *localBuffer) freeze(pid uint32) ([]kv.Op, [][]byte, []kv.VertexRead, map[string]int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ops := make([]kv.Op, 0, len(b.keys))
-	for _, k := range b.keys {
-		ops = append(ops, b.ops[k])
-	}
+	ops := b.ops.All()
 	var reads [][]byte
 	for k := range b.reads {
-		if _, written := b.ops[k]; !written {
+		if _, written := b.ops.Get([]byte(k)); !written {
 			reads = append(reads, []byte(k))
 		}
 	}
