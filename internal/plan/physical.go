@@ -67,15 +67,14 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	}
 	switch t := n.(type) {
 	case *Scan:
-		if t.Label == 0 {
-			return nil, fmt.Errorf(
-				"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
-				t.Var)
-		}
 		// Single-partition scans STREAM. env.Scan is the cluster-wide
 		// scanner and still materialises — see scanVIDs — so this is the
 		// path that a large label no longer allocates whole.
 		if env.Scan == nil && env.Txn != nil {
+			if t.Label == 0 {
+				// No label: every vertex of the partition, from its stubs.
+				return exec.NewLabelScan(t.Var, env.Txn.VertexCursor(env.PID)), nil
+			}
 			return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
 		}
 		vids, err := scanVIDs(t, env)
@@ -114,6 +113,9 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		in, err := Compile(t.Input, env)
 		if err != nil {
 			return nil, err
+		}
+		if t.Rel != "" {
+			return compileExpandEdges(t, in, env)
 		}
 		return compileExpand(t, in, env), nil
 
@@ -493,8 +495,9 @@ func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 		if err != nil {
 			return exec.Null(), err
 		}
-		vid, ok := base.AsVID()
-		if !ok {
+		vid, isVertex := base.AsVID()
+		edge, isEdge := base.AsEdge()
+		if !isVertex && !isEdge {
 			return exec.Null(), nil
 		}
 		pid, ok := env.Cat.PropID(t.Prop)
@@ -503,6 +506,14 @@ func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 				return exec.Null(), err // not "unknown": nobody could say
 			}
 			return exec.Null(), nil // unknown property is null, not an error
+		}
+		if isEdge {
+			ep, ok := env.Props.(exec.EdgePropertySource)
+			if !ok {
+				return exec.Null(), fmt.Errorf(
+					"plan: relationship properties are not readable here (%s.%s)", exprName(t.Base, 0), t.Prop)
+			}
+			return ep.EdgeProp(edge, pid)
 		}
 		return env.Props.Prop(vid, pid)
 	case *cypher.LabelCheck:

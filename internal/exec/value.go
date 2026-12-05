@@ -33,6 +33,9 @@ const (
 	// served to trainers from arenas built out of it. It has no natural
 	// order; Compare orders it bytewise so a sort stays total.
 	KindVector
+	// KindEdge is one relationship: its full identity (EdgeRef), carried
+	// in the value so a later clause can read its properties or delete it.
+	KindEdge
 )
 
 // Value is one result cell. It is a fixed-size struct with no pointers
@@ -173,6 +176,8 @@ func (v Value) Number() (float64, bool) {
 func sortRank(k Kind) int {
 	switch k {
 	case KindNull:
+		return 6
+	case KindEdge:
 		return 5
 	case KindVID:
 		return 0
@@ -202,7 +207,9 @@ func Compare(a, b Value) int {
 		return 0
 	case ra == 1: // both numeric
 		return cmpNum(a, b)
-	case a.kind == KindString, a.kind == KindVector:
+	case a.kind == KindString, a.kind == KindVector, a.kind == KindEdge:
+		// Edges compare by their fixed-width big-endian identity, so the
+		// order is (src, dst, type, seq).
 		// Vectors bytewise: not a meaningful order, but a total one, so a
 		// sort over a column that happens to hold them terminates
 		// consistently and equal vectors compare equal.
@@ -315,6 +322,10 @@ func (v Value) String() string {
 		return strconv.FormatFloat(math.Float64frombits(v.num), 'g', -1, 64)
 	case KindBool:
 		return strconv.FormatBool(v.num != 0)
+	case KindEdge:
+		e, _ := v.AsEdge()
+		return "edge:" + strconv.FormatUint(e.Src, 10) + "-[" + strconv.FormatUint(uint64(e.EType), 10) +
+			"]->" + strconv.FormatUint(e.Dst, 10) + "#" + strconv.FormatUint(e.Seq, 10)
 	case KindVector:
 		dt, dims, _, _ := v.AsVector()
 		if dt == VecFP16 {

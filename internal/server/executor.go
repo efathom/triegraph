@@ -524,7 +524,27 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 		kvSrc.Close()
 		return nil, err
 	}
-	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx}, nil
+	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx,
+		rel: relationshipOf(exec.NewKVPropertySource(txn, n.pid), rd)}, nil
+}
+
+// relationshipOf renders a bound relationship for Bolt: its type name
+// from the catalog, its properties from its own adjacency row.
+func relationshipOf(ps *exec.KVPropertySource, cat catalog.Catalog) func(exec.EdgeRef) (bolt.Relationship, error) {
+	return func(e exec.EdgeRef) (bolt.Relationship, error) {
+		props, err := ps.EdgeProps(e)
+		if err != nil {
+			return bolt.Relationship{}, err
+		}
+		out := make(map[string]any, len(props))
+		for id, v := range props {
+			out[cat.PropName(id)] = bolt.ValueOf(v)
+		}
+		return bolt.Relationship{
+			ID: int64(e.Seq), StartID: int64(e.Src), EndID: int64(e.Dst),
+			Type: cat.EdgeTypeName(e.EType), Props: out,
+		}, nil
+	}
 }
 
 // dirtySnapshot copies the dirty set. Callers must hold snapMu.
@@ -555,6 +575,9 @@ type opResult struct {
 	// planned: rows are pulled lazily, so an earlier release would let
 	// the versions this result is still reading be discarded.
 	release func()
+	// rel renders a relationship cell; nil leaves it to bolt.ValueOf,
+	// which knows the edge's identity but not its type name or properties.
+	rel func(exec.EdgeRef) (bolt.Relationship, error)
 }
 
 func (r *opResult) Columns() []string { return r.cols }
@@ -575,6 +598,15 @@ func (r *opResult) Next() bool {
 	row := r.op.Row()
 	out := make([]any, len(r.cols))
 	for i, c := range r.cols {
+		if e, ok := row[c].AsEdge(); ok && r.rel != nil {
+			rel, err := r.rel(e)
+			if err != nil {
+				r.err = err
+				return false
+			}
+			out[i] = rel
+			continue
+		}
 		out[i] = bolt.ValueOf(row[c])
 	}
 	r.row = out

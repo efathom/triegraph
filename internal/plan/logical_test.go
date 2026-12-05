@@ -130,12 +130,40 @@ func TestBuildRejectsVariableLengthForNow(t *testing.T) {
 	}
 }
 
-// A relationship variable cannot be bound by the M1 cursor stack. Refusing
-// it is honest; binding it to null and carrying on is not.
-func TestBuildRejectsRelationshipVariable(t *testing.T) {
-	st := mustParse(t, "MATCH (a:Person)-[r:R]->(b:Person) RETURN r")
+// A relationship variable bound by an expansion plans: the expansion
+// carries it, and it counts as bound for what follows.
+func TestBuildBindsARelationshipVariableOnAnExpand(t *testing.T) {
+	st := mustParse(t, "MATCH (a:Person)-[r:R]->(b:Person) WHERE r.since = 1 RETURN r")
+	n, err := Build(st, testCatalog(t, "Person", "R"), StaticStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	var walk func(Node)
+	walk = func(x Node) {
+		if x == nil {
+			return
+		}
+		if e, ok := x.(*ExpandOp); ok && e.Rel == "r" {
+			found = true
+		}
+		for _, c := range x.children() {
+			walk(c)
+		}
+	}
+	walk(n)
+	if !found {
+		t.Fatalf("no expansion binds r:\n%s", Explain(n))
+	}
+}
+
+// An intersection binds a vertex from several adjacencies at once and
+// carries no edge identity, so a relationship variable on one of its legs
+// is refused by name rather than bound to null.
+func TestBuildRejectsARelationshipVariableOnAnIntersection(t *testing.T) {
+	st := mustParse(t, "MATCH (a:Person)-[:R]->(b:Person)-[:R]->(c:Person)-[r:R]->(a) RETURN r")
 	_, err := Build(st, testCatalog(t, "Person", "R"), StaticStats{})
-	if err == nil || !strings.Contains(err.Error(), "relationship variable") {
+	if err == nil || !strings.Contains(err.Error(), "relationship variable \"r\"") {
 		t.Fatalf("err = %v, want an explicit relationship-variable error", err)
 	}
 }

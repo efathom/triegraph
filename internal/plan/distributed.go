@@ -1,6 +1,8 @@
 package plan
 
 import (
+	"fmt"
+
 	"triegraph/internal/cypher"
 	"triegraph/internal/exec"
 )
@@ -46,6 +48,27 @@ func compileExpand(t *ExpandOp, in exec.Operator, env Env) exec.Operator {
 	default:
 		return exec.NewExpandTyped(in, env.Cursors, t.From, t.To, types)
 	}
+}
+
+// compileExpandEdges lowers an ExpandOp that binds its relationship. It
+// reads edge rows from the query's own transaction, so it is
+// single-partition only: the routed and batched sources yield neighbours,
+// not edges, and a cluster plan that needs one is refused by name.
+func compileExpandEdges(t *ExpandOp, in exec.Operator, env Env) (exec.Operator, error) {
+	if env.Remote != nil || env.Scan != nil || env.Txn == nil {
+		in.Close()
+		return nil, fmt.Errorf(
+			"plan: relationship variable %q is not supported on a partitioned graph yet", t.Rel)
+	}
+	dir := exec.ExpandOut
+	switch t.Dir {
+	case cypher.DirIn:
+		dir = exec.ExpandIn
+	case cypher.DirBoth:
+		dir = exec.ExpandBoth
+	}
+	src := exec.NewKVEdgeSource(env.Txn, env.PID)
+	return exec.NewExpandEdges(in, src, t.From, t.Rel, t.To, append([]uint16(nil), t.Types...), dir), nil
 }
 
 // withPrefetch wraps an operator's input so a block of rows has its vertex

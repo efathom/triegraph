@@ -53,9 +53,12 @@ type ExtIDSeek struct {
 type ExpandOp struct {
 	Input    Node
 	From, To string
-	Types    []uint16
-	Dir      cypher.Direction
-	Est      float64
+	// Rel, when set, binds the relationship too: one row per edge rather
+	// than per neighbour (see exec.ExpandEdges).
+	Rel   string
+	Types []uint16
+	Dir   cypher.Direction
+	Est   float64
 }
 
 // Intersect is the WCOJ operator: Bind is the intersection of the
@@ -78,6 +81,9 @@ type IntersectLeg struct {
 	Var   string // already-bound variable
 	Types []uint16
 	Dir   cypher.Direction // direction from Var toward the bound variable
+	// Rel is the pattern's relationship variable on this leg, if named.
+	// Only an Expand can bind it; see planMatch.
+	Rel string
 }
 
 // LabelFilter keeps rows whose Var carries every label in Labels.
@@ -254,6 +260,9 @@ func (n *ExtIDSeek) String() string {
 	return fmt.Sprintf("SeekByExtID(%s:%d)", n.Var, n.Label)
 }
 func (n *ExpandOp) String() string {
+	if n.Rel != "" {
+		return fmt.Sprintf("Expand(%s-[%s]->%s, dir=%d, types=%v)", n.From, n.Rel, n.To, n.Dir, n.Types)
+	}
 	return fmt.Sprintf("Expand(%s->%s, dir=%d, types=%v)", n.From, n.To, n.Dir, n.Types)
 }
 func (n *Intersect) String() string {

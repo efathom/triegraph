@@ -27,6 +27,9 @@ var errShortLabelKey = errors.New("kv: label index key is too short to carry a v
 type LabelCursor struct {
 	it     *badger.Iterator
 	prefix []byte
+	// vidAt is where the vid sits in a row's key: after the label for the
+	// label index, straight after the header for the vertex stubs.
+	vidAt  int
 	closed bool
 	// err is the sticky failure reported by Err. Badger surfaces read
 	// errors at iterator creation rather than mid-scan, so what remains
@@ -45,7 +48,21 @@ func (x *Txn) LabelCursor(pid uint32, label uint16) *LabelCursor {
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = prefix
 	opts.PrefetchValues = false // label-index rows carry no value
-	c := &LabelCursor{it: x.t.NewIterator(opts), prefix: prefix}
+	c := &LabelCursor{it: x.t.NewIterator(opts), prefix: prefix, vidAt: HdrLen + 2}
+	c.it.Rewind()
+	return c
+}
+
+// VertexCursor opens a cursor over every vertex of the partition,
+// ascending: the vertex stubs (tag 0x04). It is the scan behind an anchor
+// with no label, and the same cursor type as a label scan, so everything
+// that streams a label streams this.
+func (x *Txn) VertexCursor(pid uint32) *LabelCursor {
+	prefix := PartitionTagPrefix(pid, TagVertexStub)
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false // stubs carry no value
+	c := &LabelCursor{it: x.t.NewIterator(opts), prefix: prefix, vidAt: HdrLen}
 	c.it.Rewind()
 	return c
 }
@@ -63,14 +80,14 @@ func (c *LabelCursor) Key() uint64 {
 		return 0
 	}
 	k := c.it.Item().Key()
-	if len(k) < HdrLen+2+8 {
+	if len(k) < c.vidAt+8 {
 		// A key too short to carry a vid is corruption. Recording it rather
 		// than slicing past the end is what keeps a damaged index from
 		// reading back as an empty label.
 		c.err = errShortLabelKey
 		return 0
 	}
-	return binary.BigEndian.Uint64(k[HdrLen+2:])
+	return binary.BigEndian.Uint64(k[c.vidAt:])
 }
 
 func (c *LabelCursor) Next() bool {
@@ -89,9 +106,9 @@ func (c *LabelCursor) Seek(target uint64) {
 	// The seek key is the full (pid, label, vid) tuple, not a bare vid:
 	// prefix and target share one key space, and seeking a bare vid would
 	// land in another partition's or another label's range.
-	seek := make([]byte, len(c.prefix)+8)
+	seek := make([]byte, c.vidAt+8)
 	copy(seek, c.prefix)
-	binary.BigEndian.PutUint64(seek[len(c.prefix):], target)
+	binary.BigEndian.PutUint64(seek[c.vidAt:], target)
 	c.it.Seek(seek)
 }
 
