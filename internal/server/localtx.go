@@ -41,9 +41,20 @@ type LocalTx struct {
 	results []*opResult
 	touched []uint64
 	done    bool
+	// failed is the first failure of a statement or a write: the
+	// transaction may hold part of what failed in its buffer, so it can
+	// only be rolled back (Neo4j's failed transaction).
+	failed error
 }
 
 // Begin starts a write transaction.
+//
+// Its snapshot is not registered with a safe point, and need not be: on a
+// node opened with Open nothing ever calls SetDiscardBelow (only
+// Distributed advances the discard point, over the cluster's store), so no
+// version under a live startTS is reclaimed. BeginTxn refuses a start below
+// the discard point regardless. Task 10's cluster transaction must pin its
+// startTS, as Distributed's queries do.
 func (n *Node) Begin(ctx context.Context) (*LocalTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -64,16 +75,13 @@ var errTxFinished = errors.New("server: transaction already finished")
 
 // Run executes one statement inside the transaction.
 func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) (bolt.Result, error) {
-	t.mu.Lock()
-	done := t.done
-	t.mu.Unlock()
-	if done {
-		return nil, errTxFinished
+	if err := t.live(); err != nil {
+		return nil, err
 	}
 	n := t.n
 	lp, lit, err := n.plan(query)
 	if err != nil {
-		return nil, err
+		return nil, t.fail(err)
 	}
 	merged := make(map[string]any, len(lit)+len(params))
 	for k, v := range lit {
@@ -100,7 +108,7 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 	}
 	if err != nil {
 		src.Close()
-		return nil, err
+		return nil, t.fail(err)
 	}
 	// txn is nil: the read transaction is the LocalTx's, and outlives
 	// every result it runs.
@@ -124,14 +132,16 @@ func (t *LocalTx) finish(drain bool) error {
 	results := t.results
 	t.results = nil
 	t.mu.Unlock()
-	var first error
+	first := t.failed
 	for _, r := range results {
 		if drain && !r.done {
 			for r.Next() {
 			}
-			if err := r.Err(); err != nil && first == nil {
-				first = err
-			}
+		}
+		// A result the caller already closed still remembers its failure,
+		// and a failed statement may have buffered part of its writes.
+		if err := r.Err(); err != nil && first == nil {
+			first = err
 		}
 		r.Close()
 	}
@@ -143,13 +153,16 @@ func (t *LocalTx) finish(drain bool) error {
 // exec.ErrConflict, and nothing was written.
 func (t *LocalTx) Commit(ctx context.Context) error {
 	if err := t.finish(true); err != nil {
-		return err
+		if errors.Is(err, errTxFinished) {
+			return err
+		}
+		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
-	ops, reads, counters := t.buf.freeze()
+	ops, counters := t.buf.freeze()
 	if len(ops) == 0 {
 		return nil // read-only: nothing to land
 	}
-	if err := t.n.store.CommitTxn(t.startTS, ops, reads, counters); err != nil {
+	if err := t.n.store.CommitTxn(t.startTS, ops, nil, counters); err != nil {
 		if errors.Is(err, kv.ErrConflict) {
 			return fmt.Errorf("%w: %w", exec.ErrConflict, err)
 		}
@@ -160,24 +173,41 @@ func (t *LocalTx) Commit(ctx context.Context) error {
 }
 
 // Rollback abandons the transaction. Nothing was written, so there is
-// nothing to undo. Rolling back a finished transaction is a no-op.
+// nothing to undo, and a statement's failure is not the rollback's.
+// Rolling back a finished transaction is a no-op.
 func (t *LocalTx) Rollback(ctx context.Context) error {
-	if err := t.finish(false); err != nil && !errors.Is(err, errTxFinished) {
-		return err
-	}
+	_ = t.finish(false)
 	return nil
 }
 
 var _ exec.TxWriter = (*LocalTx)(nil)
 
-// live refuses a write to a finished transaction.
+// live refuses work on a finished or failed transaction.
 func (t *LocalTx) live() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {
 		return errTxFinished
 	}
+	if t.failed != nil {
+		return fmt.Errorf("server: transaction failed; only a rollback is possible: %w", t.failed)
+	}
 	return nil
+}
+
+// fail records err as the transaction's failure, if it is the first, and
+// returns it. Every TxWriter method reports through here: a write that
+// fails may have buffered part of itself.
+func (t *LocalTx) fail(err error) error {
+	if err == nil {
+		return nil
+	}
+	t.mu.Lock()
+	if t.failed == nil {
+		t.failed = err
+	}
+	t.mu.Unlock()
+	return err
 }
 
 // allocate takes a fresh id from the partition's vertex counter. It is
@@ -204,17 +234,23 @@ func (t *LocalTx) exists(vid uint64) (bool, error) {
 	return true, nil
 }
 
-// depend requires vid to exist and records the dependency, so a
-// concurrent delete of it and this write cannot both commit.
+// depend requires vid to exist and rewrites its stub with the value it
+// has. A write that depends on the vertex (an edge to or from it, a
+// property, a label) then shares a written key with any concurrent delete
+// of it, and the commit's write-write check lets only the first of the two
+// land. A read of the stub would not do: the delete cannot see the rows
+// the other transaction adds, so neither would conflict with the other
+// when the dependent write commits first, and its rows would dangle.
 func (t *LocalTx) depend(vid uint64) error {
-	ok, err := t.exists(vid)
-	if err != nil {
+	key := kv.VertexStubKey(t.n.pid, vid)
+	val, err := t.read.Get(key)
+	switch {
+	case errors.Is(err, kv.ErrNotFound):
+		return fmt.Errorf("%w: %d", exec.ErrNoVertex, vid)
+	case err != nil:
 		return err
 	}
-	if !ok {
-		return fmt.Errorf("%w: %d", exec.ErrNoVertex, vid)
-	}
-	t.buf.recordRead(kv.VertexStubKey(t.n.pid, vid))
+	t.buf.set(key, val)
 	return nil
 }
 
@@ -229,6 +265,40 @@ func (t *LocalTx) has(key []byte) (bool, error) {
 	return true, nil
 }
 
+// The TxWriter methods. Each reports its failure through fail, which
+// leaves the transaction failed: a write that fails partway may have
+// buffered part of itself.
+
+func (t *LocalTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
+	vid, err := t.createVertex(labels, props)
+	return vid, t.fail(err)
+}
+
+func (t *LocalTx) SetProp(vid uint64, prop uint16, v exec.Value) error {
+	return t.fail(t.setProp(vid, prop, v))
+}
+
+func (t *LocalTx) RemoveProp(vid uint64, prop uint16) error { return t.fail(t.removeProp(vid, prop)) }
+
+func (t *LocalTx) AddLabels(vid uint64, labels []uint16) error {
+	return t.fail(t.addLabels(vid, labels))
+}
+
+func (t *LocalTx) RemoveLabels(vid uint64, labels []uint16) error {
+	return t.fail(t.removeLabels(vid, labels))
+}
+
+func (t *LocalTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
+	e, err := t.createEdge(src, dst, etype, props)
+	return e, t.fail(err)
+}
+
+func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error { return t.fail(t.deleteEdge(e)) }
+
+func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
+	return t.fail(t.deleteVertex(vid, detach))
+}
+
 // storable refuses a value that cannot be a property.
 func storable(v exec.Value) error {
 	if v.Kind() == exec.KindEdge {
@@ -237,7 +307,7 @@ func storable(v exec.Value) error {
 	return nil
 }
 
-func (t *LocalTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
+func (t *LocalTx) createVertex(labels []uint16, props map[uint16]exec.Value) (uint64, error) {
 	if err := t.live(); err != nil {
 		return 0, err
 	}
@@ -251,6 +321,11 @@ func (t *LocalTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (ui
 	if err != nil {
 		return 0, err
 	}
+	// The external id first: it can refuse, and should before anything
+	// of this vertex is buffered.
+	if err := t.putExtIDs(vid, labels, props); err != nil {
+		return 0, err
+	}
 	t.buf.set(kv.VertexStubKey(pid, vid), nil)
 	seen := map[uint16]bool{}
 	for _, l := range labels {
@@ -260,9 +335,6 @@ func (t *LocalTx) CreateVertex(labels []uint16, props map[uint16]exec.Value) (ui
 		seen[l] = true
 		t.buf.set(kv.LabelIndexKey(pid, l, vid), nil)
 		t.buf.add(kv.LabelCardinalityKey(pid, l), 1)
-	}
-	if err := t.putExtIDs(vid, labels, props); err != nil {
-		return 0, err
 	}
 	for p, v := range props {
 		if !v.IsNull() {
@@ -298,9 +370,9 @@ func (t *LocalTx) putExtIDs(vid uint64, labels []uint16, props map[uint16]exec.V
 	return nil
 }
 
-func (t *LocalTx) SetProp(vid uint64, prop uint16, v exec.Value) error {
+func (t *LocalTx) setProp(vid uint64, prop uint16, v exec.Value) error {
 	if v.IsNull() {
-		return t.RemoveProp(vid, prop)
+		return t.removeProp(vid, prop)
 	}
 	if err := t.live(); err != nil {
 		return err
@@ -315,7 +387,7 @@ func (t *LocalTx) SetProp(vid uint64, prop uint16, v exec.Value) error {
 	return nil
 }
 
-func (t *LocalTx) RemoveProp(vid uint64, prop uint16) error {
+func (t *LocalTx) removeProp(vid uint64, prop uint16) error {
 	if err := t.live(); err != nil {
 		return err
 	}
@@ -330,7 +402,7 @@ func (t *LocalTx) RemoveProp(vid uint64, prop uint16) error {
 	return nil
 }
 
-func (t *LocalTx) AddLabels(vid uint64, labels []uint16) error {
+func (t *LocalTx) addLabels(vid uint64, labels []uint16) error {
 	if err := t.live(); err != nil {
 		return err
 	}
@@ -351,7 +423,7 @@ func (t *LocalTx) AddLabels(vid uint64, labels []uint16) error {
 	return nil
 }
 
-func (t *LocalTx) RemoveLabels(vid uint64, labels []uint16) error {
+func (t *LocalTx) removeLabels(vid uint64, labels []uint16) error {
 	if err := t.live(); err != nil {
 		return err
 	}
@@ -372,7 +444,7 @@ func (t *LocalTx) RemoveLabels(vid uint64, labels []uint16) error {
 	return nil
 }
 
-func (t *LocalTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
+func (t *LocalTx) createEdge(src, dst uint64, etype uint16, props map[uint16]exec.Value) (exec.EdgeRef, error) {
 	if err := t.live(); err != nil {
 		return exec.EdgeRef{}, err
 	}
@@ -399,7 +471,7 @@ func (t *LocalTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exe
 	return exec.EdgeRef{Src: src, Dst: dst, EType: etype, Seq: seq}, nil
 }
 
-func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error {
+func (t *LocalTx) deleteEdge(e exec.EdgeRef) error {
 	if err := t.live(); err != nil {
 		return err
 	}
@@ -416,7 +488,7 @@ func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error {
 	return nil
 }
 
-func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
+func (t *LocalTx) deleteVertex(vid uint64, detach bool) error {
 	if err := t.live(); err != nil {
 		return err
 	}
@@ -439,7 +511,7 @@ func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
 		return exec.ErrVertexHasEdges
 	}
 	for _, e := range edges {
-		if err := t.DeleteEdge(e); err != nil {
+		if err := t.deleteEdge(e); err != nil {
 			return err
 		}
 	}
@@ -447,7 +519,7 @@ func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
 	if err != nil {
 		return err
 	}
-	if err := t.RemoveLabels(vid, labels); err != nil {
+	if err := t.removeLabels(vid, labels); err != nil {
 		return err
 	}
 	var props [][]byte
@@ -495,43 +567,53 @@ func (t *LocalTx) touch(vids ...uint64) {
 }
 
 // localBuffer is a LocalTx's writes: row ops by key (a later write to a
-// key replaces an earlier one), counter deltas, and the keys its writes
-// depend on. It is the transaction's kv.Overlay.
+// key replaces an earlier one) and counter deltas. It is the transaction's
+// kv.Overlay.
+//
+// The keys are also kept sorted, so Range -- asked on every merged scan
+// and every adjacency cursor the transaction opens -- is a binary search
+// and a walk of the matching keys, not a sort of the whole buffer.
 type localBuffer struct {
 	mu       sync.Mutex
 	ops      map[string]kv.Op
+	keys     []string // the keys of ops, ascending
 	counters map[string]int64
-	reads    map[string]bool
 }
 
 func newLocalBuffer() *localBuffer {
-	return &localBuffer{ops: map[string]kv.Op{}, counters: map[string]int64{}, reads: map[string]bool{}}
+	return &localBuffer{ops: map[string]kv.Op{}, counters: map[string]int64{}}
 }
 
 var _ kv.Overlay = (*localBuffer)(nil)
 
+// put records op, keeping keys sorted. Callers hold mu.
+func (b *localBuffer) put(op kv.Op) {
+	k := string(op.Key)
+	if _, ok := b.ops[k]; !ok {
+		i := sort.SearchStrings(b.keys, k)
+		b.keys = append(b.keys, "")
+		copy(b.keys[i+1:], b.keys[i:])
+		b.keys[i] = k
+	}
+	b.ops[k] = op
+}
+
 func (b *localBuffer) set(key, val []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.ops[string(key)] = kv.Op{Key: bytes.Clone(key), Val: append([]byte{}, val...)}
+	b.put(kv.Op{Key: bytes.Clone(key), Val: append([]byte{}, val...)})
 }
 
 func (b *localBuffer) del(key []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.ops[string(key)] = kv.Op{Key: bytes.Clone(key), Delete: true}
+	b.put(kv.Op{Key: bytes.Clone(key), Delete: true})
 }
 
 func (b *localBuffer) add(key []byte, delta int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.counters[string(key)] += delta
-}
-
-func (b *localBuffer) recordRead(key []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.reads[string(key)] = true
 }
 
 func (b *localBuffer) Get(key []byte) ([]byte, bool, bool) {
@@ -547,13 +629,11 @@ func (b *localBuffer) Get(key []byte) ([]byte, bool, bool) {
 func (b *localBuffer) Range(prefix []byte) []kv.Op {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	p := string(prefix)
 	var out []kv.Op
-	for _, op := range b.ops {
-		if bytes.HasPrefix(op.Key, prefix) {
-			out = append(out, op)
-		}
+	for i := sort.SearchStrings(b.keys, p); i < len(b.keys) && len(b.keys[i]) >= len(p) && b.keys[i][:len(p)] == p; i++ {
+		out = append(out, b.ops[b.keys[i]])
 	}
-	sort.Slice(out, func(i, j int) bool { return bytes.Compare(out[i].Key, out[j].Key) < 0 })
 	return out
 }
 
@@ -572,22 +652,14 @@ func (b *localBuffer) countedLabels(pid uint32) []uint16 {
 	return out
 }
 
-// freeze hands the buffer to the commit: ops sorted by key, the read set
-// less what the transaction writes anyway, and the counters.
-func (b *localBuffer) freeze() ([]kv.Op, [][]byte, map[string]int64) {
+// freeze hands the buffer to the commit: ops sorted by key, and the
+// counters.
+func (b *localBuffer) freeze() ([]kv.Op, map[string]int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	ops := make([]kv.Op, 0, len(b.ops))
-	for _, op := range b.ops {
-		ops = append(ops, op)
+	ops := make([]kv.Op, 0, len(b.keys))
+	for _, k := range b.keys {
+		ops = append(ops, b.ops[k])
 	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	var reads [][]byte
-	for k := range b.reads {
-		if _, written := b.ops[k]; !written {
-			reads = append(reads, []byte(k))
-		}
-	}
-	sort.Slice(reads, func(i, j int) bool { return bytes.Compare(reads[i], reads[j]) < 0 })
-	return ops, reads, b.counters
+	return ops, b.counters
 }

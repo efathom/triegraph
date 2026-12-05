@@ -110,6 +110,9 @@ type RelRef struct {
 	From, To string
 	Types    []uint16
 	Both     bool // undirected: the endpoint pair is unordered
+	// Var is the relationship variable, if named. When both relationships
+	// of a pair are bound, the check compares the edges themselves.
+	Var string
 }
 
 // ProductOp is the cross product of two subplans that share no variable —
@@ -480,8 +483,10 @@ type builder struct {
 	bound  map[string]bool
 	serial int
 	// read and wrote place the statement's Eager: before the first write,
-	// when a reading clause came before it. See beforeWrite.
-	read, wrote bool
+	// when a reading clause came before it. See beforeWrite. unread is a
+	// write with no Eager after it yet, which a later read needs; see
+	// beforeRead.
+	read, wrote, unread bool
 }
 
 // col mints a synthetic column name. The space character keeps it out of
@@ -496,6 +501,9 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 	var cur Node
 	for _, c := range cs {
 		var err error
+		if isReadingClause(c) {
+			cur = b.beforeRead(cur)
+		}
 		switch t := c.(type) {
 		case *cypher.Create:
 			cur, err = b.create(cur, t)

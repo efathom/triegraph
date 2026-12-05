@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sort"
 	"testing"
 )
@@ -154,6 +155,12 @@ func equalU64(a, b []uint64) bool {
 // up as deltas, and a commit lands where a later snapshot reads it.
 func TestCommitTxnIsFirstCommitterWins(t *testing.T) {
 	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("managed=%v", managed), func(t *testing.T) { commitTxnFirstCommitterWins(t, managed) })
+	}
+}
+
+func commitTxnFirstCommitterWins(t *testing.T, managed bool) {
+	{
 		s, err := Open(Options{InMemory: true, Managed: managed})
 		if err != nil {
 			t.Fatal(err)
@@ -185,7 +192,7 @@ func TestCommitTxnIsFirstCommitterWins(t *testing.T) {
 			t.Fatal(err)
 		}
 		x3.Discard()
-		if err := s.CommitTxn(ts3+0, []Op{{Key: k, Val: []byte("c")}}, nil, nil); err != nil {
+		if err := s.CommitTxn(ts3, []Op{{Key: k, Val: []byte("c")}}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		err = s.CommitTxn(ts3, []Op{{Key: VertexPropKey(1, 2, 1), Val: []byte("d")}}, [][]byte{k}, nil)

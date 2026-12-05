@@ -137,6 +137,7 @@ func relsWithVars(p *Pattern) []RelRef {
 			To:    to,
 			Types: e.Types,
 			Both:  e.Dir == cypher.DirBoth,
+			Var:   e.Var,
 		})
 	}
 	return out

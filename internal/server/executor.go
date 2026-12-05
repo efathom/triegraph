@@ -541,7 +541,7 @@ func relationshipOf(ps *exec.KVPropertySource, cat catalog.Catalog) func(exec.Ed
 			out[cat.PropName(id)] = bolt.ValueOf(v)
 		}
 		return bolt.Relationship{
-			ID: int64(e.Seq), StartID: int64(e.Src), EndID: int64(e.Dst),
+			ID: bolt.RelationshipID(e), StartID: int64(e.Src), EndID: int64(e.Dst),
 			Type: cat.EdgeTypeName(e.EType), Props: out,
 		}, nil
 	}

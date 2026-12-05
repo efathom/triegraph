@@ -78,11 +78,14 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		// scanner and still materialises — see scanVIDs — so this is the
 		// path that a large label no longer allocates whole.
 		if env.Scan == nil && env.Txn != nil {
-			if t.Label == 0 {
-				// No label: every vertex of the partition, from its stubs.
-				return exec.NewLabelScan(t.Var, env.Txn.VertexCursor(env.PID)), nil
+			scan := func() (exec.Operator, error) {
+				if t.Label == 0 {
+					// No label: every vertex of the partition, from its stubs.
+					return exec.NewLabelScan(t.Var, env.Txn.VertexCursor(env.PID)), nil
+				}
+				return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
 			}
-			return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
+			return inWriteTxn(env, scan)
 		}
 		vids, err := scanVIDs(t, env)
 		if err != nil {
@@ -107,14 +110,16 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		if env.Txn == nil {
 			return nil, fmt.Errorf("plan: seeking %q by external id needs a transaction", t.Var)
 		}
-		vid, found, err := env.Txn.LookupExtID(env.PID, t.Label, uint64(id))
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return exec.NewVertexScan(t.Var, nil), nil
-		}
-		return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+		return inWriteTxn(env, func() (exec.Operator, error) {
+			vid, found, err := env.Txn.LookupExtID(env.PID, t.Label, uint64(id))
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return exec.NewVertexScan(t.Var, nil), nil
+			}
+			return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+		})
 
 	case *ExpandOp:
 		in, err := Compile(t.Input, env)
@@ -328,6 +333,18 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	}
 }
 
+// inWriteTxn builds an anchor operator. In a write transaction it is
+// built lazily, on the statement's first pull, so it reads the
+// transaction's buffer as it stands after the clauses before it have run
+// (an Eager sits between a write and a later read; see beforeRead).
+// Read-only executions build it now, as they always have.
+func inWriteTxn(env Env, open func() (exec.Operator, error)) (exec.Operator, error) {
+	if env.Writer != nil {
+		return exec.NewLazy(open), nil
+	}
+	return open()
+}
+
 func ltjDir(d cypher.Direction) exec.LTJDir {
 	switch d {
 	case cypher.DirIn:
@@ -414,6 +431,19 @@ func compileRelUnique(in exec.Operator, t *RelUnique) (exec.Operator, error) {
 	}
 	return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
 		for _, c := range checks {
+			// Both relationships bound: they are distinct exactly when they
+			// are different edges -- two parallel edges between one pair
+			// are two relationships, which the endpoints cannot tell apart.
+			if c.a.Var != "" && c.b.Var != "" {
+				ea, aok := r[c.a.Var].AsEdge()
+				eb, bok := r[c.b.Var].AsEdge()
+				if aok && bok {
+					if ea == eb {
+						return false, nil
+					}
+					continue
+				}
+			}
 			af, at, aok := ends(r, c.a, c.unordered)
 			bf, bt, bok := ends(r, c.b, c.unordered)
 			// A non-vertex endpoint is a planner bug, not a row to keep: the

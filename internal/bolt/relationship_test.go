@@ -33,9 +33,35 @@ func TestARelationshipPacksAsStructureR(t *testing.T) {
 // Without a catalog to name it, an edge value still reaches the wire as a
 // Relationship: its identity is in the value itself.
 func TestValueOfAnEdgeIsARelationship(t *testing.T) {
-	v := ValueOf(exec.Edge(exec.EdgeRef{Src: 3, Dst: 4, EType: 2, Seq: 9}))
+	ref := exec.EdgeRef{Src: 3, Dst: 4, EType: 2, Seq: 9}
+	v := ValueOf(exec.Edge(ref))
 	r, ok := v.(Relationship)
-	if !ok || r.ID != 9 || r.StartID != 3 || r.EndID != 4 {
+	if !ok || r.ID != RelationshipID(ref) || r.StartID != 3 || r.EndID != 4 {
 		t.Fatalf("ValueOf(edge) = %#v", v)
+	}
+}
+
+// A relationship id is derived from the whole identity, so edges that
+// share a sequence number (every edge written before edges had one has
+// seq 0) still get distinct ids. Ids are non-negative, as drivers expect.
+func TestRelationshipIDsDifferPerEdge(t *testing.T) {
+	seen := map[int64]exec.EdgeRef{}
+	for src := uint64(0); src < 50; src++ {
+		for dst := uint64(0); dst < 50; dst++ {
+			ref := exec.EdgeRef{Src: src, Dst: dst, EType: 1}
+			id := RelationshipID(ref)
+			if id < 0 {
+				t.Fatalf("id %d for %+v is negative", id, ref)
+			}
+			if prev, dup := seen[id]; dup {
+				t.Fatalf("%+v and %+v share id %d", prev, ref, id)
+			}
+			seen[id] = ref
+		}
+	}
+	// Stable across processes: a fixed identity has a fixed id, so a
+	// client sees the same relationship id on every query.
+	if got := RelationshipID(exec.EdgeRef{Src: 1, Dst: 2, EType: 3, Seq: 4}); got != int64(5693991542372653148) {
+		t.Fatalf("RelationshipID changed: %d, want %d", got, int64(5693991542372653148))
 	}
 }

@@ -85,14 +85,26 @@ func isWriteClause(c cypher.Clause) bool {
 	return false
 }
 
-// write wraps a write operator's input in an Eager when it is the
+// beforeWrite wraps a write operator's input in an Eager when it is the
 // statement's first write and something before it read the graph.
 func (b *builder) beforeWrite(in Node) Node {
-	defer func() { b.wrote = true }()
+	defer func() { b.wrote, b.unread = true, true }()
 	if b.read && !b.wrote && in != nil {
 		return &EagerOp{Input: in}
 	}
 	return in
+}
+
+// beforeRead wraps a reading clause's input in an Eager when a write came
+// before it in the statement and no Eager has been placed since: the write
+// finishes on every row before the read starts, and the read's scans,
+// opened lazily, see all of it.
+func (b *builder) beforeRead(in Node) Node {
+	if !b.unread || in == nil {
+		return in
+	}
+	b.unread = false
+	return &EagerOp{Input: in}
 }
 
 // create lowers a CREATE clause.
@@ -156,19 +168,28 @@ func compileCreate(t *CreateOp, env Env) (exec.Operator, error) {
 	if env.Writer == nil || env.Ensure == nil {
 		return nil, fmt.Errorf("plan: CREATE needs a write transaction")
 	}
+	// The input first: a statement that fails to compile registers no names.
+	in, err := Compile(t.Input, env)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (exec.Operator, error) {
+		in.Close()
+		return nil, err
+	}
 	pat := exec.CreatePattern{}
 	for _, n := range t.Nodes {
 		cn := exec.CreateNode{Var: n.Var, Bound: n.Bound}
 		for _, l := range n.Labels {
 			id, err := env.Ensure.EnsureLabel(l)
 			if err != nil {
-				return nil, err
+				return fail(err)
 			}
 			cn.Labels = append(cn.Labels, id)
 		}
 		f, err := propsFunc(n.Props, env)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		cn.Props = f
 		pat.Nodes = append(pat.Nodes, cn)
@@ -176,17 +197,13 @@ func compileCreate(t *CreateOp, env Env) (exec.Operator, error) {
 	for _, r := range t.Rels {
 		et, err := env.Ensure.EnsureEdgeType(r.Type)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		f, err := propsFunc(r.Props, env)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		pat.Rels = append(pat.Rels, exec.CreateRel{Var: r.Var, From: r.From, To: r.To, EType: et, Props: f})
-	}
-	in, err := Compile(t.Input, env)
-	if err != nil {
-		return nil, err
 	}
 	return exec.NewCreate(in, env.Writer, pat), nil
 }

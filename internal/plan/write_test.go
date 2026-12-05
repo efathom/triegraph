@@ -77,3 +77,20 @@ func TestCreateRefusesWhatNeo4jRefuses(t *testing.T) {
 		}
 	}
 }
+
+// A read after a write in one statement runs after the write has
+// finished: the write's rows are materialised before the read starts.
+func TestAReadAfterAWriteIsEager(t *testing.T) {
+	n, err := Build(mustParse(t, "CREATE (:P) WITH 1 AS x MATCH (n:P) RETURN count(n)"),
+		testCatalog(t, "P"), StaticStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok := findNode[*EagerOp](n)
+	if !ok {
+		t.Fatalf("no Eager:\n%s", Explain(n))
+	}
+	if _, ok := findNode[*CreateOp](e); !ok {
+		t.Fatalf("the Eager is not above the CREATE:\n%s", Explain(n))
+	}
+}
