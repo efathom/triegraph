@@ -271,12 +271,6 @@ func (b *astBuilder) VisitMergeSt(ctx *parser.MergeStContext) interface{} {
 	if b.err != nil {
 		return nil
 	}
-	// v1 MERGE is single-vertex only (MergeNode operator, M1-4); rel and
-	// multi-node patterns have no execution path yet.
-	if len(part.Nodes) != 1 || len(part.Rels) != 0 {
-		b.fail(ctx, "MERGE on relationship/multi-node patterns is not in the M1 surface (v1)")
-		return nil
-	}
 	m := &Merge{Part: part}
 	for _, a := range ctx.AllMergeAction() {
 		if a.MATCH() != nil {

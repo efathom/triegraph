@@ -157,3 +157,70 @@ func TestRelationshipPropertyWritesPlan(t *testing.T) {
 		}
 	}
 }
+
+// MERGE keeps names: one it creates may be new, and is registered when
+// the statement runs.
+func TestMergePlansUnknownNames(t *testing.T) {
+	for _, q := range []string{
+		"MERGE (n:Brand {name: 'x'}) ON CREATE SET n.fresh = 1 ON MATCH SET n:Seen",
+		"MERGE (a:Brand)-[r:SELLS {since: 1}]->(b:Product) ON CREATE SET r.w = 1",
+	} {
+		if _, err := Build(mustParse(t, q), testCatalog(t), StaticStats{}); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+// MERGE reads and writes: after a read its input is materialised, and a
+// statement that ends in it returns no rows.
+func TestAMergeAfterAMatchIsEager(t *testing.T) {
+	n, err := Build(mustParse(t, "MATCH (a:Person) MERGE (a)-[:KNOWS]->(:Person {k: a.k})"),
+		testCatalog(t, "Person", "KNOWS"), StaticStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := findNode[*MergeOp](n)
+	if !ok {
+		t.Fatalf("no MergeOp:\n%s", Explain(n))
+	}
+	if _, ok := m.Input.(*EagerOp); !ok {
+		t.Fatalf("MergeOp input is %T, want *EagerOp:\n%s", m.Input, Explain(n))
+	}
+	if _, ok := n.(*EmptyResultOp); !ok {
+		t.Fatalf("root is %T, want *EmptyResultOp:\n%s", n, Explain(n))
+	}
+	// A read after a MERGE sees what it wrote.
+	n, err = Build(mustParse(t, "MERGE (a:Person {k: 1}) WITH a MATCH (b:Person) RETURN count(b)"),
+		testCatalog(t, "Person"), StaticStats{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findNode[*EagerOp](n); !ok {
+		t.Fatalf("no Eager between the MERGE and the MATCH:\n%s", Explain(n))
+	}
+}
+
+func TestMergeRefusesWhatNeo4jRefuses(t *testing.T) {
+	for q, want := range map[string]string{
+		"MATCH (a:Person) MERGE (a)":                       "already bound",
+		"MATCH (a:Person) MERGE (a:Person {k: 1})":         "already bound",
+		"MATCH (a:Person) MERGE (a:Person)-[:R]->(b)":      "already bound",
+		"MATCH ()-[r:R]->() MERGE (a)-[r:R]->(b)":          "already bound",
+		"MERGE (a)-[:R]->(b)-[:R]->(c)":                    "more than one relationship",
+		"MERGE (a)-[:R*1..2]->(b)":                         "variable-length",
+		"MERGE (a)-[]->(b)":                                "exactly one type",
+		"MERGE (a)-[:R|S]->(b)":                            "exactly one type",
+		"MERGE p = (a)-[:R]->(b)":                          "named path",
+		"MERGE (a)-[:R]->(a:Person)":                       "already bound",
+		"MERGE (a:Person) ON CREATE SET b.x = 1":           "not defined",
+		"MERGE (a:Person) ON MATCH SET b.x = 1":            "not defined",
+		"MERGE (a)-[r:R]->(b) ON MATCH SET r:Person":       "labels belong to nodes",
+		"MERGE (a:Person) ON CREATE SET a = a":             "map literal",
+		"MATCH (a:Person) MERGE (a)-[:R]->(b) MERGE (b:X)": "already bound",
+	} {
+		_, err := Build(mustParse(t, q), testCatalog(t, "Person", "R", "S"), StaticStats{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want one containing %q", q, err, want)
+		}
+	}
+}

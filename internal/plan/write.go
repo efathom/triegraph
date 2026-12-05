@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/cypher"
 	"triegraph/internal/exec"
 )
@@ -113,7 +114,7 @@ func isReadingClause(c cypher.Clause) bool {
 // returns no rows.
 func isWriteClause(c cypher.Clause) bool {
 	switch c.(type) {
-	case *cypher.Create, *cypher.Set, *cypher.Remove, *cypher.Delete:
+	case *cypher.Create, *cypher.Set, *cypher.Remove, *cypher.Delete, *cypher.Merge:
 		return true
 	}
 	return false
@@ -123,6 +124,9 @@ func isWriteClause(c cypher.Clause) bool {
 // statement's first write and something before it read the graph.
 func (b *builder) beforeWrite(in Node) Node {
 	defer func() { b.wrote, b.unread = true, true }()
+	if _, eager := in.(*EagerOp); eager {
+		return in // a MERGE after a write: beforeRead placed one
+	}
 	if b.read && !b.wrote && in != nil {
 		return &EagerOp{Input: in}
 	}
@@ -300,27 +304,36 @@ func propVar(clause string, p *cypher.Property) (string, error) {
 
 // set lowers a SET clause.
 func (b *builder) set(in Node, c *cypher.Set) (Node, error) {
-	for _, it := range c.Items {
+	if err := b.checkSetItems("SET", c.Items); err != nil {
+		return nil, err
+	}
+	return &SetOp{Input: b.beforeWrite(in), Items: c.Items}, nil
+}
+
+// checkSetItems checks the items of a SET, or of a MERGE's ON MATCH SET
+// or ON CREATE SET.
+func (b *builder) checkSetItems(clause string, items []cypher.SetItem) error {
+	for _, it := range items {
 		v := it.Var
 		if it.Kind == cypher.SetProp {
 			var err error
-			if v, err = propVar("SET", it.Prop); err != nil {
-				return nil, err
+			if v, err = propVar(clause, it.Prop); err != nil {
+				return err
 			}
 		}
-		if err := b.writeVar("SET", v, it.Kind == cypher.SetLabels); err != nil {
-			return nil, err
+		if err := b.writeVar(clause, v, it.Kind == cypher.SetLabels); err != nil {
+			return err
 		}
 		if it.Kind == cypher.SetVar {
 			switch it.Value.(type) {
 			case *cypher.MapLit, *cypher.Parameter:
 			default:
-				return nil, fmt.Errorf(
-					"plan: SET %s = %s is not supported yet; use a map literal or a map parameter", v, exprName(it.Value, 0))
+				return fmt.Errorf(
+					"plan: %s %s = %s is not supported yet; use a map literal or a map parameter", clause, v, exprName(it.Value, 0))
 			}
 		}
 	}
-	return &SetOp{Input: b.beforeWrite(in), Items: c.Items}, nil
+	return nil
 }
 
 // remove lowers a REMOVE clause.
@@ -365,12 +378,20 @@ func compileSet(t *SetOp, env Env) (exec.Operator, error) {
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error) (exec.Operator, error) {
+	items, err := setItems(t.Items, env)
+	if err != nil {
 		in.Close()
 		return nil, err
 	}
-	items := make([]exec.SetItem, 0, len(t.Items))
-	for _, it := range t.Items {
+	lister, _ := env.Props.(exec.PropertyLister)
+	return exec.NewSet(in, env.Writer, lister, items), nil
+}
+
+// setItems resolves SET items, registering the names they write.
+func setItems(src []cypher.SetItem, env Env) ([]exec.SetItem, error) {
+	fail := func(err error) ([]exec.SetItem, error) { return nil, err }
+	items := make([]exec.SetItem, 0, len(src))
+	for _, it := range src {
 		switch it.Kind {
 		case cypher.SetProp:
 			id, err := env.Ensure.EnsureProp(it.Prop.Prop)
@@ -403,8 +424,7 @@ func compileSet(t *SetOp, env Env) (exec.Operator, error) {
 			items = append(items, exec.SetItem{Kind: exec.AddLabels, Var: it.Var, Labels: ids})
 		}
 	}
-	lister, _ := env.Props.(exec.PropertyLister)
-	return exec.NewSet(in, env.Writer, lister, items), nil
+	return items, nil
 }
 
 // setMapFunc evaluates the map of `SET v = map` / `SET v += map` per row,
@@ -539,4 +559,108 @@ func writeValue(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 		return exec.Null(), fmt.Errorf("exec: parameter $%s is a %T, which cannot be stored as a property", name, raw)
 	}
 	return v, nil
+}
+
+// compileMerge lowers a MergeOp, registering its names: a MERGE that
+// does not match creates what it names, and a name nobody has used
+// cannot match anything anyway.
+func compileMerge(t *MergeOp, env Env) (exec.Operator, error) {
+	in, err := writeInput("MERGE", t.Input, env)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (exec.Operator, error) {
+		in.Close()
+		return nil, err
+	}
+	if env.Txn == nil || env.Scan != nil || env.Remote != nil {
+		return fail(fmt.Errorf("plan: MERGE is not supported on a partitioned graph yet"))
+	}
+	pat := exec.MergePattern{}
+	for _, n := range t.Nodes {
+		mn := exec.MergeNode{Var: n.Var, Bound: n.Bound}
+		for _, l := range n.Labels {
+			id, err := env.Ensure.EnsureLabel(l)
+			if err != nil {
+				return fail(err)
+			}
+			mn.Labels = append(mn.Labels, id)
+		}
+		f, err := mergePropsFunc(n.Props, env, &pat)
+		if err != nil {
+			return fail(err)
+		}
+		mn.Props = f
+		pat.Nodes = append(pat.Nodes, mn)
+	}
+	if r := t.Rel; r != nil {
+		et, err := env.Ensure.EnsureEdgeType(r.Type)
+		if err != nil {
+			return fail(err)
+		}
+		f, err := mergePropsFunc(r.Props, env, nil)
+		if err != nil {
+			return fail(err)
+		}
+		dir := exec.ExpandOut
+		switch r.Dir {
+		case cypher.DirIn:
+			dir = exec.ExpandIn
+		case cypher.DirBoth:
+			dir = exec.ExpandBoth
+		}
+		pat.Rel = &exec.MergeRel{Var: r.Var, EType: et, Dir: dir, Loop: r.Loop, Props: f}
+	}
+	onMatch, err := setItems(t.OnMatch, env)
+	if err != nil {
+		return fail(err)
+	}
+	onCreate, err := setItems(t.OnCreate, env)
+	if err != nil {
+		return fail(err)
+	}
+	reads := exec.MergeReads{
+		Vertices: exec.NewKVVertexFinder(env.Txn, env.PID),
+		Labels:   env.Labels,
+		Props:    env.Props,
+		Edges:    exec.NewKVEdgeSource(env.Txn, env.PID),
+	}
+	return exec.NewMerge(in, env.Writer, reads, pat, onMatch, onCreate), nil
+}
+
+// mergePropsFunc resolves a MERGE element's property names now and
+// evaluates its values per row. A null value is refused, as in Neo4j: a
+// pattern cannot match on null, and creating it would drop the property.
+// When pat is set and the map names the external-id property, pat
+// records that property's id for the ext-id lookup.
+func mergePropsFunc(m map[string]cypher.Expr, env Env, pat *exec.MergePattern) (exec.PropsFunc, error) {
+	if len(m) == 0 {
+		return nil, nil
+	}
+	keys := sortedKeys(m)
+	ids := make([]uint16, len(keys))
+	for i, k := range keys {
+		id, err := env.Ensure.EnsureProp(k)
+		if err != nil {
+			return nil, err
+		}
+		ids[i] = id
+		if pat != nil && k == catalog.ExternalIDProp {
+			pat.ExtIDProp, pat.HasExtID = id, true
+		}
+	}
+	return func(row exec.Row) (map[uint16]exec.Value, error) {
+		out := make(map[uint16]exec.Value, len(keys))
+		for i, k := range keys {
+			v, err := writeValue(m[k], row, env)
+			if err != nil {
+				return nil, err
+			}
+			if v.IsNull() {
+				return nil, fmt.Errorf("exec: MERGE: cannot merge using a null property value for %q", k)
+			}
+			out[ids[i]] = v
+		}
+		return out, nil
+	}, nil
 }

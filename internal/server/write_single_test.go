@@ -877,3 +877,320 @@ func TestFirstEverSetIDAndSetLabelConflict(t *testing.T) {
 		})
 	}
 }
+
+// one runs a statement in its own transaction and commits it.
+func one(t *testing.T, n *Node, q string) [][]any {
+	t.Helper()
+	tx := begin(t, n)
+	rows := txQuery(t, tx, q)
+	commit(t, tx)
+	return rows
+}
+
+// MERGE of a node matches on its labels AND its property map: a node with
+// the labels but another value, or the value but not every label, is not
+// a match, and the MERGE creates.
+func TestMergeNodeMatchesOnLabelsAndProperties(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1, name: 'a'}), (:P {k: 2, name: 'b'})")
+
+		if rows := one(t, n, "MERGE (n:P {k: 1}) RETURN n.name"); len(rows) != 1 || rows[0][0] != "a" {
+			t.Fatalf("merge on k=1: rows = %v, want [[a]]", rows)
+		}
+		if got := labelCard(t, n, "P"); got != 2 {
+			t.Fatalf("a matching MERGE created: P = %d, want 2", got)
+		}
+		if rows := one(t, n, "MERGE (n:P {k: 3}) RETURN n.k, n.name"); len(rows) != 1 || rows[0][0] != int64(3) || rows[0][1] != nil {
+			t.Fatalf("merge on k=3: rows = %v, want [[3 <nil>]]", rows)
+		}
+		if got := labelCard(t, n, "P"); got != 3 {
+			t.Fatalf("after merging k=3: P = %d, want 3", got)
+		}
+		// Every label must match: no P is also a Q.
+		one(t, n, "MERGE (n:P:Q {k: 1})")
+		if got, q := labelCard(t, n, "P"), labelCard(t, n, "Q"); got != 4 || q != 1 {
+			t.Fatalf("after merging (:P:Q {k:1}): P = %d, Q = %d, want 4 and 1", got, q)
+		}
+		// Every property must match, and a number matches across int and float.
+		if rows := one(t, n, "MERGE (n:P {k: 2.0, name: 'b'}) RETURN n.name"); len(rows) != 1 || rows[0][0] != "b" {
+			t.Fatalf("merge on k=2.0: rows = %v, want [[b]]", rows)
+		}
+		one(t, n, "MERGE (n:P {k: 2, name: 'c'})")
+		if got := labelCard(t, n, "P"); got != 5 {
+			t.Fatalf("after merging (:P {k:2, name:'c'}): P = %d, want 5", got)
+		}
+		// A MERGE that ends the statement returns no rows.
+		if rows := one(t, n, "MERGE (n:P {k: 1})"); len(rows) != 0 {
+			t.Fatalf("a final MERGE returned %v", rows)
+		}
+	})
+}
+
+// A later row of one MERGE clause sees the node an earlier row created,
+// as in Neo4j: UNWIND [1, 1] creates one node, not two.
+func TestMergeSeesWhatEarlierRowsOfTheClauseCreated(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		rows := one(t, n, "UNWIND [1, 1, 2] AS x MERGE (n:P {k: x}) RETURN n.k")
+		if len(rows) != 3 {
+			t.Fatalf("rows = %v, want 3", rows)
+		}
+		if got := labelCard(t, n, "P"); got != 2 {
+			t.Fatalf("P = %d, want 2", got)
+		}
+		// The same through the ext-id lookup, and for a relationship.
+		one(t, n, "UNWIND [7, 7] AS x MERGE (n:I {id: x})")
+		if got := labelCard(t, n, "I"); got != 1 {
+			t.Fatalf("I = %d, want 1", got)
+		}
+		one(t, n, "MATCH (a:P {k: 1}), (b:P {k: 2}) UNWIND [1, 1] AS x MERGE (a)-[:R]->(b)")
+		if got := edgeCount(t, n, "R"); got != 1 {
+			t.Fatalf("R = %d, want 1", got)
+		}
+	})
+}
+
+func TestMergeNodeCreatesWithOnCreateSet(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		const q = "MERGE (n:P {k: 1}) ON CREATE SET n.created = true, n:New ON MATCH SET n.seen = true " +
+			"RETURN n.created, n.seen"
+		if rows := one(t, n, q); len(rows) != 1 || rows[0][0] != true || rows[0][1] != nil {
+			t.Fatalf("first MERGE: rows = %v, want [[true <nil>]]", rows)
+		}
+		if got := labelCard(t, n, "New"); got != 1 {
+			t.Fatalf("ON CREATE SET n:New: New = %d, want 1", got)
+		}
+		if rows := one(t, n, q); len(rows) != 1 || rows[0][0] != true || rows[0][1] != true {
+			t.Fatalf("second MERGE: rows = %v, want [[true true]]", rows)
+		}
+		if got := labelCard(t, n, "P"); got != 1 {
+			t.Fatalf("P = %d, want 1", got)
+		}
+	})
+}
+
+// ON MATCH SET runs once for every node the MERGE matched, and MERGE
+// returns one row per match.
+func TestMergeNodeOnMatchSet(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1}), (:P {k: 1}), (:P {k: 2})")
+		rows := one(t, n, "MERGE (n:P {k: 1}) ON CREATE SET n.made = true ON MATCH SET n.hits = 1 RETURN n.hits, n.made")
+		if len(rows) != 2 {
+			t.Fatalf("rows = %v, want 2", rows)
+		}
+		for _, r := range rows {
+			if r[0] != int64(1) || r[1] != nil {
+				t.Fatalf("rows = %v, want hits 1 and no made", rows)
+			}
+		}
+		if rows := query(t, n, "MATCH (n:P) WHERE n.hits = 1 RETURN count(n)"); rows[0][0] != int64(2) {
+			t.Fatalf("committed hits: %v, want 2", rows)
+		}
+		if got := labelCard(t, n, "P"); got != 3 {
+			t.Fatalf("P = %d, want 3", got)
+		}
+	})
+}
+
+// A relationship MERGE between bound nodes matches an edge of that type
+// and those properties; run twice it leaves one edge.
+func TestMergeRelationshipBetweenBoundNodes(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1}), (:P {k: 2})")
+		const q = "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (a)-[r:R {w: 1}]->(b) " +
+			"ON CREATE SET r.made = 1 ON MATCH SET r.hits = 1 RETURN r.made, r.hits"
+		if rows := one(t, n, q); len(rows) != 1 || rows[0][0] != int64(1) || rows[0][1] != nil {
+			t.Fatalf("first MERGE: rows = %v, want [[1 <nil>]]", rows)
+		}
+		if rows := one(t, n, q); len(rows) != 1 || rows[0][0] != int64(1) || rows[0][1] != int64(1) {
+			t.Fatalf("second MERGE: rows = %v, want [[1 1]]", rows)
+		}
+		if got := edgeCount(t, n, "R"); got != 1 {
+			t.Fatalf("R = %d, want 1", got)
+		}
+		// The same edge, written from the other end and undirected.
+		one(t, n, "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (b)<-[:R {w: 1}]-(a)")
+		one(t, n, "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (b)-[:R]-(a)")
+		if got := edgeCount(t, n, "R"); got != 1 {
+			t.Fatalf("after the reversed and undirected MERGEs: R = %d, want 1", got)
+		}
+		// The direction counts: b->a is another edge, and so is another w.
+		one(t, n, "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (b)-[:R]->(a)")
+		one(t, n, "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (a)-[:R {w: 2}]->(b)")
+		if got := edgeCount(t, n, "R"); got != 3 {
+			t.Fatalf("R = %d, want 3", got)
+		}
+		rows := query(t, n, "MATCH (a:P)-[r:R]->(b:P) RETURN a.k, b.k, r.w, r.hits ORDER BY a.k, r.w")
+		if len(rows) != 3 || rows[0][2] != int64(1) || rows[0][3] != int64(1) || rows[1][2] != int64(2) ||
+			rows[2][0] != int64(2) || rows[2][1] != int64(1) {
+			t.Fatalf("edges = %v", rows)
+		}
+	})
+}
+
+// An unbound end of a relationship MERGE is part of the pattern, as in
+// Neo4j: it is matched with the edge or created with it, never taken from
+// some other node that happens to look the same.
+func TestMergeRelationshipCreatesItsUnboundEnds(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1}), (:C {name: 'x'})")
+		const q = "MATCH (a:P {k: 1}) MERGE (a)-[:S]->(c:C {name: 'x'}) RETURN c.name"
+		for i := 0; i < 2; i++ {
+			if rows := one(t, n, q); len(rows) != 1 || rows[0][0] != "x" {
+				t.Fatalf("run %d: rows = %v, want [[x]]", i, rows)
+			}
+		}
+		// The free-standing C{x} was not used: the first MERGE made a second.
+		if got, s := labelCard(t, n, "C"), edgeCount(t, n, "S"); got != 2 || s != 1 {
+			t.Fatalf("C = %d, S = %d, want 2 and 1", got, s)
+		}
+		// Neither end bound: the whole pattern, then a match.
+		for i := 0; i < 2; i++ {
+			one(t, n, "MERGE (x:X {k: 1})-[:T]->(y:Y)")
+		}
+		if x, y, tt := labelCard(t, n, "X"), labelCard(t, n, "Y"), edgeCount(t, n, "T"); x != 1 || y != 1 || tt != 1 {
+			t.Fatalf("X = %d, Y = %d, T = %d, want 1 each", x, y, tt)
+		}
+		// Undirected, it is created left to right.
+		one(t, n, "MERGE (x:U1)-[:B]-(y:U2)")
+		if rows := query(t, n, "MATCH (:U1)-[r:B]->(:U2) RETURN count(r)"); rows[0][0] != int64(1) {
+			t.Fatalf("undirected MERGE: U1->U2 edges = %v, want 1", rows)
+		}
+		// A self-loop on one unbound node.
+		for i := 0; i < 2; i++ {
+			one(t, n, "MERGE (z:Z)-[:L]->(z)")
+		}
+		if z, l := labelCard(t, n, "Z"), edgeCount(t, n, "L"); z != 1 || l != 1 {
+			t.Fatalf("Z = %d, L = %d, want 1 each", z, l)
+		}
+		if rows := query(t, n, "MATCH (z:Z)-[:L]->(w) RETURN count(w)"); rows[0][0] != int64(1) {
+			t.Fatalf("self-loop: %v", rows)
+		}
+	})
+}
+
+// A label nobody has used is registered by a MERGE that creates; in the
+// match part it simply matches nothing.
+func TestMergeOnANewLabelCreates(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		if _, ok := n.Catalog().LabelID("Brand"); ok {
+			t.Fatal("Brand is registered already")
+		}
+		if rows := one(t, n, "MERGE (n:Brand {k: 1}) RETURN n.k"); len(rows) != 1 || rows[0][0] != int64(1) {
+			t.Fatalf("rows = %v, want [[1]]", rows)
+		}
+		if got := labelCard(t, n, "Brand"); got != 1 {
+			t.Fatalf("Brand = %d, want 1", got)
+		}
+		one(t, n, "CREATE (:P {k: 1})")
+		one(t, n, "MATCH (a:P) MERGE (a)-[:NEWTYPE]->(:Fresh)")
+		if f, e := labelCard(t, n, "Fresh"), edgeCount(t, n, "NEWTYPE"); f != 1 || e != 1 {
+			t.Fatalf("Fresh = %d, NEWTYPE = %d, want 1 each", f, e)
+		}
+	})
+}
+
+func TestMergeRefusesWhatNeo4jRefuses(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1})")
+		for _, tc := range []struct{ q, want string }{
+			{"MERGE (n:P {k: null})", "null"},
+			{"WITH null AS a MATCH (b:P) MERGE (a)-[:R]->(b)", "null"},
+		} {
+			tx := begin(t, n)
+			err := txQueryErr(tx, tc.q)
+			_ = tx.Rollback(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%q: err = %v, want one naming %q", tc.q, err, tc.want)
+			}
+		}
+		if got := labelCard(t, n, "P"); got != 1 {
+			t.Fatalf("P = %d, want 1", got)
+		}
+		// Outside a transaction a MERGE is refused, not run read-only.
+		if _, err := n.Run(context.Background(), "MERGE (n:P {k: 2})", nil); err == nil ||
+			!strings.Contains(err.Error(), "write transaction") {
+			t.Fatalf("read-only MERGE: err = %v", err)
+		}
+	})
+}
+
+// Without an `id`, nothing makes a node unique: two transactions that
+// MERGE the same node concurrently both create it, as Neo4j does without
+// a uniqueness constraint (spec non-goal).
+func TestConcurrentMergesWithoutAnIDMayBothCreate(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:Seed)")
+		ta, tb := begin(t, n), begin(t, n)
+		txQuery(t, ta, "MERGE (n:P {k: 1})")
+		txQuery(t, tb, "MERGE (n:P {k: 1})")
+		commit(t, ta)
+		commit(t, tb)
+		if got := labelCard(t, n, "P"); got != 2 {
+			t.Fatalf("P = %d, want 2", got)
+		}
+	})
+}
+
+// With an `id` and a label, the ext-id dictionary makes the node unique:
+// of two transactions that MERGE it concurrently, one commits and the
+// other fails, never two nodes with one id.
+func TestConcurrentMergesOfOneExternalIDDoNotDuplicate(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:Seed)")
+		for round := 0; round < 10; round++ {
+			q := fmt.Sprintf("MERGE (n:P {id: %d}) ON CREATE SET n.who = $who", round)
+			ta, tb := begin(t, n), begin(t, n)
+			txQueryP(t, ta, q, map[string]any{"who": "a"})
+			txQueryP(t, tb, q, map[string]any{"who": "b"})
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i, x := range []*LocalTx{ta, tb} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					errs[i] = x.Commit(context.Background())
+				}()
+			}
+			wg.Wait()
+			ok := 0
+			for _, err := range errs {
+				switch {
+				case err == nil:
+					ok++
+				case errors.Is(err, exec.ErrConflict), errors.Is(err, ErrDuplicateExternalID):
+				default:
+					t.Fatalf("round %d: unexpected error %v", round, err)
+				}
+			}
+			if ok != 1 {
+				t.Fatalf("round %d: %d committed, want exactly 1 (errs %v)", round, ok, errs)
+			}
+			rows := query(t, n, fmt.Sprintf("MATCH (n:P) WHERE n.id = %d RETURN count(n)", round))
+			if rows[0][0] != int64(1) {
+				t.Fatalf("round %d: %v nodes with the id, want 1", round, rows)
+			}
+		}
+		if got := labelCard(t, n, "P"); got != 10 {
+			t.Fatalf("P = %d, want 10", got)
+		}
+	})
+}
+
+// A relationship has no id, so nothing makes it unique: two transactions
+// that MERGE one relationship between the same bound nodes concurrently
+// both create it, as in Neo4j (creating an edge only reads its ends'
+// stubs, so the two do not conflict).
+func TestConcurrentRelationshipMergesMayBothCreate(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {k: 1}), (:P {k: 2})")
+		const q = "MATCH (a:P {k: 1}), (b:P {k: 2}) MERGE (a)-[:R]->(b)"
+		ta, tb := begin(t, n), begin(t, n)
+		txQuery(t, ta, q)
+		txQuery(t, tb, q)
+		commit(t, ta)
+		commit(t, tb)
+		if got := edgeCount(t, n, "R"); got != 2 {
+			t.Fatalf("R = %d, want 2", got)
+		}
+	})
+}

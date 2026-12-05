@@ -128,20 +128,30 @@ func (f *fixedRows) Err() error { return f.err }
 // returned, silently truncated result set.
 var errWrite = errors.New("write failed")
 
-type failingWrite struct{ calls int }
+// failingWrite is a TxWriter whose second vertex creation fails.
+type failingWrite struct {
+	TxWriter
+	calls int
+}
 
-func (w *failingWrite) MatchVertex(uint32, []uint16) (uint64, bool, error) {
+func (w *failingWrite) CreateVertex([]uint16, map[uint16]Value) (uint64, error) {
 	w.calls++
 	if w.calls > 1 {
-		return 0, false, errWrite
+		return 0, errWrite
 	}
-	return 7, true, nil
+	return 7, nil
 }
-func (w *failingWrite) NextVertexID(uint32) (uint64, error)         { return 0, errWrite }
-func (w *failingWrite) CreateVertex(uint32, uint64, []uint16) error { return errWrite }
 
-func TestMergeNodeErrorSurfacesThroughOperator(t *testing.T) {
-	m := NewMergeNode(NewVertexScan("x", []uint64{1, 2, 3}), &failingWrite{}, 1, "n", []uint16{5})
+// failingMerge is a MERGE over a graph with nothing to match, so every
+// row creates, and the second creation fails.
+func failingMerge() *Merge {
+	g := newMergeGraph()
+	return NewMerge(NewVertexScan("x", []uint64{1, 2, 3}), &failingWrite{}, g.reads(),
+		MergePattern{Nodes: []MergeNode{{Var: "n", Labels: []uint16{5}}}}, nil, nil)
+}
+
+func TestMergeErrorSurfacesThroughOperator(t *testing.T) {
+	m := failingMerge()
 	drain(m)
 	var op Operator = m
 	if op.Err() == nil {
@@ -156,7 +166,7 @@ func TestMergeNodeErrorSurfacesThroughOperator(t *testing.T) {
 // pipeline is visible at the root rather than looking like end-of-input.
 func TestErrorPropagatesThroughPipeline(t *testing.T) {
 	build := func() Operator {
-		return NewMergeNode(NewVertexScan("x", []uint64{1, 2, 3}), &failingWrite{}, 1, "n", []uint16{5})
+		return failingMerge()
 	}
 	for name, op := range map[string]Operator{
 		"Produce":   NewProduce(build(), []string{"n"}),

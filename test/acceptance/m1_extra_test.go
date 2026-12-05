@@ -106,7 +106,6 @@ func TestM1ResultErrAfterExhaustion(t *testing.T) {
 	for _, q := range []string{
 		"MATCH (a:Person) RETURN a UNION MATCH (a:Person) RETURN a",
 		"OPTIONAL MATCH (a:Person) RETURN a",
-		"MERGE (a:Person) ON MATCH SET a.name = 'x' RETURN a",
 	} {
 		if _, err := n.Run(context.Background(), q, nil); err == nil {
 			t.Fatalf("%q: Run succeeded, want an explicit unsupported-construct error", q)

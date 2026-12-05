@@ -93,12 +93,13 @@ func nodeExprs(n Node) []cypher.Expr {
 		// AggregateOp and SortOp work on columns a ProjectOp beneath them
 		// has already reduced, which is why they are here and not above.
 		//
-		// MergeOp is left out on purpose. It is the WRITE path, and the
-		// distributed engine has no write path — writes go through
-		// cluster.Node.Write and internal/txn. If that changes, a MERGE
-		// whose predicates read a remote vertex would still be CORRECT
-		// through the routed sources, just unbatched; the failure mode of
-		// forgetting it here is slowness, not a wrong answer.
+		// MergeOp and the other write operators are left out on purpose.
+		// They are the WRITE path, and the distributed engine has no write
+		// path yet (compileMerge refuses a partitioned env). If that
+		// changes, a MERGE whose match reads a remote vertex would still
+		// be CORRECT through the routed sources, just unbatched; the
+		// failure mode of forgetting it here is slowness, not a wrong
+		// answer.
 		return nil
 	}
 }

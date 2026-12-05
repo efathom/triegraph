@@ -331,11 +331,7 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		return exec.NewDrain(in), nil
 
 	case *MergeOp:
-		in, err := Compile(t.Input, env)
-		if err != nil {
-			return nil, err
-		}
-		return exec.NewMergeNode(in, exec.NewKVWriteSource(env.Txn), env.PID, t.Var, t.Labels), nil
+		return compileMerge(t, env)
 
 	default:
 		return nil, fmt.Errorf("plan: cannot compile %T", n)

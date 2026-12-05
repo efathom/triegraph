@@ -279,7 +279,9 @@ func rewrite(n Node, fn func(Node) Node) Node {
 	case *UnwindOp:
 		t.Input = rewrite(t.Input, fn)
 	case *MergeOp:
-		t.Input = rewrite(t.Input, fn)
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
 	case *CreateOp:
 		if t.Input != nil {
 			t.Input = rewrite(t.Input, fn)

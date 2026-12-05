@@ -188,18 +188,6 @@ func TestOptionalMatchIsRejected(t *testing.T) {
 	}
 }
 
-func TestMergeSetActionsAreRejected(t *testing.T) {
-	for _, tc := range []struct{ q, want string }{
-		{"MERGE (a:Person) ON MATCH SET a.name = 'x' RETURN a", "ON MATCH SET"},
-		{"MERGE (a:Person) ON CREATE SET a.name = 'x' RETURN a", "ON CREATE SET"},
-	} {
-		err := buildErr(t, tc.q, "Person")
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("%q: err = %v, want %q named", tc.q, err, tc.want)
-		}
-	}
-}
-
 func TestUnionNamesTheConstruct(t *testing.T) {
 	for _, tc := range []struct{ q, want string }{
 		{"MATCH (a:Person) RETURN a UNION MATCH (a:Person) RETURN a", "UNION"},
