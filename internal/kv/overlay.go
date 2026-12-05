@@ -329,15 +329,23 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []V
 // that committed first; this catches the other order, where the dependent
 // write committed first and the delete would otherwise leave its rows
 // dangling. Concurrent dependent writes do not conflict with each other.
+//
+// LabelsOnly narrows it to the label-index rows: a write that depends on
+// which labels the vertex carries (the ext-id dictionary, when the id
+// changes) without conflicting with concurrent edges or properties.
 type VertexRead struct {
-	PID uint32
-	VID uint64
+	PID        uint32
+	VID        uint64
+	LabelsOnly bool
 }
 
 // checkVertex fails with ErrConflict if any row v owns has a version
 // newer than startTS.
 func (x *Txn) checkVertex(v VertexRead, startTS uint64) error {
 	for _, tag := range []Tag{TagVertexStub, TagVertexProp, TagAdjOut, TagAdjIn} {
+		if v.LabelsOnly {
+			break
+		}
 		prefix := binary.BigEndian.AppendUint64(PartitionTagPrefix(v.PID, tag), v.VID)
 		if err := x.newerUnder(prefix, startTS); err != nil {
 			return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -657,18 +658,66 @@ func TestWritesKeepTheExternalIDDictionaryExact(t *testing.T) {
 	})
 }
 
-// SET and REMOVE of a relationship property are outside this milestone's
-// scope; they are refused by name rather than ignored.
-func TestSetOnARelationshipIsRefused(t *testing.T) {
+// Relationship properties are written in the adjacency-out row: SET of
+// one property, = map, += map, a null, and REMOVE, also through a WITH.
+func TestSetAndRemoveRelationshipProperties(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		props := func() []any {
+			t.Helper()
+			rows := query(t, n, "MATCH (:E)-[r:R]->(:E) RETURN r.w, r.x, r.y, r.z")
+			if len(rows) != 1 {
+				t.Fatalf("rows = %v, want one edge", rows)
+			}
+			return rows[0]
+		}
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:E {k: 1})-[:R {w: 1, x: 2}]->(:E {k: 2})")
+		commit(t, tx)
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH ()-[r:R]->() SET r.w = 5")
+		txQuery(t, tx, "MATCH ()-[r:R]->() SET r += {y: 3, x: null}")
+		commit(t, tx)
+		if p := props(); p[0] != int64(5) || p[1] != nil || p[2] != int64(3) || p[3] != nil {
+			t.Fatalf("after SET/+=: %v, want [5 <nil> 3 <nil>]", p)
+		}
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH ()-[r:R]->() SET r = {z: 1, w: 6}")
+		commit(t, tx)
+		if p := props(); p[0] != int64(6) || p[1] != nil || p[2] != nil || p[3] != int64(1) {
+			t.Fatalf("after =: %v, want [6 <nil> <nil> 1]", p)
+		}
+
+		tx = begin(t, n)
+		txQuery(t, tx, "MATCH ()-[r:R]->() SET r.w = null")
+		txQuery(t, tx, "MATCH ()-[r:R]->() WITH r AS x REMOVE x.z")
+		commit(t, tx)
+		if p := props(); p[0] != nil || p[1] != nil || p[2] != nil || p[3] != nil {
+			t.Fatalf("after null/REMOVE: %v, want no properties", p)
+		}
+		// Still one edge, both halves.
+		if rows := query(t, n, "MATCH (b:E)<-[:R]-(:E) RETURN b.k"); len(rows) != 1 || rows[0][0] != int64(2) {
+			t.Fatalf("in-half: rows = %v, want [[2]]", rows)
+		}
+		if c := edgeCount(t, n, "R"); c != 1 {
+			t.Fatalf("R count = %d, want 1", c)
+		}
+	})
+}
+
+// Labels belong to nodes: SET or REMOVE of a label on a relationship is
+// refused by name, at plan time and, through a WITH, at run time.
+func TestLabelsOnARelationshipAreRefused(t *testing.T) {
 	eachMode(t, func(t *testing.T, n *Node) {
 		tx := begin(t, n)
 		txQuery(t, tx, "CREATE (:E)-[:R {w: 1}]->(:E)")
 		commit(t, tx)
 		for _, q := range []string{
-			"MATCH ()-[r:R]->() SET r.w = 2",
-			"MATCH ()-[r:R]->() SET r += {w: 2}",
-			"MATCH ()-[r:R]->() REMOVE r.w",
-			"MATCH ()-[r:R]->() WITH r AS x SET x.w = 2",
+			"MATCH ()-[r:R]->() SET r:L",
+			"MATCH ()-[r:R]->() REMOVE r:L",
+			"MATCH ()-[r:R]->() WITH r AS x SET x:L",
+			"MATCH ()-[r:R]->() WITH r AS x REMOVE x:L",
 		} {
 			tx := begin(t, n)
 			err := txQueryErr(tx, q)
@@ -677,8 +726,134 @@ func TestSetOnARelationshipIsRefused(t *testing.T) {
 			}
 			_ = tx.Rollback(context.Background())
 		}
+	})
+}
+
+// raceCommits runs a and b in two transactions begun before either commits,
+// then commits them in the given order: the first commits, the second gets
+// ErrConflict.
+func raceCommits(t *testing.T, n *Node, a, b string, aFirst bool) {
+	t.Helper()
+	ta, tb := begin(t, n), begin(t, n)
+	txQuery(t, ta, a)
+	txQuery(t, tb, b)
+	first, second := ta, tb
+	if !aFirst {
+		first, second = tb, ta
+	}
+	if err := first.Commit(context.Background()); err != nil {
+		t.Fatalf("first commit: %v", err)
+	}
+	if err := second.Commit(context.Background()); !errors.Is(err, exec.ErrConflict) {
+		t.Fatalf("second commit: err = %v, want ErrConflict", err)
+	}
+}
+
+// The ext-id dictionary depends on the id property AND the labels; a
+// write to either races a write to the other, so they conflict instead of
+// both landing and leaving a stale or missing entry.
+func TestConcurrentSetIDAndSetLabelConflict(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		k := 100
+		for _, tc := range []struct{ name, a, b string }{
+			{"set id vs set label", "SET n.id = %d", "SET n:Q"},
+			{"set id vs remove label", "SET n.id = %d", "REMOVE n:P"},
+			{"remove id vs set label", "REMOVE n.id", "SET n:Q"},
+			{"set id vs delete", "SET n.id = %d", "DETACH DELETE n"},
+		} {
+			for _, aFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/aFirst=%v", tc.name, aFirst), func(t *testing.T) {
+					k++
+					tx := begin(t, n)
+					txQuery(t, tx, fmt.Sprintf("CREATE (:P {id: %d})", k))
+					commit(t, tx)
+					m := fmt.Sprintf("MATCH (n:P {id: %d}) ", k)
+					a := tc.a
+					if strings.Contains(a, "%d") {
+						a = fmt.Sprintf(a, k+100000)
+					}
+					raceCommits(t, n, m+a, m+tc.b, aFirst)
+				})
+			}
+		}
+	})
+}
+
+// A relationship property write depends on the edge: two SETs on one edge
+// write its out-row and collide, and a SET races a DELETE of the edge.
+func TestConcurrentRelationshipWritesConflict(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		i := 0
+		for _, tc := range []struct{ name, a, b string }{
+			{"set vs set", "MATCH (:%[1]s)-[r:R]->() SET r.w = 2", "MATCH (:%[1]s)-[r:R]->() SET r.x = 3"},
+			{"set vs delete", "MATCH (:%[1]s)-[r:R]->() SET r.w = 2", "MATCH (:%[1]s)-[r:R]->() DELETE r"},
+			{"remove vs delete", "MATCH (:%[1]s)-[r:R]->() REMOVE r.w", "MATCH (:%[1]s)-[r:R]->() DELETE r"},
+			{"set vs detach delete", "MATCH (:%[1]s)-[r:R]->() SET r.w = 2", "MATCH (a:%[1]s) DETACH DELETE a"},
+		} {
+			for _, aFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/aFirst=%v", tc.name, aFirst), func(t *testing.T) {
+					i++
+					l := fmt.Sprintf("T%d", i)
+					tx := begin(t, n)
+					txQuery(t, tx, fmt.Sprintf("CREATE (:%s)-[:R {w: 1}]->(:Other)", l))
+					commit(t, tx)
+					raceCommits(t, n, fmt.Sprintf(tc.a, l), fmt.Sprintf(tc.b, l), aFirst)
+				})
+			}
+		}
+	})
+}
+
+// A parameter that cannot be stored fails the write; it does not turn
+// into a null and remove the property.
+func TestSetToAnUnsupportedParameterFails(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:U {p: 1})-[:R {w: 1}]->(:U {p: 2})")
+		commit(t, tx)
+		for _, v := range []any{[]any{int64(1), int64(2)}, map[string]any{"a": int64(1)}, int32(3)} {
+			for _, q := range []string{
+				"MATCH (n:U) SET n.p = $v",
+				"MATCH (n:U) SET n += {p: $v}",
+				"MATCH ()-[r:R]->() SET r.w = $v",
+				"CREATE (:U {p: $v})",
+			} {
+				tx := begin(t, n)
+				res, err := tx.Run(context.Background(), q, map[string]any{"v": v})
+				if err == nil {
+					for res.Next() {
+					}
+					err = res.Err()
+					res.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), "cannot be stored") {
+					t.Errorf("%s with %T: err = %v, want a refusal", q, v, err)
+				}
+				_ = tx.Rollback(context.Background())
+			}
+		}
+		if rows := query(t, n, "MATCH (n:U) RETURN n.p ORDER BY n.p"); len(rows) != 2 || rows[0][0] != int64(1) || rows[1][0] != int64(2) {
+			t.Fatalf("rows = %v, want [[1] [2]]", rows)
+		}
 		if rows := query(t, n, "MATCH ()-[r:R]->() RETURN r.w"); len(rows) != 1 || rows[0][0] != int64(1) {
-			t.Fatalf("rows = %v, want [[1]]", rows)
+			t.Fatalf("edge rows = %v, want [[1]]", rows)
+		}
+	})
+}
+
+// REMOVE sees a property name that an earlier clause of the same
+// statement registered when it ran.
+func TestRemoveSeesANameRegisteredEarlierInTheStatement(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		tx := begin(t, n)
+		txQuery(t, tx, "CREATE (:M)")
+		commit(t, tx)
+		tx = begin(t, n)
+		txQueryP(t, tx, "MATCH (n:M) SET n += $m REMOVE n.fresh",
+			map[string]any{"m": map[string]any{"fresh": int64(1), "keep": int64(2)}})
+		commit(t, tx)
+		if rows := query(t, n, "MATCH (n:M) RETURN n.fresh, n.keep"); len(rows) != 1 || rows[0][0] != nil || rows[0][1] != int64(2) {
+			t.Fatalf("rows = %v, want [[<nil> 2]]", rows)
 		}
 	})
 }

@@ -255,3 +255,41 @@ func TestCommitTxnValidatesAVertexRead(t *testing.T) {
 		})
 	}
 }
+
+// A labels-only vertex read validates the vertex's label rows, a label
+// no vertex had at the start included, and nothing else of it.
+func TestCommitTxnValidatesALabelsOnlyVertexRead(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("managed=%v", managed), func(t *testing.T) {
+			s, err := Open(Options{InMemory: true, Managed: managed})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			v := VertexRead{PID: 1, VID: 7, LabelsOnly: true}
+			for name, c := range map[string]struct {
+				ops      []Op
+				counters map[string]int64
+				conflict bool
+			}{
+				"new label":      {ops: []Op{{Key: LabelIndexKey(1, 45, 7)}}, counters: map[string]int64{string(LabelCardinalityKey(1, 45)): 1}, conflict: true},
+				"prop":           {ops: []Op{{Key: VertexPropKey(1, 7, 3), Val: []byte{0}}}},
+				"edge":           {ops: []Op{{Key: AdjOutKey(1, 7, 2, 9, 1)}}},
+				"another vertex": {ops: []Op{{Key: LabelIndexKey(1, 45, 8)}}, counters: map[string]int64{string(LabelCardinalityKey(1, 45)): 1}},
+			} {
+				x, ts, err := s.BeginTxn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				x.Discard()
+				if err := s.CommitTxn(ts, c.ops, nil, nil, c.counters); err != nil {
+					t.Fatalf("%s: setup commit: %v", name, err)
+				}
+				err = s.CommitTxn(ts, []Op{{Key: VertexPropKey(1, 7, 9), Val: []byte{0}}}, nil, []VertexRead{v}, nil)
+				if got := errors.Is(err, ErrConflict); got != c.conflict {
+					t.Fatalf("%s: err = %v, want conflict=%v", name, err, c.conflict)
+				}
+			}
+		})
+	}
+}

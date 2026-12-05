@@ -549,6 +549,9 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 	if len(cs) > 0 && isWriteClause(cs[len(cs)-1]) {
 		// No RETURN: the statement's rows are pulled for their writes and
 		// none is returned.
+		if d, ok := cur.(*DeleteOp); ok {
+			d.Last = true
+		}
 		cur = &EmptyResultOp{Input: cur}
 	}
 	return cur, nil

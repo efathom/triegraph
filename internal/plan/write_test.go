@@ -131,17 +131,29 @@ func TestSetRemoveAndDeleteAfterAMatchAreEager(t *testing.T) {
 
 func TestWriteClausesRefuseWhatTheyCannotDo(t *testing.T) {
 	for q, want := range map[string]string{
-		"MATCH ()-[r:R]->() SET r.w = 1":     "relationship",
-		"MATCH ()-[r:R]->() SET r = {w: 1}":  "relationship",
-		"MATCH ()-[r:R]->() SET r += {w: 1}": "relationship",
-		"MATCH ()-[r:R]->() REMOVE r.w":      "relationship",
-		"MATCH (n:C) SET m.x = 1":            "not defined",
-		"MATCH (n:C) DELETE m":               "not defined",
-		"MATCH (n:C) REMOVE m:C":             "not defined",
+		"MATCH ()-[r:R]->() SET r:L":    "relationship",
+		"MATCH ()-[r:R]->() REMOVE r:L": "relationship",
+		"MATCH (n:C) SET m.x = 1":       "not defined",
+		"MATCH (n:C) DELETE m":          "not defined",
+		"MATCH (n:C) REMOVE m:C":        "not defined",
 	} {
 		_, err := Build(mustParse(t, q), testCatalog(t, "C", "R"), StaticStats{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, want one containing %q", q, err, want)
+		}
+	}
+}
+
+// Relationship properties are writable.
+func TestRelationshipPropertyWritesPlan(t *testing.T) {
+	for _, q := range []string{
+		"MATCH ()-[r:R]->() SET r.w = 1",
+		"MATCH ()-[r:R]->() SET r = {w: 1}",
+		"MATCH ()-[r:R]->() SET r += {w: 1}",
+		"MATCH ()-[r:R]->() REMOVE r.w",
+	} {
+		if _, err := Build(mustParse(t, q), testCatalog(t, "R"), StaticStats{}); err != nil {
+			t.Errorf("%s: %v", q, err)
 		}
 	}
 }

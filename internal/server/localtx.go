@@ -307,6 +307,14 @@ func (t *LocalTx) CreateEdge(src, dst uint64, etype uint16, props map[uint16]exe
 
 func (t *LocalTx) DeleteEdge(e exec.EdgeRef) error { return t.fail(t.deleteEdge(e)) }
 
+func (t *LocalTx) SetEdgeProp(e exec.EdgeRef, prop uint16, v exec.Value) error {
+	return t.fail(t.setEdgeProp(e, prop, v))
+}
+
+func (t *LocalTx) RemoveEdgeProp(e exec.EdgeRef, prop uint16) error {
+	return t.fail(t.setEdgeProp(e, prop, exec.Null()))
+}
+
 func (t *LocalTx) DeleteVertex(vid uint64, detach bool) error {
 	return t.fail(t.deleteVertex(vid, detach))
 }
@@ -388,13 +396,24 @@ func (t *LocalTx) putExtIDs(vid uint64, labels []uint16, props map[uint16]exec.V
 // `MATCH (n:L {id: k})` find a vertex that was deleted, relabelled or
 // renumbered, and keep the id from being used again.
 
-// extIDOf is vid's integer external id, if it has one.
+// The dictionary depends on both the id property and the label rows, so
+// each side records a validated read of what it consulted on the other:
+// extIDOf of the id property, vertexLabels of every label row the vertex
+// has at commit (a labels-only vertex read, so a label no vertex had when
+// this ran is covered too). A concurrent `SET n.id` and `SET n:Q` then
+// conflict instead of both landing with an entry for the old id under the
+// new label.
+
+// extIDOf is vid's integer external id, if it has one. The read is
+// validated at commit.
 func (t *LocalTx) extIDOf(vid uint64) (uint64, bool, error) {
 	extProp, ok := t.n.cat.PropID(catalog.ExternalIDProp)
 	if !ok {
 		return 0, false, nil
 	}
-	v, err := t.read.Get(kv.VertexPropKey(t.n.pid, vid, extProp))
+	key := kv.VertexPropKey(t.n.pid, vid, extProp)
+	t.buf.recordRead(key)
+	v, err := t.read.Get(key)
 	if errors.Is(err, kv.ErrNotFound) {
 		return 0, false, nil
 	}
@@ -436,14 +455,18 @@ func (t *LocalTx) dropExtID(l uint16, ext, vid uint64) error {
 }
 
 // vertexLabels lists the labels vid carries in the transaction's view.
+// The vertex's label rows are validated at commit, so a label added or
+// removed concurrently conflicts.
 func (t *LocalTx) vertexLabels(vid uint64) ([]uint16, error) {
+	t.buf.readLabels(vid)
 	cands, err := t.labelCandidates()
 	if err != nil {
 		return nil, err
 	}
 	var out []uint16
 	for _, l := range cands {
-		ok, err := t.has(kv.LabelIndexKey(t.n.pid, l, vid))
+		key := kv.LabelIndexKey(t.n.pid, l, vid)
+		ok, err := t.has(key)
 		if err != nil {
 			return nil, err
 		}
@@ -647,6 +670,45 @@ func (t *LocalTx) deleteEdge(e exec.EdgeRef) error {
 	return nil
 }
 
+// setEdgeProp sets (Null: removes) one property of an edge. The
+// properties live in the edge's adjacency-out row, which is rewritten
+// whole, so two writes to one edge, or a write and a delete of it, share a
+// written key and the first committer wins. A removal that finds nothing
+// to remove writes nothing, but still requires the edge to exist at
+// commit, through a validated read of the row.
+func (t *LocalTx) setEdgeProp(e exec.EdgeRef, prop uint16, v exec.Value) error {
+	if err := t.live(); err != nil {
+		return err
+	}
+	if err := storable(v); err != nil {
+		return err
+	}
+	out := kv.AdjOutKey(t.n.pid, e.Src, e.EType, e.Dst, e.Seq)
+	row, err := t.read.Get(out)
+	if errors.Is(err, kv.ErrNotFound) {
+		return fmt.Errorf("%w: %d->%d", exec.ErrNoEdge, e.Src, e.Dst)
+	}
+	if err != nil {
+		return err
+	}
+	t.buf.recordRead(out)
+	props, err := exec.DecodePropMap(row)
+	if err != nil {
+		return err
+	}
+	if _, had := props[prop]; v.IsNull() && !had {
+		return nil
+	}
+	if v.IsNull() {
+		delete(props, prop)
+	} else {
+		props[prop] = v
+	}
+	t.buf.set(out, exec.EncodePropMap(props))
+	t.touch(e.Src, e.Dst)
+	return nil
+}
+
 func (t *LocalTx) deleteVertex(vid uint64, detach bool) error {
 	if err := t.live(); err != nil {
 		return err
@@ -740,11 +802,12 @@ type localBuffer struct {
 	counters map[string]int64
 	reads    map[string]bool
 	vertices map[uint64]bool
+	labels   map[uint64]bool // labels-only vertex reads
 }
 
 func newLocalBuffer() *localBuffer {
 	return &localBuffer{ops: kv.NewOpBuffer(), counters: map[string]int64{},
-		reads: map[string]bool{}, vertices: map[uint64]bool{}}
+		reads: map[string]bool{}, vertices: map[uint64]bool{}, labels: map[uint64]bool{}}
 }
 
 func (b *localBuffer) recordRead(key []byte) {
@@ -757,6 +820,12 @@ func (b *localBuffer) readVertex(vid uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.vertices[vid] = true
+}
+
+func (b *localBuffer) readLabels(vid uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.labels[vid] = true
 }
 
 var _ kv.Overlay = (*localBuffer)(nil)
@@ -827,6 +896,11 @@ func (b *localBuffer) freeze(pid uint32) ([]kv.Op, [][]byte, []kv.VertexRead, ma
 	var vertices []kv.VertexRead
 	for v := range b.vertices {
 		vertices = append(vertices, kv.VertexRead{PID: pid, VID: v})
+	}
+	for v := range b.labels {
+		if !b.vertices[v] { // a full read covers the labels
+			vertices = append(vertices, kv.VertexRead{PID: pid, VID: v, LabelsOnly: true})
+		}
 	}
 	sort.Slice(vertices, func(i, j int) bool { return vertices[i].VID < vertices[j].VID })
 	return ops, reads, vertices, b.counters

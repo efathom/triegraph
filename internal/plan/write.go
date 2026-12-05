@@ -60,11 +60,13 @@ type RemoveOp struct {
 }
 
 // DeleteOp deletes the nodes and relationships its expressions name, for
-// each input row; see exec.Delete.
+// each input row; see exec.Delete. Last marks the statement's final
+// clause, whose rows nobody reads.
 type DeleteOp struct {
 	Input  Node
 	Exprs  []cypher.Expr
 	Detach bool
+	Last   bool
 }
 
 func (n *CreateOp) children() []Node      { return optional(n.Input) }
@@ -263,7 +265,7 @@ func propsFunc(m map[string]cypher.Expr, env Env) (exec.PropsFunc, error) {
 	return func(row exec.Row) (map[uint16]exec.Value, error) {
 		out := make(map[uint16]exec.Value, len(keys))
 		for i, k := range keys {
-			v, err := EvalExpr(m[k], row, env)
+			v, err := writeValue(m[k], row, env)
 			if err != nil {
 				return nil, err
 			}
@@ -275,16 +277,14 @@ func propsFunc(m map[string]cypher.Expr, env Env) (exec.PropsFunc, error) {
 	}, nil
 }
 
-// writeVar checks the variable a SET or REMOVE item writes: bound, and not
-// a relationship (relationship properties are not writable in this
-// milestone; see the M5-1 spec's goals).
-func (b *builder) writeVar(clause, v string) error {
+// writeVar checks the variable a SET or REMOVE item writes: bound, and,
+// for a label item, not a relationship.
+func (b *builder) writeVar(clause, v string, labels bool) error {
 	switch {
 	case !b.bound[v]:
 		return fmt.Errorf("plan: %s: variable %q is not defined", clause, v)
-	case b.rels[v]:
-		return fmt.Errorf(
-			"plan: %s on a relationship (%q) is not supported yet; only node properties and labels can be written", clause, v)
+	case labels && b.rels[v]:
+		return fmt.Errorf("plan: %s: %q is a relationship; labels belong to nodes (a relationship has a type)", clause, v)
 	}
 	return nil
 }
@@ -308,7 +308,7 @@ func (b *builder) set(in Node, c *cypher.Set) (Node, error) {
 				return nil, err
 			}
 		}
-		if err := b.writeVar("SET", v); err != nil {
+		if err := b.writeVar("SET", v, it.Kind == cypher.SetLabels); err != nil {
 			return nil, err
 		}
 		if it.Kind == cypher.SetVar {
@@ -333,7 +333,7 @@ func (b *builder) remove(in Node, c *cypher.Remove) (Node, error) {
 				return nil, err
 			}
 		}
-		if err := b.writeVar("REMOVE", v); err != nil {
+		if err := b.writeVar("REMOVE", v, it.Kind == cypher.RemoveLabel); err != nil {
 			return nil, err
 		}
 	}
@@ -380,7 +380,7 @@ func compileSet(t *SetOp, env Env) (exec.Operator, error) {
 			v, _ := propVar("SET", it.Prop)
 			val := it.Value
 			items = append(items, exec.SetItem{Kind: exec.SetProperty, Var: v, Prop: id,
-				Value: func(r exec.Row) (exec.Value, error) { return EvalExpr(val, r, env) }})
+				Value: func(r exec.Row) (exec.Value, error) { return writeValue(val, r, env) }})
 		case cypher.SetVar:
 			m, err := setMapFunc(it.Var, it.Value, env)
 			if err != nil {
@@ -403,7 +403,7 @@ func compileSet(t *SetOp, env Env) (exec.Operator, error) {
 			items = append(items, exec.SetItem{Kind: exec.AddLabels, Var: it.Var, Labels: ids})
 		}
 	}
-	lister, _ := env.Props.(exec.VertexPropertyLister)
+	lister, _ := env.Props.(exec.PropertyLister)
 	return exec.NewSet(in, env.Writer, lister, items), nil
 }
 
@@ -424,7 +424,7 @@ func setMapFunc(v string, e cypher.Expr, env Env) (exec.PropsFunc, error) {
 		return func(row exec.Row) (map[uint16]exec.Value, error) {
 			out := make(map[uint16]exec.Value, len(ids))
 			for i, p := range t.Pairs {
-				val, err := EvalExpr(p.Val, row, env)
+				val, err := writeValue(p.Val, row, env)
 				if err != nil {
 					return nil, err
 				}
@@ -438,8 +438,14 @@ func setMapFunc(v string, e cypher.Expr, env Env) (exec.PropsFunc, error) {
 			if !ok {
 				return nil, fmt.Errorf("exec: SET %s = $%s: parameter is %T, want a map", v, t.Name, env.Params[t.Name])
 			}
+			keys := make([]string, 0, len(raw))
+			for k := range raw {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys) // new names get their ids in the same order every run
 			out := make(map[uint16]exec.Value, len(raw))
-			for k, x := range raw {
+			for _, k := range keys {
+				x := raw[k]
 				val := literalValue(x)
 				if val.IsNull() && x != nil {
 					return nil, fmt.Errorf("exec: SET %s = $%s: property %q is a %T, which cannot be stored", v, t.Name, k, x)
@@ -468,8 +474,22 @@ func compileRemove(t *RemoveOp, env Env) (exec.Operator, error) {
 		switch it.Kind {
 		case cypher.RemoveProp:
 			v, _ := propVar("REMOVE", it.Prop)
-			id, ok := env.Cat.PropID(it.Prop.Prop)
-			items = append(items, exec.RemoveItem{Kind: exec.RemoveProperty, Var: v, Prop: id, Absent: !ok})
+			item := exec.RemoveItem{Kind: exec.RemoveProperty, Var: v}
+			if id, ok := env.Cat.PropID(it.Prop.Prop); ok {
+				item.Prop = id
+			} else {
+				// Not registered yet; an earlier clause of this statement
+				// may register it as it runs, so look again then.
+				name := it.Prop.Prop
+				item.Resolve = func() (uint16, bool, error) {
+					id, ok := env.Cat.PropID(name)
+					if !ok {
+						return 0, false, catalogErr(env.Cat)
+					}
+					return id, true, nil
+				}
+			}
+			items = append(items, item)
 		case cypher.RemoveLabel:
 			var ids []uint16
 			for _, l := range it.Labels {
@@ -497,5 +517,26 @@ func compileDelete(t *DeleteOp, env Env) (exec.Operator, error) {
 	for i, e := range t.Exprs {
 		exprs[i] = func(r exec.Row) (exec.Value, error) { return EvalExpr(e, r, env) }
 	}
-	return exec.NewDelete(in, env.Writer, exprs, t.Detach), nil
+	return exec.NewDelete(in, env.Writer, exprs, t.Detach, !t.Last), nil
+}
+
+// writeValue evaluates a value a write stores. A parameter the engine has
+// no value for (a list, a map, an int32...) is refused: evaluated as a
+// read it is null, and stored it would silently remove the property.
+func writeValue(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
+	v, err := EvalExpr(e, row, env)
+	if err != nil || !v.IsNull() {
+		return v, err
+	}
+	name := ""
+	switch t := e.(type) {
+	case *cypher.Parameter:
+		name = t.Name
+	case *cypher.Literal:
+		name = t.Param
+	}
+	if raw, ok := env.Params[name]; ok && name != "" && raw != nil {
+		return exec.Null(), fmt.Errorf("exec: parameter $%s is a %T, which cannot be stored as a property", name, raw)
+	}
+	return v, nil
 }
