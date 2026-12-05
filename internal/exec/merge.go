@@ -13,8 +13,9 @@ import (
 // sees them at the moment of the call: a vertex an earlier row of the
 // same clause created is found.
 type VertexFinder interface {
-	// LabelVertices lists the vertices carrying label; 0 lists every vertex.
-	LabelVertices(label uint16) ([]uint64, error)
+	// LabelVertices calls fn for each vertex carrying label (0: every
+	// vertex), streaming; an error from fn stops it and is returned.
+	LabelVertices(label uint16, fn func(vid uint64) error) error
 	// ExtIDVertex looks a vertex up in the external-id dictionary.
 	ExtIDVertex(label uint16, ext uint64) (uint64, bool, error)
 }
@@ -30,17 +31,18 @@ func NewKVVertexFinder(x *kv.Txn, pid uint32) *KVVertexFinder {
 	return &KVVertexFinder{txn: x, pid: pid}
 }
 
-func (f *KVVertexFinder) LabelVertices(label uint16) ([]uint64, error) {
+func (f *KVVertexFinder) LabelVertices(label uint16, fn func(vid uint64) error) error {
 	c := f.txn.LabelCursor(f.pid, label)
 	if label == 0 {
 		c = f.txn.VertexCursor(f.pid)
 	}
 	defer c.Close()
-	var out []uint64
 	for ; !c.AtEnd(); c.Next() {
-		out = append(out, c.Key())
+		if err := fn(c.Key()); err != nil {
+			return err
+		}
 	}
-	return out, c.Err()
+	return c.Err()
 }
 
 func (f *KVVertexFinder) ExtIDVertex(label uint16, ext uint64) (uint64, bool, error) {
@@ -92,6 +94,30 @@ type MergePattern struct {
 	HasExtID  bool
 }
 
+// Check reports what these reads cannot do for a MERGE of pattern with
+// these actions: read relationship properties, or list properties for
+// `SET x = map`. Compile calls it, so a misconfigured env fails before
+// the first row rather than on it.
+func (r MergeReads) Check(pattern MergePattern, onMatch, onCreate []SetItem) error {
+	if r.Vertices == nil || r.Labels == nil || r.Props == nil || (pattern.Rel != nil && r.Edges == nil) {
+		return fmt.Errorf("exec: MERGE: the transaction cannot be read here")
+	}
+	if pattern.Rel != nil && pattern.Rel.Props != nil {
+		if _, ok := r.Props.(EdgePropertySource); !ok {
+			return fmt.Errorf("exec: MERGE: relationship properties cannot be read here")
+		}
+	}
+	for _, it := range append(append([]SetItem(nil), onMatch...), onCreate...) {
+		if it.Kind != ReplaceProperties {
+			continue
+		}
+		if _, ok := r.Props.(PropertyLister); !ok {
+			return fmt.Errorf("exec: MERGE: SET %s = map: the properties cannot be listed here", it.Var)
+		}
+	}
+	return nil
+}
+
 // Merge matches its pattern for each input row and passes on one row per
 // match with the pattern's variables bound, after applying the ON MATCH
 // items to it; with no match it creates the pattern and passes on that
@@ -105,7 +131,11 @@ type MergePattern struct {
 // same pattern concurrently may both create it, as in Neo4j without a
 // uniqueness constraint. A labelled node with an integer `id` is the
 // exception: both creations write its ext-id dictionary entry, so the
-// second to commit fails with a conflict.
+// second to commit fails with a conflict. For the same reason a MERGE
+// whose integer id another node of its label already holds, but whose
+// other labels or properties that node lacks, does not match it and
+// fails to create (ErrDuplicateExternalID), as in Neo4j with a
+// uniqueness constraint.
 type Merge struct {
 	child    Operator
 	w        TxWriter
@@ -199,45 +229,48 @@ func (m *Merge) apply(in Row) ([]Row, error) {
 // properties.
 func (m *Merge) matchNode(in Row, want map[uint16]Value) ([]Row, error) {
 	n := m.pat.Nodes[0]
-	vids, err := m.candidates(n, want)
-	if err != nil {
-		return nil, err
-	}
 	var rows []Row
-	for _, vid := range vids {
-		ok, err := m.nodeMatches(vid, n, want)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			rows = append(rows, bindMerge(in, n.Var, VID(vid)))
-		}
-	}
-	return rows, nil
+	err := m.eachMatch(n, want, func(vid uint64) error {
+		rows = append(rows, bindMerge(in, n.Var, VID(vid)))
+		return nil
+	})
+	return rows, err
 }
 
-// candidates lists the vertices an unbound node may be: one from the
-// ext-id dictionary when the node is labelled and its map gives an
-// integer id, otherwise its first label's (or every) vertex.
-func (m *Merge) candidates(n MergeNode, want map[uint16]Value) ([]uint64, error) {
-	var label uint16
-	if len(n.Labels) > 0 {
-		label = n.Labels[0]
-		if ext, ok := want[m.pat.ExtIDProp].AsInt(); ok && m.pat.HasExtID {
-			vid, found, err := m.r.Vertices.ExtIDVertex(label, uint64(ext))
-			if err != nil || !found {
-				return nil, err
-			}
-			return []uint64{vid}, nil
+// eachMatch calls fn for every vertex an unbound node matches. The
+// candidates are streamed: one from the ext-id dictionary when the node
+// is labelled and its map gives an integer id, otherwise its first
+// label's (or every) vertex, whose first label needs no second check.
+func (m *Merge) eachMatch(n MergeNode, want map[uint16]Value, fn func(vid uint64) error) error {
+	check := func(vid uint64, labels []uint16) error {
+		ok, err := m.carries(vid, labels, want)
+		if err != nil || !ok {
+			return err
 		}
+		return fn(vid)
 	}
-	return m.r.Vertices.LabelVertices(label)
+	if len(n.Labels) == 0 {
+		return m.r.Vertices.LabelVertices(0, func(vid uint64) error { return check(vid, nil) })
+	}
+	if ext, ok := want[m.pat.ExtIDProp].AsInt(); ok && m.pat.HasExtID {
+		vid, found, err := m.r.Vertices.ExtIDVertex(n.Labels[0], uint64(ext))
+		if err != nil || !found {
+			return err
+		}
+		return check(vid, n.Labels)
+	}
+	return m.r.Vertices.LabelVertices(n.Labels[0], func(vid uint64) error { return check(vid, n.Labels[1:]) })
 }
 
 // nodeMatches reports whether vid carries every label and property the
 // node asks for.
 func (m *Merge) nodeMatches(vid uint64, n MergeNode, want map[uint16]Value) (bool, error) {
-	for _, l := range n.Labels {
+	return m.carries(vid, n.Labels, want)
+}
+
+// carries reports whether vid carries the labels and the properties.
+func (m *Merge) carries(vid uint64, labels []uint16, want map[uint16]Value) (bool, error) {
+	for _, l := range labels {
 		has, err := m.r.Labels.HasLabel(vid, l)
 		if err != nil || !has {
 			return false, err
@@ -309,18 +342,12 @@ func (m *Merge) matchRel(in Row, wants []map[uint16]Value, relWant map[uint16]Va
 		}
 		starts = []uint64{vid}
 	} else {
-		cands, err := m.candidates(sn, wants[start])
+		err := m.eachMatch(sn, wants[start], func(vid uint64) error {
+			starts = append(starts, vid)
+			return nil
+		})
 		if err != nil {
 			return nil, err
-		}
-		for _, vid := range cands {
-			ok, err := m.nodeMatches(vid, sn, wants[start])
-			if err != nil {
-				return nil, err
-			}
-			if ok {
-				starts = append(starts, vid)
-			}
 		}
 	}
 	var otherVID uint64

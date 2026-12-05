@@ -1194,3 +1194,28 @@ func TestConcurrentRelationshipMergesMayBothCreate(t *testing.T) {
 		}
 	})
 }
+
+// An integer id is unique per label: a MERGE whose id another node of
+// that label holds, but whose other labels or properties that node lacks,
+// does not match it, and creating would duplicate the id, so the MERGE
+// fails, as in Neo4j with a uniqueness constraint.
+func TestMergeOfAnIDHeldByANonMatchingNodeFails(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		one(t, n, "CREATE (:P {id: 5, k: 1}), (:A)")
+		for _, q := range []string{
+			"MERGE (n:P:Q {id: 5})",
+			"MERGE (n:P {id: 5, k: 2})",
+			"MATCH (a:A) MERGE (a)-[:R]->(b:P {id: 5, k: 2})",
+		} {
+			tx := begin(t, n)
+			err := txQueryErr(tx, q)
+			_ = tx.Rollback(context.Background())
+			if !errors.Is(err, ErrDuplicateExternalID) {
+				t.Fatalf("%q: err = %v, want ErrDuplicateExternalID", q, err)
+			}
+		}
+		if got := labelCard(t, n, "P"); got != 1 {
+			t.Fatalf("P = %d, want 1", got)
+		}
+	})
+}

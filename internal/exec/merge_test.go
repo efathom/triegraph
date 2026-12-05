@@ -45,7 +45,7 @@ func (g *mergeGraph) SetProp(vid uint64, p uint16, v Value) error {
 	return nil
 }
 
-func (g *mergeGraph) LabelVertices(label uint16) ([]uint64, error) {
+func (g *mergeGraph) LabelVertices(label uint16, fn func(uint64) error) error {
 	var out []uint64
 	for vid, ls := range g.labels {
 		if label == 0 || slices.Contains(ls, label) {
@@ -53,7 +53,12 @@ func (g *mergeGraph) LabelVertices(label uint16) ([]uint64, error) {
 		}
 	}
 	slices.Sort(out)
-	return out, nil
+	for _, vid := range out {
+		if err := fn(vid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *mergeGraph) ExtIDVertex(uint16, uint64) (uint64, bool, error) { return 0, false, nil }
@@ -135,3 +140,25 @@ func TestMergeRelationshipCreatesOnce(t *testing.T) {
 		t.Fatalf("edges = %v, want one a->b", g.edges)
 	}
 }
+
+func TestMergeReadsCheckRefusesMissingCapabilities(t *testing.T) {
+	g := newMergeGraph()
+	// Props that is only a PropertySource: no edge properties, no listing.
+	r := MergeReads{Vertices: g, Labels: g, Props: propOnly{g}, Edges: g}
+	rel := MergePattern{Nodes: []MergeNode{{Var: "a"}, {Var: "b"}},
+		Rel: &MergeRel{EType: 1, Props: constProps(1, Int(1))}}
+	if err := r.Check(rel, nil, nil); err == nil {
+		t.Error("relationship properties: Check = nil")
+	}
+	node := MergePattern{Nodes: []MergeNode{{Var: "a"}}}
+	if err := r.Check(node, nil, []SetItem{{Kind: ReplaceProperties, Var: "a"}}); err == nil {
+		t.Error("SET a = map: Check = nil")
+	}
+	if err := r.Check(node, []SetItem{{Kind: SetProperty, Var: "a"}}, nil); err != nil {
+		t.Errorf("a plain SET: Check = %v", err)
+	}
+}
+
+type propOnly struct{ g *mergeGraph }
+
+func (p propOnly) Prop(vid uint64, prop uint16) (Value, error) { return p.g.Prop(vid, prop) }

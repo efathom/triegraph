@@ -625,6 +625,9 @@ func compileMerge(t *MergeOp, env Env) (exec.Operator, error) {
 		Props:    env.Props,
 		Edges:    exec.NewKVEdgeSource(env.Txn, env.PID),
 	}
+	if err := reads.Check(pat, onMatch, onCreate); err != nil {
+		return fail(err)
+	}
 	return exec.NewMerge(in, env.Writer, reads, pat, onMatch, onCreate), nil
 }
 
