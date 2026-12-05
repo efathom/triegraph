@@ -140,7 +140,7 @@ func TestAnExpiredLockIsRolledBackByTheReaderItBlocks(t *testing.T) {
 	// A coordinator that prewrites and is never heard from again.
 	start := d.ts(t)
 	muts := []txn.Mutation{{Key: k, Value: []byte("new"), Kind: txn.KindPut}}
-	if err := d.r.DirectPrewrite(ctx, 1, muts, nil, nil, k, start, 200); err != nil {
+	if err := d.r.DirectPrewrite(ctx, 1, muts, nil, nil, nil, k, start, 200); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 
@@ -170,12 +170,12 @@ func TestASecondaryIsRolledForwardFromItsCommittedPrimary(t *testing.T) {
 	start := d.ts(t)
 	if err := d.r.DirectPrewrite(ctx, 1,
 		[]txn.Mutation{{Key: primary, Value: []byte("p"), Kind: txn.KindPut}},
-		nil, nil, primary, start, 200); err != nil {
+		nil, nil, nil, primary, start, 200); err != nil {
 		t.Fatalf("prewrite primary: %v", err)
 	}
 	if err := d.r.DirectPrewrite(ctx, 2,
 		[]txn.Mutation{{Key: secondary, Value: []byte("s"), Kind: txn.KindPut}},
-		nil, nil, primary, start, 200); err != nil {
+		nil, nil, nil, primary, start, 200); err != nil {
 		t.Fatalf("prewrite secondary: %v", err)
 	}
 	commitTS := d.ts(t)
@@ -207,12 +207,12 @@ func (d *directCluster) prewriteAcross(t *testing.T, ttl uint64) (primary, secon
 	start = d.ts(t)
 	if err := d.r.DirectPrewrite(ctx, 1,
 		[]txn.Mutation{{Key: primary, Value: []byte("p"), Kind: txn.KindPut}},
-		nil, nil, primary, start, ttl); err != nil {
+		nil, nil, nil, primary, start, ttl); err != nil {
 		t.Fatalf("prewrite primary: %v", err)
 	}
 	if err := d.r.DirectPrewrite(ctx, 2,
 		[]txn.Mutation{{Key: secondary, Value: []byte("s"), Kind: txn.KindPut}},
-		nil, nil, primary, start, ttl); err != nil {
+		nil, nil, nil, primary, start, ttl); err != nil {
 		t.Fatalf("prewrite secondary: %v", err)
 	}
 	return primary, secondary, start

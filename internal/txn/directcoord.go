@@ -3,6 +3,7 @@ package txn
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -32,7 +33,7 @@ var ErrConflict = errors.New("txn: conflict")
 type DirectRouter interface {
 	// DirectPrewrite stages one partition's share (see txn.DirectPrewrite).
 	DirectPrewrite(ctx context.Context, pid uint32, muts []Mutation, reads [][]byte,
-		counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error
+		vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error
 	// DirectCommit commits one partition's keys at commitTS; primary marks
 	// the partition holding the primary key (see txn.DirectCommit).
 	DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error
@@ -97,15 +98,22 @@ type DirectTxn struct {
 
 // directPart is one partition's share of the buffer.
 type directPart struct {
-	muts     map[string]Mutation // by key: a later write replaces an earlier one
+	// ops in key order, a later write to a key replacing an earlier one,
+	// so an overlaid scan is a seek (kv.OpBuffer; a bulk write buffers in
+	// O(N log N)).
+	ops      *kv.OpBuffer
 	counters map[string]int64
 	reads    map[string]bool
+	// vertices whose rows the writes depend on: true for every row, false
+	// for the label rows only. A full read covers a labels-only one.
+	vertices map[uint64]bool
 }
 
 func (t *DirectTxn) part(pid uint32) *directPart {
 	p, ok := t.parts[pid]
 	if !ok {
-		p = &directPart{muts: map[string]Mutation{}, counters: map[string]int64{}, reads: map[string]bool{}}
+		p = &directPart{ops: kv.NewOpBuffer(), counters: map[string]int64{},
+			reads: map[string]bool{}, vertices: map[uint64]bool{}}
 		t.parts[pid] = p
 	}
 	return p
@@ -118,16 +126,14 @@ func (t *DirectTxn) StartTS() uint64 { return t.startTS }
 func (t *DirectTxn) Put(pid uint32, key, val []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.part(pid).muts[string(key)] = Mutation{
-		Key: bytes.Clone(key), Value: append([]byte{}, val...), Kind: KindPut,
-	}
+	t.part(pid).ops.Put(kv.Op{Key: bytes.Clone(key), Val: append([]byte{}, val...)})
 }
 
 // Delete buffers a row delete on pid.
 func (t *DirectTxn) Delete(pid uint32, key []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.part(pid).muts[string(key)] = Mutation{Key: bytes.Clone(key), Kind: KindDelete}
+	t.part(pid).ops.Put(kv.Op{Key: bytes.Clone(key), Delete: true})
 }
 
 // AddCounter buffers a commutative counter delta on pid. Deltas to one key
@@ -147,6 +153,18 @@ func (t *DirectTxn) RecordRead(pid uint32, key []byte) {
 	t.part(pid).reads[string(key)] = true
 }
 
+// RecordVertex notes a vertex of pid whose rows this transaction's writes
+// depend on: every row it owns (a delete), or with labelsOnly its
+// label-index rows alone. Prewrite rejects the transaction if any of them
+// changed after the start or is locked by another transaction; nothing is
+// locked. See txn.DirectPrewrite.
+func (t *DirectTxn) RecordVertex(pid uint32, vid uint64, labelsOnly bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	vs := t.part(pid).vertices
+	vs[vid] = vs[vid] || !labelsOnly
+}
+
 // Get reports the buffered write of key on pid, if there is one: its value,
 // or deleted for a buffered delete. buffered is false when the transaction
 // has not written key, and the caller reads the store at StartTS.
@@ -157,11 +175,11 @@ func (t *DirectTxn) Get(pid uint32, key []byte) (val []byte, deleted, buffered b
 	if !ok {
 		return nil, false, false
 	}
-	m, ok := p.muts[string(key)]
+	op, ok := p.ops.Get(key)
 	if !ok {
 		return nil, false, false
 	}
-	return bytes.Clone(m.Value), m.Kind == KindDelete, true
+	return bytes.Clone(op.Val), op.Delete, true
 }
 
 // Buffered lists the buffered writes on pid under prefix, sorted by key, for
@@ -174,15 +192,41 @@ func (t *DirectTxn) Buffered(pid uint32, prefix []byte) []kv.Op {
 	if !ok {
 		return nil
 	}
-	var ops []kv.Op
-	for k, m := range p.muts {
-		if !bytes.HasPrefix([]byte(k), prefix) {
-			continue
-		}
-		ops = append(ops, kv.Op{Key: m.Key, Val: m.Value, Delete: m.Kind == KindDelete})
+	return p.ops.Range(prefix)
+}
+
+// Overlay is the buffer as a kv.Overlay over every partition: keys are
+// full keys, and a key's partition is its prefix. A read of the store at
+// StartTS through it sees this transaction's own writes.
+func (t *DirectTxn) Overlay() kv.Overlay { return directOverlay{t} }
+
+type directOverlay struct{ t *DirectTxn }
+
+func (o directOverlay) Get(key []byte) ([]byte, bool, bool) {
+	if len(key) < kv.PIDLen {
+		return nil, false, false
 	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	return ops
+	return o.t.Get(binary.BigEndian.Uint32(key), key)
+}
+
+func (o directOverlay) Range(prefix []byte) []kv.Op {
+	if len(prefix) < kv.PIDLen {
+		// No partition named: every partition's ops under it, in key
+		// order -- which is pid order, since the pid leads the key.
+		o.t.mu.Lock()
+		pids := make([]uint32, 0, len(o.t.parts))
+		for pid := range o.t.parts {
+			pids = append(pids, pid)
+		}
+		o.t.mu.Unlock()
+		sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+		var out []kv.Op
+		for _, pid := range pids {
+			out = append(out, o.t.Buffered(pid, prefix)...)
+		}
+		return out
+	}
+	return o.t.Buffered(binary.BigEndian.Uint32(prefix), prefix)
 }
 
 // Rollback abandons the transaction. Nothing is staged before Commit, so
@@ -199,6 +243,7 @@ type directShare struct {
 	pid      uint32
 	muts     []Mutation
 	reads    [][]byte
+	vertices []kv.VertexRead
 	counters []CounterDelta
 }
 
@@ -214,14 +259,24 @@ func (t *DirectTxn) freeze() ([]directShare, error) {
 	shares := make([]directShare, 0, len(t.parts))
 	for pid, p := range t.parts {
 		s := directShare{pid: pid}
-		for _, m := range p.muts {
+		for _, op := range p.ops.All() { // in key order
+			m := Mutation{Key: op.Key, Value: op.Val, Kind: KindPut}
+			if op.Delete {
+				m = Mutation{Key: op.Key, Kind: KindDelete}
+			}
 			s.muts = append(s.muts, m)
 		}
-		sort.Slice(s.muts, func(i, j int) bool { return bytes.Compare(s.muts[i].Key, s.muts[j].Key) < 0 })
 		for k := range p.reads {
-			s.reads = append(s.reads, []byte(k))
+			// A key it writes is checked as a write.
+			if _, written := p.ops.Get([]byte(k)); !written {
+				s.reads = append(s.reads, []byte(k))
+			}
 		}
 		sort.Slice(s.reads, func(i, j int) bool { return bytes.Compare(s.reads[i], s.reads[j]) < 0 })
+		for vid, full := range p.vertices {
+			s.vertices = append(s.vertices, kv.VertexRead{PID: pid, VID: vid, LabelsOnly: !full})
+		}
+		sort.Slice(s.vertices, func(i, j int) bool { return s.vertices[i].VID < s.vertices[j].VID })
 		for k, d := range p.counters {
 			if d != 0 {
 				s.counters = append(s.counters, CounterDelta{Key: []byte(k), Delta: d})
@@ -274,7 +329,7 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 
 	r := t.c.router
 	for i, s := range order {
-		err := r.DirectPrewrite(ctx, s.pid, s.muts, s.reads, s.counters, primary, t.startTS, t.c.ttlMillis)
+		err := r.DirectPrewrite(ctx, s.pid, s.muts, s.reads, s.vertices, s.counters, primary, t.startTS, t.c.ttlMillis)
 		if err == nil {
 			continue
 		}

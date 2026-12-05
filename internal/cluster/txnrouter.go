@@ -616,8 +616,8 @@ func (r *TxnRouter) readLocal(ctx context.Context, pid uint32, key []byte, readT
 // partition, validating reads without locking them and storing the
 // partition's counter deltas with one of its locks. See txn.DirectPrewrite.
 func (r *TxnRouter) DirectPrewrite(ctx context.Context, pid uint32, muts []txn.Mutation, reads [][]byte,
-	counters []txn.CounterDelta, primary []byte, startTS, ttl uint64) error {
-	return r.writeTxn(ctx, pid, txn.DirectPrewriteCommand(pid, muts, reads, counters, primary, startTS, ttl))
+	vertices []kv.VertexRead, counters []txn.CounterDelta, primary []byte, startTS, ttl uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectPrewriteCommand(pid, muts, reads, vertices, counters, primary, startTS, ttl))
 }
 
 // DirectCommit commits a direct-mode transaction's locks on one partition:

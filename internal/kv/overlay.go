@@ -342,42 +342,70 @@ type VertexRead struct {
 // checkVertex fails with ErrConflict if any row v owns has a version
 // newer than startTS.
 func (x *Txn) checkVertex(v VertexRead, startTS uint64) error {
+	key, ts, found, err := x.VertexVersionAfter(v, startTS)
+	if err != nil {
+		return err
+	}
+	if found {
+		return fmt.Errorf("kv: vertex %d: %x written at %d after the transaction's start %d: %w",
+			v.VID, key, ts, startTS, ErrConflict)
+	}
+	return nil
+}
+
+// VertexPrefixes are the key prefixes of every row v owns that is keyed by
+// vertex: its stub, properties and both adjacency halves (none for a
+// labels-only read). Its label-index rows are keyed label first and are
+// not among them.
+func VertexPrefixes(v VertexRead) [][]byte {
+	if v.LabelsOnly {
+		return nil
+	}
+	out := make([][]byte, 0, 4)
 	for _, tag := range []Tag{TagVertexStub, TagVertexProp, TagAdjOut, TagAdjIn} {
-		if v.LabelsOnly {
-			break
-		}
-		prefix := binary.BigEndian.AppendUint64(PartitionTagPrefix(v.PID, tag), v.VID)
-		if err := x.newerUnder(prefix, startTS); err != nil {
-			return err
+		out = append(out, binary.BigEndian.AppendUint64(PartitionTagPrefix(v.PID, tag), v.VID))
+	}
+	return out
+}
+
+// VertexVersionAfter finds a version newer than startTS, tombstones
+// included, on any row v owns: found reports one, with its key and
+// version. It needs a transaction that sees every version (a commit's, or
+// an apply's at the newest timestamp).
+//
+// The label index is keyed by label first, so it is checked per label:
+// every label the partition has a cardinality for, read now -- under the
+// commit, so a label another transaction just gave the vertex is counted
+// already, its counter landing with its row.
+func (x *Txn) VertexVersionAfter(v VertexRead, startTS uint64) (key []byte, ts uint64, found bool, err error) {
+	for _, prefix := range VertexPrefixes(v) {
+		if key, ts, found, err = x.newerUnder(prefix, startTS); err != nil || found {
+			return key, ts, found, err
 		}
 	}
-	// The label index is keyed by label first, so it is checked per label:
-	// every label the partition has a cardinality for, read now -- under
-	// the commit lock, so a label another transaction just gave the vertex
-	// is counted already, its counter landing with its row.
 	var labels []uint16
 	if err := x.ForEachLabelCount(v.PID, func(l uint16, _ uint64) error {
 		labels = append(labels, l)
 		return nil
 	}); err != nil {
-		return err
+		return nil, 0, false, err
 	}
 	for _, l := range labels {
-		ts, found, err := x.latestVersion(LabelIndexKey(v.PID, l, v.VID))
+		k := LabelIndexKey(v.PID, l, v.VID)
+		ts, ok, err := x.latestVersion(k)
 		if err != nil {
-			return err
+			return nil, 0, false, err
 		}
-		if found && ts > startTS {
-			return fmt.Errorf("kv: vertex %d gained or lost label %d at %d after the transaction's start %d: %w",
-				v.VID, l, ts, startTS, ErrConflict)
+		if ok && ts > startTS {
+			return k, ts, true, nil
 		}
 	}
-	return nil
+	return nil, 0, false, nil
 }
 
-// newerUnder fails with ErrConflict if any version of any key under
-// prefix is newer than startTS, tombstones included.
-func (x *Txn) newerUnder(prefix []byte, startTS uint64) error {
+// newerUnder finds a version of a key under prefix newer than startTS,
+// tombstones included.
+func (x *Txn) newerUnder(prefix []byte, startTS uint64) ([]byte, uint64, bool, error) {
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = prefix
 	opts.AllVersions = true
@@ -386,11 +414,10 @@ func (x *Txn) newerUnder(prefix []byte, startTS uint64) error {
 	defer it.Close()
 	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
 		if ts := it.Item().Version(); ts > startTS {
-			return fmt.Errorf("kv: %x written at %d after the transaction's start %d: %w",
-				it.Item().KeyCopy(nil), ts, startTS, ErrConflict)
+			return it.Item().KeyCopy(nil), ts, true, nil
 		}
 	}
-	return nil
+	return nil, 0, false, nil
 }
 
 // checkedKeys is every key a commit conflict-checks, each once.

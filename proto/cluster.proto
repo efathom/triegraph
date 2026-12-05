@@ -280,6 +280,20 @@ message TxnCommand {
   // DIRECT_COMMIT, DIRECT_ROLLBACK: this partition holds the transaction's
   // primary key, so the step also records the transaction's decision there.
   bool primary_here = 14;
+  // DIRECT_PREWRITE: vertices of this partition whose every row the
+  // transaction depends on (a vertex delete), or only whose label rows (an
+  // external-id move). Validated like reads, over the vertex's whole key
+  // range: no version newer than start_ts and no other transaction's lock
+  // on its stub, properties, adjacency halves or label-index rows. Never
+  // locked.
+  repeated VertexReadPb vertices = 15;
+}
+
+// VertexReadPb is one validated read of a vertex's rows; see
+// TxnCommand.vertices.
+message VertexReadPb {
+  uint64 vid = 1;
+  bool labels_only = 2;
 }
 
 // CounterDelta is one statistics counter's change.

@@ -83,7 +83,7 @@ func TestAHeldLockHoldsBackClosedTS(t *testing.T) {
 	k := kv.VertexStubKey(1, 10)
 
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	for range 3 {
@@ -134,7 +134,7 @@ func TestACommitLandsRowsAtCommitTSUnderNewerWrites(t *testing.T) {
 	card := kv.LabelCardinalityKey(1, 7)
 
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k1, "v1"), nil,
+	if err := r.DirectPrewrite(ctx, 1, putMut(k1, "v1"), nil, nil,
 		[]txn.CounterDelta{{Key: card, Delta: 1}}, k1, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestNodeWriteToALockedKeyRetriesUntilTheLockGoes(t *testing.T) {
 	k := kv.VertexStubKey(1, 10)
 
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "txn"), nil, nil, k, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "txn"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	done := make(chan error, 1)
@@ -209,7 +209,7 @@ func TestApplyEventCarriesClosedTS(t *testing.T) {
 	rec := recordEvents(n)
 
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	before := len(rec.all())
@@ -263,7 +263,7 @@ func TestLocksSurviveARestart(t *testing.T) {
 	ctx := directCtx(t)
 	k := kv.VertexStubKey(1, 10)
 	s := mint(t, n, 1)
-	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	if err := n.Close(); err != nil {
@@ -305,7 +305,7 @@ func TestAMergeIsRefusedWhileTheDonorHoldsALock(t *testing.T) {
 	r := &TxnRouter{Node: n}
 	k := kv.VertexStubKey(2, 60)
 	s := mint(t, n, 2)
-	if err := r.DirectPrewrite(ctx, 2, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 2, putMut(k, "v"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite on the donor: %v", err)
 	}
 	if err := n.Merge(ctx, 1, 2); !errors.Is(err, ErrLocksHeld) {
@@ -335,7 +335,8 @@ func TestASplitIsRefusedWhileAMovingRowIsLocked(t *testing.T) {
 	stays, moves := kv.VertexStubKey(1, 10), kv.VertexStubKey(1, 60)
 	s := mint(t, n, 1)
 	if err := r.DirectPrewrite(ctx, 1, append(putMut(stays, "a"), putMut(moves, "b")...),
-		nil, nil, stays, s, 60_000); err != nil {
+		nil, nil,
+		nil, stays, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	if err := n.Split(ctx, 1, 2, 50); !errors.Is(err, ErrLocksHeld) {
@@ -373,7 +374,7 @@ func TestAPrewriteBelowClosedTSDoesNotLowerIt(t *testing.T) {
 	if before <= s {
 		t.Fatalf("ClosedTS = %d after closes, want past the start %d", before, s)
 	}
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	if got := closedTS(t, n, 1); got != before {
@@ -405,7 +406,7 @@ func TestACommitAppliesEveryDeltaOnOneCounter(t *testing.T) {
 	k := kv.VertexStubKey(1, 10)
 	card := kv.LabelCardinalityKey(1, 9)
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil,
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil,
 		[]txn.CounterDelta{{Key: card, Delta: 1}, {Key: card, Delta: 2}}, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
@@ -423,7 +424,7 @@ func TestAnUnmanagedStoreRefusesDirectSteps(t *testing.T) {
 	n := openUnmanagedNode(t)
 	ctx := directCtx(t)
 	k := kv.VertexStubKey(1, 10)
-	err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, 5, 60_000)
+	err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, 5, 60_000)
 	if !errors.Is(err, ErrDirectNeedsManagedStore) {
 		t.Fatalf("direct prewrite on an unmanaged store = %v, want ErrDirectNeedsManagedStore", err)
 	}
@@ -466,7 +467,7 @@ func TestACommitAtTheBoundLandsWhole(t *testing.T) {
 		muts = next
 	}
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, muts, nil, counters, primary, s, 60_000); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, muts, nil, nil, counters, primary, s, 60_000); err != nil {
 		t.Fatalf("prewrite at the bound (%d mutations): %v", len(muts), err)
 	}
 	keys := make([][]byte, len(muts))
@@ -517,7 +518,7 @@ func TestADirectCommitReplayedAfterItsRowsLandedFinishesOnce(t *testing.T) {
 	k := kv.VertexStubKey(1, 10)
 	card := kv.LabelCardinalityKey(1, 7)
 	s := mint(t, n, 1)
-	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil,
+	if err := (&TxnRouter{Node: n}).DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil,
 		[]txn.CounterDelta{{Key: card, Delta: 1}}, k, s, 60_000); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
@@ -566,7 +567,7 @@ func TestSettleWaitsOutALiveLockThenResolvesItWithoutPD(t *testing.T) {
 	k := kv.VertexStubKey(1, 10)
 
 	s := mint(t, n, 1)
-	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, k, s, 300); err != nil {
+	if err := r.DirectPrewrite(ctx, 1, putMut(k, "v"), nil, nil, nil, k, s, 300); err != nil {
 		t.Fatalf("prewrite: %v", err)
 	}
 	ts := mint(t, n, 1)

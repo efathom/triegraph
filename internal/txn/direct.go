@@ -103,7 +103,9 @@ type CounterDelta struct {
 //
 // Every key in muts and reads is checked: another transaction's lock rejects
 // with ErrKeyLocked (as *ErrLockedAt, so the caller can resolve it), and a
-// version newer than startTS rejects with ErrWriteConflict. The partition's
+// version newer than startTS rejects with ErrWriteConflict. So is every row
+// of each vertex in vertices (see checkDirectVertex), whose PID this
+// partition overrides. The partition's
 // counter deltas are stored on the lock of the first mutated key in key
 // order; they need a lock to ride on, so deltas with no mutations are
 // refused. Reads are
@@ -117,7 +119,7 @@ type CounterDelta struct {
 // nothing staged when any key conflicts. A partition's share over the size
 // bound (MaxDirectTxnBytes, MaxDirectTxnEntries) is refused first, with
 // ErrTxnTooLarge.
-func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error {
+func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttlMillis uint64) error {
 	if len(muts) > 0 && len(primary) == 0 {
 		return fmt.Errorf("%w: direct prewrite names no primary", ErrMalformedCommand)
 	}
@@ -147,6 +149,11 @@ func DirectPrewrite(x *kv.Txn, pid uint32, muts []Mutation, reads [][]byte, coun
 	}
 	for _, r := range reads {
 		if err := checkDirectKey(x, pid, r, startTS); err != nil {
+			return err
+		}
+	}
+	for _, v := range vertices {
+		if err := checkDirectVertex(x, pid, v, startTS); err != nil {
 			return err
 		}
 	}
@@ -200,6 +207,62 @@ func checkDirectKey(x *kv.Txn, pid uint32, key []byte, startTS uint64) error {
 			ErrWriteConflict, key, ts, startTS)
 	}
 	return nil
+}
+
+// checkDirectVertex is prewrite's check of one vertex read: every row the
+// vertex owns on this partition -- stub, properties, both adjacency halves
+// and its label-index rows, or only the label rows for a labels-only read
+// -- must have no version newer than startTS and no other transaction's
+// lock.
+//
+// This is what keeps a vertex delete from leaving a row dangling. A
+// dependent write (an edge to the vertex, a property, a label) validates
+// the stub, which catches a delete that prewrote first; the delete must
+// catch the other order itself, and the dependent write's rows are keys
+// the delete never wrote. A lock on a label row is found by scanning the
+// partition's label-index locks, not the counted labels: a label first
+// given to any vertex by a transaction still in flight has no counter yet.
+func checkDirectVertex(x *kv.Txn, pid uint32, v kv.VertexRead, startTS uint64) error {
+	v.PID = pid
+	key, ts, found, err := x.VertexVersionAfter(v, startTS)
+	if err != nil {
+		return err
+	}
+	if found {
+		return fmt.Errorf("%w: vertex %d: %x has a version at %d, after our start %d",
+			ErrWriteConflict, v.VID, key, ts, startTS)
+	}
+	foreign := func(row []byte, l Lock) error {
+		if l.StartTS == startTS {
+			return nil // ours, from an earlier attempt of this prewrite
+		}
+		return &ErrLockedAt{Lock: l, Key: append([]byte(nil), row...)}
+	}
+	for _, prefix := range kv.VertexPrefixes(v) {
+		if err := scanLocks(x, pid, prefix, foreign); err != nil {
+			return err
+		}
+	}
+	labels := kv.PartitionTagPrefix(pid, kv.TagLabelIndex)
+	return scanLocks(x, pid, labels, func(row []byte, l Lock) error {
+		if len(row) != len(labels)+2+8 || binary.BigEndian.Uint64(row[len(row)-8:]) != v.VID {
+			return nil
+		}
+		return foreign(row, l)
+	})
+}
+
+// scanLocks calls fn for every lock held on a row key under prefix, with
+// that row key.
+func scanLocks(x *kv.Txn, pid uint32, prefix []byte, fn func(row []byte, l Lock) error) error {
+	slot := kv.LockKey(pid, nil)
+	return x.ScanPrefix(kv.LockKey(pid, prefix), func(k, val []byte) error {
+		l, err := DecodeLock(val)
+		if err != nil {
+			return err
+		}
+		return fn(k[len(slot):], l)
+	})
 }
 
 // hasRollbackRecord reports whether key carries this transaction's rollback

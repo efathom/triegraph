@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"triegraph/internal/kv"
 )
 
 // directCall is one step a fake direct router was asked to run.
@@ -17,6 +20,7 @@ type directCall struct {
 	keys     []string
 	reads    []string
 	counters []CounterDelta
+	vertices []kv.VertexRead
 	primary  bool   // commit/rollback: marked primary
 	prim     string // prewrite: the primary it names
 	commitTS uint64
@@ -36,10 +40,10 @@ type fakeDirectRouter struct {
 }
 
 func (f *fakeDirectRouter) DirectPrewrite(_ context.Context, pid uint32, muts []Mutation, reads [][]byte,
-	counters []CounterDelta, primary []byte, startTS, ttl uint64) error {
+	vertices []kv.VertexRead, counters []CounterDelta, primary []byte, startTS, ttl uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := directCall{op: "prewrite", pid: pid, prim: string(primary), counters: counters}
+	c := directCall{op: "prewrite", pid: pid, prim: string(primary), counters: counters, vertices: vertices}
 	for _, m := range muts {
 		c.keys = append(c.keys, string(m.Key))
 	}
@@ -352,5 +356,61 @@ func TestAnUnreachableSecondaryDoesNotHangTheCommit(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Commit still waiting on an unreachable secondary after 5s")
+	}
+}
+
+// Vertex reads travel with their partition's prewrite; a full read of a
+// vertex covers a labels-only one, and a partition with only reads is
+// prewritten so they are validated.
+func TestVertexReadsTravelWithTheirPartitionsPrewrite(t *testing.T) {
+	f := &fakeDirectRouter{}
+	tx := beginDirect(t, f)
+	tx.Delete(1, []byte("a"))
+	tx.RecordVertex(1, 7, true)
+	tx.RecordVertex(1, 7, false) // the full read wins, whatever the order
+	tx.RecordVertex(1, 9, false)
+	tx.RecordVertex(1, 9, true)
+	tx.RecordVertex(1, 3, true)
+	tx.RecordVertex(2, 5, false) // a partition with nothing written
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	got := map[uint32][]kv.VertexRead{}
+	for _, c := range f.calls {
+		if c.op == "prewrite" {
+			got[c.pid] = c.vertices
+		}
+	}
+	want1 := []kv.VertexRead{{PID: 1, VID: 3, LabelsOnly: true}, {PID: 1, VID: 7}, {PID: 1, VID: 9}}
+	if !slices.Equal(got[1], want1) {
+		t.Errorf("partition 1 prewrite vertices = %v, want %v", got[1], want1)
+	}
+	if want2 := []kv.VertexRead{{PID: 2, VID: 5}}; !slices.Equal(got[2], want2) {
+		t.Errorf("partition 2 prewrite vertices = %v, want %v", got[2], want2)
+	}
+}
+
+// The overlay answers by full key, each key from its own partition's share.
+func TestTheOverlayReadsEachPartitionsShare(t *testing.T) {
+	tx := beginDirect(t, &fakeDirectRouter{})
+	k1 := kv.VertexStubKey(1, 4)
+	k2 := kv.VertexStubKey(2, 4)
+	tx.Put(1, k1, []byte("one"))
+	tx.Delete(2, k2)
+	ov := tx.Overlay()
+	if v, del, ok := ov.Get(k1); !ok || del || string(v) != "one" {
+		t.Errorf("Get(partition 1 stub) = %q %v %v", v, del, ok)
+	}
+	if _, del, ok := ov.Get(k2); !ok || !del {
+		t.Errorf("Get(partition 2 stub): deleted=%v buffered=%v, want a delete", del, ok)
+	}
+	if _, _, ok := ov.Get(kv.VertexStubKey(3, 4)); ok {
+		t.Error("Get on an untouched partition found a write")
+	}
+	if ops := ov.Range(kv.PartitionPrefix(2)); len(ops) != 1 || !ops[0].Delete {
+		t.Errorf("Range(partition 2) = %+v, want its one delete", ops)
+	}
+	if ops := ov.Range(nil); len(ops) != 2 || !bytes.Equal(ops[0].Key, k1) {
+		t.Errorf("Range(everything) = %+v, want both writes in key order", ops)
 	}
 }
