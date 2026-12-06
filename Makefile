@@ -215,7 +215,7 @@ chaos:
 	$(GO) test -count=1 -tags chaos ./test/chaos/ -v -timeout 45m
 
 # bolt-gate is the M5-1 gate: the official Neo4j Go driver against a
-# three-node managed cluster (test/bolt). NOT part of `ci`: it
+# three-node managed cluster (docs/m5-1-gate.md). NOT part of `ci`: it
 # starts clusters in-process and as real daemons (the kill-mid-commit tests
 # build triegraphd with the crashpoints tag), about two minutes.
 .PHONY: bolt-gate
