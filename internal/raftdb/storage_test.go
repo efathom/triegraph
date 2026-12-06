@@ -489,3 +489,59 @@ func TestResetLogOnlyEmptiesAnUncoveredLog(t *testing.T) {
 		t.Fatal("ResetLog emptied a log its hard state commits")
 	}
 }
+
+// A snapshot replaces the WHOLE log. raft restores one only when its own
+// entry at N disagrees with it, so everything above N is from a history the
+// cluster abandoned; kept, raft would read it back as its own log and vote
+// on its terms.
+func TestASnapshotDiscardsTheStaleTailAboveIt(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Storage(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tail [][2]uint64
+	for i := uint64(1); i <= 15; i++ {
+		tail = append(tail, [2]uint64{i, 1})
+	}
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(3)}, ents(tail...)); err != nil {
+		t.Fatal(err)
+	}
+	snap := &raftpb.Snapshot{
+		Data: []byte("state"),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(10), Term: proto.Uint64(5),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+	if err := s.Save(snap, &raftpb.HardState{Term: proto.Uint64(5), Commit: proto.Uint64(10)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, s *Storage) {
+		t.Helper()
+		if li, _ := s.LastIndex(); li != 10 {
+			t.Errorf("%s: LastIndex = %d, want 10 (the stale tail 11..15 must be gone)", when, li)
+		}
+		if _, err := s.Term(12); err == nil {
+			t.Errorf("%s: Term(12) answered from the abandoned tail", when)
+		}
+	}
+	check("before reopen", s)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	s2, err := db2.Storage(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after reopen", s2)
+}

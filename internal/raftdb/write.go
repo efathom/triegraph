@@ -96,10 +96,16 @@ func (s *Storage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*r
 			}
 			puts = append(puts, kvPair{ConfStateKey(s.group), cb})
 		}
-		st.truncIndex, st.truncTerm = md.GetIndex(), md.GetTerm()
-		if st.lastIndex < md.GetIndex() {
-			st.lastIndex = md.GetIndex()
+		// The snapshot replaces the WHOLE log, the tail above N included.
+		// raft restores one only when its own entry at N disagrees, so
+		// what lies above N is from a history the cluster abandoned; kept,
+		// raft reads it back as its own log and votes on its terms. Top
+		// down, like every delete here.
+		for i := st.lastIndex; i > md.GetIndex(); i-- {
+			deletes = append(deletes, i)
 		}
+		st.truncIndex, st.truncTerm = md.GetIndex(), md.GetTerm()
+		st.lastIndex = md.GetIndex()
 	}
 	if len(entries) > 0 {
 		first, last := entries[0].GetIndex(), entries[len(entries)-1].GetIndex()

@@ -82,6 +82,10 @@ var threePeers = []raft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 type durableSM struct {
 	mu      sync.Mutex
 	applied uint64
+	// killOnInstall makes install fail with nothing installed: the kill
+	// that lands after the snapshot is persisted and before it is
+	// installed.
+	killOnInstall bool
 }
 
 func (m *durableSM) apply(i uint64, _ []byte) error {
@@ -96,6 +100,9 @@ func (m *durableSM) apply(i uint64, _ []byte) error {
 func (m *durableSM) install(i uint64, _ []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.killOnInstall {
+		return errors.New("killed before the install")
+	}
 	m.applied = i
 	return nil
 }
@@ -305,4 +312,100 @@ func TestALegacyInterruptedBootstrapIsRepaired(t *testing.T) {
 	dir := t.TempDir()
 	legacyBootstrap(t, dir)
 	restartAndRecover(t, dir, &durableSM{})
+}
+
+// snapMsg is node 2, leader of a later term, catching node 1 up with a
+// snapshot at index well past its log.
+func snapMsg(index uint64) *raftpb.Message {
+	return &raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
+		Term: proto.Uint64(100),
+		Snapshot: &raftpb.Snapshot{
+			Data: []byte("state"),
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(index), Term: proto.Uint64(100),
+				ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+			},
+		},
+	}
+}
+
+// persistSnapshotThenKill leaves dir holding a persisted snapshot at
+// snapIndex that the state machine never installed.
+func persistSnapshotThenKill(t *testing.T, dir string, sm *durableSM, snapIndex uint64) {
+	t.Helper()
+	db, st := openGroupStorage(t, dir)
+	g := startOn(t, st, sm)
+	waitFor(t, "bootstrap applied", func() bool { return st.Applied() >= 3 })
+	sm.mu.Lock()
+	sm.killOnInstall = true
+	sm.mu.Unlock()
+	if err := g.Step(snapMsg(snapIndex)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the install was killed", func() bool { return g.Err() != nil })
+	g.Stop()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := func() (uint64, error) {
+		db, st := openGroupStorage(t, dir)
+		defer func() { _ = db.Close() }()
+		return st.FirstIndex()
+	}(); first != snapIndex+1 {
+		t.Fatalf("the snapshot was not persisted before the install: first index %d", first)
+	}
+	if got := sm.index(); got >= snapIndex {
+		t.Fatalf("the killed install still moved the state machine to %d", got)
+	}
+}
+
+// A kill between persisting a snapshot and installing it: the restart
+// installs the snapshot from disk, since raft can neither replay what was
+// truncated nor start with the state machine below its first index.
+func TestASnapshotPersistedButNotInstalledIsInstalledOnRestart(t *testing.T) {
+	const snapIndex = 10
+	dir := t.TempDir()
+	sm := &durableSM{}
+	persistSnapshotThenKill(t, dir, sm, snapIndex)
+	sm.mu.Lock()
+	sm.killOnInstall = false
+	sm.mu.Unlock()
+	restartAndRecover(t, dir, sm)
+	if got := sm.index(); got != snapIndex {
+		t.Fatalf("state machine at %d after restart, want the snapshot's %d", got, snapIndex)
+	}
+}
+
+// When that re-install fails, the group starts STOPPED, with the reason --
+// it does not fail StartGroup, which would keep every other partition of
+// the node down with it.
+func TestAFailedReinstallStartsTheGroupStopped(t *testing.T) {
+	dir := t.TempDir()
+	sm := &durableSM{}
+	persistSnapshotThenKill(t, dir, sm, 10)
+
+	db, st := openGroupStorage(t, dir)
+	t.Cleanup(func() { _ = db.Close() })
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1,
+		Self:        1,
+		Peers:       threePeers,
+		Storage:     st,
+		Applied:     sm.index(),
+		Apply:       sm.apply,
+		Install:     sm.install,
+		Transport:   &recordingTransport{},
+		TickMS:      10,
+	})
+	if err != nil {
+		t.Fatalf("StartGroup failed (the whole node would not open): %v", err)
+	}
+	defer g.Stop()
+	if g.Err() == nil {
+		t.Fatal("the group started running over a state machine below its log")
+	}
+	if err := g.Propose([]byte("x")); err == nil || errors.Is(err, ErrStopped) {
+		t.Fatalf("Propose on the stopped group = %v, want the install failure", err)
+	}
 }

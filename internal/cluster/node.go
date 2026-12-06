@@ -494,6 +494,7 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		// never be caught up.
 		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
 		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
+		CheckSnapshot:   func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		SnapshotEntries: n.cfg.SnapshotEntries,
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
 		// gets no more entries, so what it keeps for subscribers -- its

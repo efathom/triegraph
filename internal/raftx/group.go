@@ -76,6 +76,16 @@ type GroupConfig struct {
 	Snapshot SnapshotFunc
 	Install  InstallFunc
 
+	// CheckSnapshot, if set, refuses a received snapshot Install would
+	// refuse -- undecodable, for another partition, from a replica in the
+	// other store mode -- and is called BEFORE the snapshot is persisted.
+	// A snapshot is persisted before it is installed (see drainReady), and
+	// one persisted that can never install would fail every restart: the
+	// check keeps it off the disk, so refusing it stops this group and
+	// nothing else, as a refused install did before. Install must still
+	// refuse what this accepts and it does not; this is a precheck.
+	CheckSnapshot func(index uint64, data []byte) error
+
 	// SnapshotEntries is how many applied entries to accumulate past the
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
@@ -209,7 +219,16 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		}
 	}
 	if applied, err = catchUpToSnapshot(cfg, st, applied); err != nil {
-		return nil, err
+		// Stopped, not failed: one partition whose state machine cannot
+		// catch up to its log must not keep the node's others down. The
+		// group answers every call with this error, as a group the Ready
+		// pump stopped does, and is logged the same way. raft is not
+		// started: it refuses a state machine below its first index.
+		log.Printf("raftx: partition %d STOPPED and will not recover: %v", cfg.PartitionID, err)
+		g.failErr = err
+		g.state = cs
+		close(g.done)
+		return g, nil
 	}
 	// Seed the reported index from the SAME value raft replays from. The
 	// store's own copy is an upper bound that a crash can leave above the
@@ -725,6 +744,13 @@ func (g *Group) drainReady() error {
 		var hs *raftpb.HardState
 		if !raft.IsEmptyHardState(rd.HardState) {
 			hs = rd.HardState
+		}
+		if snap != nil && g.cfg.CheckSnapshot != nil {
+			idx := snap.GetMetadata().GetIndex()
+			if err := g.cfg.CheckSnapshot(idx, snap.GetData()); err != nil {
+				return fmt.Errorf("raftx: partition %d: refuse snapshot at %d: %w",
+					g.cfg.PartitionID, idx, err)
+			}
 		}
 		if snap != nil || hs != nil || len(rd.Entries) > 0 {
 			if err := g.st.Save(snap, hs, rd.Entries); err != nil {

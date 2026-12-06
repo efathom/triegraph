@@ -71,27 +71,33 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	return index, data, nil
 }
 
-// InstallSnapshot replaces a partition's data with a snapshot's.
-//
-// It DROPS the prefix first. Merging would leave behind whatever this node
-// holds that the snapshot does not — state from a history it is abandoning,
-// which is precisely what a snapshot install exists to discard.
-func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
+// CheckSnapshot reports whether InstallSnapshot would accept data for pid,
+// without changing anything: it decodes the payload and checks its
+// partition and store mode. raftx calls it before persisting a received
+// snapshot (GroupConfig.CheckSnapshot), so one this replica can never
+// install stops only its group instead of failing every restart.
+func (n *Node) CheckSnapshot(pid uint32, data []byte) error {
+	_, _, _, err := n.checkSnapshot(pid, data)
+	return err
+}
+
+// checkSnapshot decodes and checks a snapshot payload: the rows to install,
+// the sender's L and, on a managed store, the newest version it carries.
+func (n *Node) checkSnapshot(pid uint32, data []byte) (ops []kv.Op, newest, top uint64, err error) {
 	var wb rpc.WriteBatch
 	if err := proto.Unmarshal(data, &wb); err != nil {
-		return fmt.Errorf("cluster: partition %d: undecodable snapshot: %w", pid, err)
+		return nil, 0, 0, fmt.Errorf("cluster: partition %d: undecodable snapshot: %w", pid, err)
 	}
 	if wb.GetPid() != pid {
-		return fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
+		return nil, 0, 0, fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
 			wb.GetPid(), pid)
 	}
-	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
+	ops = make([]kv.Op, 0, len(wb.GetOps())+1)
 	// The sender's L rides in its applied state, newest version first.
 	// Installing it is what keeps the ordering rule a replicated fact: a
 	// replica caught up by snapshot must refuse exactly the commands its
 	// peers refuse, so it must hold the L they hold. A legacy 8-byte value
 	// carries none, and reads as zero on every replica alike.
-	var newest uint64
 	haveApplied := false
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range wb.GetOps() {
@@ -102,7 +108,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 			// would accept commands its peers reject, and diverge.
 			_, l, err := decodeAppliedState(pid, op.GetVal())
 			if err != nil {
-				return fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
+				return nil, 0, 0, fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
 			}
 			newest = l
 		}
@@ -110,7 +116,6 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	// On a managed store the explicit index goes at the newest version any
 	// row in the dump carries: above everything installed, so a read at
 	// latest finds it, and no newer than the sender's own state.
-	var top uint64
 	if n.data.Managed() {
 		for _, op := range ops {
 			if op.Version > top {
@@ -118,12 +123,25 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 			}
 		}
 		if top == 0 {
-			return fmt.Errorf("%w: partition %d: this replica is managed and the snapshot carries "+
+			return nil, 0, 0, fmt.Errorf("%w: partition %d: this replica is managed and the snapshot carries "+
 				"no versions (an unmanaged sender)", ErrModeMismatch, pid)
 		}
 	} else if hasVersioned(ops) {
-		return fmt.Errorf("%w: partition %d: this replica is unmanaged and the snapshot carries "+
+		return nil, 0, 0, fmt.Errorf("%w: partition %d: this replica is unmanaged and the snapshot carries "+
 			"versioned rows (a managed sender)", ErrModeMismatch, pid)
+	}
+	return ops, newest, top, nil
+}
+
+// InstallSnapshot replaces a partition's data with a snapshot's.
+//
+// It DROPS the prefix first. Merging would leave behind whatever this node
+// holds that the snapshot does not — state from a history it is abandoning,
+// which is precisely what a snapshot install exists to discard.
+func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
+	ops, newest, top, err := n.checkSnapshot(pid, data)
+	if err != nil {
+		return err
 	}
 	// Dropped only once the payload has been read and checked in full, so
 	// every refusal above leaves this replica's state as it was.
