@@ -203,6 +203,14 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	if applied == 0 {
 		applied = st.Applied()
 	}
+	if fresh && len(cfg.Peers) > 0 {
+		if err := repairInterruptedBootstrap(cfg, st, applied); err != nil {
+			return nil, err
+		}
+	}
+	if applied, err = catchUpToSnapshot(cfg, st, applied); err != nil {
+		return nil, err
+	}
 	// Seed the reported index from the SAME value raft replays from. The
 	// store's own copy is an upper bound that a crash can leave above the
 	// state machine, and AppliedIndex is what read barriers poll.
@@ -239,6 +247,80 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	go g.loop()
 	return g, nil
+}
+
+// repairInterruptedBootstrap empties a log a bootstrap left without its
+// hard state, so the bootstrap can run again.
+//
+// An empty hard state, no membership and entries is what a binary that
+// persisted a Ready's entries and hard state as two writes left when killed
+// between them on a bootstrap. raft refuses to bootstrap over it ("can't
+// bootstrap a nonempty Storage"), on every restart.
+//
+// Discarding those entries is safe because nothing in them was ever
+// promised to anyone. A Ready's messages are sent only after its entries
+// AND hard state are persisted, so with no hard state on disk no message
+// acknowledging an entry, and no vote, left this node from any Ready that
+// wrote one; committed entries are applied after the same writes, so the
+// state machine has seen none of them either (applied is 0, checked). With
+// no truncation point there was no snapshot. The node is, to everyone
+// else, one that never started -- which is the state it is put back in.
+func repairInterruptedBootstrap(cfg GroupConfig, st Storage, applied uint64) error {
+	last, err := st.LastIndex()
+	if err != nil {
+		return err
+	}
+	if last == 0 {
+		return nil
+	}
+	first, err := st.FirstIndex()
+	if err != nil {
+		return err
+	}
+	if first != 1 || applied != 0 {
+		return fmt.Errorf("raftx: partition %d: log holds entries up to %d with no hard state "+
+			"and no membership, but it was truncated at %d or applied to %d; not an interrupted "+
+			"bootstrap, and not repaired", cfg.PartitionID, last, first-1, applied)
+	}
+	if err := st.ResetLog(); err != nil {
+		return fmt.Errorf("raftx: partition %d: discard an interrupted bootstrap: %w", cfg.PartitionID, err)
+	}
+	return nil
+}
+
+// catchUpToSnapshot re-installs the persisted snapshot when the state
+// machine is behind it, and returns the applied index raft starts from.
+//
+// drainReady persists a snapshot before installing it, so a kill between
+// the two leaves the log truncated at N with the state machine still below
+// N. raft cannot replay what was truncated, and refuses to start applied
+// below its first index; the snapshot on disk is what the state machine is
+// missing.
+func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, error) {
+	first, err := st.FirstIndex()
+	if err != nil {
+		return 0, err
+	}
+	if applied >= first-1 {
+		return applied, nil
+	}
+	snap, err := st.Snapshot()
+	if err != nil {
+		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
+			"and the snapshot is unreadable: %w", cfg.PartitionID, applied, first, err)
+	}
+	idx := snap.GetMetadata().GetIndex()
+	if raft.IsEmptySnap(snap) || idx < first-1 {
+		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
+			"and no snapshot covers the gap", cfg.PartitionID, applied, first)
+	}
+	if cfg.Install != nil {
+		if err := cfg.Install(idx, snap.GetData()); err != nil {
+			return 0, fmt.Errorf("raftx: partition %d: re-install snapshot at %d: %w",
+				cfg.PartitionID, idx, err)
+		}
+	}
+	return idx, nil
 }
 
 // do runs fn on the loop goroutine and returns its result.
@@ -626,26 +708,37 @@ func (g *Group) drainReady() error {
 	for g.rn.HasReady() {
 		rd := g.rn.Ready()
 
-		// 1. Persist. The snapshot must reach storage BEFORE the entries
-		//    that follow it: ApplySnapshot resets the log, so appending
-		//    first and applying the snapshot afterwards discards the
-		//    entries just written.
+		// 1. Persist the snapshot, entries and hard state in ONE write (see
+		//    Storage.Save: a kill between any two of them can be
+		//    permanent), then install the snapshot into the state machine.
+		//
+		//    Persisted first, installed second. A kill between the two
+		//    leaves a truncation point the state machine has not reached,
+		//    and StartGroup re-installs the persisted snapshot for exactly
+		//    that case. The reverse order leaves a state machine AHEAD of
+		//    the log's commit, which raft refuses on restart -- it panics
+		//    on an applied index above the committed one.
+		var snap *raftpb.Snapshot
 		if !raft.IsEmptySnap(rd.Snapshot) {
-			idx := rd.Snapshot.GetMetadata().GetIndex()
-			// The state machine is replaced BEFORE the metadata is
-			// recorded. A crash between the two re-installs on restart,
-			// which is idempotent; the reverse order leaves a truncation
-			// point with no data behind it — a log claiming entries were
-			// safely discarded when what they described never landed.
+			snap = rd.Snapshot
+		}
+		var hs *raftpb.HardState
+		if !raft.IsEmptyHardState(rd.HardState) {
+			hs = rd.HardState
+		}
+		if snap != nil || hs != nil || len(rd.Entries) > 0 {
+			if err := g.st.Save(snap, hs, rd.Entries); err != nil {
+				return fmt.Errorf("raftx: partition %d: persist ready (snapshot %v, %d entries): %w",
+					g.cfg.PartitionID, snap != nil, len(rd.Entries), err)
+			}
+		}
+		if snap != nil {
+			idx := snap.GetMetadata().GetIndex()
 			if g.cfg.Install != nil {
-				if err := g.cfg.Install(idx, rd.Snapshot.GetData()); err != nil {
+				if err := g.cfg.Install(idx, snap.GetData()); err != nil {
 					return fmt.Errorf("raftx: partition %d: install snapshot at %d: %w",
 						g.cfg.PartitionID, idx, err)
 				}
-			}
-			if err := g.st.ApplySnapshot(rd.Snapshot); err != nil {
-				return fmt.Errorf("raftx: partition %d: persist snapshot at %d: %w",
-					g.cfg.PartitionID, idx, err)
 			}
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
@@ -654,22 +747,6 @@ func (g *Group) drainReady() error {
 			if idx > g.applied.Load() {
 				g.applied.Store(idx)
 				g.wakeApplied(idx)
-			}
-		}
-		//    Entries and hard state go in one write. See Storage.Save: a
-		//    kill between the two is unrecoverable on a bootstrap.
-		var hs *raftpb.HardState
-		if !raft.IsEmptyHardState(rd.HardState) {
-			hs = rd.HardState
-		}
-		if hs != nil || len(rd.Entries) > 0 {
-			if err := g.st.Save(hs, rd.Entries); err != nil {
-				if len(rd.Entries) == 0 {
-					return fmt.Errorf("raftx: partition %d: persist hard state: %w",
-						g.cfg.PartitionID, err)
-				}
-				return fmt.Errorf("raftx: partition %d: persist hard state and %d entries at %d: %w",
-					g.cfg.PartitionID, len(rd.Entries), rd.Entries[0].GetIndex(), err)
 			}
 		}
 

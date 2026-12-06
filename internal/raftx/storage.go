@@ -1,6 +1,7 @@
 package raftx
 
 import (
+	"errors"
 	"sync"
 
 	"go.etcd.io/raft/v3"
@@ -16,16 +17,23 @@ import (
 type Storage interface {
 	raft.Storage
 
-	// Save persists one Ready's log entries and hard state as ONE durable
-	// write: entries discard any conflicting suffix (raft re-sends entries
-	// a follower already has, and after a leader change sends entries that
-	// CONFLICT with what is stored), and both must be durable before the
-	// Ready's messages acknowledge them to a peer. Either may be empty.
+	// Save persists one Ready -- its snapshot, its log entries and its
+	// hard state, any of which may be empty -- as ONE durable write, all of
+	// it before the Ready's messages acknowledge any of it to a peer. A
+	// snapshot replaces the log; entries discard any conflicting suffix
+	// (raft re-sends entries a follower already has, and after a leader
+	// change sends entries that CONFLICT with what is stored).
 	//
-	// One write, not two, because a kill between them is unrecoverable on
-	// a bootstrap: its entries without the hard state committing them read
-	// as a fresh node, and raft refuses to bootstrap over a nonempty log.
-	Save(hs *raftpb.HardState, entries []*raftpb.Entry) error
+	// One write, because a kill between two of them can be permanent:
+	// a bootstrap's entries without the hard state committing them read as
+	// a fresh node, which raft refuses to bootstrap over a nonempty log;
+	// and a snapshot's truncation point beside the previous hard state,
+	// whose Commit is below it, makes raft panic on every restart.
+	Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error
+
+	// ResetLog discards every entry of a log that no hard state covers,
+	// and refuses any other. See StartGroup.
+	ResetLog() error
 
 	// SetConfState persists membership as of the last applied conf change.
 	SetConfState(cs *raftpb.ConfState) error
@@ -36,9 +44,6 @@ type Storage interface {
 
 	// Applied reports what SetApplied last recorded, or 0 if never.
 	Applied() uint64
-
-	// ApplySnapshot replaces the log with a snapshot.
-	ApplySnapshot(snap *raftpb.Snapshot) error
 
 	// CreateSnapshot records a snapshot the application generated at index i.
 	CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*raftpb.Snapshot, error)
@@ -65,7 +70,12 @@ func NewMemStorage() Storage {
 	return &memStorage{MemoryStorage: raft.NewMemoryStorage()}
 }
 
-func (m *memStorage) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
+func (m *memStorage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	if snap != nil && !raft.IsEmptySnap(snap) {
+		if err := m.ApplySnapshot(snap); err != nil {
+			return err
+		}
+	}
 	if len(entries) > 0 {
 		if err := m.Append(entries); err != nil {
 			return err
@@ -74,6 +84,20 @@ func (m *memStorage) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
 	if hs != nil {
 		return m.SetHardState(hs)
 	}
+	return nil
+}
+
+// ResetLog swaps in an empty log. It runs before raft is started on the
+// storage, so nothing else holds the one it replaces.
+func (m *memStorage) ResetLog() error {
+	hs, _, err := m.InitialState()
+	if err != nil {
+		return err
+	}
+	if !raft.IsEmptyHardState(hs) {
+		return errors.New("raftx: refusing to reset a log with a hard state")
+	}
+	m.MemoryStorage = raft.NewMemoryStorage()
 	return nil
 }
 

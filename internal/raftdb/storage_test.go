@@ -369,11 +369,11 @@ func TestSaveWritesEntriesAndHardStateTogether(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)},
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)},
 		ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 1})); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Save(&raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(3), Commit: proto.Uint64(2)},
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(3), Commit: proto.Uint64(2)},
 		ents([2]uint64{2, 2})); err != nil {
 		t.Fatal(err)
 	}
@@ -402,5 +402,90 @@ func TestSaveWritesEntriesAndHardStateTogether(t *testing.T) {
 	}
 	if term, err := s2.Term(2); err != nil || term != 2 {
 		t.Errorf("Term(2) after reopen = %d, %v; want 2, nil", term, err)
+	}
+}
+
+// A snapshot Ready -- snapshot, the entries after it and the hard state
+// committing it -- is saved by one call and comes back whole.
+func TestSaveWritesASnapshotReadyTogether(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Storage(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(2)},
+		ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	snap := &raftpb.Snapshot{
+		Data: []byte("state"),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(10), Term: proto.Uint64(4),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+	if err := s.Save(snap, &raftpb.HardState{Term: proto.Uint64(4), Commit: proto.Uint64(11)},
+		ents([2]uint64{11, 4})); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	s2, err := db2.Storage(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, cs, err := s2.InitialState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.GetCommit() != 11 || hs.GetTerm() != 4 {
+		t.Errorf("HardState = %+v, want term 4 commit 11", hs)
+	}
+	if len(cs.GetVoters()) != 3 {
+		t.Errorf("ConfState = %v, want the snapshot's three voters", cs)
+	}
+	if fi, _ := s2.FirstIndex(); fi != 11 {
+		t.Errorf("FirstIndex = %d, want 11", fi)
+	}
+	if li, _ := s2.LastIndex(); li != 11 {
+		t.Errorf("LastIndex = %d, want 11", li)
+	}
+	if _, err := s2.Entries(1, 3, 1<<20); !errors.Is(err, raft.ErrCompacted) {
+		t.Errorf("Entries below the snapshot err = %v, want ErrCompacted", err)
+	}
+}
+
+// ResetLog empties a log no hard state covers, and refuses one it does.
+func TestResetLogOnlyEmptiesAnUncoveredLog(t *testing.T) {
+	s, err := openTestDB(t).Storage(9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResetLog(); err != nil {
+		t.Fatal(err)
+	}
+	if li, _ := s.LastIndex(); li != 0 {
+		t.Fatalf("LastIndex after ResetLog = %d, want 0", li)
+	}
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)},
+		ents([2]uint64{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ResetLog(); err == nil {
+		t.Fatal("ResetLog emptied a log its hard state commits")
 	}
 }

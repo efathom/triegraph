@@ -42,14 +42,14 @@ func (f *failingStorage) failAppends() {
 	f.mu.Unlock()
 }
 
-func (f *failingStorage) Save(hs *raftpb.HardState, e []*raftpb.Entry) error {
+func (f *failingStorage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, e []*raftpb.Entry) error {
 	f.mu.Lock()
 	fail := f.fail
 	f.mu.Unlock()
 	if fail && len(e) > 0 {
 		return errors.New("disk is on fire")
 	}
-	return f.Storage.Save(hs, e)
+	return f.Storage.Save(snap, hs, e)
 }
 
 // A group over durable storage must come back with its log, its membership
