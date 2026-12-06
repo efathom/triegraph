@@ -356,3 +356,51 @@ func TestSnapshotIsUnavailableRatherThanEmpty(t *testing.T) {
 		t.Errorf("snapshot index = %d, want 2", got.GetMetadata().GetIndex())
 	}
 }
+
+// Save writes a Ready's entries and hard state together, and both survive a
+// reopen -- including a conflicting suffix it replaces with a shorter one.
+func TestSaveWritesEntriesAndHardStateTogether(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Storage(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(&raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(1)},
+		ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 1})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(&raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(3), Commit: proto.Uint64(2)},
+		ents([2]uint64{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	s2, err := db2.Storage(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, _, err := s2.InitialState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.GetTerm() != 2 || hs.GetVote() != 3 || hs.GetCommit() != 2 {
+		t.Errorf("HardState after reopen = %+v, want term 2 vote 3 commit 2", hs)
+	}
+	if li, _ := s2.LastIndex(); li != 2 {
+		t.Errorf("LastIndex after reopen = %d, want 2 (the stale index 3 must be gone)", li)
+	}
+	if term, err := s2.Term(2); err != nil || term != 2 {
+		t.Errorf("Term(2) after reopen = %d, %v; want 2, nil", term, err)
+	}
+}

@@ -28,8 +28,8 @@ func openGroupStorage(t *testing.T, dir string) (*raftdb.DB, Storage) {
 	return db, st
 }
 
-// failingStorage wraps a Storage and can be told to start failing appends,
-// which is the one write raft cannot proceed without.
+// failingStorage wraps a Storage and can be told to start failing appends
+// (Save with entries), the one write raft cannot proceed without.
 type failingStorage struct {
 	Storage
 	mu   sync.Mutex
@@ -42,14 +42,14 @@ func (f *failingStorage) failAppends() {
 	f.mu.Unlock()
 }
 
-func (f *failingStorage) Append(e []*raftpb.Entry) error {
+func (f *failingStorage) Save(hs *raftpb.HardState, e []*raftpb.Entry) error {
 	f.mu.Lock()
 	fail := f.fail
 	f.mu.Unlock()
-	if fail {
+	if fail && len(e) > 0 {
 		return errors.New("disk is on fire")
 	}
-	return f.Storage.Append(e)
+	return f.Storage.Save(hs, e)
 }
 
 // A group over durable storage must come back with its log, its membership

@@ -656,16 +656,20 @@ func (g *Group) drainReady() error {
 				g.wakeApplied(idx)
 			}
 		}
-		if len(rd.Entries) > 0 {
-			if err := g.st.Append(rd.Entries); err != nil {
-				return fmt.Errorf("raftx: partition %d: append %d entries at %d: %w",
-					g.cfg.PartitionID, len(rd.Entries), rd.Entries[0].GetIndex(), err)
-			}
-		}
+		//    Entries and hard state go in one write. See Storage.Save: a
+		//    kill between the two is unrecoverable on a bootstrap.
+		var hs *raftpb.HardState
 		if !raft.IsEmptyHardState(rd.HardState) {
-			if err := g.st.SetHardState(rd.HardState); err != nil {
-				return fmt.Errorf("raftx: partition %d: persist hard state: %w",
-					g.cfg.PartitionID, err)
+			hs = rd.HardState
+		}
+		if hs != nil || len(rd.Entries) > 0 {
+			if err := g.st.Save(hs, rd.Entries); err != nil {
+				if len(rd.Entries) == 0 {
+					return fmt.Errorf("raftx: partition %d: persist hard state: %w",
+						g.cfg.PartitionID, err)
+				}
+				return fmt.Errorf("raftx: partition %d: persist hard state and %d entries at %d: %w",
+					g.cfg.PartitionID, len(rd.Entries), rd.Entries[0].GetIndex(), err)
 			}
 		}
 

@@ -16,72 +16,111 @@ import (
 // Entries wholly at or below the truncation point are dropped: raft may resend
 // them, and re-creating keys compaction already removed would resurrect a log
 // prefix that FirstIndex says is gone.
-func (s *Storage) Append(entries []*raftpb.Entry) error {
-	if len(entries) == 0 {
+func (s *Storage) Append(entries []*raftpb.Entry) error { return s.Save(nil, entries) }
+
+// SetHardState persists term, vote and commit. raft requires this to be
+// durable before the entries of the same Ready are acknowledged.
+func (s *Storage) SetHardState(hs *raftpb.HardState) error { return s.Save(hs, nil) }
+
+// Save persists one Ready's entries and hard state in ONE commit.
+//
+// Two commits leave a window a kill can land in, and the first Ready of a
+// bootstrap is where it matters: its entries are the membership and its hard
+// state is what commits them. Entries without that hard state read, on
+// restart, as a node that never voted and has no membership -- a fresh one
+// -- whose second bootstrap raft refuses ("can't bootstrap a nonempty
+// Storage"), on that restart and every one after it.
+//
+// A Ready too large for one Badger transaction is written in several, the
+// hard state in the last: a kill part-way then leaves entries without the
+// hard state that follows them, which every Ready but a bootstrap survives.
+// A bootstrap is a few hundred bytes.
+func (s *Storage) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	if hs == nil && len(entries) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	first, last := entries[0].GetIndex(), entries[len(entries)-1].GetIndex()
-	if last <= s.st.truncIndex {
-		return nil // entirely compacted away
-	}
-	if first <= s.st.truncIndex {
-		entries = entries[s.st.truncIndex+1-first:]
-		first = entries[0].GetIndex()
-	}
-	if first > s.st.lastIndex+1 {
-		return fmt.Errorf(
-			"raftdb: group %d: appending at index %d would leave a hole after %d",
-			s.group, first, s.st.lastIndex)
-	}
-
-	wb := s.db.NewWriteBatch()
-	defer wb.Cancel()
-
-	// Delete the conflicting suffix [first, lastIndex]. Writing over the
-	// overlap is not enough: if the new log is SHORTER, the stale tail stays
-	// and LastIndex keeps reporting entries from the previous term.
-	for i := first; i <= s.st.lastIndex; i++ {
-		if err := wb.Delete(EntryKey(s.group, i)); err != nil {
-			return err
+	var (
+		deletes []uint64
+		sets    []kvPair
+		last    uint64
+	)
+	if len(entries) > 0 {
+		first := entries[0].GetIndex()
+		last = entries[len(entries)-1].GetIndex()
+		switch {
+		case last <= s.st.truncIndex:
+			entries = nil // entirely compacted away
+		case first <= s.st.truncIndex:
+			entries = entries[s.st.truncIndex+1-first:]
+			first = entries[0].GetIndex()
+		}
+		if len(entries) > 0 {
+			if first > s.st.lastIndex+1 {
+				return fmt.Errorf(
+					"raftdb: group %d: appending at index %d would leave a hole after %d",
+					s.group, first, s.st.lastIndex)
+			}
+			// Delete the conflicting suffix [first, lastIndex]. Writing over
+			// the overlap is not enough: if the new log is SHORTER, the stale
+			// tail stays and LastIndex keeps reporting entries from the
+			// previous term.
+			for i := first; i <= s.st.lastIndex; i++ {
+				deletes = append(deletes, i)
+			}
+			for _, e := range entries {
+				b, err := proto.Marshal(e)
+				if err != nil {
+					return err
+				}
+				sets = append(sets, kvPair{EntryKey(s.group, e.GetIndex()), b})
+			}
 		}
 	}
-	for _, e := range entries {
-		b, err := proto.Marshal(e)
+	if hs != nil {
+		b, err := proto.Marshal(hs)
 		if err != nil {
 			return err
 		}
-		if err := wb.Set(EntryKey(s.group, e.GetIndex()), b); err != nil {
-			return err
-		}
+		sets = append(sets, kvPair{HardStateKey(s.group), b}) // last: see above
 	}
-	if err := wb.Flush(); err != nil {
-		return err
-	}
-	s.st.lastIndex = last
-	return nil
-}
 
-// SetHardState persists term, vote and commit. raft requires this to be
-// durable before the entries of the same Ready are acknowledged.
-func (s *Storage) SetHardState(hs *raftpb.HardState) error {
-	if hs == nil {
+	stage := func(set func(k, v []byte) error, del func(k []byte) error) error {
+		for _, i := range deletes {
+			if err := del(EntryKey(s.group, i)); err != nil {
+				return err
+			}
+		}
+		for _, p := range sets {
+			if err := set(p.k, p.v); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	b, err := proto.Marshal(hs)
+	err := s.db.Update(func(txn *badger.Txn) error { return stage(txn.Set, txn.Delete) })
+	if errors.Is(err, badger.ErrTxnTooBig) {
+		wb := s.db.NewWriteBatch()
+		defer wb.Cancel()
+		if err = stage(wb.Set, wb.Delete); err == nil {
+			err = wb.Flush()
+		}
+	}
 	if err != nil {
 		return err
 	}
-	if err := s.put(HardStateKey(s.group), b); err != nil {
-		return err
+	if len(entries) > 0 {
+		s.st.lastIndex = last
 	}
-	s.mu.Lock()
-	s.hs = hs
-	s.mu.Unlock()
+	if hs != nil {
+		s.hs = hs
+	}
 	return nil
 }
+
+type kvPair struct{ k, v []byte }
 
 // SetConfState persists membership as of the last applied conf change. Without
 // it a restart re-derives membership from an empty ConfState and the node

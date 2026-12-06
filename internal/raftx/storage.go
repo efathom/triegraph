@@ -16,14 +16,16 @@ import (
 type Storage interface {
 	raft.Storage
 
-	// Append persists log entries, discarding any conflicting suffix. raft
-	// re-sends entries a follower already has, and after a leader change it
-	// sends entries that CONFLICT with what is stored.
-	Append(entries []*raftpb.Entry) error
-
-	// SetHardState persists term, vote and commit. It must be durable before
-	// the entries of the same Ready are acknowledged to a peer.
-	SetHardState(hs *raftpb.HardState) error
+	// Save persists one Ready's log entries and hard state as ONE durable
+	// write: entries discard any conflicting suffix (raft re-sends entries
+	// a follower already has, and after a leader change sends entries that
+	// CONFLICT with what is stored), and both must be durable before the
+	// Ready's messages acknowledge them to a peer. Either may be empty.
+	//
+	// One write, not two, because a kill between them is unrecoverable on
+	// a bootstrap: its entries without the hard state committing them read
+	// as a fresh node, and raft refuses to bootstrap over a nonempty log.
+	Save(hs *raftpb.HardState, entries []*raftpb.Entry) error
 
 	// SetConfState persists membership as of the last applied conf change.
 	SetConfState(cs *raftpb.ConfState) error
@@ -61,6 +63,18 @@ type memStorage struct {
 // durability configures nothing.
 func NewMemStorage() Storage {
 	return &memStorage{MemoryStorage: raft.NewMemoryStorage()}
+}
+
+func (m *memStorage) Save(hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	if len(entries) > 0 {
+		if err := m.Append(entries); err != nil {
+			return err
+		}
+	}
+	if hs != nil {
+		return m.SetHardState(hs)
+	}
+	return nil
 }
 
 func (m *memStorage) SetConfState(cs *raftpb.ConfState) error {
