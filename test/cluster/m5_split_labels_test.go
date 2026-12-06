@@ -484,3 +484,104 @@ func TestM5AnUnmanagedRunRefusesASplitDuringTheQuery(t *testing.T) {
 		t.Fatalf("a query during which its partition split ended with %v, want exec.ErrTransient", err)
 	}
 }
+
+// readOnlyRetrying runs q in fresh READ-ONLY transactions on node 1 (as a
+// Bolt read session does), retrying a transient error as the driver would.
+func readOnlyRetrying(t *testing.T, c *Cluster, p *PDCluster, q string, params map[string]any) [][]any {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		d, err := server.NewDistributed(c.Node(1), p.Client(), server.DistributedOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := func() ([][]any, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			tx, err := d.Begin(ctx, true)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			res, err := tx.Run(ctx, q, params)
+			if err != nil {
+				return nil, err
+			}
+			var rows [][]any
+			for res.Next() {
+				rows = append(rows, slices.Clone(res.Row()))
+			}
+			return rows, res.Err()
+		}()
+		if err == nil {
+			return rows
+		}
+		if !errors.Is(err, exec.ErrTransient) || time.Now().After(deadline) {
+			t.Fatalf("%s: %v", q, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A partition merged away keeps its rows, readable, for the donor
+// retention window, and has no range record from the merge on. A reader
+// whose directory predates the merge must not read the donor's state at
+// its seal: here the donor's pid is the lower, so a seek by id walks it
+// first and stops there, never reaching the acceptor that holds the
+// balance written since.
+func TestM5AReadByADirectoryFromBeforeAMergeIsNotStale(t *testing.T) {
+	c, p := splitLabelsCluster(t)
+	const accounts = 16
+	for i := range int64(accounts) {
+		tx := bankTx(t, c, p, 1)
+		txRun(t, tx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b",
+			map[string]any{"id": i, "b": int64(1000)})
+		if err := tx.Commit(testCtx(t)); err != nil {
+			t.Fatalf("create account %d: %v", i, err)
+		}
+	}
+	vids := accountVIDs(t, c)
+	slices.Sort(vids)
+	c.SplitPartition(t, 1, 3, vids[accounts/2])
+	reportTopology(t, c, p, 1, 2, 3)
+	c.WaitForLeader(t, 3)
+	// Account 0 lives in partition 1; the directory caches 1 and 3 now.
+	const q = "MATCH (a:Account {id: 0}) RETURN a.balance"
+	if rows := readOnlyRetrying(t, c, p, q, nil); len(rows) != 1 || rows[0][0] != int64(1000) {
+		t.Fatalf("before the merge account 0 = %v, want [[1000]]", rows)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+		t.Fatalf("merge partition 1 into 3: %v", err)
+	}
+	// A write to account 0 in the acceptor, which the stale directory
+	// does not route to.
+	cat, err := catalog.Open(c.Leader(3).Store(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	balance, ok := cat.PropID("balance")
+	if !ok {
+		t.Fatal("no balance property in the acceptor's catalog")
+	}
+	if err := c.Leader(3).Write(ctx, 3, func(x *kv.Txn) error {
+		return x.Set(kv.VertexPropKey(3, vids[0], balance), exec.EncodeValue(exec.Int(1234)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		time.Sleep(2 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, n := range c.Nodes() {
+			_ = n.ReportToPD(ctx, p.Client())
+		}
+	}()
+	defer func() { <-reported }()
+	if rows := readOnlyRetrying(t, c, p, q, nil); len(rows) != 1 || rows[0][0] != int64(1234) {
+		t.Errorf("after the merge account 0 = %v, want [[1234]]: a stale read from the retired donor", rows)
+	}
+}

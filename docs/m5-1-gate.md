@@ -68,10 +68,11 @@ make chaos                                         # both banks, 90 s of nemesis
   - A cached PD directory from before a split never asks the child, and the parent answers with tombstones: a short scan, with no error.
   - A Cypher transaction now checks each partition's range record against the directory at its start timestamp. `Distributed.Run` checks every partition before compiling and, on an unmanaged store, again after the last row (pinned by `f66935b`).
   - A mismatch is a transient error, and the cached directory is invalidated.
+  - A partition the directory lists that has **no** range record at the read's timestamp is a mismatch too, unless the directory has only one partition. Without this, a donor merged away before the snapshot was never judged. It stays readable, sealed, for the donor retention window, so a seek by id that reached it first returned its balance from the seal: a stale answer, not a short one.
 
 ## Known limits
 
 - Snapshot isolation, not serializable: write skew is allowed, as in Neo4j's default. There are no uniqueness constraints.
 - A transaction coordinated on one node that first reads another node's partition more than `RemoteReadGrace` after it started gets `Outdated`, which the driver retries. It never gets a wrong answer.
-- After a topology change, readers get transient errors until PD learns of it, instead of a short answer.
+- After a topology change, readers get transient errors until PD learns of it, instead of a short or stale answer. If PD never learned of a change, the readers of that range would keep failing rather than answer wrongly.
 - Ext-id entries that merges dropped before `8260bd4` are not recovered. Split and merge do not move label-cardinality counters; these are planner statistics only.

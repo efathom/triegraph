@@ -508,7 +508,8 @@ func (t *ClusterTx) hosted(pid uint32) (bool, error) {
 // rare directory NEWER than the snapshot (a split between the two),
 // where reading by it would be right for some rows and not others; its
 // retry simply starts after the split. A partition with no record at
-// startTS -- born after it, or never given one -- is not judged.
+// startTS -- merged away, born after it, or not yet given one -- is a
+// mismatch too in a directory of more than one partition; see matchRange.
 func (t *ClusterTx) matchTopology(pid uint32, local bool) error {
 	t.mu.Lock()
 	done := t.matched[pid]
@@ -545,7 +546,7 @@ func (t *ClusterTx) matchTopology(pid uint32, local bool) error {
 			}
 		}
 	}
-	if err := matchRange(pid, v, found, want.Range); err != nil {
+	if err := matchRange(pid, v, found, want.Range, len(t.dir.Partitions)); err != nil {
 		if errors.Is(err, exec.ErrTransient) {
 			t.d.pc.InvalidateDirectory()
 		}
@@ -719,7 +720,7 @@ func (t *ClusterTx) route(vid uint64) (uint32, error) {
 // its recorded range: its own committed write, outside the transaction.
 func (t *ClusterTx) allocate() (uint64, error) {
 	id, err := t.d.cn.NextVertexID(t.context(), t.d.base.pid)
-	return id, allocError(err)
+	return id, allocError(err, t.d.cn.PDLinked())
 }
 
 // allocError classifies a failed id allocation. Two failures are passing
@@ -728,9 +729,19 @@ func (t *ClusterTx) allocate() (uint64, error) {
 // proposal dropped for want of a leader (an election under way) appended
 // nothing, and a partition that has not adopted its range from PD yet
 // does so on its next heartbeat. An id is outside the transaction anyway.
-func allocError(err error) error {
-	if errors.Is(err, raft.ErrProposalDropped) || errors.Is(err, cluster.ErrNoRange) {
+//
+// The second only while the node is linked to PD (pdLinked): its heartbeat
+// loop is what adopts a range. Without it nothing ever will, and retrying
+// would only run the driver out of time; the ranges must be set (SetRange).
+func allocError(err error, pdLinked bool) error {
+	switch {
+	case errors.Is(err, raft.ErrProposalDropped):
 		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
+	case errors.Is(err, cluster.ErrNoRange) && pdLinked:
+		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
+	case errors.Is(err, cluster.ErrNoRange):
+		return fmt.Errorf("server: allocate a vertex id: %w (a cluster of several partitions "+
+			"without PD needs every partition's range set with SetRange)", err)
 	}
 	return err
 }

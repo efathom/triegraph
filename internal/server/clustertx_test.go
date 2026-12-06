@@ -72,15 +72,28 @@ func TestARemoteReadPastTheDiscardIsTransient(t *testing.T) {
 // CREATE after a cluster started reported as a DatabaseError, which no
 // driver retries.
 func TestADroppedIDAllocationIsTransient(t *testing.T) {
-	err := allocError(fmt.Errorf("cluster: write: %w", raft.ErrProposalDropped))
+	err := allocError(fmt.Errorf("cluster: write: %w", raft.ErrProposalDropped), true)
 	if !errors.Is(err, exec.ErrTransient) {
 		t.Errorf("a dropped allocation = %v, want exec.ErrTransient", err)
 	}
-	if err := allocError(fmt.Errorf("w: %w: partition 2", cluster.ErrNoRange)); !errors.Is(err, exec.ErrTransient) {
+	if err := allocError(fmt.Errorf("w: %w: partition 2", cluster.ErrNoRange), true); !errors.Is(err, exec.ErrTransient) {
 		t.Errorf("an allocation before the range is adopted = %v, want exec.ErrTransient", err)
 	}
 	other := errors.New("kv: range exhausted")
-	if err := allocError(other); errors.Is(err, exec.ErrTransient) {
+	if err := allocError(other, true); errors.Is(err, exec.ErrTransient) {
 		t.Errorf("any other allocation failure = %v, want it unchanged", err)
+	}
+}
+
+// Without a PD link nothing will ever adopt a range, so a partition with
+// none is a configuration error, said plainly -- not a transient one the
+// driver retries until its retry time runs out.
+func TestAnAllocationWithNoRangeAndNoPDIsNotTransient(t *testing.T) {
+	err := allocError(fmt.Errorf("w: %w: partition 2", cluster.ErrNoRange), false)
+	if errors.Is(err, exec.ErrTransient) {
+		t.Fatalf("no range and no PD = %v, want a plain error", err)
+	}
+	if !errors.Is(err, cluster.ErrNoRange) || !strings.Contains(err.Error(), "range") {
+		t.Errorf("no range and no PD = %v, want it to say the ranges must be set", err)
 	}
 }

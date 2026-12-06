@@ -26,11 +26,36 @@ import (
 // with the cached directory invalidated, instead of answered.
 
 // matchRange judges one partition's range record (v, found) against the
-// range the directory gives it. A partition with no record is not judged:
-// it was born after the read's timestamp, or never given a range.
-func matchRange(pid uint32, v []byte, found bool, want kv.VIDRange) error {
+// range the directory gives it. partitions is how many the directory lists.
+//
+// A missing record is a mismatch too, unless the directory has only the one
+// partition (whose range is everything, recorded or not). Three things
+// leave a partition the directory lists with no record at the read's
+// timestamp, and none of them may be read by that directory:
+//
+//   - it merged away before the timestamp. Its rows stay readable for the
+//     donor retention window, sealed at the merge, and its closed time keeps
+//     advancing, so a read of it settles and answers -- with the state at
+//     the seal, missing everything the acceptor took since. A seek by id
+//     walks partitions in pid order and stops at the first holder, so a
+//     donor below its acceptor answered alone, and stale.
+//   - it was born after the timestamp, from a split the directory already
+//     knows. Its parent, if read, would mismatch anyway; read alone, it
+//     would answer for a range it did not own then.
+//   - it has not adopted its range from PD yet.
+//
+// Each is transient, and a retry converges: it takes a newer timestamp and
+// a directory fetched afresh, so a child born before it has its record, a
+// donor drops out once PD has heard of the merge, and adoption lands on the
+// leader's next heartbeat (the same rule NextVertexID applies).
+func matchRange(pid uint32, v []byte, found bool, want kv.VIDRange, partitions int) error {
 	if !found {
-		return nil
+		if partitions <= 1 {
+			return nil
+		}
+		return fmt.Errorf("%w: partition %d holds no range at the read's timestamp, "+
+			"its directory says [%d,%d): the directory is from another topology",
+			exec.ErrTransient, pid, want.Lo, want.Hi)
 	}
 	if len(v) < 16 {
 		return fmt.Errorf("server: partition %d range record is %d bytes", pid, len(v))
@@ -121,5 +146,5 @@ func (d *Distributed) checkPartition(ctx context.Context, l exec.Location, loc *
 			}
 		}
 	}
-	return matchRange(l.PID, v, found, loc.dir.Partitions[l.PID].Range)
+	return matchRange(l.PID, v, found, loc.dir.Partitions[l.PID].Range, len(loc.dir.Partitions))
 }

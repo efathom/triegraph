@@ -258,6 +258,10 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	return nil
 }
 
+// PDLinked reports whether StartPDLink has linked this node to PD: whether
+// its heartbeat loop, which adopts partition ranges, is running.
+func (n *Node) PDLinked() bool { return n.pd.Load() != nil }
+
 // ErrNoRange means a partition has not adopted its range from PD yet.
 var ErrNoRange = errors.New("cluster: partition has no range record yet")
 
