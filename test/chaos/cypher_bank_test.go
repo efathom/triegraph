@@ -4,6 +4,7 @@ package chaos
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,12 +160,13 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	}
 	// INVARIANT: conservation. Every transfer is one transaction, so its
 	// two SETs land together or not at all — an unknown outcome included.
+	evidence := ""
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("CYPHER BANK INVARIANT VIOLATED (seed %d): %v", seed, err)
 		// Every transfer is final (the workers stopped before the read), so
 		// the replay counts all of them: read timestamp 0.
 		explainDrift(t, ops, bal, ids, 0)
-		preserveCypherEvidence(t, d, seed, ops, bal)
+		evidence = preserveCypherEvidence(t, d, seed, ops, bal)
 		dumpEvents(t, events)
 		d.DumpLogs(t, 20)
 	}
@@ -173,6 +175,15 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	// bytes — and every store reopens after its SIGKILLs.
 	d.StopAll()
 	time.Sleep(2 * time.Second)
+	if evidence != "" {
+		var vanished []uint64
+		for _, id := range ids {
+			if _, ok := bal[id]; !ok {
+				vanished = append(vanished, id)
+			}
+		}
+		dumpAccountRows(t, d, evidence, vanished)
+	}
 	all := map[uint64]map[uint32]Digest{}
 	for _, id := range d.AllIDs() {
 		ds, err := StoreDigests(d.DataDir(id))
@@ -455,12 +466,12 @@ func cypherBalances(t *testing.T, d *Daemons, drivers map[uint64]neo4j.DriverWit
 
 // preserveCypherEvidence copies the op log, the balances and every node's
 // and PD's log out of the soon-to-be-deleted temp directories.
-func preserveCypherEvidence(t *testing.T, d *Daemons, seed int64, ops []Op, bal map[uint64]int64) {
+func preserveCypherEvidence(t *testing.T, d *Daemons, seed int64, ops []Op, bal map[uint64]int64) string {
 	t.Helper()
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("cypher-bank-evidence-%d", time.Now().UnixNano()))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Logf("preserve evidence: %v", err)
-		return
+		return ""
 	}
 	var b strings.Builder
 	for _, op := range ops {
@@ -482,6 +493,67 @@ func preserveCypherEvidence(t *testing.T, d *Daemons, seed int64, ops []Op, bal 
 		}
 	}
 	t.Logf("evidence preserved at %s", dir)
+	return dir
+}
+
+// dumpAccountRows writes rows.txt into the evidence directory: on every
+// node's stopped store, every partition's range record, and every VERSION
+// (tombstones included) of every row that belongs to a vanished account's
+// vertex -- found through any partition's external-id entries for those
+// ids -- in every partition that holds one. What a key's history looks
+// like on each replica is what tells a copy that never happened from a
+// row hidden by a newer version, or a read that missed a partition.
+func dumpAccountRows(t *testing.T, d *Daemons, dir string, accounts []uint64) {
+	t.Helper()
+	want := map[uint64]bool{}
+	for _, a := range accounts {
+		want[a] = true
+	}
+	var b strings.Builder
+	for _, id := range d.AllIDs() {
+		s, err := openStore(d.DataDir(id))
+		if err != nil {
+			fmt.Fprintf(&b, "node %d: reopen: %v\n", id, err)
+			continue
+		}
+		fmt.Fprintf(&b, "== node %d\n", id)
+		vids := map[uint64]bool{}
+		var rows []kv.Op
+		err = s.ScanVersions(nil, func(op kv.Op) error {
+			k := op.Key
+			if len(k) == kv.HdrLen && kv.Tag(k[kv.PIDLen]) == kv.TagPartitionRange && len(op.Val) >= 16 {
+				fmt.Fprintf(&b, "partition %d range [%d,%d) @%d del=%v\n", kv.PartitionOf(k),
+					binary.BigEndian.Uint64(op.Val), binary.BigEndian.Uint64(op.Val[8:]), op.Version, op.Delete)
+			}
+			if len(k) == kv.HdrLen+2+8 && kv.Tag(k[kv.PIDLen]) == kv.TagExtID &&
+				want[binary.BigEndian.Uint64(k[kv.HdrLen+2:])] && len(op.Val) == 8 {
+				vids[binary.BigEndian.Uint64(op.Val)] = true
+			}
+			rows = append(rows, op)
+			return nil
+		})
+		_ = s.Close()
+		if err != nil {
+			fmt.Fprintf(&b, "scan: %v\n", err)
+			continue
+		}
+		for _, op := range rows {
+			k := op.Key
+			owner, ok := kv.OwnerVID(k)
+			isExt := len(k) > kv.HdrLen && kv.Tag(k[kv.PIDLen]) == kv.TagExtID &&
+				len(k) == kv.HdrLen+2+8 && want[binary.BigEndian.Uint64(k[kv.HdrLen+2:])]
+			if (ok && vids[owner]) || isExt {
+				fmt.Fprintf(&b, "p%d tag%02x vid=%d key=%x @%d del=%v val=%x\n", kv.PartitionOf(k),
+					k[kv.PIDLen], owner, k, op.Version, op.Delete, op.Val)
+			}
+		}
+	}
+	path := filepath.Join(dir, "rows.txt")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Logf("dump account rows: %v", err)
+		return
+	}
+	t.Logf("vanished accounts' rows, every version on every replica: %s", path)
 }
 
 // grepLogs prints the last max lines of each node's log containing pat.
