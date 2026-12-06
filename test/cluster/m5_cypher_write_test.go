@@ -443,7 +443,12 @@ func TestM5MergeBetweenBoundNodesOnTwoPartitions(t *testing.T) {
 // as long as the transaction lives, as a query's read timestamp does.
 func TestM5ATransactionPinsItsStartAgainstTheDiscard(t *testing.T) {
 	w := startWriteCluster(t)
-	d := w.engine(t, 1)
+	// No remote-read grace: the discard follows this node's readers
+	// exactly, so the pin, and its release, are what move it.
+	d, err := server.NewDistributed(w.c.Node(1), w.p.Client(), server.DistributedOptions{RemoteReadGrace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx, err := d.BeginTx(testCtx(t))
 	if err != nil {
 		t.Fatal(err)

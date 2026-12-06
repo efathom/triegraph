@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/hlc"
 	"triegraph/internal/rpc"
 )
 
@@ -159,9 +160,33 @@ func TestTheDiscardNeverPassesAClosedTimestamp(t *testing.T) {
 		{"a partition whose closed timestamp is unknown", 200, []uint32{1, 4}, 0},
 	}
 	for _, c := range cases {
-		if got := discardTarget(c.oldestRead, c.pids, byPID); got != c.want {
+		if got := discardTarget(c.oldestRead, c.pids, byPID, 0); got != c.want {
 			t.Errorf("%s: discard target %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// The discard stays a grace window below the oldest read this node knows
+// of. A transaction on ANOTHER node reads this node's partitions at its own
+// start timestamp, which only that node pins: without the window, the next
+// query here moved the discard past a remote transaction's start and its
+// second read of the same partition failed as snapshot-too-old — the M5-1
+// driver gate's two-reads test, one second into the transaction.
+func TestTheDiscardLeavesRemoteReadersAGraceWindow(t *testing.T) {
+	grace := uint64(1000) << hlc.LogicalBits
+	now := hlc.Encode(1_800_000_000_000, 0)
+	closed := func(uint32) (uint64, error) { return now, nil }
+	if got := discardTarget(now, []uint32{1}, closed, grace); got != now-grace {
+		t.Errorf("discard target %d, want %d (a grace below the oldest read %d)", got, now-grace, now)
+	}
+	// Capped by a closed timestamp, the window is below the cap.
+	low := func(uint32) (uint64, error) { return now - 10, nil }
+	if got := discardTarget(now, []uint32{1}, low, grace); got != now-10-grace {
+		t.Errorf("capped discard target %d, want %d", got, now-10-grace)
+	}
+	// A target inside the window from zero leaves the discard where it is.
+	if got := discardTarget(grace/2, []uint32{1}, closed, grace); got != 0 {
+		t.Errorf("discard target %d inside the window, want 0 (leave it)", got)
 	}
 }
 

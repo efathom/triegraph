@@ -11,6 +11,7 @@ import (
 	"triegraph/internal/bolt"
 	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
+	"triegraph/internal/hlc"
 	"triegraph/internal/index"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
@@ -21,7 +22,8 @@ import (
 
 // advanceDiscard moves the store's discard timestamp up to the oldest
 // read still in flight -- but never past any hosted partition's published
-// closed timestamp (see discardTarget). The store never moves it back.
+// closed timestamp, and always a grace window below both (see
+// discardTarget). The store never moves it back.
 //
 // Called when a query registers rather than on a timer: that is exactly
 // when the answer can have changed, and a sweeper goroutine would add a
@@ -29,7 +31,7 @@ import (
 // queries running stops advancing, which is correct -- there is nothing
 // to reclaim for.
 func (d *Distributed) advanceDiscard() {
-	if ts := discardTarget(d.safe.Min(), d.cn.Partitions(), d.cn.ClosedTS); ts != 0 {
+	if ts := discardTarget(d.safe.Min(), d.cn.Partitions(), d.cn.ClosedTS, d.grace); ts != 0 {
 		d.cn.Store().SetDiscardBelow(ts)
 	}
 }
@@ -46,7 +48,16 @@ func (d *Distributed) advanceDiscard() {
 // closed timestamp, so a discard at or below every one of them is safe. A
 // partition whose closed timestamp cannot be read (mid-change) holds the
 // discard where it is until the next query.
-func discardTarget(oldestRead uint64, pids []uint32, closed func(uint32) (uint64, error)) uint64 {
+//
+// And grace (timestamp units) below that, because the oldest read in
+// flight is only this node's: a transaction coordinated on another node
+// reads this node's partitions at its own start timestamp, which only its
+// own node pins. Without the window, any query here moved the discard past
+// a remote transaction's start, and that transaction's next read of the
+// same partition failed as snapshot-too-old a second into its life. A
+// remote reader older than the window still gets a transient error (it is
+// retried from a new start); never a wrong answer.
+func discardTarget(oldestRead uint64, pids []uint32, closed func(uint32) (uint64, error), grace uint64) uint64 {
 	if oldestRead == 0 {
 		return 0
 	}
@@ -58,8 +69,18 @@ func discardTarget(oldestRead uint64, pids []uint32, closed func(uint32) (uint64
 		}
 		target = min(target, l)
 	}
-	return target
+	if target <= grace {
+		return 0
+	}
+	return target - grace
 }
+
+// RemoteReadGrace is how far below its oldest local reader a node keeps
+// its discard timestamp by default, so a transaction coordinated
+// elsewhere can read this node's partitions for that long after it
+// starts (see discardTarget). It costs nothing but reclamation delay: the
+// versions of the last minute are kept.
+const RemoteReadGrace = time.Minute
 
 // readTS is the timestamp this query reads every partition at.
 //
@@ -266,6 +287,11 @@ type DistributedOptions struct {
 	// MetaCacheSize bounds the per-query vertex-metadata cache. 0 takes
 	// exec.DefaultMetaCacheSize.
 	MetaCacheSize int
+	// RemoteReadGrace overrides the window the discard timestamp keeps
+	// below this node's oldest reader (see discardTarget). 0 takes
+	// RemoteReadGrace; a negative value keeps none, for a test that
+	// watches the discard follow its own readers exactly.
+	RemoteReadGrace time.Duration
 	// Pie, when set, makes CALL available on this node: it is the run
 	// service this node registered on its cluster.Node, and RunPIE needs it
 	// to start the coordinator's own run.
@@ -306,6 +332,9 @@ type Distributed struct {
 	// two-phase commit.
 	coord *txn.DirectCoordinator
 
+	// grace is RemoteReadGrace in timestamp units.
+	grace uint64
+
 	// statsMu guards the summed cluster statistics and when they were taken.
 	statsMu sync.Mutex
 	stats   plan.Stats
@@ -333,8 +362,16 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 			}
 		}
 	})
+	grace := opts.RemoteReadGrace
+	switch {
+	case grace == 0:
+		grace = RemoteReadGrace
+	case grace < 0:
+		grace = 0
+	}
 	return &Distributed{
 		cn: cn, pc: pc, base: base, opts: opts,
+		grace: uint64(grace.Milliseconds()) << hlc.LogicalBits,
 		// The TTL bounds how long a crashed query can pin the store. It
 		// is generous because a legitimate analytics run holds its
 		// timestamp for minutes, and expiring one of those early costs a
