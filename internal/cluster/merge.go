@@ -644,7 +644,10 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 				"%w: merging %d [%d,%d) into %d [%d,%d)", ErrNotAdjacent, from, b.Lo, b.Hi, pid, a.Lo, a.Hi))
 		}
 
-		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
+		// MergeRange, not ExtractRange: the acceptor may have owned this
+		// range before and still hold its split's tombstones over it,
+		// newer than the versions coming back (see kv.MergeRange).
+		moved, err := n.data.MergeRange(from, b.Lo, b.Hi, pid)
 		if err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
 		}

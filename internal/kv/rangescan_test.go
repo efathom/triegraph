@@ -1,6 +1,8 @@
 package kv
 
 import (
+	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
@@ -242,5 +244,97 @@ func TestVIDRange(t *testing.T) {
 	}
 	if !(VIDRange{Lo: 5, Hi: 5}).Empty() {
 		t.Error("an empty range is not reported empty")
+	}
+}
+
+// A partition that split a range away and later absorbs it back holds the
+// split's tombstones for every row of that range, at the split's
+// timestamp. The rows coming back keep their own versions, most of them
+// older than those tombstones; a merge that only copies them leaves every
+// row nobody wrote since the split hidden behind its parent's tombstone.
+// MergeRange must land the donor's view of the range, at every timestamp.
+func TestMergeRangeBackIntoTheParentShadowsNothing(t *testing.T) {
+	s := smallManagedStore(t)
+	stub, label := VertexStubKey(1, 60), LabelIndexKey(1, 7, 60)
+	bal := VertexPropKey(1, 60, 2)
+	if err := s.ApplyOpsAt(10, []Op{{Key: stub}, {Key: label}, {Key: bal, Val: []byte("1000")}}); err != nil {
+		t.Fatal(err)
+	}
+	// The split at 20: partition 2 takes [50, 100), partition 1 tombstones it.
+	moved, err := s.ExtractRange(1, 50, 100, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVersionedOps(moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteRange(1, 50, 100, 20); err != nil {
+		t.Fatal(err)
+	}
+	// A write to the child after the split, and a delete of a row there.
+	if err := s.ApplyOpsAt(30, []Op{{Key: VertexPropKey(2, 60, 2), Val: []byte("993")}}); err != nil {
+		t.Fatal(err)
+	}
+	// The merge back at 40.
+	back, err := s.MergeRange(2, 50, 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVersionedOps(back); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range []uint64{10, 20, 25, 30, 40, 50} {
+		for _, k := range [][]byte{stub, label, bal} {
+			wantV, wantOK := present(t, s, ts, RewritePID(k, 2))
+			gotV, gotOK := present(t, s, ts, k)
+			if gotOK != wantOK || gotV != wantV {
+				t.Errorf("at %d, row %x: the acceptor reads %q,%v; the donor read %q,%v",
+					ts, k, gotV, gotOK, wantV, wantOK)
+			}
+		}
+	}
+}
+
+// An external-id entry moves with the vertex its value names, though the
+// vertex is not in its key; a split tombstones it in the parent, and a
+// merge back restores it there.
+func TestExtIDEntriesMoveWithTheirVertex(t *testing.T) {
+	s := smallManagedStore(t)
+	vid8 := func(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
+	in, out := ExtIDKey(1, 7, 1060), ExtIDKey(1, 7, 1010)
+	if err := s.ApplyOpsAt(10, []Op{{Key: in, Val: vid8(60)}, {Key: out, Val: vid8(10)}}); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := s.ExtractRange(1, 50, 100, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(moved) != 1 || !bytes.Equal(moved[0].Key, RewritePID(in, 2)) || moved[0].Version != 10 {
+		t.Fatalf("split extracted %+v, want only the entry of vertex 60 at its version", moved)
+	}
+	if err := s.ApplyVersionedOps(moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteRange(1, 50, 100, 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := present(t, s, 20, in); ok {
+		t.Error("the moved vertex's entry is still live in the parent after the split")
+	}
+	if _, ok := present(t, s, 20, out); !ok {
+		t.Error("the split tombstoned an entry of a vertex it did not move")
+	}
+	if v, ok := present(t, s, 20, RewritePID(in, 2)); !ok || v != string(vid8(60)) {
+		t.Errorf("the child's entry = %x,%v", v, ok)
+	}
+	back, err := s.MergeRange(2, 50, 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVersionedOps(back); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := present(t, s, 30, in); !ok || v != string(vid8(60)) {
+		t.Errorf("after the merge back the parent's entry = %x,%v, want vertex 60", v, ok)
 	}
 }

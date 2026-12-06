@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -48,7 +49,9 @@ var vidTags = []Tag{
 // NOT: their vid is the last eight bytes of a variable-length key, so they
 // are read whole and classified row by row. That is the expensive half of a
 // split, and it is bounded by the size of the two indexes rather than by the
-// size of the range being moved.
+// size of the range being moved. The external-id dictionary is read whole
+// too, and each entry classified by the vertex its value names (see
+// extIDVersions).
 //
 // On a managed store every VERSION of every row comes out, tombstones
 // included, each carrying its version -- so the rows keep their history
@@ -61,49 +64,214 @@ func (s *Store) ExtractRange(pid uint32, lo, hi uint64, newPID uint32) ([]Op, er
 	}
 	var ops []Op
 	err := s.db.View(func(txn *badger.Txn) error {
-		for _, tg := range vidTags {
-			prefix := PartitionTagPrefix(pid, tg)
-			opts := badger.DefaultIteratorOptions
-			opts.Prefix = prefix
-			opts.AllVersions = s.managed
-			it := txn.NewIterator(opts)
+		var err error
+		ops, err = s.rangeVersions(txn, pid, lo, hi, newPID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ops, nil
+}
 
-			// Range-scannable tags start at the range's low bound; the
-			// index tags must start at the beginning of the tag.
-			seek := prefix
-			if RangeScannable(tg) {
-				seek = append(append([]byte(nil), prefix...), make([]byte, 8)...)
-				binary.BigEndian.PutUint64(seek[HdrLen:], lo)
+// rangeVersions is ExtractRange's walk inside a read transaction: every
+// row of pid in [lo, hi) as an op keyed under newPID, every version of
+// each on a managed store, newest first per key.
+func (s *Store) rangeVersions(txn *badger.Txn, pid uint32, lo, hi uint64, newPID uint32) ([]Op, error) {
+	var ops []Op
+	for _, tg := range vidTags {
+		prefix := PartitionTagPrefix(pid, tg)
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		opts.AllVersions = s.managed
+		it := txn.NewIterator(opts)
+
+		// Range-scannable tags start at the range's low bound; the
+		// index tags must start at the beginning of the tag.
+		seek := prefix
+		if RangeScannable(tg) {
+			seek = append(append([]byte(nil), prefix...), make([]byte, 8)...)
+			binary.BigEndian.PutUint64(seek[HdrLen:], lo)
+		}
+		for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
+			item := it.Item()
+			vid, ok := OwnerVID(item.Key())
+			if !ok || vid < lo {
+				continue
 			}
-			for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
-				item := it.Item()
-				vid, ok := OwnerVID(item.Key())
-				if !ok || vid < lo {
-					continue
+			if vid >= hi {
+				if RangeScannable(tg) {
+					break // ordered by vid; nothing further qualifies
 				}
-				if vid >= hi {
-					if RangeScannable(tg) {
-						break // ordered by vid; nothing further qualifies
-					}
-					continue
-				}
-				op := Op{Key: RewritePID(item.KeyCopy(nil), newPID)}
-				if s.managed {
-					op.Version = item.Version()
-				}
-				if item.IsDeletedOrExpired() {
-					op.Delete = true
-				} else {
-					val, err := item.ValueCopy(nil)
-					if err != nil {
-						it.Close()
-						return err
-					}
-					op.Val = val
-				}
-				ops = append(ops, op)
+				continue
 			}
-			it.Close()
+			op := Op{Key: RewritePID(item.KeyCopy(nil), newPID)}
+			if s.managed {
+				op.Version = item.Version()
+			}
+			if item.IsDeletedOrExpired() {
+				op.Delete = true
+			} else {
+				val, err := item.ValueCopy(nil)
+				if err != nil {
+					it.Close()
+					return nil, err
+				}
+				op.Val = val
+			}
+			ops = append(ops, op)
+		}
+		it.Close()
+	}
+	ext, err := s.extIDVersions(txn, pid, lo, hi, newPID)
+	if err != nil {
+		return nil, err
+	}
+	return append(ops, ext...), nil
+}
+
+// extIDOwner reads the vertex an external-id row names: its value.
+func extIDOwner(val []byte) (uint64, bool) {
+	if len(val) != 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(val), true
+}
+
+// extIDVersions is rangeVersions for the external-id dictionary (tag 0x0A).
+//
+// Its rows belong to a vertex as surely as a label-index row does -- each
+// entry lives in its vertex's partition, and the writers keep it there --
+// but the vertex is in the VALUE, not the key, so OwnerVID cannot see it
+// and vidTags cannot list it. Left out of the walk, a split left every
+// moved vertex's entry behind in the parent, and a merge left the donor's
+// entries in the donor, to be dropped with it when it retired: every
+// account created in a partition that later merged away stopped resolving
+// by id.
+//
+// A key is owned by the vertex its newest VALUE names; a tombstone above
+// it does not change whose history it is. Every version of an owned key
+// moves, as for the other tags. A key with no value version left names no
+// one and stays.
+func (s *Store) extIDVersions(txn *badger.Txn, pid uint32, lo, hi uint64, newPID uint32) ([]Op, error) {
+	prefix := PartitionTagPrefix(pid, TagExtID)
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = s.managed
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	var (
+		ops   []Op
+		key   []byte
+		group []Op
+		owner uint64
+		owned bool
+	)
+	flush := func() {
+		if owned && owner >= lo && owner < hi {
+			ops = append(ops, group...)
+		}
+		group, owned = nil, false
+	}
+	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+		item := it.Item()
+		if key == nil || !bytes.Equal(item.Key(), key) {
+			flush()
+			key = item.KeyCopy(nil)
+		}
+		op := Op{Key: RewritePID(key, newPID)}
+		if s.managed {
+			op.Version = item.Version()
+		}
+		if item.IsDeletedOrExpired() {
+			op.Delete = true
+		} else {
+			val, err := item.ValueCopy(nil)
+			if err != nil {
+				return nil, err
+			}
+			op.Val = val
+			if !owned {
+				owner, owned = extIDOwner(val) // newest first: the first value decides
+			}
+		}
+		group = append(group, op)
+	}
+	flush()
+	return ops, nil
+}
+
+// MergeRange returns the ops that give partition into the donor from's
+// rows in [lo, hi), as a merge needs them: ExtractRange's copy, plus a
+// repair of what into still holds of that range from when it last owned
+// it.
+//
+// That leftover is the split's doing. A split tombstones the moved rows in
+// the parent at its own timestamp (DeleteRange), so a reader routed by an
+// older directory still finds them below it. When the parent later
+// absorbs the range back, those tombstones are still there, NEWER than
+// every version the donor carried away at the split. Copied in alone, the
+// donor's versions land underneath them, and every row nobody wrote since
+// the split -- a vertex's stub, its label-index rows, its ext-id -- reads
+// as deleted. Rows written since are newer than the tombstone and show,
+// which is how the Cypher bank lost exactly the accounts of a range that
+// split away and merged back while their balances still replayed.
+//
+// So each of into's tombstones in the range that the donor does not hold
+// itself is overwritten, at its own version, with the donor's state at
+// that version: the donor's newest version at or below it, or a tombstone
+// if it has none or that is one. into then reads the donor's history of
+// the range at every timestamp. Its value versions are left alone: the
+// donor took every one of them at the split, so one it lacks is one its
+// GC reclaimed below a newer version that shadows it.
+//
+// A deterministic function of the store's bytes, like ExtractRange, so
+// every replica computes the same ops; and idempotent -- a repaired
+// version is a value, or a tombstone already matching the donor.
+func (s *Store) MergeRange(from uint32, lo, hi uint64, into uint32) ([]Op, error) {
+	if into == 0 {
+		return nil, fmt.Errorf("kv: partition 0 is reserved")
+	}
+	var ops []Op
+	err := s.db.View(func(txn *badger.Txn) error {
+		donor, err := s.rangeVersions(txn, from, lo, hi, into)
+		if err != nil {
+			return err
+		}
+		ops = donor
+		if !s.managed {
+			return nil // one version per key: the copy overwrites
+		}
+		own, err := s.rangeVersions(txn, into, lo, hi, into)
+		if err != nil {
+			return err
+		}
+		// The donor's versions of each key, newest first, as walked.
+		byKey := map[string][]Op{}
+		for _, op := range donor {
+			byKey[string(op.Key)] = append(byKey[string(op.Key)], op)
+		}
+		for _, mine := range own {
+			if !mine.Delete {
+				continue
+			}
+			versions := byKey[string(mine.Key)]
+			at := Op{Key: mine.Key, Version: mine.Version, Delete: true}
+			held := false
+			for _, d := range versions {
+				if d.Version == mine.Version {
+					held = true // the donor's own version lands there
+					break
+				}
+				if d.Version < mine.Version {
+					at.Delete, at.Val = d.Delete, d.Val
+					break
+				}
+			}
+			if held || at.Delete {
+				continue // already the donor's state at that version
+			}
+			ops = append(ops, at)
 		}
 		return nil
 	})
@@ -138,6 +306,22 @@ func (s *Store) DeleteRange(pid uint32, lo, hi uint64, ts uint64) error {
 				keys = append(keys, it.Item().KeyCopy(nil))
 			}
 			it.Close()
+		}
+		// The external-id entries of the range's vertices: owned by the
+		// vertex their (latest) value names. See extIDVersions.
+		prefix := PartitionTagPrefix(pid, TagExtID)
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			val, err := it.Item().ValueCopy(nil)
+			if err != nil {
+				return err
+			}
+			if vid, ok := extIDOwner(val); ok && vid >= lo && vid < hi {
+				keys = append(keys, it.Item().KeyCopy(nil))
+			}
 		}
 		return nil
 	})
