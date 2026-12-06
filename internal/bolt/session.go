@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"triegraph/internal/exec"
+	"triegraph/internal/qerr"
 	"triegraph/internal/rpc"
 )
 
@@ -343,11 +344,11 @@ func classify(err error) string {
 		// Neo4j's own code for DELETE of a node that still has
 		// relationships: the client's mistake, which no retry fixes.
 		return "Neo.ClientError.Schema.ConstraintValidationFailed"
-	case strings.Contains(msg, "cypher:"),
-		// cypher.Error, matched by its text: importing the parser here
-		// would pull the generated code into this package's vet pass.
-		strings.Contains(msg, "syntax error at "),
-		strings.Contains(msg, "unsupported feature at "):
+	case errors.Is(err, qerr.ErrSyntax):
+		// cypher.Error unwraps to it. Matched by sentinel, not by text: a
+		// runtime error that quotes parser text is not the statement's
+		// fault, and qerr imports nothing, so the generated parser stays out
+		// of this package.
 		return "Neo.ClientError.Statement.SyntaxError"
 	case strings.Contains(msg, "plan:"):
 		return "Neo.ClientError.Statement.SemanticError"

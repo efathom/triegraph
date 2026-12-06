@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/exec"
+	"triegraph/internal/qerr"
 	"triegraph/internal/rpc"
 )
 
@@ -98,7 +99,7 @@ func (t *fakeTx) Run(_ context.Context, q string, _ map[string]any) (Result, err
 		return nil, t.ex.err
 	}
 	if q == "BAD" {
-		return nil, errors.New("cypher: bad query")
+		return nil, fmt.Errorf("syntax error at 1:1: bad query: %w", qerr.ErrSyntax)
 	}
 	return newRows(), nil
 }
@@ -684,13 +685,13 @@ func TestClassifyMapsTransactionErrors(t *testing.T) {
 		{wrap(exec.ErrWritesUnsupported), "Neo.ClientError.Statement.NotSupported"},
 		{wrap(exec.ErrReadOnly), "Neo.ClientError.Statement.AccessMode"},
 		{wrap(exec.ErrVertexHasEdges), "Neo.ClientError.Schema.ConstraintValidationFailed"},
-		{errors.New("cypher: unexpected token"), "Neo.ClientError.Statement.SyntaxError"},
-		// The parser's own errors (cypher.Error) carry no "cypher:" prefix:
-		// both kinds are the statement's fault, never a database error.
-		{fmt.Errorf("server: %w", errors.New("syntax error at 1:7: mismatched input")),
-			"Neo.ClientError.Statement.SyntaxError"},
-		{errors.New("unsupported feature at 1:41: pattern comprehensions are not in the M1 surface (v1)"),
-			"Neo.ClientError.Statement.SyntaxError"},
+		// The parser's errors (cypher.Error) unwrap to qerr.ErrSyntax, and
+		// are matched by it, not by their text: the statement's fault, never
+		// a database error.
+		{fmt.Errorf("server: %w", qerr.ErrSyntax), "Neo.ClientError.Statement.SyntaxError"},
+		// A runtime error that merely QUOTES parser text is not one.
+		{errors.New("kv: key \"syntax error at 1:7\" not found"), "Neo.DatabaseError.Statement.ExecutionFailed"},
+		{errors.New("procs: unsupported feature at 3:1 in stored text"), "Neo.DatabaseError.Statement.ExecutionFailed"},
 		{errors.New("plan: unknown variable"), "Neo.ClientError.Statement.SemanticError"},
 		{errors.New("disk on fire"), "Neo.DatabaseError.Statement.ExecutionFailed"},
 	}
