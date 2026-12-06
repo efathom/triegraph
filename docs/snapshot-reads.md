@@ -186,6 +186,17 @@ above their p50s — and none of it should be read as an improvement.
   a write landing atomically on two partitions, or "saw one and not the
   other" is a legitimate observation of a real intermediate state rather
   than an inconsistency, and the engine does not write through 2PC.
+- **Ext-id entries dropped by earlier merges are not recovered.** Before
+  `8260bd4` (2026-12-05) a split or merge never moved the external-id
+  dictionary (tag 0x0A): each entry stayed in the partition that created
+  its vertex, and was dropped with that partition when it merged away as
+  the donor. Those entries are gone, and nothing rebuilds them. The
+  vertices are intact and still found by a label scan, but `MATCH (n:L
+  {id: k})` no longer finds them, and `k` can be given to another vertex.
+  Entries that survived, still in their creating partition, keep
+  resolving: a seek asks every partition's dictionary. From that commit
+  on, entries move with their vertex. See
+  `internal_docs/2026-12-05-cypher-bank-split-loss-investigation.md`.
 - **Managed mode is measured at SF1 only, single node.** See below. A
   cluster adds a PD round trip per write that a single node does not pay;
   that is not measured here.

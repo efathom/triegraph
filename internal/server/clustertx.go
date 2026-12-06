@@ -545,17 +545,11 @@ func (t *ClusterTx) matchTopology(pid uint32, local bool) error {
 			}
 		}
 	}
-	if found {
-		if len(v) < 16 {
-			return fmt.Errorf("server: partition %d range record is %d bytes", pid, len(v))
-		}
-		held := kv.VIDRange{Lo: binary.BigEndian.Uint64(v[0:8]), Hi: binary.BigEndian.Uint64(v[8:16])}
-		if held != want.Range {
+	if err := matchRange(pid, v, found, want.Range); err != nil {
+		if errors.Is(err, exec.ErrTransient) {
 			t.d.pc.InvalidateDirectory()
-			return fmt.Errorf("%w: partition %d held [%d,%d) at the transaction's start, "+
-				"its directory says [%d,%d): the directory is from another topology",
-				exec.ErrTransient, pid, held.Lo, held.Hi, want.Range.Lo, want.Range.Hi)
 		}
+		return err
 	}
 	t.mu.Lock()
 	t.matched[pid] = true

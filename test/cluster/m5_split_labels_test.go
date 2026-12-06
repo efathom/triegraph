@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/catalog"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/server"
@@ -309,4 +310,104 @@ func TestM5AReadRoutedByADirectoryOlderThanItsSnapshotIsNotShort(t *testing.T) {
 		map[string]any{"id": moved}); len(rows) != 1 {
 		t.Errorf("after the split account %d was found %d times by its id, want once", moved, len(rows))
 	}
+}
+
+// queryRetrying runs q through Distributed.Run on node 1, outside any
+// transaction, retrying a transient error as a client would.
+func queryRetrying(t *testing.T, c *Cluster, p *PDCluster, q string) [][]any {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		d, err := server.NewDistributed(c.Node(1), p.Client(), server.DistributedOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := func() ([][]any, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			res, err := d.Run(ctx, q, nil)
+			if err != nil {
+				return nil, err
+			}
+			defer res.Close()
+			var rows [][]any
+			for res.Next() {
+				rows = append(rows, slices.Clone(res.Row()))
+			}
+			return rows, res.Err()
+		}()
+		if err == nil {
+			return rows
+		}
+		if !errors.Is(err, exec.ErrTransient) || time.Now().After(deadline) {
+			t.Fatalf("%s: %v", q, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// The same stale-directory short read, through Distributed.Run: the
+// non-transactional engine (unmanaged Bolt, and internal callers on a
+// managed store). A split PD has not heard of yet, then a label scan.
+func testDistributedRunAfterAnUnreportedSplit(t *testing.T, managed bool) {
+	ranges := []kv.VIDRange{{Lo: 0, Hi: 256}, {Lo: 256, Hi: ^uint64(0)}}
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapRanges(ranges, nil)); err != nil {
+		t.Fatal(err)
+	}
+	opts := []Option{WithPD(p), WithRanges(ranges)}
+	if managed {
+		opts = append(opts, WithManagedStore())
+	}
+	c := Start(t, 3, 2, opts...)
+	var label uint16
+	for _, nd := range c.Nodes() {
+		cat, err := catalog.Open(nd.Store(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if label, err = cat.EnsureLabel("Account"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n = 16
+	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+		for v := uint64(10); v < 10+n; v++ {
+			if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The directory is cached now, from before the split.
+	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
+		t.Fatalf("before the split the scan found %d vertices, want %d", len(rows), n)
+	}
+	c.SplitPartition(t, 1, 3, 10+n/2)
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		time.Sleep(2 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, nd := range c.Nodes() {
+			_ = nd.ReportToPD(ctx, p.Client())
+		}
+	}()
+	defer func() { <-reported }()
+	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
+		t.Errorf("after the split the scan found %d vertices, want %d: a short read", len(rows), n)
+	}
+}
+
+func TestM5DistributedRunAfterAnUnreportedSplitIsNotShortManaged(t *testing.T) {
+	testDistributedRunAfterAnUnreportedSplit(t, true)
+}
+
+func TestM5DistributedRunAfterAnUnreportedSplitIsNotShortUnmanaged(t *testing.T) {
+	testDistributedRunAfterAnUnreportedSplit(t, false)
 }

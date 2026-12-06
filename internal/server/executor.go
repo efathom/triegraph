@@ -580,6 +580,11 @@ type opResult struct {
 	// rel renders a relationship cell; nil leaves it to bolt.ValueOf,
 	// which knows the edge's identity but not its type name or properties.
 	rel func(exec.EdgeRef) (bolt.Relationship, error)
+	// verify, when set, runs once after the last row: a check that what
+	// was read is still right, whose failure becomes the result's error.
+	// Distributed.Run sets it on an unmanaged store, which has no snapshot
+	// to pin the topology to (see checkDirectory).
+	verify func() error
 }
 
 func (r *opResult) Columns() []string { return r.cols }
@@ -595,6 +600,10 @@ func (r *opResult) Next() bool {
 		return false
 	}
 	if !r.op.Next() {
+		if r.verify != nil && r.op.Err() == nil {
+			r.err = r.verify()
+		}
+		r.verify = nil
 		return false
 	}
 	row := r.op.Row()

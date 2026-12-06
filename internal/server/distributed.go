@@ -595,6 +595,20 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		}
 	}
 
+	// Every read source below routes by dir. On a managed store each
+	// partition's range at readTS must be dir's, or the answer can be short
+	// (see checkDirectory). On an unmanaged one there is no snapshot: the
+	// ranges are checked at latest now, and again once the rows are drained
+	// (verify, below), so a split during the query is refused too.
+	if err := d.checkDirectory(ctx, loc, dial, gate, readTS); err != nil {
+		release()
+		return nil, err
+	}
+	var verify func() error
+	if readTS == 0 {
+		verify = func() error { return d.checkDirectory(ctx, loc, dial, gate, 0) }
+	}
+
 	local := &localSources{store: d.cn.Store(), hosts: d.cn.Hosts,
 		etypes: etypes, readTS: readTS, gate: gate, ctx: ctx,
 		built: map[uint32]*exec.KVCursorSource{}}
@@ -668,7 +682,7 @@ func (d *Distributed) Run(ctx context.Context, query string,
 		return nil, err
 	}
 	return &opResult{op: op, src: bothSources{src, local}, txn: txn, cols: cols,
-		ctx: ctx, release: release}, nil
+		ctx: ctx, release: release, verify: verify}, nil
 }
 
 // clusterLabels reads a label's vertices from a partition this node
