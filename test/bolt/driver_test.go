@@ -344,7 +344,12 @@ func TestTwoReadsInATransactionAgree(t *testing.T) {
 	}
 	defer func() { _ = tx.Close(ctx) }()
 	const q = "MATCH (b:Box) RETURN count(b), sum(b.v)"
+	const point = "MATCH (b:Box {k: 'x'}) RETURN b.v"
 	first, err := collect(ctx, tx, q, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPoint, err := collect(ctx, tx, point, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,6 +365,13 @@ func TestTwoReadsInATransactionAgree(t *testing.T) {
 	}
 	if fmt.Sprint(first) != fmt.Sprint(second) || fmt.Sprint(first) != "[[2 2]]" {
 		t.Fatalf("two reads in one transaction: %v then %v, want [[2 2]] both times", first, second)
+	}
+	secondPoint, err := collect(ctx, tx, point, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(firstPoint) != fmt.Sprint(secondPoint) || fmt.Sprint(firstPoint) != "[[1]]" {
+		t.Fatalf("two point reads in one transaction: %v then %v, want [[1]] both times", firstPoint, secondPoint)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)

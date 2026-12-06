@@ -166,6 +166,16 @@ func (ix *lockIndex) count(pid uint32) int {
 
 // inRange reports whether pid holds a direct lock on a row owned by a
 // vertex in [lo, hi): a row a split at lo would move.
+//
+// It cannot see a lock on an external-id entry (tag 0x0A): OwnerVID finds
+// no vertex in that key, because the vertex is in the staged value. That is
+// safe only because of an invariant the writers keep (internal/server
+// txwrites.go): every ext-id write is buffered with a write to a row OF THE
+// SAME VERTEX in the same partition, in the same transaction -- the stub
+// on CREATE and DELETE, the id property on SET n.id, a label-index row on
+// a label change -- so a lock that would move is always among the locks
+// this sees. A writer that changed an ext-id entry alone would break that,
+// and its lock would stay behind in the parent when the entry moved.
 func (ix *lockIndex) inRange(pid uint32, lo, hi uint64) bool {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
