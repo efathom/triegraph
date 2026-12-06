@@ -151,6 +151,11 @@ type PartitionMeta struct {
 	// narrows it; merge widens it. The union across all partitions must
 	// always be the whole keyspace with no overlap — see Directory.Coverage.
 	Range kv.VIDRange
+	// StoppedReplicas are the voters whose own store reported their replica
+	// STOPPED: its Raft group failed and will not recover on its own. Each
+	// still holds its vote, so the store being up says nothing about it;
+	// the scheduler counts these as lost replicas and removes them first.
+	StoppedReplicas []uint64
 }
 
 func (p PartitionMeta) HasVoter(id uint64) bool {
@@ -177,6 +182,7 @@ func (p PartitionMeta) clone() PartitionMeta {
 	c := p
 	c.Voters = append([]uint64(nil), p.Voters...)
 	c.Learners = append([]uint64(nil), p.Learners...)
+	c.StoppedReplicas = append([]uint64(nil), p.StoppedReplicas...)
 	return c
 }
 

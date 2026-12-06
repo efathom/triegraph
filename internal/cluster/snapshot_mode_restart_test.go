@@ -8,6 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
 )
 
 // A snapshot this replica cannot install -- here, from a replica in the
@@ -70,4 +71,52 @@ func TestARefusedSnapshotIsNotPersistedAndTheNodeRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "partition 1 leads again", func() bool { return n2.LeaderID(1) == 1 })
+}
+
+// A stopped group is reported to PD as stopped, and leading nothing. It
+// still holds its vote, so reported like a running one PD would count a
+// replica that never answers as healthy and never replace it.
+func TestAStoppedGroupIsReportedStoppedToPD(t *testing.T) {
+	n := newNode(t, func(c *Config) { c.ManagedStore = StoreMode(true) })
+	report := func() *rpc.PartitionMetaPb {
+		for _, p := range n.heartbeatRequest().GetPartitions() {
+			if p.GetId() == 1 {
+				return p
+			}
+		}
+		t.Fatal("partition 1 missing from the heartbeat")
+		return nil
+	}
+	if p := report(); p.GetStopped() || p.GetLeader() != 1 {
+		t.Fatalf("running group reported stopped=%v leader=%d", p.GetStopped(), p.GetLeader())
+	}
+	g, err := n.group(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := encodeSnapshotBatch(1, []kv.Op{{Key: []byte("\x00\x00\x00\x01row"), Val: []byte("v")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Step(&raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
+		Term: proto.Uint64(100),
+		Snapshot: &raftpb.Snapshot{
+			Data: plain,
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(50), Term: proto.Uint64(100),
+				ConfState: &raftpb.ConfState{Voters: []uint64{1, 2}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the group stopped", func() bool { return g.Err() != nil })
+	p := report()
+	if !p.GetStopped() {
+		t.Fatal("a stopped group was reported to PD as running")
+	}
+	if p.GetLeader() != 0 {
+		t.Fatalf("a stopped group reported leader %d, want 0", p.GetLeader())
+	}
 }

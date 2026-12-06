@@ -213,9 +213,24 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			// before the leader's own heartbeat arrives.
 			next.Leader = pp.GetLeader()
 		}
+		// A store speaks for its OWN replica's health: one stopped (its
+		// group failed for good) is recorded against it, so the scheduler
+		// replaces it; one running again is cleared. Only a voter's mark
+		// counts, and the leader's membership report drops marks on
+		// stores that are no longer voters.
+		self := sp.GetId()
+		marked := slices.Contains(next.StoppedReplicas, self)
+		switch {
+		case pp.GetStopped() && !marked && next.HasVoter(self):
+			next.StoppedReplicas = append(next.StoppedReplicas, self)
+		case !pp.GetStopped() && marked:
+			next.StoppedReplicas = slices.DeleteFunc(next.StoppedReplicas, func(id uint64) bool { return id == self })
+		}
+		next.StoppedReplicas = slices.DeleteFunc(next.StoppedReplicas, func(id uint64) bool { return !next.HasVoter(id) })
 		if next.Leader == cur.Leader && next.ConfVer == cur.ConfVer &&
 			slices.Equal(sortedCopy(next.Voters), sortedCopy(cur.Voters)) &&
-			slices.Equal(sortedCopy(next.Learners), sortedCopy(cur.Learners)) {
+			slices.Equal(sortedCopy(next.Learners), sortedCopy(cur.Learners)) &&
+			slices.Equal(sortedCopy(next.StoppedReplicas), sortedCopy(cur.StoppedReplicas)) {
 			continue
 		}
 		b, err := EncodePutPartition(next)

@@ -129,14 +129,16 @@ func (s *State) putStoreLocked(p *rpc.StorePb) {
 // issued was refused as stale, silently.
 func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	next := PartitionMeta{
-		ID:       p.GetId(),
-		Voters:   append([]uint64(nil), p.GetVoters()...),
-		Learners: append([]uint64(nil), p.GetLearners()...),
-		Leader:   p.GetLeader(),
-		Range:    kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+		ID:              p.GetId(),
+		Voters:          append([]uint64(nil), p.GetVoters()...),
+		Learners:        append([]uint64(nil), p.GetLearners()...),
+		Leader:          p.GetLeader(),
+		Range:           kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+		StoppedReplicas: append([]uint64(nil), p.GetStoppedReplicas()...),
 	}
 	slices.Sort(next.Voters) // canonical order, so equality is comparable
 	slices.Sort(next.Learners)
+	slices.Sort(next.StoppedReplicas)
 
 	cur, existed := s.dir.Partitions[next.ID]
 	switch {
@@ -232,12 +234,13 @@ func (s *State) Restore(data []byte) error {
 	}
 	for _, p := range snap.GetDirectory().GetPartitions() {
 		dir.Partitions[p.GetId()] = PartitionMeta{
-			ID:       p.GetId(),
-			Voters:   append([]uint64(nil), p.GetVoters()...),
-			Learners: append([]uint64(nil), p.GetLearners()...),
-			Leader:   p.GetLeader(),
-			ConfVer:  p.GetConfVer(),
-			Range:    kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+			ID:              p.GetId(),
+			Voters:          append([]uint64(nil), p.GetVoters()...),
+			Learners:        append([]uint64(nil), p.GetLearners()...),
+			Leader:          p.GetLeader(),
+			ConfVer:         p.GetConfVer(),
+			Range:           kv.VIDRange{Lo: p.GetRangeLo(), Hi: p.GetRangeHi()},
+			StoppedReplicas: append([]uint64(nil), p.GetStoppedReplicas()...),
 		}
 	}
 	dir.NextPID = snap.GetNextPid() + 1
@@ -310,5 +313,6 @@ func partitionToPb(p PartitionMeta) *rpc.PartitionMetaPb {
 		Learners: append([]uint64(nil), p.Learners...),
 		Leader:   p.Leader, ConfVer: p.ConfVer,
 		RangeLo: p.Range.Lo, RangeHi: p.Range.Hi,
+		StoppedReplicas: append([]uint64(nil), p.StoppedReplicas...),
 	}
 }

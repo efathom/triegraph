@@ -26,7 +26,11 @@ type DB struct {
 // commit, lose power, and come back having forgotten an entry a follower
 // already has — which is divergence, not data loss, and no amount of later
 // repair fixes it.
-func Open(dir string) (*DB, error) {
+func Open(dir string) (*DB, error) { return openWith(dir, nil) }
+
+// openWith is Open with a hook over the Badger options, for tests that need
+// a transaction limit small enough to reach.
+func openWith(dir string, tweak func(badger.Options) badger.Options) (*DB, error) {
 	if dir == "" {
 		return nil, errors.New("raftdb: a directory is required; the Raft log cannot be in memory")
 	}
@@ -34,6 +38,9 @@ func Open(dir string) (*DB, error) {
 		WithSyncWrites(true).
 		WithNumVersionsToKeep(1).
 		WithLogger(nil)
+	if tweak != nil {
+		opts = tweak(opts)
+	}
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("raftdb: open %s: %w", dir, err)

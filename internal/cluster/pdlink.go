@@ -130,7 +130,15 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if err != nil {
 			continue
 		}
+		// A stopped group still holds its vote, and LeaderID is whatever
+		// it last saw -- possibly itself. Reported like a running one, PD
+		// counts a replica that never answers as healthy and never
+		// replaces it; reported stopped, PD schedules the replacement.
+		stopped := g.Err() != nil
 		lead := g.LeaderID()
+		if stopped {
+			lead = 0
+		}
 		if lead == n.cfg.NodeID {
 			leaders++
 		}
@@ -159,6 +167,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			RangeHi:  r.Hi,
 			// The topology index: see rangeRecord.
 			RangeIndex: rangeIndex,
+			Stopped:    stopped,
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz

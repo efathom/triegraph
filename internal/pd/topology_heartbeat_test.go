@@ -324,3 +324,55 @@ func TestStaleLeaderReportsDoNotRewriteTopology(t *testing.T) {
 		t.Fatal("a genuine later merge was ignored")
 	}
 }
+
+// A store reporting its replica stopped is recorded against that voter,
+// survives a PD snapshot, and is cleared when the store reports it running
+// again. A store that is not a voter cannot mark one.
+func TestAHeartbeatRecordsAStoppedReplica(t *testing.T) {
+	n := singlePD(t)
+	srv := NewServer(n)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores: []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"},
+			{Id: 3, Addr: "s3"}, {Id: 4, Addr: "s4"}},
+		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2, 3}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beat := func(store uint64, stopped bool) {
+		t.Helper()
+		if _, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
+			Store:      &rpc.StorePb{Id: store, Addr: "s"},
+			Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2, 3}, Stopped: stopped}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopped := func() []uint64 { return n.State().Directory().Partitions[1].StoppedReplicas }
+
+	beat(2, true)
+	if got := stopped(); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("stopped replicas = %v, want [2]", got)
+	}
+	_, b, err := n.State().SnapshotAt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewState()
+	if err := restored.Restore(b); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Directory().Partitions[1].StoppedReplicas; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("stopped replicas after a PD snapshot = %v, want [2]", got)
+	}
+
+	beat(4, true) // not a voter
+	if got := stopped(); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("a non-voter marked a replica stopped: %v", got)
+	}
+	beat(2, false)
+	if got := stopped(); len(got) != 0 {
+		t.Fatalf("stopped replicas = %v after store 2 reported running", got)
+	}
+}

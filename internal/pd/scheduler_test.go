@@ -303,3 +303,29 @@ func TestOperatorsFallBackToTheLowestVoter(t *testing.T) {
 		t.Fatalf("operator delivered to stores %v, want only the lowest voter (2)", got)
 	}
 }
+
+// A replica its own store reported STOPPED is lost, however up the store
+// is: the partition gets a replacement, and the stopped one is what goes.
+func TestPlanReplacesAStoppedReplica(t *testing.T) {
+	now := time.Now()
+	s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+	d := dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {1, 2, 3}})
+	p := d.Partitions[1]
+	p.StoppedReplicas = []uint64{2}
+	d.Partitions[1] = p
+
+	ops := s.Plan(d, now)
+	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_ADD_REPLICA || ops[0].GetTarget() != 4 {
+		t.Fatalf("ops = %v, want ADD_REPLICA to store 4", ops)
+	}
+
+	s = NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
+	d = dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {1, 2, 3, 4}})
+	p = d.Partitions[1]
+	p.StoppedReplicas = []uint64{2}
+	d.Partitions[1] = p
+	ops = s.Plan(d, now)
+	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_REMOVE_REPLICA || ops[0].GetTarget() != 2 {
+		t.Fatalf("ops = %v, want REMOVE_REPLICA of the stopped replica on store 2", ops)
+	}
+}

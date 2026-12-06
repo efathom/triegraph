@@ -111,6 +111,15 @@ message PartitionMetaPb {
   // leader whose apply lags its log cannot report a range PD has moved
   // past and have it taken as a merge or a split.
   uint64 range_index = 8;
+  // In a store's heartbeat: this store's replica of the partition has
+  // STOPPED -- its Raft group failed (a storage error, a snapshot it cannot
+  // install) and will not recover on its own. It still holds its vote in
+  // the ConfState, so without this PD would count it as a live replica.
+  bool stopped = 9;
+  // In PD's directory: the voters whose own store reported their replica
+  // stopped. The scheduler counts them as lost, so the partition gets a
+  // replacement and the stopped replica is the one removed.
+  repeated uint64 stopped_replicas = 10;
 }
 
 // ---------------------------------------------------------------------

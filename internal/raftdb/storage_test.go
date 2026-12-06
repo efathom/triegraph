@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	badger "github.com/dgraph-io/badger/v4"
+
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -544,4 +546,50 @@ func TestASnapshotDiscardsTheStaleTailAboveIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("after reopen", s2)
+}
+
+// A stale tail too big to delete in the snapshot's own transaction is
+// deleted first, top down in batches, and the snapshot then saved -- not
+// refused, which the leader's retry of the same snapshot would meet again
+// every time.
+func TestASnapshotOverAStaleTailTooBigForOneTransactionIsSaved(t *testing.T) {
+	db, err := openWith(t.TempDir(), func(o badger.Options) badger.Options {
+		// About 1.6k operations per transaction.
+		return o.WithMemTableSize(1 << 20).WithValueThreshold(1 << 10)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	s, err := db.Storage(11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = 5000
+	var es [][2]uint64
+	for i := uint64(1); i <= tail; i++ {
+		es = append(es, [2]uint64{i, 1})
+	}
+	if err := s.Save(nil, &raftpb.HardState{Term: proto.Uint64(1), Commit: proto.Uint64(3)}, ents(es...)); err != nil {
+		t.Fatal(err)
+	}
+	snap := &raftpb.Snapshot{
+		Data: []byte("state"),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(10), Term: proto.Uint64(5),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+	if err := s.Save(snap, &raftpb.HardState{Term: proto.Uint64(5), Commit: proto.Uint64(10)}, nil); err != nil {
+		t.Fatalf("snapshot over a %d-entry stale tail: %v", tail-10, err)
+	}
+	if li, _ := s.LastIndex(); li != 10 {
+		t.Errorf("LastIndex = %d, want 10", li)
+	}
+	if fi, _ := s.FirstIndex(); fi != 11 {
+		t.Errorf("FirstIndex = %d, want 11", fi)
+	}
+	if hs, _, _ := s.InitialState(); hs.GetCommit() != 10 {
+		t.Errorf("HardState commit = %d, want 10", hs.GetCommit())
+	}
 }

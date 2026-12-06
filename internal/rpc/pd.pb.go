@@ -683,9 +683,18 @@ type PartitionMetaPb struct {
 	// when this is beyond the index it last acted on for the partition, so a
 	// leader whose apply lags its log cannot report a range PD has moved
 	// past and have it taken as a merge or a split.
-	RangeIndex    uint64 `protobuf:"varint,8,opt,name=range_index,json=rangeIndex,proto3" json:"range_index,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RangeIndex uint64 `protobuf:"varint,8,opt,name=range_index,json=rangeIndex,proto3" json:"range_index,omitempty"`
+	// In a store's heartbeat: this store's replica of the partition has
+	// STOPPED -- its Raft group failed (a storage error, a snapshot it cannot
+	// install) and will not recover on its own. It still holds its vote in
+	// the ConfState, so without this PD would count it as a live replica.
+	Stopped bool `protobuf:"varint,9,opt,name=stopped,proto3" json:"stopped,omitempty"`
+	// In PD's directory: the voters whose own store reported their replica
+	// stopped. The scheduler counts them as lost, so the partition gets a
+	// replacement and the stopped replica is the one removed.
+	StoppedReplicas []uint64 `protobuf:"varint,10,rep,packed,name=stopped_replicas,json=stoppedReplicas,proto3" json:"stopped_replicas,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *PartitionMetaPb) Reset() {
@@ -772,6 +781,20 @@ func (x *PartitionMetaPb) GetRangeIndex() uint64 {
 		return x.RangeIndex
 	}
 	return 0
+}
+
+func (x *PartitionMetaPb) GetStopped() bool {
+	if x != nil {
+		return x.Stopped
+	}
+	return false
+}
+
+func (x *PartitionMetaPb) GetStoppedReplicas() []uint64 {
+	if x != nil {
+		return x.StoppedReplicas
+	}
+	return nil
 }
 
 type RegisterNameRequest struct {
@@ -1714,7 +1737,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xdf\x01\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xa4\x02\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -1724,7 +1747,10 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\brange_hi\x18\x06 \x01(\x04R\arangeHi\x12\x1a\n" +
 	"\blearners\x18\a \x03(\x04R\blearners\x12\x1f\n" +
 	"\vrange_index\x18\b \x01(\x04R\n" +
-	"rangeIndex\"R\n" +
+	"rangeIndex\x12\x18\n" +
+	"\astopped\x18\t \x01(\bR\astopped\x12)\n" +
+	"\x10stopped_replicas\x18\n" +
+	" \x03(\x04R\x0fstoppedReplicas\"R\n" +
 	"\x13RegisterNameRequest\x12\x0e\n" +
 	"\x02ns\x18\x01 \x01(\rR\x02ns\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x17\n" +

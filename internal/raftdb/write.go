@@ -53,9 +53,12 @@ var ErrReadyTooBig = errors.New("raftdb: a snapshot Ready does not fit in one tr
 // from the bottom up, then the hard state. A crash before the hard state is
 // a Ready that was never persisted -- nothing from it was sent, so nothing
 // was promised -- except on a bootstrap, which is a few hundred bytes and
-// always fits. With a snapshot no split order is safe, so it is refused
-// with ErrReadyTooBig and the group stops; a raft snapshot message carries
-// no entries, so this needs one Ready to batch a snapshot with that many.
+// always fits. With a snapshot no split order is safe. The one part that
+// can grow without bound -- the stale tail above N the snapshot discards --
+// is deleted first, on its own, and the snapshot saved after it; anything
+// still too big is refused with ErrReadyTooBig and the group stops. A raft
+// snapshot message carries no entries, so that needs one Ready to batch a
+// snapshot with that many.
 func (s *Storage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error {
 	if snap != nil && raft.IsEmptySnap(snap) {
 		snap = nil
@@ -65,7 +68,12 @@ func (s *Storage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*r
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveLocked(snap, hs, entries, true)
+}
 
+// saveLocked is Save under s.mu. trimTail allows the one retry that
+// deletes a snapshot's stale tail ahead of it; see the ErrTxnTooBig case.
+func (s *Storage) saveLocked(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry, trimTail bool) error {
 	// The log's boundaries as they will be once this commits.
 	st := s.st
 	var (
@@ -176,8 +184,22 @@ func (s *Storage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*r
 	err := s.db.Update(func(txn *badger.Txn) error { return stage(txn.Set, txn.Delete) })
 	if errors.Is(err, badger.ErrTxnTooBig) {
 		if snap != nil {
+			n := snap.GetMetadata().GetIndex()
+			if trimTail && s.st.lastIndex > n {
+				// The stale tail above N alone can exceed a transaction,
+				// and refusing would meet the same tail on every retry of
+				// the same snapshot. It goes first, on its own, top down:
+				// raft restores only when its entry at N disagrees, so the
+				// tail is an abandoned history that can never commit, and
+				// any prefix of top-down deletes leaves a contiguous log
+				// ending at or above N. Then the snapshot, without it.
+				if err := s.deleteTailLocked(n); err != nil {
+					return err
+				}
+				return s.saveLocked(snap, hs, entries, false)
+			}
 			return fmt.Errorf("%w: group %d, snapshot at %d with %d entries",
-				ErrReadyTooBig, s.group, snap.GetMetadata().GetIndex(), len(entries))
+				ErrReadyTooBig, s.group, n, len(entries))
 		}
 		wb := s.db.NewWriteBatch()
 		defer wb.Cancel()
@@ -301,6 +323,23 @@ func (s *Storage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*
 	s.snap = snap
 	s.mu.Unlock()
 	return snap, nil
+}
+
+// deleteTailLocked removes the entries above n, from the top down, in as
+// many commits as they take, and moves lastIndex down with them.
+func (s *Storage) deleteTailLocked(n uint64) error {
+	wb := s.db.NewWriteBatch()
+	defer wb.Cancel()
+	for i := s.st.lastIndex; i > n; i-- {
+		if err := wb.Delete(EntryKey(s.group, i)); err != nil {
+			return err
+		}
+	}
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	s.st.lastIndex = n
+	return nil
 }
 
 // deleteEntries removes entry keys in [lo, hi].
