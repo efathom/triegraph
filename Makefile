@@ -72,11 +72,17 @@ all: build
 build:
 	$(GO) build ./...
 
+# An explicit per-package timeout rather than go test's 10-minute default:
+# test/cluster alone runs ~9.5 minutes under -race (599.4s measured on
+# 2026-12-05), so the default would fail CI on a slow runner rather than on
+# a wrong answer. 30 minutes still catches a hang.
+TESTTIMEOUT := 30m
+
 test:
-	$(GO) test ./...
+	$(GO) test -timeout $(TESTTIMEOUT) ./...
 
 race:
-	$(GO) test -race ./...
+	$(GO) test -race -timeout $(TESTTIMEOUT) ./...
 
 # The Python sidecar's own tests. Skipped, never failed, where uv is
 # absent: the Go tests that drive the sidecar do the same.
