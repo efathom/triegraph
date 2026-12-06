@@ -1,4 +1,4 @@
-//go:build chaos
+//go:build chaos || boltgate
 
 // Package chaos runs a triegraph cluster as real OS processes and breaks
 // it on purpose.
@@ -67,6 +67,9 @@ type NodeSpec struct {
 	ID       uint64
 	BindAddr string
 	HTTPAddr string
+	// BoltAddr is where a storage daemon started with --bolt serves Bolt
+	// (StartDaemons). Reserved for every node; unused by the others.
+	BoltAddr string
 	Dir      string
 }
 
@@ -104,6 +107,16 @@ type Supervisor struct {
 	// storeCount, on a PD supervisor, is how many storage nodes the
 	// cluster it serves has: the voter count its replica policy keeps.
 	storeCount int
+	// managed is the managed_store every node's config states. False for
+	// the Percolator bank, which has always run unmanaged; StartDaemons
+	// sets it, since a fresh multi-node directory refuses to start
+	// without an explicit setting.
+	managed bool
+	// placement, when set, is each partition's voters; otherwise every
+	// node is a voter of every partition.
+	placement map[uint32][]uint64
+	// env adds per-node environment variables (StartDaemons' crashpoints).
+	env func(id uint64) []string
 }
 
 // Exit is a process that ended without the harness killing it.
@@ -148,10 +161,18 @@ func (s *Supervisor) logTail(id uint64, n int) []string {
 var errNoSnapshot = errors.New("chaos: no worker wrote a balance snapshot")
 
 // BuildDaemon compiles cmd/triegraphd once per test binary.
-func BuildDaemon(t *testing.T) string {
+func BuildDaemon(t *testing.T) string { return BuildDaemonTags(t) }
+
+// BuildDaemonTags compiles cmd/triegraphd with build tags (crashpoints,
+// for a gate that stops a coordinator at an exact commit stage).
+func BuildDaemonTags(t *testing.T, tags ...string) string {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "triegraphd")
-	cmd := exec.Command("go", "build", "-o", out, "triegraph/cmd/triegraphd")
+	args := []string{"build", "-o", out}
+	if len(tags) > 0 {
+		args = append(args, "-tags", strings.Join(tags, ","))
+	}
+	cmd := exec.Command("go", append(args, "triegraph/cmd/triegraphd")...)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build triegraphd: %v\n%s", err, b)
 	}
@@ -207,9 +228,11 @@ func (s *Supervisor) makeSpec(t *testing.T, id uint64) NodeSpec {
 	// flakes the fix is a retry on startup, not a longer sleep.
 	bind, bl := reservePort(t)
 	httpA, hl := reservePort(t)
+	boltA, ol := reservePort(t)
 	_ = bl.Close()
 	_ = hl.Close()
-	return NodeSpec{ID: id, BindAddr: bind, HTTPAddr: httpA, Dir: dir}
+	_ = ol.Close()
+	return NodeSpec{ID: id, BindAddr: bind, HTTPAddr: httpA, BoltAddr: boltA, Dir: dir}
 }
 
 // writeConfig emits the JSON cluster.Config the daemon reads.
@@ -232,7 +255,11 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 	// not the code this harness exists to break.
 	parts := map[string]any{}
 	for p := 1; p <= s.partitions(); p++ {
-		parts[strconv.Itoa(p)] = map[string]any{"voters": voters}
+		pv := voters
+		if v, ok := s.placement[uint32(p)]; ok {
+			pv = v
+		}
+		parts[strconv.Itoa(p)] = map[string]any{"voters": pv}
 	}
 	cfg := map[string]any{
 		"node_id":    id,
@@ -247,7 +274,9 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 		// The bank runs on the Percolator keyspace over an unmanaged
 		// store, as it always has: explicit, so the managed default for a
 		// new directory (the workers link PD) does not change it.
-		"managed_store": false,
+		// StartDaemons' clusters are managed, and say so just as
+		// explicitly: a fresh multi-node directory refuses to guess.
+		"managed_store": s.managed,
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -281,6 +310,9 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	}
 	cmd := exec.Command(s.bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
+	if s.env != nil {
+		cmd.Env = append(os.Environ(), s.env(id)...)
+	}
 	// Its own process group, so a kill reaches this node and nothing else.
 	//
 	// The cost: if the TEST process dies abruptly its children survive,

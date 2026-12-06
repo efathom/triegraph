@@ -99,6 +99,8 @@ vet:
 	$(GO) vet $(VETSTRICT)
 	$(GO) vet -unreachable=false $(VETLAX)
 	$(GO) vet -tags chaos ./test/chaos/...
+	$(GO) vet -tags boltgate ./test/bolt/ ./test/chaos/
+	$(GO) vet -tags crashpoints ./internal/txn/
 
 # Generated code is excluded; everything hand-written must be gofmt-clean.
 # `gofmt -l` prints offending files and exits 0, so the exit status has to
@@ -205,6 +207,14 @@ grammar:
 .PHONY: chaos
 chaos:
 	$(GO) test -count=1 -tags chaos ./test/chaos/ -v -timeout 45m
+
+# bolt-gate is the M5-1 gate: the official Neo4j Go driver against a
+# three-node managed cluster (test/bolt). NOT part of `ci`: it
+# starts clusters in-process and as real daemons (the kill-mid-commit tests
+# build triegraphd with the crashpoints tag), about two minutes.
+.PHONY: bolt-gate
+bolt-gate:
+	$(GO) test -count=1 -tags boltgate ./test/bolt/ -v -timeout 20m
 
 drift-check: proto
 	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \

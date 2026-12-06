@@ -433,6 +433,9 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("%w: commit timestamp: %w", ErrAborted, err)
 	}
 
+	if commitStage != nil {
+		commitStage(StageBeforePrimary, len(writes))
+	}
 	if err := t.commitPrimary(ctx, order[0], commitTS); err != nil {
 		if IsRejection(err) {
 			// Refused, so not committed: ErrNoLock is a resolver having
@@ -443,6 +446,9 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 			t.rollbackShares(ctx, order)
 		}
 		return 0, err
+	}
+	if commitStage != nil {
+		commitStage(StageAfterPrimary, len(writes))
 	}
 	t.commitSecondaries(ctx, order[1:], commitTS)
 	return commitTS, nil
