@@ -74,6 +74,9 @@ type ClusterTx struct {
 	ctx     context.Context
 	results []*opResult
 	counted map[uint32]map[uint16]bool
+	// matched holds the partitions whose range at startTS this
+	// transaction has found to be the directory's (see matchTopology).
+	matched map[uint32]bool
 	done    bool
 	// finishing is set while finish drains open results, so a second
 	// Commit or Rollback cannot start alongside it.
@@ -124,6 +127,7 @@ func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, e
 		gate:  newSettler(start, d.cn.Settle),
 		local: local, release: release, ctx: ctx,
 		counted: map[uint32]map[uint16]bool{},
+		matched: map[uint32]bool{},
 	}
 	t.w = &txWrites{s: t, cat: d.base.cat, live: t.live}
 	// Each written partition's commit lands the names of the labels, edge
@@ -479,6 +483,86 @@ func (t *ClusterTx) hosted(pid uint32) (bool, error) {
 	return true, nil
 }
 
+// matchTopology refuses to read pid by a directory that disagrees with
+// the range pid held at startTS.
+//
+// The directory is PD's and lags the stores: a split or merge applies on
+// the replicas first, PD hears of it from the partition leader's next
+// heartbeat, and every node serves its cached copy (DirectoryTTL, and up
+// to MaxDirectoryAge while a refresh runs in the background) meanwhile. A
+// transaction that starts after a split but routes by a directory from
+// before it reads the parent at startTS, finds the moved vertices
+// tombstoned there by the split, and never asks the child, which is not
+// in its directory. Nothing fails; the vertices are simply not there. A
+// label scan came back short by a whole partition's accounts that way, and
+// a seek by id matched nothing.
+//
+// So the first read of each partition compares the partition's own range
+// record at startTS -- versioned, and on a replica settled at startTS --
+// with the directory's range for it. Equal: the directory routes this
+// snapshot exactly for that partition, and a scan over every partition the
+// directory lists, each matching, covers the keyspace once. Different: the
+// directory is from another topology than the snapshot's, so the read is
+// refused as transient and the cached directory invalidated; the client's
+// retry starts afresh with a directory fetched from PD. That includes the
+// rare directory NEWER than the snapshot (a split between the two),
+// where reading by it would be right for some rows and not others; its
+// retry simply starts after the split. A partition with no record at
+// startTS -- born after it, or never given one -- is not judged.
+func (t *ClusterTx) matchTopology(pid uint32, local bool) error {
+	t.mu.Lock()
+	done := t.matched[pid]
+	t.mu.Unlock()
+	if done {
+		return nil
+	}
+	want, ok := t.dir.Partitions[pid]
+	if !ok {
+		return fmt.Errorf("server: partition %d is not in the directory", pid)
+	}
+	key := kv.PartitionRangeKey(pid)
+	var (
+		v     []byte
+		found bool
+	)
+	if local {
+		b, err := t.local.Get(key)
+		switch {
+		case errors.Is(err, kv.ErrNotFound):
+		case err != nil:
+			return err
+		default:
+			v, found = b, true
+		}
+	} else {
+		resp, err := t.readRows(pid, &rpc.ReadRowsRequest{Pid: pid, ReadTs: t.startTS, Keys: [][]byte{key}})
+		if err != nil {
+			return err
+		}
+		for _, r := range resp.GetRows() {
+			if bytes.Equal(r.GetKey(), key) {
+				v, found = r.GetValue(), true
+			}
+		}
+	}
+	if found {
+		if len(v) < 16 {
+			return fmt.Errorf("server: partition %d range record is %d bytes", pid, len(v))
+		}
+		held := kv.VIDRange{Lo: binary.BigEndian.Uint64(v[0:8]), Hi: binary.BigEndian.Uint64(v[8:16])}
+		if held != want.Range {
+			t.d.pc.InvalidateDirectory()
+			return fmt.Errorf("%w: partition %d held [%d,%d) at the transaction's start, "+
+				"its directory says [%d,%d): the directory is from another topology",
+				exec.ErrTransient, pid, held.Lo, held.Hi, want.Range.Lo, want.Range.Hi)
+		}
+	}
+	t.mu.Lock()
+	t.matched[pid] = true
+	t.mu.Unlock()
+	return nil
+}
+
 func (t *ClusterTx) get(key []byte) ([]byte, error) {
 	if len(key) < kv.PIDLen {
 		return nil, fmt.Errorf("server: key %x names no partition", key)
@@ -486,6 +570,9 @@ func (t *ClusterTx) get(key []byte) ([]byte, error) {
 	pid := pidOf(key)
 	local, err := t.hosted(pid)
 	if err != nil {
+		return nil, err
+	}
+	if err := t.matchTopology(pid, local); err != nil {
 		return nil, err
 	}
 	if local {
@@ -516,6 +603,9 @@ func (t *ClusterTx) scan(prefix []byte, fn func(k, v []byte) error) error {
 	pid := pidOf(prefix)
 	local, err := t.hosted(pid)
 	if err != nil {
+		return err
+	}
+	if err := t.matchTopology(pid, local); err != nil {
 		return err
 	}
 	if local {

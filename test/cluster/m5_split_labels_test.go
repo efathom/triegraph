@@ -1,0 +1,312 @@
+package clustertest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"testing"
+	"time"
+
+	"triegraph/internal/exec"
+	"triegraph/internal/kv"
+	"triegraph/internal/server"
+)
+
+// The Cypher bank's loss, without the nemesis: accounts created by Cypher
+// on a managed store, a split that gives some of them to a new partition,
+// and a merge that takes them back. After each, every account must still
+// be found by a label scan and by its external id, holding what was
+// written to it.
+
+func splitLabelsCluster(t *testing.T) (*Cluster, *PDCluster) {
+	t.Helper()
+	ranges := []kv.VIDRange{{Lo: 0, Hi: 256}, {Lo: 256, Hi: ^uint64(0)}}
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapRanges(ranges, nil)); err != nil {
+		t.Fatal(err)
+	}
+	c := Start(t, 3, 2, WithManagedStore(), WithPD(p), WithRanges(ranges))
+	return c, p
+}
+
+// reportTopology heartbeats every node until PD's directory lists want.
+func reportTopology(t *testing.T, c *Cluster, p *PDCluster, want ...uint32) {
+	t.Helper()
+	slices.Sort(want)
+	Eventually(t, fmt.Sprintf("PD's directory to list partitions %v", want), func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, n := range c.Nodes() {
+			_ = n.ReportToPD(ctx, p.Client())
+		}
+		p.Client().InvalidateDirectory()
+		dir, err := p.Client().Directory(ctx)
+		if err != nil {
+			return false
+		}
+		var got []uint32
+		for pid, pm := range dir.Partitions {
+			if !pm.Range.Empty() {
+				got = append(got, pid)
+			}
+		}
+		slices.Sort(got)
+		return slices.Equal(got, want)
+	})
+}
+
+func bankTx(t *testing.T, c *Cluster, p *PDCluster, node uint64) *server.ClusterTx {
+	t.Helper()
+	d, err := server.NewDistributed(c.Node(node), p.Client(), server.DistributedOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := d.BeginTx(testCtx(t))
+	if err != nil {
+		t.Fatalf("begin on node %d: %v", node, err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	return tx
+}
+
+// accountsByScan reads every account with a label scan, in a transaction
+// and through the read-only engine, and fails unless both agree.
+func accountsByScan(t *testing.T, c *Cluster, p *PDCluster) map[int64]int64 {
+	t.Helper()
+	tx := bankTx(t, c, p, 1)
+	rows := txRun(t, tx, "MATCH (a:Account) RETURN a.id, a.balance", nil)
+	_ = tx.Rollback(testCtx(t))
+	out := map[int64]int64{}
+	for _, r := range rows {
+		id, _ := r[0].(int64)
+		bal, _ := r[1].(int64)
+		out[id] = bal
+	}
+	ro := c.Query(t, p, 1, false, "MATCH (a:Account) RETURN a.id")
+	if len(ro) != len(out) {
+		t.Errorf("the read-only engine's label scan found %d accounts, the transaction's %d", len(ro), len(out))
+	}
+	return out
+}
+
+func accountByID(t *testing.T, c *Cluster, p *PDCluster, id int64) (int64, bool) {
+	t.Helper()
+	tx := bankTx(t, c, p, 1)
+	defer func() { _ = tx.Rollback(testCtx(t)) }()
+	rows := txRun(t, tx, "MATCH (a:Account {id: $id}) RETURN a.balance", map[string]any{"id": id})
+	if len(rows) != 1 {
+		return 0, false
+	}
+	bal, _ := rows[0][0].(int64)
+	return bal, true
+}
+
+func checkAccounts(t *testing.T, c *Cluster, p *PDCluster, when string, want map[int64]int64) {
+	t.Helper()
+	got := accountsByScan(t, c, p)
+	var missing []int64
+	for id, bal := range want {
+		g, ok := got[id]
+		if !ok {
+			missing = append(missing, id)
+			continue
+		}
+		if g != bal {
+			t.Errorf("%s: account %d holds %d by the label scan, want %d", when, id, g, bal)
+		}
+	}
+	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+	if len(missing) > 0 {
+		t.Errorf("%s: the label scan does not find accounts %v (%d of %d found)",
+			when, missing, len(got), len(want))
+	}
+	for id, bal := range want {
+		g, ok := accountByID(t, c, p, id)
+		if !ok {
+			t.Errorf("%s: account %d not found by its id", when, id)
+		} else if g != bal {
+			t.Errorf("%s: account %d holds %d by its id, want %d", when, id, g, bal)
+		}
+	}
+}
+
+// accountVIDs reads each account's vertex id from partition 1's label
+// index (the accounts are created there).
+func accountVIDs(t *testing.T, c *Cluster) []uint64 {
+	t.Helper()
+	var vids []uint64
+	if err := c.Node(1).Store().ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(kv.PartitionTagPrefix(1, kv.TagVertexStub), func(k, _ []byte) error {
+			vid, _ := kv.OwnerVID(k)
+			vids = append(vids, vid)
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return vids
+}
+
+func TestM5CypherAccountsSurviveASplitAndAMerge(t *testing.T) {
+	c, p := splitLabelsCluster(t)
+	const accounts = 16
+	want := map[int64]int64{}
+	for i := range int64(accounts) {
+		tx := bankTx(t, c, p, 1)
+		txRun(t, tx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b",
+			map[string]any{"id": i, "b": int64(1000)})
+		if err := tx.Commit(testCtx(t)); err != nil {
+			t.Fatalf("create account %d: %v", i, err)
+		}
+		want[i] = 1000
+	}
+	checkAccounts(t, c, p, "before the split", want)
+
+	vids := accountVIDs(t, c)
+	if len(vids) != accounts {
+		t.Fatalf("partition 1 holds %d vertices, want %d", len(vids), accounts)
+	}
+	slices.Sort(vids)
+	at := vids[accounts/2]
+	c.SplitPartition(t, 1, 3, at)
+	reportTopology(t, c, p, 1, 2, 3)
+	checkAccounts(t, c, p, fmt.Sprintf("after the split at %d", at), want)
+
+	// Transfers on both sides of the cut, by id.
+	transfer := func(from, to, amount int64) {
+		t.Helper()
+		tx := bankTx(t, c, p, 1)
+		rows := txRun(t, tx, "MATCH (a:Account {id: $from}), (b:Account {id: $to}) "+
+			"SET a.balance = a.balance - $amount, b.balance = b.balance + $amount "+
+			"RETURN a.balance, b.balance",
+			map[string]any{"from": from, "to": to, "amount": amount})
+		if len(rows) != 1 {
+			t.Fatalf("transfer %d->%d matched %d rows", from, to, len(rows))
+		}
+		if err := tx.Commit(testCtx(t)); err != nil {
+			t.Fatalf("transfer %d->%d: %v", from, to, err)
+		}
+		want[from] -= amount
+		want[to] += amount
+	}
+	transfer(0, accounts-1, 7)
+	transfer(accounts-2, 1, 5)
+	transfer(accounts-3, accounts-4, 3)
+	checkAccounts(t, c, p, "after transfers across the split", want)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := c.Leader(1).Merge(ctx, 1, 3); err != nil {
+		t.Fatalf("merge partition 3 into 1: %v", err)
+	}
+	reportTopology(t, c, p, 1, 2)
+	checkAccounts(t, c, p, "after the merge", want)
+	transfer(accounts-1, 2, 11)
+	checkAccounts(t, c, p, "after a transfer after the merge", want)
+}
+
+// The external-id dictionary is kept with each vertex's partition. A
+// split hands half the accounts to a new partition and a merge then
+// retires the partition that CREATED them, as the donor: every account,
+// on both sides of the cut, must still be found by its id.
+func TestM5CypherAccountsSurviveTheirCreatorMergingAway(t *testing.T) {
+	c, p := splitLabelsCluster(t)
+	const accounts = 16
+	want := map[int64]int64{}
+	for i := range int64(accounts) {
+		tx := bankTx(t, c, p, 1)
+		txRun(t, tx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b",
+			map[string]any{"id": i, "b": int64(1000)})
+		if err := tx.Commit(testCtx(t)); err != nil {
+			t.Fatalf("create account %d: %v", i, err)
+		}
+		want[i] = 1000
+	}
+	vids := accountVIDs(t, c)
+	slices.Sort(vids)
+	at := vids[accounts/2]
+	c.SplitPartition(t, 1, 3, at)
+	reportTopology(t, c, p, 1, 2, 3)
+	checkAccounts(t, c, p, fmt.Sprintf("after the split at %d", at), want)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c.WaitForLeader(t, 3)
+	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+		t.Fatalf("merge partition 1 into 3: %v", err)
+	}
+	reportTopology(t, c, p, 2, 3)
+	checkAccounts(t, c, p, "after the creator merged away", want)
+}
+
+// driverRun runs q in fresh transactions on node 1 as the Neo4j driver
+// does: a transient error is retried with a new transaction, anything
+// else fails the test.
+func driverRun(t *testing.T, c *Cluster, p *PDCluster, q string, params map[string]any) [][]any {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		tx := bankTx(t, c, p, 1)
+		rows, err := txTry(tx, q, params)
+		_ = tx.Rollback(testCtx(t))
+		if err == nil {
+			return rows
+		}
+		if !errors.Is(err, exec.ErrTransient) || time.Now().After(deadline) {
+			t.Fatalf("%s: %v", q, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Run 2's loss: a reader whose directory predates a split. The split has
+// applied on every replica, but PD hears of it only from the new
+// partition's leader's next heartbeat, and a node serves its cached
+// directory meanwhile. A read at a timestamp after the split, routed by
+// the directory from before it, finds the moved vertices tombstoned in the
+// parent and never asks the child. It must not answer short: the reader
+// retries (a transient error) until its directory knows the child.
+func TestM5AReadRoutedByADirectoryOlderThanItsSnapshotIsNotShort(t *testing.T) {
+	c, p := splitLabelsCluster(t)
+	const accounts = 16
+	for i := range int64(accounts) {
+		tx := bankTx(t, c, p, 1)
+		txRun(t, tx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b",
+			map[string]any{"id": i, "b": int64(1000)})
+		if err := tx.Commit(testCtx(t)); err != nil {
+			t.Fatalf("create account %d: %v", i, err)
+		}
+	}
+	vids := accountVIDs(t, c)
+	slices.Sort(vids)
+	// The node's directory is cached now, from before the split.
+	if rows := driverRun(t, c, p, "MATCH (a:Account) RETURN a.id", nil); len(rows) != accounts {
+		t.Fatalf("before the split the scan found %d accounts, want %d", len(rows), accounts)
+	}
+	c.SplitPartition(t, 1, 3, vids[accounts/2])
+	// PD hears of it a little later, as from a heartbeat.
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		time.Sleep(2 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, n := range c.Nodes() {
+			_ = n.ReportToPD(ctx, p.Client())
+		}
+	}()
+	defer func() { <-reported }()
+
+	if rows := driverRun(t, c, p, "MATCH (a:Account) RETURN a.id", nil); len(rows) != accounts {
+		t.Errorf("after the split the scan found %d accounts, want %d: a short read", len(rows), accounts)
+	}
+	moved := int64(accounts - 1) // created last, so above the cut
+	if rows := driverRun(t, c, p, "MATCH (a:Account {id: $id}) RETURN a.balance",
+		map[string]any{"id": moved}); len(rows) != 1 {
+		t.Errorf("after the split account %d was found %d times by its id, want once", moved, len(rows))
+	}
+}
