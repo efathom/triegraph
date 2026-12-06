@@ -94,7 +94,10 @@ func (t *fakeTx) lock() func() {
 func (t *fakeTx) Run(_ context.Context, q string, _ map[string]any) (Result, error) {
 	defer t.lock()()
 	t.runs = append(t.runs, q)
-	if t.ex.err != nil || q == "BAD" {
+	if t.ex.err != nil {
+		return nil, t.ex.err
+	}
+	if q == "BAD" {
 		return nil, errors.New("cypher: bad query")
 	}
 	return newRows(), nil
@@ -642,6 +645,22 @@ func TestConflictMapsToATransientError(t *testing.T) {
 	expectSig(t, c, sigSUCCESS)
 }
 
+// DELETE of a node that still has relationships fails the statement as
+// Neo4j fails it: a ClientError (the client's mistake, never retried), not
+// the DatabaseError the M5-1 driver gate found it reported as.
+func TestDeletingAConnectedNodeIsAConstraintViolation(t *testing.T) {
+	c, done := hello(t, fakeExec{err: fmt.Errorf("server: statement: %w", exec.ErrVertexHasEdges)})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "MATCH (n) DELETE n", map[string]any{}, map[string]any{})
+	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.ClientError.Schema.ConstraintValidationFailed" {
+		t.Errorf("RUN FAILURE = %v", m)
+	}
+	writeMsg(t, c, sigRESET)
+	expectSig(t, c, sigSUCCESS)
+}
+
 // classify maps each transaction error to the code that tells a driver
 // whether to retry.
 func TestClassifyMapsTransactionErrors(t *testing.T) {
@@ -664,7 +683,14 @@ func TestClassifyMapsTransactionErrors(t *testing.T) {
 		{wrap(exec.ErrTxnTooLarge), "Neo.ClientError.General.TransactionOutOfMemoryError"},
 		{wrap(exec.ErrWritesUnsupported), "Neo.ClientError.Statement.NotSupported"},
 		{wrap(exec.ErrReadOnly), "Neo.ClientError.Statement.AccessMode"},
+		{wrap(exec.ErrVertexHasEdges), "Neo.ClientError.Schema.ConstraintValidationFailed"},
 		{errors.New("cypher: unexpected token"), "Neo.ClientError.Statement.SyntaxError"},
+		// The parser's own errors (cypher.Error) carry no "cypher:" prefix:
+		// both kinds are the statement's fault, never a database error.
+		{fmt.Errorf("server: %w", errors.New("syntax error at 1:7: mismatched input")),
+			"Neo.ClientError.Statement.SyntaxError"},
+		{errors.New("unsupported feature at 1:41: pattern comprehensions are not in the M1 surface (v1)"),
+			"Neo.ClientError.Statement.SyntaxError"},
 		{errors.New("plan: unknown variable"), "Neo.ClientError.Statement.SemanticError"},
 		{errors.New("disk on fire"), "Neo.DatabaseError.Statement.ExecutionFailed"},
 	}

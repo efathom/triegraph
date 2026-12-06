@@ -339,7 +339,15 @@ func classify(err error) string {
 		return "Neo.ClientError.Statement.NotSupported"
 	case errors.Is(err, exec.ErrReadOnly):
 		return "Neo.ClientError.Statement.AccessMode"
-	case strings.Contains(msg, "cypher:"):
+	case errors.Is(err, exec.ErrVertexHasEdges):
+		// Neo4j's own code for DELETE of a node that still has
+		// relationships: the client's mistake, which no retry fixes.
+		return "Neo.ClientError.Schema.ConstraintValidationFailed"
+	case strings.Contains(msg, "cypher:"),
+		// cypher.Error, matched by its text: importing the parser here
+		// would pull the generated code into this package's vet pass.
+		strings.Contains(msg, "syntax error at "),
+		strings.Contains(msg, "unsupported feature at "):
 		return "Neo.ClientError.Statement.SyntaxError"
 	case strings.Contains(msg, "plan:"):
 		return "Neo.ClientError.Statement.SemanticError"
