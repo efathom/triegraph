@@ -411,3 +411,76 @@ func TestM5DistributedRunAfterAnUnreportedSplitIsNotShortManaged(t *testing.T) {
 func TestM5DistributedRunAfterAnUnreportedSplitIsNotShortUnmanaged(t *testing.T) {
 	testDistributedRunAfterAnUnreportedSplit(t, false)
 }
+
+// An unmanaged store has no snapshot to pin the topology to, so
+// Distributed.Run checks the directory again after the last row: a split
+// that lands after the query compiled and before it drained must end the
+// result in a transient error (the client retries with a fresh directory),
+// not in a success whose rows were routed by a directory from another
+// topology.
+func TestM5AnUnmanagedRunRefusesASplitDuringTheQuery(t *testing.T) {
+	ranges := []kv.VIDRange{{Lo: 0, Hi: 256}, {Lo: 256, Hi: ^uint64(0)}}
+	p := StartPD(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := p.Client().Bootstrap(ctx, bootstrapRanges(ranges, nil)); err != nil {
+		t.Fatal(err)
+	}
+	c := Start(t, 3, 2, WithPD(p), WithRanges(ranges))
+	var label uint16
+	for _, nd := range c.Nodes() {
+		cat, err := catalog.Open(nd.Store(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if label, err = cat.EnsureLabel("Account"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n = 16
+	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
+		for v := uint64(10); v < 10+n; v++ {
+			if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Caches the directory and proves the query runs clean without a split.
+	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
+		t.Fatalf("before the split the scan found %d vertices, want %d", len(rows), n)
+	}
+
+	d, err := server.NewDistributed(c.Node(1), p.Client(), server.DistributedOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.Run(ctx, "MATCH (a:Account) RETURN a", nil)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	defer res.Close()
+	if !res.Next() {
+		t.Fatalf("no first row: %v", res.Err())
+	}
+	// Compiled, first row out: the topology changes now, and PD is not told.
+	// A split publishes the child before it narrows the parent, so wait for
+	// the parent's record too: that is what the post-check compares.
+	at := uint64(10 + n/2)
+	c.SplitPartition(t, 1, 3, at)
+	Eventually(t, "partition 1 narrowed on every replica", func() bool {
+		for _, nd := range c.Nodes() {
+			if r, err := nd.Range(1); err != nil || r.Hi != at {
+				return false
+			}
+		}
+		return true
+	})
+	for res.Next() {
+	}
+	if err := res.Err(); !errors.Is(err, exec.ErrTransient) {
+		t.Fatalf("a query during which its partition split ended with %v, want exec.ErrTransient", err)
+	}
+}
