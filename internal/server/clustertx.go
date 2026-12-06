@@ -10,11 +10,13 @@ import (
 	"sort"
 	"sync"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/catalog"
+	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
 	"triegraph/internal/index"
 	"triegraph/internal/kv"
@@ -630,20 +632,23 @@ func (t *ClusterTx) route(vid uint64) (uint32, error) {
 }
 
 // allocate takes a fresh id from the base partition's vertex counter, in
-// its range: its own committed write, outside the transaction.
+// its recorded range: its own committed write, outside the transaction.
 func (t *ClusterTx) allocate() (uint64, error) {
-	pid := t.d.base.pid
-	r, err := t.d.cn.Range(pid)
-	if err != nil {
-		return 0, err
+	id, err := t.d.cn.NextVertexID(t.context(), t.d.base.pid)
+	return id, allocError(err)
+}
+
+// allocError classifies a failed id allocation. Two failures are passing
+// states of the cluster, not of the statement, and the client is told it
+// may retry rather than handed a database error no driver retries: a
+// proposal dropped for want of a leader (an election under way) appended
+// nothing, and a partition that has not adopted its range from PD yet
+// does so on its next heartbeat. An id is outside the transaction anyway.
+func allocError(err error) error {
+	if errors.Is(err, raft.ErrProposalDropped) || errors.Is(err, cluster.ErrNoRange) {
+		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
 	}
-	var id uint64
-	err = t.d.cn.Write(t.context(), pid, func(x *kv.Txn) error {
-		var err error
-		id, err = x.NextVertexIDIn(pid, r)
-		return err
-	})
-	return id, err
+	return err
 }
 
 func (t *ClusterTx) newVertex() (uint32, uint64, error) {

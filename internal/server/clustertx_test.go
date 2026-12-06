@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
 	"triegraph/internal/txn"
 )
@@ -61,5 +63,24 @@ func TestARemoteReadPastTheDiscardIsTransient(t *testing.T) {
 	}
 	if !errors.Is(commitError(fmt.Errorf("%w: partition 1: reset", txn.ErrAborted)), exec.ErrTransient) {
 		t.Error("an aborted commit is not transient")
+	}
+}
+
+// A vertex id the transaction could not allocate because its partition had
+// no leader to take the proposal (an election under way) is transient: the
+// statement is retryable as it stands. The M5-1 driver gate found the first
+// CREATE after a cluster started reported as a DatabaseError, which no
+// driver retries.
+func TestADroppedIDAllocationIsTransient(t *testing.T) {
+	err := allocError(fmt.Errorf("cluster: write: %w", raft.ErrProposalDropped))
+	if !errors.Is(err, exec.ErrTransient) {
+		t.Errorf("a dropped allocation = %v, want exec.ErrTransient", err)
+	}
+	if err := allocError(fmt.Errorf("w: %w: partition 2", cluster.ErrNoRange)); !errors.Is(err, exec.ErrTransient) {
+		t.Errorf("an allocation before the range is adopted = %v, want exec.ErrTransient", err)
+	}
+	other := errors.New("kv: range exhausted")
+	if err := allocError(other); errors.Is(err, exec.ErrTransient) {
+		t.Errorf("any other allocation failure = %v, want it unchanged", err)
 	}
 }

@@ -27,18 +27,38 @@ const ReadBarrierTimeout = 5 * time.Second
 // It reads the partition's own range record rather than taking a range from
 // the caller: the caller would have to get it from PD, and a stale range
 // there produces a vid in the wrong partition — the exact failure this
-// exists to prevent. The range record is written by split and is the
-// partition's own account of what it owns.
+// exists to prevent. The range record is written by adoption, split and
+// merge, and is the partition's own account of what it owns.
+//
+// Read inside the write, so the record is one of the batch's checked reads:
+// a split or merge applying between this replica's simulation and the
+// entry's apply conflicts the allocation and it is re-run against the new
+// range. And on a cluster of more than one partition, a partition with NO
+// record yet is refused (ErrNoRange): it has not adopted its range from PD,
+// and "holds everything" would hand out ids from the bottom of the keyspace
+// that belong to another partition, which allocates the same ids itself.
+// Adoption follows on the next heartbeat.
 func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
-	r, err := n.Range(pid)
-	if err != nil {
-		return 0, err
-	}
 	var vid uint64
-	err = n.Write(ctx, pid, func(x *kv.Txn) error {
-		v, e := x.NextVertexIDIn(pid, r)
-		vid = v
-		return e
+	err := n.Write(ctx, pid, func(x *kv.Txn) error {
+		r := kv.FullRange()
+		v, err := x.Get(kv.PartitionRangeKey(pid))
+		switch {
+		case errors.Is(err, kv.ErrNotFound):
+			if len(n.cfg.Partitions) > 1 {
+				return fmt.Errorf("%w: partition %d", ErrNoRange, pid)
+			}
+			// The cluster's only partition owns everything until a split
+			// records both halves.
+		case err != nil:
+			return err
+		case len(v) != 16 && len(v) != 24:
+			return fmt.Errorf("cluster: partition %d range record is %d bytes, want 16 or 24", pid, len(v))
+		default:
+			r = kv.VIDRange{Lo: binary.BigEndian.Uint64(v[0:8]), Hi: binary.BigEndian.Uint64(v[8:16])}
+		}
+		vid, err = x.NextVertexIDIn(pid, r)
+		return err
 	})
 	return vid, err
 }

@@ -129,3 +129,39 @@ func TestRangeSurvivesRestart(t *testing.T) {
 		t.Errorf("range after restart = %+v, want %+v", got, want)
 	}
 }
+
+// A vertex id is allocated only inside the partition's RECORDED range. A
+// partition that has not adopted its range from PD yet "holds everything",
+// and allocating from that hands out ids from the bottom of the keyspace
+// that belong to another partition -- which then allocates the same ids
+// itself. The M5-1 driver gate found exactly that: a Cypher CREATE in the
+// first seconds of a cluster gave a vertex the id of another partition's
+// vertex, and a later DETACH DELETE of the one took the other with it.
+//
+// A node of a ONE-partition cluster is exempt: that partition owns the
+// whole keyspace until a split, which records both halves.
+func TestNoVertexIDBeforeTheRangeIsRecorded(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := singleNode(t).NextVertexID(ctx, 1); err != nil {
+		t.Fatalf("a one-partition cluster's id with no range record: %v", err)
+	}
+
+	n := newNode(t, func(c *Config) {
+		c.Partitions[2] = Partition{Voters: []uint64{1}}
+	})
+	if _, err := n.NextVertexID(ctx, 1); !errors.Is(err, ErrNoRange) {
+		t.Fatalf("an id before the range is recorded = %v, want ErrNoRange", err)
+	}
+	r := kv.VIDRange{Lo: 1000, Hi: 2000}
+	if err := n.SetRange(ctx, 1, r); err != nil {
+		t.Fatal(err)
+	}
+	vid, err := n.NextVertexID(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Contains(vid) {
+		t.Errorf("allocated vid %d outside the recorded range [%d,%d)", vid, r.Lo, r.Hi)
+	}
+}
