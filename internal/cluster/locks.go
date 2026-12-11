@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -167,15 +168,12 @@ func (ix *lockIndex) count(pid uint32) int {
 // inRange reports whether pid holds a direct lock on a row owned by a
 // vertex in [lo, hi): a row a split at lo would move.
 //
-// It cannot see a lock on an external-id entry (tag 0x0A): OwnerVID finds
-// no vertex in that key, because the vertex is in the staged value. That is
-// safe only because of an invariant the writers keep (internal/server
-// txwrites.go): every ext-id write is buffered with a write to a row OF THE
-// SAME VERTEX in the same partition, in the same transaction -- the stub
-// on CREATE and DELETE, the id property on SET n.id, a label-index row on
-// a label change -- so a lock that would move is always among the locks
-// this sees. A writer that changed an ext-id entry alone would break that,
-// and its lock would stay behind in the parent when the entry moved.
+// An external-id entry (tag 0x0A) belongs to a vertex its key does not
+// name: the staged value does. The writers lock a row of that vertex
+// itself in the same transaction (internal/server txwrites.go), but the
+// two need not be released together -- a resolver that rolls back only a
+// primary releases one key -- so the entry's own lock counts. One whose
+// vertex cannot be told, a delete, counts wherever the split is.
 func (ix *lockIndex) inRange(pid uint32, lo, hi uint64) bool {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -183,8 +181,15 @@ func (ix *lockIndex) inRange(pid uint32, lo, hi uint64) bool {
 	if !ok {
 		return false
 	}
-	for k := range p.byKey {
-		if vid, ok := kv.OwnerVID([]byte(k)); ok && vid >= lo && vid < hi {
+	for k, l := range p.byKey {
+		vid, ok := kv.OwnerVID([]byte(k))
+		if !ok && len(k) > kv.PIDLen && kv.Tag(k[kv.PIDLen]) == kv.TagExtID {
+			if len(l.Value) != 8 {
+				return true
+			}
+			vid, ok = binary.BigEndian.Uint64(l.Value), true
+		}
+		if ok && vid >= lo && vid < hi {
 			return true
 		}
 	}

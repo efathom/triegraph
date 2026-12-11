@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -121,7 +122,7 @@ const settleProbe = 100 * time.Millisecond
 //
 // A lock with start <= ts holds it back. Once its TTL has run out the
 // coordinator is presumed gone, and the lock is resolved from its primary
-// (resolveDirectLock). While the TTL runs the coordinator may still
+// (resolveDirectLocks). While the TTL runs the coordinator may still
 // commit, and the wait is for that -- but every settleProbe the primary is
 // asked anyway, and a decided transaction's lock is finished at once:
 // acting on a recorded decision needs no expiry, only deciding does.
@@ -142,15 +143,17 @@ func (n *Node) settleLocks(ctx context.Context, pid uint32, ts uint64) error {
 		if probe {
 			lastProbe = time.Now()
 		}
-		for _, h := range n.HeldLocks(pid) {
-			if h.Lock.StartTS > ts {
+		for _, h := range n.heldTransactions(pid) {
+			if h.lock.StartTS > ts {
 				continue
 			}
-			expired := h.Lock.Expired(now)
-			if !expired && !probe {
+			// An expired lock is resolved at once; after a failure, at the
+			// probe's pace.
+			expired := h.lock.Expired(now)
+			if !probe && (!expired || lastErr != nil) {
 				continue
 			}
-			if err := resolveDirectLock(ctx, r, pid, h, expired); err != nil {
+			if err := resolveDirectLocks(ctx, r, pid, h, expired); err != nil {
 				lastErr = err
 			}
 		}
@@ -170,19 +173,47 @@ func (n *Node) settleLocks(ctx context.Context, pid uint32, ts uint64) error {
 	}
 }
 
-// resolveDirectLock finishes a direct lock on pid from its transaction's
-// decision, read from the primary: committed rolls the key forward at the
-// recorded commit timestamp, rolled back removes it. An undecided
-// transaction is left alone unless the lock has expired; then it is
+// heldTransaction is the direct locks one transaction holds on a
+// partition: the keys, and one of the locks, for what they all share.
+type heldTransaction struct {
+	lock    txn.Lock
+	keys    [][]byte
+	primary bool // the transaction's primary is among the keys
+}
+
+// heldTransactions is pid's held locks, by transaction.
+func (n *Node) heldTransactions(pid uint32) []*heldTransaction {
+	var out []*heldTransaction
+	byStart := map[uint64]*heldTransaction{}
+	for _, h := range n.HeldLocks(pid) {
+		t, ok := byStart[h.Lock.StartTS]
+		if !ok {
+			t = &heldTransaction{lock: h.Lock}
+			byStart[h.Lock.StartTS] = t
+			out = append(out, t)
+		}
+		t.keys = append(t.keys, h.Key)
+		t.primary = t.primary || h.Lock.IsPrimary(h.Key)
+	}
+	return out
+}
+
+// resolveDirectLocks finishes the locks a transaction holds on pid from
+// its decision, read from the primary: committed rolls the keys forward at
+// the recorded commit timestamp, rolled back removes them. An undecided
+// transaction is left alone unless its locks have expired; then it is
 // rolled back at its PRIMARY first -- the record
 // that makes the abort final, and that its coordinator's commit then
 // cannot get past -- and the decision re-read: the rollback is refused
-// when the primary committed meanwhile. A step that finds the lock already
-// gone (ErrNoLock) has nothing left to do.
-func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock, expired bool) error {
-	l := h.Lock
-	keys := [][]byte{h.Key}
-	isPrimary := l.IsPrimary(h.Key)
+// when the primary committed meanwhile. A step that finds a lock already
+// gone (ErrNoLock) has nothing left to do: another finished them.
+//
+// All of them in ONE command, as the coordinator's own commit is. A
+// vertex's rows are locked together so that a split sees, from any one of
+// them, that the vertex may not move yet (lockIndex.inRange); finishing
+// them a key at a time would leave some held alone.
+func resolveDirectLocks(ctx context.Context, r *TxnRouter, pid uint32, h *heldTransaction, expired bool) error {
+	l := h.lock
 	// Three rounds suffice: an undecided transaction is decided by the
 	// first, and the second acts on the decision.
 	for range 3 {
@@ -192,13 +223,13 @@ func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock
 		}
 		switch st {
 		case txn.StatusCommitted:
-			err := r.DirectCommit(ctx, pid, keys, isPrimary, l.StartTS, commitTS)
+			err := r.DirectCommit(ctx, pid, h.keys, h.primary, l.StartTS, commitTS)
 			if errors.Is(err, txn.ErrNoLock) {
 				return nil
 			}
 			return err
 		case txn.StatusRolledBack:
-			err := r.DirectRollback(ctx, pid, keys, isPrimary, l.StartTS)
+			err := r.DirectRollback(ctx, pid, h.keys, h.primary, l.StartTS)
 			if errors.Is(err, txn.ErrNoLock) {
 				return nil
 			}
@@ -211,7 +242,11 @@ func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock
 		if err != nil {
 			return err
 		}
-		err = r.DirectRollback(ctx, ppid, [][]byte{l.Primary}, true, l.StartTS)
+		keys := [][]byte{l.Primary}
+		if h.primary && ppid == pid {
+			keys = h.keys
+		}
+		err = r.DirectRollback(ctx, ppid, keys, true, l.StartTS)
 		// Refused because the primary committed meanwhile. Over the wire
 		// ErrAlreadyCommitted arrives as ErrAlreadyRolledBack (one result
 		// class): either way the transaction is decided, so re-read it.
@@ -219,8 +254,38 @@ func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock
 			return err
 		}
 	}
-	return fmt.Errorf("cluster: partition %d: lock on %x of transaction %d is still undecided after a rollback of its primary",
-		pid, h.Key, l.StartTS)
+	return fmt.Errorf("cluster: partition %d: transaction %d is still undecided after a rollback of its primary",
+		pid, l.StartTS)
+}
+
+// resolveExpiredTimeout bounds one pass of a leader over a partition's
+// expired locks.
+const resolveExpiredTimeout = 10 * time.Second
+
+// resolveExpired finishes pid's expired locks. Run from the closer's tick
+// on the partition's leader: readers resolve only the locks they run into,
+// and a partition nobody reads would otherwise keep a crashed
+// coordinator's locks -- and with them its published L, every Node.Write
+// to the locked rows, and the cluster's GC -- for good.
+func (n *Node) resolveExpired(ctx context.Context, pid uint32) error {
+	r := &TxnRouter{Node: n, PD: n.pd.Load()}
+	now := uint64(time.Now().UnixMilli())
+	var first error
+	for _, h := range n.heldTransactions(pid) {
+		if !h.lock.Expired(now) {
+			continue
+		}
+		if err := resolveDirectLocks(ctx, r, pid, h, true); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// hasExpiredLocks reports whether pid holds a lock past its TTL.
+func (n *Node) hasExpiredLocks(pid uint32) bool {
+	now := uint64(time.Now().UnixMilli())
+	return slices.ContainsFunc(n.HeldLocks(pid), func(h HeldLock) bool { return h.Lock.Expired(now) })
 }
 
 // runCloser proposes a close, every `every`, for each partition this node
@@ -238,6 +303,10 @@ func resolveDirectLock(ctx context.Context, r *TxnRouter, pid uint32, h HeldLock
 // rather than stacked. Sealed partitions are skipped: a donor awaiting
 // retirement has no time left to advance.
 //
+// The tick also finishes the expired locks of each led partition; see
+// resolveExpired. It is the same partitions, on the same condition, and
+// what both keep moving is published L.
+//
 // Leader-only, like RunGC: only the leader can propose, a new leader
 // picks up on its next tick, and a close proposed to a stale leader is
 // refused by raft. Not started on an unmanaged store (no timestamps to
@@ -254,7 +323,32 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
-		var mu sync.Mutex // guards seen and inflight
+		var mu sync.Mutex // guards seen, inflight and resolving
+		resolving := map[uint32]bool{}
+		// What a resolution waits for ends with the node.
+		rctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		resolve := func(pid uint32) {
+			mu.Lock()
+			busy := resolving[pid]
+			resolving[pid] = true
+			mu.Unlock()
+			if busy {
+				return
+			}
+			n.loops.Add(1)
+			go func() {
+				defer n.loops.Done()
+				ctx, cancel := context.WithTimeout(rctx, resolveExpiredTimeout)
+				defer cancel()
+				if err := n.resolveExpired(ctx, pid); err != nil && rctx.Err() == nil {
+					log.Printf("cluster: node %d: resolve partition %d's expired locks: %v", n.cfg.NodeID, pid, err)
+				}
+				mu.Lock()
+				delete(resolving, pid)
+				mu.Unlock()
+			}()
+		}
 		seen := map[uint32]uint64{}
 		inflight := map[uint32]bool{}
 		for {
@@ -274,6 +368,9 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 			var idle []uint32
 			for _, pid := range pids {
 				live[pid] = true
+				if n.IsLeader(pid) && n.hasExpiredLocks(pid) {
+					resolve(pid)
+				}
 				idx, err := n.AppliedIndex(pid)
 				if err != nil {
 					continue
