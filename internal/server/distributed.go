@@ -82,6 +82,9 @@ func discardTarget(oldestRead uint64, pids []uint32, closed func(uint32) (uint64
 // versions of the last minute are kept.
 const RemoteReadGrace = time.Minute
 
+// pinTTL is how long one query or transaction can pin the discard point.
+const pinTTL = 30 * time.Minute
+
 // readTS is the timestamp this query reads every partition at.
 //
 // On an unmanaged store there is nothing to name and this is zero, which
@@ -373,7 +376,7 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	// generous because a legitimate analytics run holds its timestamp for
 	// minutes, and expiring one of those early costs a retry where expiring
 	// none at all costs the disk.
-	safe := NewSafePoint(30 * time.Minute)
+	safe := NewSafePoint(pinTTL)
 	if opts.Pie != nil {
 		opts.Pie.pinReads(safe)
 	}

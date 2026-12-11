@@ -643,3 +643,29 @@ func TestM5CreateOutlivesTheEnginesFirstPartition(t *testing.T) {
 	}
 	checkAccounts(t, c, p, "after every CREATE", want)
 }
+
+// An id a transaction checked for in every partition's dictionary is
+// checked against the partitions there are when it commits: a split since
+// its start makes one it never asked, and the commit is refused.
+func TestM5AnExternalIDCheckDoesNotMissASplit(t *testing.T) {
+	w := startWriteCluster(t)
+	var at uint64
+	for off := uint64(10); off < 14; off++ {
+		at = w.seed(t, 1, off, w.person, nil)
+	}
+	// Written in partition 2 only; partition 1 is only asked about the id.
+	w.seed(t, 2, 10, w.counter, map[uint16]exec.Value{w.n: exec.Int(0)})
+	eng, err := server.NewDistributed(w.c.Node(1), w.p.Client(), server.DistributedOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := eng.BeginTx(testCtx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txRun(t, tx, "MATCH (c:Counter) SET c.id = 7", nil)
+	w.c.SplitPartition(t, 1, 3, at)
+	if err := tx.Commit(testCtx(t)); !errors.Is(err, exec.ErrConflict) {
+		t.Fatalf("commit after a split of a partition it asked = %v, want a conflict", err)
+	}
+}

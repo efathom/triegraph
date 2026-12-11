@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"triegraph/internal/cypher"
 	"triegraph/internal/exec"
 	"triegraph/internal/qerr"
 	"triegraph/internal/rpc"
@@ -666,10 +667,15 @@ func TestDeletingAConnectedNodeIsAConstraintViolation(t *testing.T) {
 // whether to retry.
 func TestClassifyMapsTransactionErrors(t *testing.T) {
 	wrap := func(err error) error { return fmt.Errorf("server: something: %w", err) }
+	_, parseErr := cypher.Parse("MATCH (a RETURN a")
+	if !errors.Is(parseErr, qerr.ErrSyntax) {
+		t.Fatalf("a parse failure = %v, want qerr.ErrSyntax", parseErr)
+	}
 	cases := []struct {
 		err  error
 		want string
 	}{
+		{wrap(parseErr), "Neo.ClientError.Statement.SyntaxError"},
 		{wrap(exec.ErrConflict), "Neo.TransientError.Transaction.DeadlockDetected"},
 		{wrap(exec.ErrTransient), "Neo.TransientError.Transaction.Outdated"},
 		{wrap(rpc.ErrReadGateTimeout), "Neo.TransientError.Transaction.LockAcquisitionTimeout"},
@@ -838,4 +844,42 @@ func TestAnUnknownCommitOutcomeIsNotRetryable(t *testing.T) {
 	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.DatabaseError.Transaction.TransactionCommitFailed" {
 		t.Errorf("COMMIT FAILURE = %v", m)
 	}
+}
+
+// In an explicit transaction a second RUN leaves the first's result open,
+// and PULL's qid says whose rows it wants (Bolt 4.x). The JavaScript driver
+// pages several results at once this way.
+func TestAPullNamesItsStatement(t *testing.T) {
+	c, done := hello(t, fakeExec{})
+	defer done()
+	run := func(want int64) {
+		t.Helper()
+		writeMsg(t, c, sigRUN, "MATCH (n) RETURN n", map[string]any{}, map[string]any{})
+		if m := meta(t, c, sigSUCCESS); m["qid"] != want {
+			t.Fatalf("RUN metadata = %v, want qid %d", m, want)
+		}
+	}
+	pull := func(n, qid int64, more bool, want ...int64) {
+		t.Helper()
+		writeMsg(t, c, sigPULL, map[string]any{"n": n, "qid": qid})
+		for _, w := range want {
+			sig, f := readMsgStruct(t, c)
+			if sig != sigRECORD || f[0].([]any)[0] != w {
+				t.Fatalf("PULL qid %d: %#x %v, want row %d", qid, sig, f, w)
+			}
+		}
+		if m := meta(t, c, sigSUCCESS); m["has_more"] != more {
+			t.Fatalf("PULL qid %d: %v, want has_more %v", qid, m, more)
+		}
+	}
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	run(0)
+	pull(1, -1, true, 1)
+	run(1)
+	pull(1, -1, true, 1)
+	pull(-1, 0, false, 2)
+	pull(-1, 1, false, 2)
+	writeMsg(t, c, sigPULL, map[string]any{"n": int64(-1), "qid": int64(0)})
+	expectSig(t, c, sigFAILURE)
 }

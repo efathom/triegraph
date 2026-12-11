@@ -24,7 +24,11 @@ type conn struct {
 	nc      net.Conn
 	version Version
 
-	res Result // the streaming result of the last RUN
+	// streams are the results still being pulled, by query id. Outside an
+	// explicit transaction there is at most one: the last RUN's. Inside,
+	// every RUN's, until it is drained. lastQID is the last RUN's id.
+	streams map[int64]*stream
+	lastQID int64
 	// failed is the FAILED state: everything but RESET (and, in an
 	// explicit transaction, ROLLBACK) is IGNORED.
 	failed bool
@@ -34,7 +38,11 @@ type conn struct {
 	// auto is the last bare RUN's own transaction, until its result is
 	// drained (and it commits) or abandoned (and it rolls back).
 	auto Tx
+}
 
+// stream is one statement's result.
+type stream struct {
+	res Result
 	// pending is the one-row lookahead buffered by the previous PULL (see
 	// pull): the peek that proved has_more without consuming the row.
 	pending     []any
@@ -205,9 +213,9 @@ func (c *conn) run(fields []any) error {
 			params = m
 		}
 	}
-	c.releaseResult()
 	tx := c.tx
 	if tx == nil {
+		c.releaseResult()
 		// The previous auto-commit's result was abandoned undrained, so it
 		// never reached its commit point.
 		c.rollbackAuto()
@@ -222,41 +230,58 @@ func (c *conn) run(fields []any) error {
 	if err != nil {
 		return c.fail(classify(err), err.Error())
 	}
-	c.res = res
+	if len(c.streams) == 0 {
+		c.lastQID = 0
+	} else {
+		c.lastQID++
+	}
+	if c.streams == nil {
+		c.streams = map[int64]*stream{}
+	}
+	c.streams[c.lastQID] = &stream{res: res}
 	cols := make([]any, len(res.Columns()))
 	for i, s := range res.Columns() {
 		cols[i] = s
 	}
-	return c.send(sigSUCCESS, map[string]any{"fields": cols, "qid": int64(0)})
+	return c.send(sigSUCCESS, map[string]any{"fields": cols, "qid": c.lastQID})
 }
 
 // pull streams up to n rows. emit==false is DISCARD: the rows are consumed
 // and thrown away, which is not the same as closing the result — the client
-// may still be paging through it.
+// may still be paging through it. The metadata's qid names the statement,
+// by the id its RUN was answered with; absent or -1, the last one.
 func (c *conn) pull(fields []any, emit bool) error {
-	if c.res == nil {
-		return c.fail("Neo.ClientError.Request.Invalid", "PULL without RUN")
-	}
 	n := int64(-1) // -1 means "all"
+	qid := int64(-1)
 	if len(fields) > 0 {
 		if m, ok := fields[0].(map[string]any); ok {
 			if v, ok := m["n"].(int64); ok {
 				n = v
 			}
+			if v, ok := m["qid"].(int64); ok {
+				qid = v
+			}
 		}
+	}
+	if qid < 0 {
+		qid = c.lastQID
+	}
+	st := c.streams[qid]
+	if st == nil {
+		return c.fail("Neo.ClientError.Request.Invalid", "PULL without RUN")
 	}
 	sent := int64(0)
 	// nextRow yields the next unconsumed row, replaying the lookahead
 	// buffered by the previous PULL first.
 	nextRow := func() ([]any, bool) {
-		if c.havePending {
-			c.havePending = false
-			return c.pending, true
+		if st.havePending {
+			st.havePending = false
+			return st.pending, true
 		}
-		if !c.res.Next() {
+		if !st.res.Next() {
 			return nil, false
 		}
-		return c.res.Row(), true
+		return st.res.Row(), true
 	}
 	for n < 0 || sent < n {
 		row, ok := nextRow()
@@ -273,7 +298,7 @@ func (c *conn) pull(fields []any, emit bool) error {
 			return err
 		}
 	}
-	if err := c.res.Err(); err != nil {
+	if err := st.res.Err(); err != nil {
 		// A mid-stream failure must not look like a clean end of results.
 		return c.fail(classify(err), err.Error())
 	}
@@ -285,17 +310,17 @@ func (c *conn) pull(fields []any, emit bool) error {
 	hasMore := false
 	if n >= 0 && sent == n {
 		if row, ok := nextRow(); ok {
-			c.pending = append([]any(nil), row...)
-			c.havePending = true
+			st.pending = append([]any(nil), row...)
+			st.havePending = true
 			hasMore = true
 		}
-		if err := c.res.Err(); err != nil {
+		if err := st.res.Err(); err != nil {
 			return c.fail(classify(err), err.Error())
 		}
 	}
 	meta := map[string]any{"has_more": hasMore}
 	if !hasMore {
-		c.releaseResult()
+		delete(c.streams, qid)
 		// An auto-commit's result is drained: its commit point, before
 		// the SUCCESS that tells the client the statement is done.
 		if auto := c.auto; auto != nil {
@@ -378,14 +403,10 @@ func (c *conn) send(sig byte, fields ...any) error {
 	return c.rw.Flush()
 }
 
-// releaseResult lets go of the streaming result. It is not closed here:
+// releaseResult lets go of every streaming result. None is closed here:
 // its transaction owns it, and a commit drains what nobody pulled.
 func (c *conn) releaseResult() {
-	c.res = nil
-	// A buffered lookahead belongs to the released result; replaying it
-	// under the next RUN would duplicate a row from a previous query.
-	c.pending = nil
-	c.havePending = false
+	c.streams = nil
 }
 
 // rollbackTx and rollbackAuto end the explicit and the auto-commit

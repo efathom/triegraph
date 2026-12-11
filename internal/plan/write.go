@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"triegraph/internal/catalog"
@@ -118,6 +119,17 @@ func isWriteClause(c cypher.Clause) bool {
 		return true
 	}
 	return false
+}
+
+// Writes reports whether the plan writes the graph.
+func Writes(n Node) bool {
+	switch n.(type) {
+	case nil:
+		return false
+	case *CreateOp, *SetOp, *RemoveOp, *DeleteOp, *MergeOp:
+		return true
+	}
+	return slices.ContainsFunc(Children(n), Writes)
 }
 
 // eager materialises in: every read and write in it finishes before

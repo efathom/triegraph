@@ -67,6 +67,8 @@ type ClusterTx struct {
 	// buffer. It is the transaction's, and outlives every result.
 	local   *kv.Txn
 	release func()
+	// expires is when the transaction may no longer read; see maxTxAge.
+	expires time.Time
 	w       *txWrites
 
 	mu sync.Mutex
@@ -90,6 +92,20 @@ type ClusterTx struct {
 	failed error
 }
 
+// maxTxAge is how long a transaction may stay open: a little under the pin
+// that keeps its snapshot readable (SafePoint's TTL). Past the pin, what it
+// reads here may have been reclaimed.
+const maxTxAge = pinTTL - time.Minute
+
+// beginError is a transaction that could not start: nothing has run, so
+// unless the caller itself gave up, trying again is all there is to do.
+func beginError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("%w: begin: %w", exec.ErrTransient, err)
+}
+
 // BeginTx starts a write transaction across the cluster.
 func (d *Distributed) BeginTx(ctx context.Context) (*ClusterTx, error) { return d.beginTx(ctx, false) }
 
@@ -98,9 +114,10 @@ func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, e
 	if err := d.cn.WritesSupported(); err != nil {
 		return nil, err
 	}
+	opened := time.Now()
 	dtx, err := d.coord.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, beginError(ctx, err)
 	}
 	start := dtx.StartTS()
 	// Pinned before anything reads at start, for the transaction's life;
@@ -112,7 +129,7 @@ func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, e
 	fail := func(err error) (*ClusterTx, error) {
 		_ = dtx.Rollback(ctx)
 		release()
-		return nil, err
+		return nil, beginError(ctx, err)
 	}
 	dir, err := d.pc.Directory(ctx)
 	if err != nil {
@@ -129,6 +146,7 @@ func (d *Distributed) beginTx(ctx context.Context, readOnly bool) (*ClusterTx, e
 		dial:  peerDialer{reg: d.cn.Peers()},
 		gate:  newSettler(start, d.cn.Settle),
 		local: local, release: release, ctx: ctx,
+		expires: opened.Add(maxTxAge),
 		counted: map[uint32]map[uint16]bool{},
 		matched: map[uint32]bool{},
 	}
@@ -216,6 +234,9 @@ func (t *ClusterTx) Run(ctx context.Context, query string, params map[string]any
 	if err := t.live(); err != nil {
 		return nil, err
 	}
+	if err := finishWrites(t.open()); err != nil {
+		return nil, t.fail(err)
+	}
 	t.setCtx(ctx)
 	d := t.d
 	lp, lit, err := d.base.planWith(query, d.statsProvider(ctx))
@@ -255,11 +276,19 @@ func (t *ClusterTx) Run(ctx context.Context, query string, params map[string]any
 	}
 	// No txn and no pin of its own: both are the transaction's, and
 	// outlive every result it runs.
-	res := &opResult{op: op, src: noClose{}, cols: plan.Columns(lp), ctx: ctx, rel: relationshipOf(view, rd)}
+	res := &opResult{op: op, src: noClose{}, cols: plan.Columns(lp), ctx: ctx, rel: relationshipOf(view, rd),
+		live: t.unexpired, writes: plan.Writes(lp)}
 	t.mu.Lock()
 	t.results = append(t.results, res)
 	t.mu.Unlock()
 	return res, nil
+}
+
+// open is the statements run so far.
+func (t *ClusterTx) open() []*opResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.results)
 }
 
 type noClose struct{}
@@ -324,7 +353,12 @@ func (t *ClusterTx) finish(drain bool) error {
 func (t *ClusterTx) Commit(ctx context.Context) error {
 	t.setCtx(ctx)
 	defer t.release()
-	if err := t.finish(true); err != nil {
+	expired := t.unexpired()
+	err := t.finish(expired == nil)
+	if err == nil {
+		err = expired
+	}
+	if err != nil {
 		if errors.Is(err, errTxFinished) {
 			return err
 		}
@@ -350,9 +384,11 @@ func commitError(err error) error {
 		return nil
 	case errors.Is(err, txn.ErrCommitInDoubt):
 		return fmt.Errorf("%w: %w", exec.ErrCommitUnknown, err)
-	case errors.Is(err, txn.ErrConflict), errors.Is(err, txn.ErrNoLock), errors.Is(err, txn.ErrMoved):
-		// Each is retryable from a new start: a conflict; a resolver
-		// that rolled the transaction back past its TTL; a partition that
+	case errors.Is(err, txn.ErrConflict), errors.Is(err, txn.ErrNoLock), errors.Is(err, txn.ErrAlreadyRolledBack),
+		errors.Is(err, txn.ErrMoved):
+		// Each is retryable from a new start: a conflict; a resolver that
+		// rolled the transaction back past its TTL (met by its commit, or
+		// by a prewrite still to come); a partition that
 		// moved under a stale route, which a new start routes afresh.
 		return fmt.Errorf("%w: %w", exec.ErrConflict, err)
 	case errors.Is(err, txn.ErrTxnTooLarge):
@@ -366,9 +402,10 @@ func commitError(err error) error {
 // remoteReadError reports a failed remote read. A read the serving node
 // refused as below its discard point -- this transaction's start is pinned
 // only on its own node -- is transient: retried from a new start it reads
-// a version that is still there.
+// a version that is still there. So is a node that could not be reached:
+// the retry routes afresh.
 func remoteReadError(pid uint32, node uint64, err error) error {
-	if status.Code(err) == codes.Aborted {
+	if c := status.Code(err); c == codes.Aborted || c == codes.Unavailable {
 		return fmt.Errorf("%w: read partition %d on node %d: %w", exec.ErrTransient, pid, node, err)
 	}
 	return fmt.Errorf("server: read partition %d on node %d: %w", pid, node, err)
@@ -388,8 +425,19 @@ func (t *ClusterTx) Rollback(ctx context.Context) error {
 
 var _ exec.TxWriter = (*ClusterTx)(nil)
 
-// live refuses work on a finished or failed transaction.
+// unexpired refuses a transaction open too long to still read its snapshot.
+func (t *ClusterTx) unexpired() error {
+	if time.Now().Before(t.expires) {
+		return nil
+	}
+	return fmt.Errorf("%w: the transaction has been open longer than %v", exec.ErrTransient, maxTxAge)
+}
+
+// live refuses work on a finished, failed or expired transaction.
 func (t *ClusterTx) live() error {
+	if err := t.unexpired(); err != nil {
+		return err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {
@@ -695,7 +743,16 @@ func (t *ClusterTx) addCounter(key []byte, delta int64) {
 	t.dtx.AddCounter(pid, key, delta)
 }
 
-func (t *ClusterTx) recordRead(key []byte) { t.dtx.RecordRead(pidOf(key), key) }
+func (t *ClusterTx) recordRead(key []byte) {
+	pid := pidOf(key)
+	t.dtx.RecordRead(pid, key)
+	if kv.Tag(key[kv.PIDLen]) == kv.TagExtID {
+		// Which partitions' dictionaries it asked is part of the answer. A
+		// split since the start makes a partition nobody asked, and a merge
+		// retires one; each rewrites the range of one that was.
+		t.dtx.RecordRead(pid, kv.PartitionRangeKey(pid))
+	}
+}
 
 func (t *ClusterTx) readVertex(pid uint32, vid uint64, labelsOnly bool) {
 	t.dtx.RecordVertex(pid, vid, labelsOnly)

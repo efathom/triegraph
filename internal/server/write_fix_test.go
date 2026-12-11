@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"triegraph/internal/bolt"
 	"triegraph/internal/exec"
@@ -400,5 +401,50 @@ func TestAStatementsWritesAreEagerAndUnlimited(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A statement sees every write of the ones before it in its transaction,
+// however much of their results has been read; and the rest of those
+// results can still be read.
+func TestAStatementSeesAPartReadStatementsWrites(t *testing.T) {
+	eachMode(t, func(t *testing.T, n *Node) {
+		ctx := context.Background()
+		tx := begin(t, n)
+		first, err := tx.Run(ctx, "UNWIND [1, 2, 3] AS x CREATE (b:B {x: x}) RETURN x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !first.Next() || first.Row()[0] != int64(1) {
+			t.Fatalf("first row: %v", first.Err())
+		}
+		if rows := txQuery(t, tx, "MATCH (b:B) RETURN count(b)"); rows[0][0] != int64(3) {
+			t.Errorf("the next statement sees %v :B, want 3", rows[0][0])
+		}
+		for _, want := range []int64{2, 3} {
+			if !first.Next() || first.Row()[0] != want {
+				t.Fatalf("row %d is missing (%v)", want, first.Err())
+			}
+		}
+		if first.Next() || first.Err() != nil {
+			t.Errorf("a fourth row, or %v", first.Err())
+		}
+		commit(t, tx)
+	})
+}
+
+// A transaction open past the life of the pin under its snapshot reads
+// nothing more: what it would read may have been reclaimed.
+func TestATransactionOpenTooLongIsRefused(t *testing.T) {
+	tx := &ClusterTx{expires: time.Now().Add(-time.Second)}
+	if err := tx.live(); !errors.Is(err, exec.ErrTransient) {
+		t.Errorf("live() = %v, want exec.ErrTransient", err)
+	}
+	tx.expires = time.Now().Add(time.Minute)
+	if err := tx.live(); err != nil {
+		t.Errorf("live() = %v", err)
+	}
+	if maxTxAge >= pinTTL {
+		t.Errorf("a transaction may live %v and its pin only %v", maxTxAge, pinTTL)
 	}
 }

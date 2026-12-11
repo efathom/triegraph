@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -100,6 +101,12 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 	if err := t.live(); err != nil {
 		return nil, err
 	}
+	t.mu.Lock()
+	open := slices.Clone(t.results)
+	t.mu.Unlock()
+	if err := finishWrites(open); err != nil {
+		return nil, t.fail(err)
+	}
 	n := t.n
 	lp, lit, err := n.plan(query)
 	if err != nil {
@@ -146,7 +153,8 @@ func (t *LocalTx) Run(ctx context.Context, query string, params map[string]any) 
 	}
 	// txn is nil: the read transaction is the LocalTx's, and outlives
 	// every result it runs.
-	res := &opResult{op: op, src: src, cols: plan.Columns(lp), ctx: ctx, rel: relationshipOf(props, rd)}
+	res := &opResult{op: op, src: src, cols: plan.Columns(lp), ctx: ctx, rel: relationshipOf(props, rd),
+		writes: plan.Writes(lp)}
 	t.mu.Lock()
 	t.results = append(t.results, res)
 	t.mu.Unlock()

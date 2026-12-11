@@ -628,11 +628,48 @@ type opResult struct {
 	// Distributed.Run sets it on an unmanaged store, which has no snapshot
 	// to pin the topology to (see checkDirectory).
 	verify func() error
+	// live, when set, is checked per row: why no more may be read.
+	live func() error
+	// writes is set when the statement writes; see finishWrites.
+	writes bool
+	// ahead holds rows read before they were asked for, and drained says
+	// there are no others.
+	ahead   [][]any
+	drained bool
+}
+
+// finishWrites runs a transaction's earlier statements that write to their
+// end, keeping the rows nobody has pulled yet: the statement about to run
+// must see all their writes, however far the client has read. One that
+// only reads stays where it is.
+func finishWrites(results []*opResult) error {
+	for _, r := range results {
+		if !r.writes || r.done || r.drained {
+			continue
+		}
+		for r.advance() {
+			r.ahead = append(r.ahead, r.row)
+		}
+		r.drained = true
+		if err := r.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *opResult) Columns() []string { return r.cols }
 
 func (r *opResult) Next() bool {
+	if len(r.ahead) > 0 {
+		r.row, r.ahead = r.ahead[0], r.ahead[1:]
+		return true
+	}
+	return !r.drained && r.advance()
+}
+
+// advance reads the next row of the statement.
+func (r *opResult) advance() bool {
 	if r.err != nil {
 		return false
 	}
@@ -641,6 +678,12 @@ func (r *opResult) Next() bool {
 	if err := r.ctx.Err(); err != nil {
 		r.err = err
 		return false
+	}
+	if r.live != nil {
+		if err := r.live(); err != nil {
+			r.err = err
+			return false
+		}
 	}
 	if !r.op.Next() {
 		if r.verify != nil && r.op.Err() == nil {

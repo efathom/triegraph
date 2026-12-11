@@ -28,6 +28,7 @@ func TestACommitsOutcomeMapsToWhatTheClientCanDo(t *testing.T) {
 	}{
 		{"prewrite conflict", fmt.Errorf("%w: partition 1: %w", txn.ErrConflict, txn.ErrWriteConflict), exec.ErrConflict},
 		{"rolled back by a resolver", fmt.Errorf("txn: rolled back: %w", txn.ErrNoLock), exec.ErrConflict},
+		{"rolled back before a prewrite", fmt.Errorf("p: %w", txn.ErrAlreadyRolledBack), exec.ErrConflict},
 		{"stale route", fmt.Errorf("%w: moved", txn.ErrMoved), exec.ErrConflict},
 		{"in doubt", inDoubt, exec.ErrCommitUnknown},
 		{"too large", fmt.Errorf("%w: partition 1", txn.ErrTxnTooLarge), exec.ErrTxnTooLarge},
@@ -57,6 +58,12 @@ func TestARemoteReadPastTheDiscardIsTransient(t *testing.T) {
 	err := remoteReadError(2, 3, status.Error(codes.Aborted, "rpc: partition 2: snapshot too old: kv: read at ts 5"))
 	if !errors.Is(err, exec.ErrTransient) || !strings.Contains(err.Error(), "snapshot too old") {
 		t.Errorf("remoteReadError = %v, want exec.ErrTransient naming the snapshot too old", err)
+	}
+	if err := remoteReadError(2, 3, status.Error(codes.Unavailable, "refused")); !errors.Is(err, exec.ErrTransient) {
+		t.Errorf("an unreachable node = %v, want exec.ErrTransient", err)
+	}
+	if err := beginError(context.Background(), errors.New("no PD leader")); !errors.Is(err, exec.ErrTransient) {
+		t.Errorf("a timestamp refused at BEGIN = %v, want exec.ErrTransient", err)
 	}
 	if err := remoteReadError(2, 3, status.Error(codes.Internal, "boom")); errors.Is(err, exec.ErrTransient) {
 		t.Errorf("an internal failure maps to transient: %v", err)
