@@ -369,14 +369,18 @@ func NewDistributed(cn *cluster.Node, pc *pd.Client, opts DistributedOptions) (*
 	case grace < 0:
 		grace = 0
 	}
+	// The TTL bounds how long a crashed query can pin the store. It is
+	// generous because a legitimate analytics run holds its timestamp for
+	// minutes, and expiring one of those early costs a retry where expiring
+	// none at all costs the disk.
+	safe := NewSafePoint(30 * time.Minute)
+	if opts.Pie != nil {
+		opts.Pie.pinReads(safe)
+	}
 	return &Distributed{
 		cn: cn, pc: pc, base: base, opts: opts,
 		grace: uint64(grace.Milliseconds()) << hlc.LogicalBits,
-		// The TTL bounds how long a crashed query can pin the store. It
-		// is generous because a legitimate analytics run holds its
-		// timestamp for minutes, and expiring one of those early costs a
-		// retry where expiring none at all costs the disk.
-		safe:  NewSafePoint(30 * time.Minute),
+		safe:  safe,
 		coord: txn.NewDirectCoordinator(pc, &cluster.TxnRouter{Node: cn, PD: pc}, 0),
 	}, nil
 }

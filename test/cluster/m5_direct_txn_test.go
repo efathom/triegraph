@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"triegraph/internal/cluster"
+	"triegraph/internal/exec"
 	"triegraph/internal/kv"
+	"triegraph/internal/pie"
+	"triegraph/internal/server"
 	"triegraph/internal/txn"
 )
 
@@ -380,5 +384,50 @@ func TestAPrimaryCommitWhoseReplyWasLostIsRetriedWhereThePrimaryMoved(t *testing
 				}
 			}
 		})
+	}
+}
+
+// A CALL reads one moment, as a query does: a fragment opened at a
+// timestamp waits for what could still commit below it, and what lands
+// after is not in it, however many supersteps later it looks.
+func TestAFragmentReadsAtItsTimestamp(t *testing.T) {
+	d := startDirectCluster(t)
+	ctx := testCtx(t)
+	primary, _, start := d.prewriteAcross(t, 60_000)
+	if err := d.r.DirectCommit(ctx, 1, [][]byte{primary}, true, start, d.ts(t)); err != nil {
+		t.Fatalf("commit primary: %v", err)
+	}
+	// The other half is committed and not landed: partition 2 has its lock.
+	n, ts := d.c.Node(1), d.ts(t)
+	src := exec.NewKVCursorSource(n.Store(), server.FragmentTS(n, ts), 2, []uint16{7})
+	defer src.Close()
+	frag, err := server.OpenFragment(ctx, n, src, pie.PartitionID(2), ts, noRouteResolver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in []uint64
+	frag.Graph().InNeighbors(d.v2, func(w uint64) bool { in = append(in, w); return true })
+	if !slices.Equal(in, []uint64{d.v1}) {
+		t.Errorf("in-neighbours of %d = %v, want [%d]: half of a commit below the read", d.v2, in, d.v1)
+	}
+
+	count := func() (n int) {
+		frag.Vertices(func(uint64) bool { n++; return true })
+		return n
+	}
+	before := count()
+	if err := d.c.Leader(2).Write(ctx, 2, func(x *kv.Txn) error {
+		return x.CreateVertex(2, d.v2+1, []uint16{9})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Settle(ctx, 2, d.ts(t)); err != nil {
+		t.Fatal(err)
+	}
+	if after := count(); after != before {
+		t.Errorf("the fragment held %d vertices and now holds %d", before, after)
+	}
+	if err := frag.Err(); err != nil {
+		t.Error(err)
 	}
 }
