@@ -55,6 +55,8 @@ type Store struct {
 	// autoTS is the commit counter UpdateAuto uses on a managed store.
 	// Seeded from MaxVersion at open; see UpdateAuto for why.
 	autoTS atomic.Uint64
+	// syncLog makes every landed commit durable; db.Sync, except in a test.
+	syncLog func() error
 	// autoMu serialises UpdateAuto on a managed store; see there.
 	autoMu sync.Mutex
 
@@ -350,7 +352,7 @@ func Open(opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kv: open badger: %w", err)
 	}
-	st := &Store{db: db, managed: o.Managed}
+	st := &Store{db: db, managed: o.Managed, syncLog: db.Sync}
 	if o.Managed {
 		st.autoTS.Store(db.MaxVersion())
 	}

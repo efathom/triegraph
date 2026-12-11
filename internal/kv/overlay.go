@@ -256,6 +256,11 @@ func (s *Store) BeginTxn() (*Txn, uint64, error) {
 // Badger's own conflict detection still applies on top (its ErrConflict
 // is the same sentinel).
 //
+// The commit is on disk when CommitTxn returns: it has no raft log behind
+// it, and a client told it committed must find it after a power cut. A
+// failed sync is an error, though the commit is visible: nobody may be
+// told it is safe.
+//
 // It returns the commit timestamp: managed, the tick the commit landed
 // at; unmanaged, where Badger keeps its own, zero.
 func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []VertexRead, counters map[string]int64) (uint64, error) {
@@ -311,7 +316,10 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []V
 	s.autoMu.Lock()
 	defer s.autoMu.Unlock()
 	if !s.managed {
-		return 0, s.Update(body)
+		if err := s.Update(body); err != nil {
+			return 0, err
+		}
+		return 0, s.syncCommit()
 	}
 	commitTS := s.autoTS.Add(1)
 	t := s.db.NewTransactionAt(math.MaxUint64, true)
@@ -322,7 +330,26 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []V
 	if err := s.write(func() error { return t.CommitAt(commitTS, nil) }); err != nil {
 		return 0, err
 	}
-	return commitTS, nil
+	return commitTS, s.syncCommit()
+}
+
+// syncCommit makes a commit durable. Callers hold autoMu, so no other
+// write of this kind can move the log it is in out of Badger's reach (only
+// the active memtable's log is synced) before it runs.
+func (s *Store) syncCommit() error {
+	if err := s.syncLog(); err != nil {
+		return fmt.Errorf("kv: the commit landed but could not be made durable: %w", err)
+	}
+	return nil
+}
+
+// LastCommit is the newest timestamp BeginTxn could hand out now: nothing
+// at or below it is still in flight, and no later transaction starts below
+// it. Managed stores only.
+func (s *Store) LastCommit() uint64 {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
+	return s.autoTS.Load()
 }
 
 // VertexRead is a validated read of everything a vertex owns: its stub,
