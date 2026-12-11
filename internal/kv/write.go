@@ -57,8 +57,9 @@ var ErrRangeExhausted = errors.New("kv: partition's vertex-id range is exhausted
 
 // NextVertexIDIn allocates a fresh vid INSIDE r.
 //
-// The counter is a per-partition offset, so the id it yields is r.Lo + n.
-// That is the whole point: pd.Directory.Route names a partition by vertex-id
+// The counter is a per-partition offset, so the id it yields is r.Lo + n,
+// or counted from where a split or a merge last put it (VertexIDBaseKey).
+// Counting within the range is the whole point: pd.Directory.Route names a partition by vertex-id
 // range, so a vid outside its own partition's range is written to one
 // partition and read from another — unreachable, with nothing reporting an
 // error. NextVertexID (which counts from 1 regardless of range) is correct
@@ -70,27 +71,75 @@ func (x *Txn) NextVertexIDIn(pid uint32, r VIDRange) (uint64, error) {
 	if r.Empty() {
 		return 0, fmt.Errorf("kv: partition %d has an empty range [%d,%d)", pid, r.Lo, r.Hi)
 	}
-	k := NextVertexIDKey(pid)
-	var n uint64
-	if v, err := x.Get(k); err == nil {
-		if len(v) != 8 {
-			return 0, fmt.Errorf("kv: vertex counter for partition %d is %d bytes, want 8", pid, len(v))
-		}
-		n = binary.BigEndian.Uint64(v)
-	} else if !errors.Is(err, ErrNotFound) {
+	next, n, err := x.nextVertexID(pid, r)
+	if err != nil {
 		return 0, err
 	}
+	if next < r.Lo || next >= r.Hi {
+		return 0, fmt.Errorf("%w: partition %d would issue %d next, in [%d,%d)",
+			ErrRangeExhausted, pid, next, r.Lo, r.Hi)
+	}
+	if err := x.Set(NextVertexIDKey(pid), binary.BigEndian.AppendUint64(nil, n+1)); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
 
-	// r.Hi - r.Lo cannot overflow: both are uint64 and Hi > Lo, checked by
-	// Empty above.
-	if n >= r.Hi-r.Lo {
-		return 0, fmt.Errorf("%w: partition %d has issued %d ids in [%d,%d)",
-			ErrRangeExhausted, pid, n, r.Lo, r.Hi)
+// VertexIDBaseKey is the record of where a partition's id counter counts
+// from, under TagStats with sub-key 7: | base:8 | count:8 |, meaning that
+// when the counter stood at count the next id was base. Absent, the next
+// id is the range's low bound plus the counter.
+//
+// A split and a merge write it, because the low bound is wrong for both. A
+// split's child is born holding ids its parent issued, and a merge widens
+// a range over ids the donor issued; counting from the low bound issued
+// every one of them again, and a CREATE landed its vertex on top of
+// another. The counter itself is left alone: it is also how many vertices
+// the partition has allocated, which the cost model reads.
+func VertexIDBaseKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+2)
+	PutStatsHdr(k, pid, 7)
+	return k
+}
+
+// EncodeVertexIDBase is the value of VertexIDBaseKey.
+func EncodeVertexIDBase(base, count uint64) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, base), count)
+}
+
+// NextFreeVertexID is the id a partition holding r would issue next, which
+// is above every id it has issued, and the counter it is derived from. It
+// issues nothing, and the id may lie outside r: the range is then
+// exhausted.
+func (x *Txn) NextFreeVertexID(pid uint32, r VIDRange) (next, count uint64, err error) {
+	return x.nextVertexID(pid, r)
+}
+
+func (x *Txn) nextVertexID(pid uint32, r VIDRange) (next, n uint64, err error) {
+	switch v, err := x.Get(NextVertexIDKey(pid)); {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		return 0, 0, err
+	case len(v) != 8:
+		return 0, 0, fmt.Errorf("kv: vertex counter for partition %d is %d bytes, want 8", pid, len(v))
+	default:
+		n = binary.BigEndian.Uint64(v)
 	}
-	if err := x.Set(k, binary.BigEndian.AppendUint64(nil, n+1)); err != nil {
-		return 0, err
+	base, from := r.Lo, uint64(0)
+	switch v, err := x.Get(VertexIDBaseKey(pid)); {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		return 0, 0, err
+	case len(v) != 16:
+		return 0, 0, fmt.Errorf("kv: vertex-id base for partition %d is %d bytes, want 16", pid, len(v))
+	default:
+		base, from = binary.BigEndian.Uint64(v[:8]), binary.BigEndian.Uint64(v[8:])
 	}
-	return r.Lo + n, nil
+	if n < from || n-from > ^uint64(0)-base {
+		return 0, 0, fmt.Errorf("kv: partition %d's vertex counter %d does not count from its base (%d at %d)",
+			pid, n, base, from)
+	}
+	return base + (n - from), n, nil
 }
 
 // CreateVertex writes the vertex stub (tag 0x04) and a label-index entry

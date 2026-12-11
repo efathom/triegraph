@@ -70,6 +70,42 @@ func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
 	}
 }
 
+// idBaseOp records where pid's vertex-id counter counts from after a split
+// or a merge gave it ids it did not issue: next, the first id free.
+func (n *Node) idBaseOp(pid uint32, next uint64) (kv.Op, error) {
+	var count uint64
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		c, err := x.VertexCount(pid)
+		count = c
+		return err
+	})
+	return kv.Op{Key: kv.VertexIDBaseKey(pid), Val: kv.EncodeVertexIDBase(next, count)}, err
+}
+
+// nextFreeID is the next id pid would issue, holding r.
+func (n *Node) nextFreeID(pid uint32, r kv.VIDRange) (next uint64, err error) {
+	err = n.data.ViewAt(0, func(x *kv.Txn) error {
+		next, _, err = x.NextFreeVertexID(pid, r)
+		return err
+	})
+	return next, err
+}
+
+// pastVertices is next, raised above every vertex among ops: a vertex can
+// be there without its id having come from the counter, as a bulk load's
+// can.
+func pastVertices(next uint64, ops []kv.Op) uint64 {
+	for _, op := range ops {
+		if len(op.Key) != kv.HdrLen+8 || kv.Tag(op.Key[kv.PIDLen]) != kv.TagVertexStub {
+			continue
+		}
+		if vid, ok := kv.OwnerVID(op.Key); ok && vid >= next && vid < ^uint64(0) {
+			next = vid + 1
+		}
+	}
+	return next
+}
+
 // ReadBarrier blocks until this node has applied everything the group had
 // committed when the barrier was issued.
 //

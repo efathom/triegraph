@@ -652,6 +652,31 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
 		}
 		widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
+		// The acceptor's ids count on from the last either has issued: above
+		// the upper half's, if it has issued any, for the lower half's
+		// counter would run into them. What the lower half had left is
+		// given up.
+		aNext, err := n.nextFreeID(pid, a)
+		if err != nil {
+			return err
+		}
+		bNext, err := n.nextFreeID(from, b)
+		if err != nil {
+			return err
+		}
+		bNext = pastVertices(bNext, moved)
+		loNext, hiNext, hiLo := aNext, bNext, b.Lo
+		if b.Lo < a.Lo {
+			loNext, hiNext, hiLo = bNext, aNext, a.Lo
+		}
+		next := loNext
+		if hiNext > hiLo {
+			next = max(loNext, hiNext)
+		}
+		idBase, err := n.idBaseOp(pid, next)
+		if err != nil {
+			return err
+		}
 		// The moved rows keep their own versions; the bookkeeping is a
 		// fresh write at the command's timestamp, and the donor's record
 		// goes in the same batch as the acceptor's new range, so the two
@@ -668,6 +693,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		// from the command's names (the proposer found no clash).
 		book := []kv.Op{
 			rangeOp(pid, widened, index),
+			idBase,
 			{Key: kv.PartitionRangeKey(from), Delete: true},
 		}
 		// The outcome, in the same batch: an abort of this merge arriving

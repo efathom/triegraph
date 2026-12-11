@@ -158,6 +158,16 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// The child's applied index is zero -- its own log has applied
 		// nothing -- and its L is the split's timestamp (zero on an
 		// unmanaged store).
+		// Its ids count on from its parent's, which may have issued some
+		// of the range that moves.
+		next, err := n.nextFreeID(pid, r)
+		if err != nil {
+			return err
+		}
+		idBase, err := n.idBaseOp(newPID, pastVertices(max(next, splitAt), moved))
+		if err != nil {
+			return err
+		}
 		childL := c.GetStoreTs()
 		if !n.data.Managed() {
 			childL = 0
@@ -169,6 +179,7 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
+			idBase,
 		}, n.carriedOps(newPID, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
