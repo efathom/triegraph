@@ -95,6 +95,37 @@ func TestAReadAfterAWriteIsEager(t *testing.T) {
 	}
 }
 
+// An Eager goes before a clause that reads a property or a label after one
+// that changed some, and nowhere else: a read of nothing a write changed
+// streams, and so does everything in a statement that does not write.
+func TestAnEagerIsPlacedOnlyWhereAClauseDependsOnAWrite(t *testing.T) {
+	for q, want := range map[string]int{
+		// One before the first write, which follows a read.
+		"MATCH (a:P) SET a.v = 1 SET a.w = a.v":                    2,
+		"MATCH (a:P) SET a.v = 1 RETURN a.v":                       2,
+		"MATCH (a:P) SET a.v = 1 WITH a WHERE a:P RETURN a":        2,
+		"MATCH (a:P) SET a.v = 1 WITH a ORDER BY a.v RETURN a":     2,
+		"MATCH (a:P) DELETE a CREATE (:P {v: 1})":                  2,
+		"MATCH (a:P) CREATE (:P) DETACH DELETE a":                  2,
+		"MATCH (a:P) SET a.v = 1 SET a.w = a.v SET a.x = a.w":      3,
+		"MATCH (a:P) SET a.v = 1 RETURN a":                         1,
+		"MATCH (a:P) SET a.v = 1 RETURN count(*)":                  1,
+		"MATCH (a:P) SET a.v = 1 WITH a AS b CREATE (:P {v: 1})":   1,
+		"MATCH (a:P) CREATE (:P {v: a.v}) RETURN a.v":              1,
+		"UNWIND [1, 2] AS x CREATE (a:P {v: x}) RETURN a.v":        0,
+		"MATCH (a:P) WHERE a.v > 1 WITH a.v AS v, a RETURN v, a.w": 0,
+		"MATCH (a:P) WITH a WHERE a:P MATCH (b:P) RETURN a.v, b.v": 0,
+	} {
+		n, err := Build(mustParse(t, q), testCatalog(t, "P"), StaticStats{})
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if got := strings.Count(Explain(n), "Eager"); got != want {
+			t.Errorf("%s: %d Eagers, want %d:\n%s", q, got, want, Explain(n))
+		}
+	}
+}
+
 // SET, REMOVE and DELETE after a read are writes like CREATE: the read is
 // materialised first, and a statement ending in one returns no rows.
 func TestSetRemoveAndDeleteAfterAMatchAreEager(t *testing.T) {

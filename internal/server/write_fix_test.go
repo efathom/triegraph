@@ -404,6 +404,56 @@ func TestAStatementsWritesAreEagerAndUnlimited(t *testing.T) {
 	}
 }
 
+// A clause sees the clauses before it finished on every row: what one row
+// reads must not depend on how far the others have got. It matters when one
+// node is in several rows.
+func TestAClauseReadsWhatTheOnesBeforeItWrote(t *testing.T) {
+	const (
+		threeA = "CREATE (:A {v: 0}), (:A {v: 0}), (:A {v: 0})"
+		chain  = "CREATE (x:A {v: 0}), (y:A {v: 0}), (z:A {v: 0}) CREATE (x)-[:R]->(y) CREATE (y)-[:R]->(z)"
+		pairs  = "MATCH (a:A), (b:A) "
+	)
+	for _, c := range []struct {
+		setup, q, check string
+		want            int64
+	}{
+		{threeA, pairs + "SET a.v = a.v + 1 SET b.w = a.v", "MATCH (n:A) RETURN sum(n.w)", 9},
+		{threeA, pairs + "SET a.v = a.v + 1 SET b += {w: a.v}", "MATCH (n:A) RETURN sum(n.w)", 9},
+		{threeA, pairs + "SET a.v = a.v + 1 WITH a, b CREATE (:C {v: b.v})", "MATCH (n:C) RETURN sum(n.v)", 27},
+		{threeA, pairs + "SET a.v = a.v + 1 CREATE (a)-[:R {v: b.v}]->(:C)", "MATCH ()-[r:R]->() RETURN sum(r.v)", 27},
+		{threeA, pairs + "SET a.v = a.v + 1 MERGE (:C {v: b.v})", "MATCH (n:C) RETURN sum(n.v)", 3},
+		{threeA, pairs + "SET a.v = a.v + 1 WITH b.v AS v CREATE (:C {v: v})", "MATCH (n:C) RETURN sum(n.v)", 27},
+		{threeA, pairs + "SET a.v = a.v + 1 WITH b WHERE b.v = 3 CREATE (:C)", "MATCH (n:C) RETURN count(n)", 9},
+		{threeA, pairs + "REMOVE a.v WITH b WHERE b.v IS NULL CREATE (:C)", "MATCH (n:C) RETURN count(n)", 9},
+		{threeA, pairs + "SET a:L WITH b WHERE b:L CREATE (:C)", "MATCH (n:C) RETURN count(n)", 9},
+		{threeA, pairs + "REMOVE a:A WITH b WHERE b:A CREATE (:C)", "MATCH (n:C) RETURN count(n)", 0},
+		{threeA, pairs + "MERGE (k:K) ON MATCH SET a.v = a.v + 1 WITH b CREATE (:C {v: b.v})", "MATCH (n:C) RETURN sum(n.v)", 24},
+		{threeA, "", pairs + "SET a.v = a.v + 1 RETURN sum(b.v)", 27},
+		// And does not see the clauses after it.
+		{threeA, pairs + "CREATE (:C {v: a.v}) SET a.v = a.v + 1", "MATCH (n:C) RETURN sum(n.v)", 0},
+		{threeA, pairs + "SET a.v = a.v + 1 WITH a, b.v AS x SET a.v = x + 10", "MATCH (n:A) RETURN sum(n.v)", 39},
+		// The last clause to write a property wins, whichever row it was in.
+		{chain, "MATCH (a:A)-[:R]->(b) SET a.v = 1 SET b.v = 2", "MATCH (n:A) RETURN sum(n.v)", 5},
+		{chain, "MATCH (a:A)-[:R]->(b) SET a.v = 1 REMOVE b.v", "MATCH (n:A) RETURN sum(n.v)", 1},
+	} {
+		t.Run(c.q+c.check, func(t *testing.T) {
+			eachMode(t, func(t *testing.T, n *Node) {
+				tx := begin(t, n)
+				txQuery(t, tx, c.setup)
+				commit(t, tx)
+				tx = begin(t, n)
+				if c.q != "" {
+					txQuery(t, tx, c.q)
+				}
+				if rows := txQuery(t, tx, c.check); rows[0][0] != c.want {
+					t.Errorf("%v, want %d", rows[0][0], c.want)
+				}
+				commit(t, tx)
+			})
+		})
+	}
+}
+
 // A statement sees every write of the ones before it in its transaction,
 // however much of their results has been read; and the rest of those
 // results can still be read.

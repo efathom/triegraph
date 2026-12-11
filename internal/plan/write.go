@@ -136,6 +136,7 @@ func Writes(n Node) bool {
 // anything above it runs.
 func (b *builder) eager(in Node) Node {
 	b.read, b.unread = false, false
+	b.valueRead, b.changed, b.deleted = false, false, false
 	return &EagerOp{Input: in}
 }
 
@@ -162,6 +163,123 @@ func (b *builder) beforeRead(in Node) Node {
 		return in
 	}
 	return b.eager(in)
+}
+
+// betweenClauses wraps c's input in an Eager when c must find the clauses
+// before it finished on every row, and no Eager has seen to it. Rows run
+// one at a time otherwise, each through every clause, so with one node in
+// several rows c would see only some rows' writes:
+//
+//   - c reads property or label values, or overwrites them, after a clause
+//     that changed some;
+//   - c changes values after a clause that read some;
+//   - c deletes what an earlier clause may still connect to, or creates
+//     after a DELETE, which may name what it connects to.
+//
+// beforeRead and beforeWrite place the Eagers between scans and writes.
+func (b *builder) betweenClauses(in Node, c cypher.Clause) Node {
+	if in == nil {
+		return in
+	}
+	changes := changesValues(c)
+	need := b.changed && (changes || readsValues(c)) || b.valueRead && changes
+	switch c.(type) {
+	case *cypher.Delete:
+		need = need || b.unread
+	case *cypher.Create:
+		need = need || b.deleted
+	}
+	if !need {
+		return in
+	}
+	return b.eager(in)
+}
+
+// afterClause records what c did for the betweenClauses of later ones.
+func (b *builder) afterClause(c cypher.Clause) {
+	b.valueRead = b.valueRead || readsValues(c)
+	b.changed = b.changed || changesValues(c)
+	if _, ok := c.(*cypher.Delete); ok {
+		b.deleted = true
+	}
+}
+
+// changesValues reports whether c can change the properties or labels of
+// something that is there already. CREATE and MERGE's create cannot.
+func changesValues(c cypher.Clause) bool {
+	switch t := c.(type) {
+	case *cypher.Set, *cypher.Remove, *cypher.Delete:
+		return true
+	case *cypher.Merge:
+		return len(t.OnMatch) > 0 || len(t.OnCreate) > 0
+	}
+	return false
+}
+
+// readsValues reports whether an expression of c reads a property or a
+// label.
+func readsValues(c cypher.Clause) bool {
+	reads := false
+	expr := func(e cypher.Expr) {
+		walkExpr(e, func(x cypher.Expr) {
+			switch x.(type) {
+			case *cypher.Property, *cypher.LabelCheck:
+				reads = true
+			}
+		})
+	}
+	props := func(m map[string]cypher.Expr) {
+		for _, e := range m {
+			expr(e)
+		}
+	}
+	part := func(p cypher.PatternPart) {
+		for _, n := range p.Nodes {
+			props(n.Props)
+		}
+		for _, r := range p.Rels {
+			props(r.Props)
+		}
+	}
+	items := func(its []cypher.SetItem) {
+		for _, it := range its {
+			expr(it.Value)
+		}
+	}
+	project := func(its []cypher.ReturnItem, order []cypher.SortItem) {
+		for _, it := range its {
+			expr(it.Expr)
+		}
+		for _, o := range order {
+			expr(o.Expr)
+		}
+	}
+	switch t := c.(type) {
+	case *cypher.Create:
+		for _, p := range t.Patterns {
+			for _, pt := range p.Parts {
+				part(pt)
+			}
+		}
+	case *cypher.Merge:
+		part(t.Part)
+		items(t.OnMatch)
+		items(t.OnCreate)
+	case *cypher.Set:
+		items(t.Items)
+	case *cypher.Delete:
+		for _, e := range t.Exprs {
+			expr(e)
+		}
+	case *cypher.Unwind:
+		expr(t.Expr)
+	case *cypher.With:
+		project(t.Items, t.OrderBy)
+		expr(t.Where)
+	case *cypher.Return:
+		project(t.Items, t.OrderBy)
+	}
+	return reads // MATCH and CALL are reading clauses; see beforeRead
 }
 
 // create lowers a CREATE clause.

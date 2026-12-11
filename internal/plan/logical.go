@@ -519,6 +519,11 @@ type builder struct {
 	// write needs (see beforeWrite); unread a write with none, which a
 	// later read needs (see beforeRead). wrote is any write so far.
 	read, wrote, unread bool
+	// Likewise for property and label values: valueRead is a clause that
+	// read some, changed one that may have changed some (SET, REMOVE,
+	// DELETE, and MERGE's SETs), deleted a DELETE, with no Eager after.
+	// See betweenClauses.
+	valueRead, changed, deleted bool
 }
 
 // col mints a synthetic column name. The space character keeps it out of
@@ -536,6 +541,7 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		if isReadingClause(c) {
 			cur = b.beforeRead(cur)
 		}
+		cur = b.betweenClauses(cur, c)
 		switch t := c.(type) {
 		case *cypher.Create:
 			cur, err = b.create(cur, t)
@@ -570,6 +576,7 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		if isReadingClause(c) {
 			b.read = true
 		}
+		b.afterClause(c)
 	}
 	if cur == nil {
 		return nil, fmt.Errorf("plan: statement produced no plan")
