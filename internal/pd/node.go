@@ -150,7 +150,7 @@ func Open(cfg Config) (*Node, error) {
 		Self:        cfg.NodeID,
 		Peers:       peers,
 		Storage:     st,
-		Applied:     n.st.AppliedIndex(),
+		Volatile:    true, // State is in memory
 		Apply:       n.st.Apply,
 		Transport:   n.tr.ForGroup(PDGroup),
 		TickMS:      cfg.TickMS,

@@ -65,6 +65,12 @@ type GroupConfig struct {
 	// reads its own applied index back out of kvdb) sets this and wins.
 	Applied uint64
 
+	// Volatile says the state machine keeps nothing across a restart, so
+	// that Applied is taken as given: 0 is "nothing", and the group starts
+	// from its snapshot and replays its log. Otherwise an Applied of 0 is
+	// "unknown", and the Raft store's own record stands in for it.
+	Volatile bool
+
 	// Storage is the group's durable log. Nil means NewMemStorage(): a
 	// volatile group, for tests and single-node runs.
 	Storage Storage
@@ -227,7 +233,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	fresh := raft.IsEmptyHardState(hs) && len(cs.GetVoters()) == 0
 
 	applied := cfg.Applied
-	if applied == 0 {
+	if applied == 0 && !cfg.Volatile {
 		applied = st.Applied()
 	}
 	if fresh && len(cfg.Peers) > 0 {
