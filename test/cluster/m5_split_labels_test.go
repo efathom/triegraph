@@ -585,3 +585,61 @@ func TestM5AReadByADirectoryFromBeforeAMergeIsNotStale(t *testing.T) {
 		t.Errorf("after the merge account 0 = %v, want [[1234]]: a stale read from the retired donor", rows)
 	}
 }
+
+// A node's engine outlives the partition it started on. Once that one has
+// merged away, or filled its range, a CREATE takes its id from another the
+// node hosts.
+func TestM5CreateOutlivesTheEnginesFirstPartition(t *testing.T) {
+	c, p := splitLabelsCluster(t)
+	eng, err := server.NewDistributed(c.Node(1), p.Client(), server.DistributedOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := int64(0)
+	create := func(what string) {
+		t.Helper()
+		for range 5 {
+			n++
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				tx, err := eng.BeginTx(testCtx(t))
+				if err == nil {
+					if _, err = txTry(tx, "CREATE (:Account {id: $id, balance: 1})", map[string]any{"id": n}); err == nil {
+						err = tx.Commit(testCtx(t))
+					}
+					_ = tx.Rollback(testCtx(t))
+				}
+				if err == nil {
+					break
+				}
+				retry := errors.Is(err, exec.ErrTransient) || errors.Is(err, exec.ErrConflict)
+				if !retry || time.Now().After(deadline) {
+					t.Fatalf("CREATE %s: %v", what, err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+	}
+	create("before any change")
+	vids := accountVIDs(t, c)
+	slices.Sort(vids)
+
+	// Partition 1 is left with a range it has issued all of.
+	c.SplitPartition(t, 1, 3, vids[2])
+	reportTopology(t, c, p, 1, 2, 3)
+	create("with the first partition's range full")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c.WaitForLeader(t, 3)
+	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+		t.Fatalf("merge partition 1 into 3: %v", err)
+	}
+	reportTopology(t, c, p, 2, 3)
+	create("with the first partition merged away")
+	want := map[int64]int64{}
+	for i := int64(1); i <= n; i++ {
+		want[i] = 1
+	}
+	checkAccounts(t, c, p, "after every CREATE", want)
+}

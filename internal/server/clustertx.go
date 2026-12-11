@@ -42,10 +42,10 @@ import (
 //
 // The write rules are txWrites', as LocalTx's are; ClusterTx is the
 // storage under them. New vertex ids and edge sequence numbers come from
-// the vertex counter of this node's base partition through Node.Write,
-// outside the transaction: an id from a partition's counter lies in that
-// partition's range, so it is unique across the cluster, and an abort
-// leaves a gap. New vertices live in the base partition.
+// the vertex counter of a partition this node hosts (see allocate) through
+// Node.Write, outside the transaction: an id from a partition's counter
+// lies in that partition's range, so it is unique across the cluster, and
+// an abort leaves a gap. New vertices live in that partition.
 //
 // The start timestamp is pinned against the store's discard point for the
 // transaction's life, as a query's read timestamp is.
@@ -78,7 +78,9 @@ type ClusterTx struct {
 	// matched holds the partitions whose range at startTS this
 	// transaction has found to be the directory's (see matchTopology).
 	matched map[uint32]bool
-	done    bool
+	// allocPID is the partition the last new id came from; 0 before one.
+	allocPID uint32
+	done     bool
 	// finishing is set while finish drains open results, so a second
 	// Commit or Rollback cannot start alongside it.
 	finishing bool
@@ -717,19 +719,65 @@ func (t *ClusterTx) route(vid uint64) (uint32, error) {
 	return p.ID, nil
 }
 
-// allocate takes a fresh id from the base partition's vertex counter, in
-// its recorded range: its own committed write, outside the transaction.
+// allocate takes a fresh id from the vertex counter of a partition this
+// node hosts now, in its recorded range: its own committed write, outside
+// the transaction.
+//
+// The engine's base partition first, then the others in order, and each
+// later id from the one that worked last. The base is only where the
+// engine started: it can be merged away or moved off this node, and its
+// range can fill up, and none of those is a reason for CREATE to stop
+// here while another partition has room.
 //
 // Bounded by allocTimeout: a session's context has no deadline, and a
 // partition that has lost its quorum answers nobody.
 func (t *ClusterTx) allocate() (uint64, error) {
 	ctx, cancel := context.WithTimeout(t.context(), allocTimeout)
 	defer cancel()
-	id, err := t.d.cn.NextVertexID(ctx, t.d.base.pid)
-	if err != nil && t.context().Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		return 0, fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
+	var first error
+	for _, pid := range t.allocators() {
+		id, err := t.d.cn.NextVertexID(ctx, pid)
+		if err == nil {
+			t.allocPID = pid
+			return id, nil
+		}
+		if first == nil || errors.Is(first, kv.ErrRangeExhausted) {
+			first = err // a full range is the least of what went wrong
+		}
+		if !errors.Is(err, kv.ErrRangeExhausted) && !errors.Is(err, cluster.ErrSealed) &&
+			!errors.Is(err, cluster.ErrNotHosted) && !errors.Is(err, cluster.ErrNoRange) &&
+			!errors.Is(err, raft.ErrProposalDropped) {
+			break
+		}
 	}
-	return id, allocError(err, t.d.cn.PDLinked())
+	if first == nil {
+		return 0, fmt.Errorf("%w: allocate a vertex id: this node hosts no partition", exec.ErrTransient)
+	}
+	if t.context().Err() == nil && errors.Is(first, context.DeadlineExceeded) {
+		return 0, fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, first)
+	}
+	return 0, allocError(first, t.d.cn.PDLinked())
+}
+
+// allocators is the partitions to ask for an id, in order: those this node
+// is a member of that the transaction's directory routes to. A partition
+// younger than the directory issues ids the transaction would route to its
+// parent, and fail to commit.
+func (t *ClusterTx) allocators() []uint32 {
+	var pids []uint32
+	for _, pid := range t.d.cn.Partitions() {
+		if _, ok := t.dir.Partitions[pid]; ok && !t.d.cn.RemovedFrom(pid) {
+			pids = append(pids, pid)
+		}
+	}
+	prefer := t.allocPID
+	if prefer == 0 {
+		prefer = t.d.base.pid
+	}
+	if i := slices.Index(pids, prefer); i > 0 {
+		pids = slices.Insert(slices.Delete(pids, i, i+1), 0, prefer)
+	}
+	return pids
 }
 
 // allocTimeout is how long one id allocation may take: long past any
@@ -748,8 +796,10 @@ const allocTimeout = 30 * time.Second
 // would only run the driver out of time; the ranges must be set (SetRange).
 func allocError(err error, pdLinked bool) error {
 	switch {
-	case errors.Is(err, raft.ErrProposalDropped), errors.Is(err, cluster.ErrWriteConflict):
-		// A conflict only when the barrier between two attempts failed.
+	case errors.Is(err, raft.ErrProposalDropped), errors.Is(err, cluster.ErrWriteConflict),
+		errors.Is(err, cluster.ErrSealed), errors.Is(err, cluster.ErrNotHosted):
+		// A conflict only when the barrier between two attempts failed; a
+		// seal while the partition is merged into another.
 		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
 	case errors.Is(err, cluster.ErrNoRange) && pdLinked:
 		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
