@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"triegraph/internal/hlc"
 	"triegraph/internal/kv"
 )
 
@@ -80,7 +81,7 @@ type DirectCoordinator struct {
 const SecondaryCommitBound = 10 * time.Second
 
 // NewDirectCoordinator builds a coordinator whose locks expire ttlMillis
-// after their start timestamp (10 s when zero).
+// (10 s when zero) after they are staged; see DirectTxn.ttl.
 func NewDirectCoordinator(tso TSO, r DirectRouter, ttlMillis uint64) *DirectCoordinator {
 	if ttlMillis == 0 {
 		ttlMillis = 10_000
@@ -407,7 +408,7 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 		if s.pid == last {
 			reads, vertices = s.reads, s.vertices
 		}
-		err := r.DirectPrewrite(ctx, s.pid, s.muts, reads, vertices, s.counters, s.carried, primary, t.startTS, t.c.ttlMillis)
+		err := r.DirectPrewrite(ctx, s.pid, s.muts, reads, vertices, s.counters, s.carried, primary, t.startTS, t.ttl())
 		if err == nil {
 			continue
 		}
@@ -419,7 +420,7 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	}
 	for _, s := range readOnly {
 		// No mutations: the step only validates, and stages nothing.
-		if err := r.DirectPrewrite(ctx, s.pid, nil, s.reads, s.vertices, nil, nil, primary, t.startTS, t.c.ttlMillis); err != nil {
+		if err := r.DirectPrewrite(ctx, s.pid, nil, s.reads, s.vertices, nil, nil, primary, t.startTS, t.ttl()); err != nil {
 			t.rollbackShares(ctx, writes)
 			return 0, refused(s, err)
 		}
@@ -454,6 +455,17 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	}
 	t.commitSecondaries(ctx, order[1:], commitTS)
 	return commitTS, nil
+}
+
+// ttl is the TTL for locks staged now.
+//
+// A lock's TTL counts from its transaction's start timestamp, while what it
+// has to outlast is the commit, which begins now. A transaction that had
+// been open longer than the configured TTL staged locks already expired,
+// and the first reader to meet one rolled back a commit in full flow.
+func (t *DirectTxn) ttl() uint64 {
+	elapsed := time.Now().UnixMilli() - hlc.Physical(t.startTS)
+	return t.c.ttlMillis + uint64(max(elapsed, 0))
 }
 
 // commitPrimary commits the primary's partition, retrying a failure that

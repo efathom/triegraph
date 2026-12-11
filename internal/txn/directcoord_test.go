@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/hlc"
 	"triegraph/internal/kv"
 )
 
@@ -24,6 +25,7 @@ type directCall struct {
 	carried  []kv.Op
 	primary  bool   // commit/rollback: marked primary
 	prim     string // prewrite: the primary it names
+	ttl      uint64 // prewrite: its locks' TTL, in milliseconds
 	commitTS uint64
 }
 
@@ -57,7 +59,7 @@ func (f *fakeDirectRouter) DirectPrewrite(_ context.Context, pid uint32, muts []
 	vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttl uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := directCall{op: "prewrite", pid: pid, prim: string(primary), counters: counters, vertices: vertices, carried: carried}
+	c := directCall{op: "prewrite", pid: pid, prim: string(primary), ttl: ttl, counters: counters, vertices: vertices, carried: carried}
 	for _, m := range muts {
 		c.keys = append(c.keys, string(m.Key))
 	}
@@ -631,5 +633,33 @@ func TestARollbackTheCommittedPrimaryRefusesStops(t *testing.T) {
 		if c.op == "rollback" && c.pid == 2 {
 			t.Errorf("the secondary was rolled back though the primary's rollback was refused")
 		}
+	}
+}
+
+// A lock's TTL counts from the transaction's start, so one staged by a
+// transaction a minute old has to be given that minute on top: otherwise it
+// is born expired, and the first reader rolls the commit back.
+func TestALongTransactionsLocksAreNotBornExpired(t *testing.T) {
+	f := &fakeDirectRouter{}
+	tx := beginDirect(t, f)
+	tx.startTS = hlc.Encode(time.Now().Add(-time.Minute).UnixMilli(), 0)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.RecordRead(2, []byte("b")) // a validation prewrite of its own
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+	prewrites := 0
+	for _, c := range f.log() {
+		if c.op != "prewrite" {
+			continue
+		}
+		prewrites++
+		l := Lock{StartTS: tx.startTS, TTLMillis: c.ttl}
+		if left := l.remaining(uint64(time.Now().UnixMilli())); left < 9*time.Second || left > 11*time.Second {
+			t.Errorf("partition %d's locks expire in %v, want about the configured 10s", c.pid, left)
+		}
+	}
+	if prewrites != 2 {
+		t.Errorf("%d prewrites, want 2", prewrites)
 	}
 }
