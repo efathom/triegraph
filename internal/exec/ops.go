@@ -440,6 +440,11 @@ func (l *Limit) Next() bool {
 		if l.emitted >= l.take {
 			if !l.stopped {
 				l.stopped = true
+				if e, ok := l.child.(*Eager); ok && l.take == 0 {
+					// LIMIT 0 over a statement's writes: they still happen
+					// (the planner puts an Eager here for no other reason).
+					e.Next()
+				}
 				l.child.Close()
 			}
 			return false

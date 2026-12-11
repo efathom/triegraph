@@ -365,3 +365,40 @@ func TestACommitRefusesAnUnpulledStatementThatFails(t *testing.T) {
 		}
 	})
 }
+
+// Every row's write happens once, whatever the statement reads after its
+// first write and however few rows it returns (Neo4j's semantics).
+func TestAStatementsWritesAreEagerAndUnlimited(t *testing.T) {
+	const threeA, graph = "CREATE (:A), (:A), (:A)", "CREATE (:A)-[:R]->(:B)"
+	for _, c := range []struct {
+		setup, q string
+		want     int64 // :B vertices after
+		rows     int
+	}{
+		{threeA + ", (:B)", "MATCH (a:A) SET a.x = 1 WITH a MERGE (b:B) CREATE (:B)", 4, 0},
+		{graph, "MATCH (a:A) SET a.x = 1 WITH a UNWIND [1, 2] AS i MATCH (a)-[:R]->(b) CREATE (a)-[:R]->(:B)", 3, 0},
+		{threeA + ", (:B)", "MATCH (a:A) CREATE (:B) WITH a MATCH (b:B) WITH b LIMIT 2 CREATE (:B)", 6, 0},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x CREATE (b:B) RETURN b LIMIT 1", 3, 1},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x CREATE (b:B) RETURN b LIMIT 0", 3, 0},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x CREATE (b:B) RETURN b ORDER BY x SKIP 1 LIMIT 1", 3, 1},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x CREATE (b:B) WITH b LIMIT 1 SET b.y = 1", 3, 0},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x CREATE (b:B) WITH b LIMIT 0 SET b.y = 1", 3, 0},
+		{"CREATE (:A)", "UNWIND [1, 2, 3] AS x MERGE (b:B {x: x}) WITH b LIMIT 1 RETURN b LIMIT 0", 3, 0},
+	} {
+		t.Run(c.q, func(t *testing.T) {
+			eachMode(t, func(t *testing.T, n *Node) {
+				tx := begin(t, n)
+				txQuery(t, tx, c.setup)
+				commit(t, tx)
+				tx = begin(t, n)
+				if rows := txQuery(t, tx, c.q); len(rows) != c.rows {
+					t.Errorf("%d rows, want %d", len(rows), c.rows)
+				}
+				commit(t, tx)
+				if rows := query(t, n, "MATCH (b:B) RETURN count(b)"); rows[0][0] != c.want {
+					t.Errorf("%v :B, want %d", rows[0][0], c.want)
+				}
+			})
+		})
+	}
+}

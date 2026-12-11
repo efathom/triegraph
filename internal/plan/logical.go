@@ -515,10 +515,9 @@ type builder struct {
 	// refuse a relationship they meet at run time too.
 	rels   map[string]bool
 	serial int
-	// read and wrote place the statement's Eager: before the first write,
-	// when a reading clause came before it. See beforeWrite. unread is a
-	// write with no Eager after it yet, which a later read needs; see
-	// beforeRead.
+	// read is a reading clause with no Eager after it yet, which a later
+	// write needs (see beforeWrite); unread a write with none, which a
+	// later read needs (see beforeRead). wrote is any write so far.
 	read, wrote, unread bool
 }
 

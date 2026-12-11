@@ -299,6 +299,10 @@ func (b *builder) projection(in Node, items []cypher.ReturnItem, distinct bool,
 		cur = s
 	}
 	if skip != nil || lim != nil {
+		if b.wrote {
+			// A LIMIT drops rows, never the writes that made them.
+			cur = b.eager(cur)
+		}
 		l := &LimitOp{Input: cur, Take: -1}
 		if skip != nil {
 			l.Skip = *skip

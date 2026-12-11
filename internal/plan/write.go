@@ -120,15 +120,23 @@ func isWriteClause(c cypher.Clause) bool {
 	return false
 }
 
-// beforeWrite wraps a write operator's input in an Eager when it is the
-// statement's first write and something before it read the graph.
+// eager materialises in: every read and write in it finishes before
+// anything above it runs.
+func (b *builder) eager(in Node) Node {
+	b.read, b.unread = false, false
+	return &EagerOp{Input: in}
+}
+
+// beforeWrite wraps a write operator's input in an Eager when something in
+// it reads the graph with no Eager after: a read that came after an earlier
+// write counts, and so does an earlier MERGE.
 func (b *builder) beforeWrite(in Node) Node {
 	defer func() { b.wrote, b.unread = true, true }()
 	if _, eager := in.(*EagerOp); eager {
 		return in // a MERGE after a write: beforeRead placed one
 	}
-	if b.read && !b.wrote && in != nil {
-		return &EagerOp{Input: in}
+	if b.read && in != nil {
+		return b.eager(in)
 	}
 	return in
 }
@@ -141,8 +149,7 @@ func (b *builder) beforeRead(in Node) Node {
 	if !b.unread || in == nil {
 		return in
 	}
-	b.unread = false
-	return &EagerOp{Input: in}
+	return b.eager(in)
 }
 
 // create lowers a CREATE clause.
