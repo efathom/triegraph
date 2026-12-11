@@ -90,6 +90,12 @@ type GroupConfig struct {
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
 
+	// ResendAfter is how long ProposeResend waits for a proposal to be
+	// applied before it presumes it lost; the wait doubles up to
+	// maxResendAfter from there. 0 means 2 seconds: longer than an election
+	// takes, so a proposal still on its way is seldom sent twice.
+	ResendAfter time.Duration
+
 	// OnConfChange, if set, sees the configuration each applied
 	// membership change produces (a clone). It runs on the apply
 	// goroutine after the change is persisted: quick, and no calls back
@@ -139,6 +145,9 @@ type Group struct {
 	// applied is what the STATE MACHINE has applied, which is not always
 	// what the Raft store recorded. See AppliedIndex.
 	applied atomic.Uint64
+	// installs counts the snapshots this group has installed while
+	// running. See Installs.
+	installs atomic.Uint64
 
 	readMu  sync.Mutex
 	readers map[string]chan uint64
@@ -182,6 +191,9 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	if cfg.SnapshotEntries == 0 {
 		cfg.SnapshotEntries = 8192
+	}
+	if cfg.ResendAfter == 0 {
+		cfg.ResendAfter = 2 * time.Second
 	}
 	st := cfg.Storage
 	if st == nil {
@@ -344,15 +356,25 @@ func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, err
 
 // do runs fn on the loop goroutine and returns its result.
 func (g *Group) do(fn func(*raft.RawNode) error) error {
+	return g.doCtx(context.Background(), fn)
+}
+
+// doCtx is do, for a caller that may stop waiting. fn may still run after
+// ctx ends.
+func (g *Group) doCtx(ctx context.Context, fn func(*raft.RawNode) error) error {
 	req := request{fn: fn, reply: make(chan error, 1)}
 	select {
 	case <-g.done:
 		return g.stoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	case g.reqc <- req:
 	}
 	select {
 	case <-g.done:
 		return g.stoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	case err := <-req.reply:
 		return err
 	}
@@ -360,16 +382,16 @@ func (g *Group) do(fn func(*raft.RawNode) error) error {
 
 // propose envelopes data and hands it to raft. seq 0 means no acknowledgement
 // is expected.
-func (g *Group) propose(seq uint64, data []byte) error {
+func (g *Group) propose(ctx context.Context, seq uint64, data []byte) error {
 	env := encodeProposal(g.cfg.Self, seq, data)
-	return g.do(func(rn *raft.RawNode) error { return rn.Propose(env) })
+	return g.doCtx(ctx, func(rn *raft.RawNode) error { return rn.Propose(env) })
 }
 
 // Propose replicates data through the group without waiting for it to commit
 // (leader-only; raft enforces). It returns once raft has ACCEPTED the
 // proposal, which is not the same as the write having happened — use
 // ProposeWait when the answer has to mean something to a client.
-func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
+func (g *Group) Propose(data []byte) error { return g.propose(context.Background(), 0, data) }
 
 // ProposeWait replicates data and returns once THIS node has applied it.
 //
@@ -377,13 +399,35 @@ func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
 // reaches the caller instead of being swallowed by the apply loop.
 //
 // A proposal can be lost without any error: a leader that loses an election
-// discards what it accepted but never committed. There is no notification for
-// that, so ctx is the only thing that ends the wait, and the caller retries.
-// Retries are safe because a replicated batch is a set of key/value ops —
-// applying it twice writes the same bytes twice.
+// discards what it accepted but never committed, and a follower's forward to
+// a leader that just died goes nowhere. There is no notification for that,
+// so ctx is the only thing that ends this wait. ProposeResend is for a
+// caller that wants the proposal sent again.
 func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
+	return g.ProposeResend(ctx, data, false, nil)
+}
+
+// maxResendAfter bounds how long ProposeResend waits between copies.
+const maxResendAfter = 10 * time.Second
+
+// ProposeResend is ProposeWait with each attempt bounded. A proposal not
+// applied here within GroupConfig.ResendAfter is presumed lost: onSlow, if
+// set, is called once, and if resend is set the same bytes are proposed
+// again, and again with the wait doubling, until ctx ends.
+//
+// The presumption can be wrong, so a resent command can be applied TWICE.
+// The caller asks for it only for a command that is harmless so: one the
+// state machine refuses the second time, or one that writes what the first
+// wrote. The copies are one proposal to the waiter, which is answered by
+// whichever is applied first; what the state machine makes of a later one
+// is seen by nobody.
+//
+// The first attempt's refusal by raft (ErrProposalDropped: no leader to
+// take it) is returned at once, nothing having been proposed. A resend's
+// refusal is not the proposal's: an earlier copy may be on its way.
+func (g *Group) ProposeResend(ctx context.Context, data []byte, resend bool, onSlow func()) error {
 	if ctx == nil {
-		return errors.New("raftx: ProposeWait requires a context")
+		return errors.New("raftx: proposing with a wait requires a context")
 	}
 	seq := g.seq.Add(1)
 	ch := make(chan error, 1)
@@ -396,18 +440,42 @@ func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
 		g.pendMu.Unlock()
 	}()
 
-	if err := g.propose(seq, data); err != nil {
+	if err := g.propose(ctx, seq, data); err != nil {
 		return err
 	}
-	select {
-	case err := <-ch:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-g.done:
-		return g.stoppedErr()
+	bound := g.cfg.ResendAfter
+	for {
+		t := time.NewTimer(bound)
+		select {
+		case err := <-ch:
+			t.Stop()
+			return err
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-g.done:
+			t.Stop()
+			return g.stoppedErr()
+		case <-t.C:
+		}
+		if onSlow != nil {
+			onSlow()
+			onSlow = nil
+		}
+		if resend {
+			// Any error but a stopped group or an ended ctx, which the
+			// select above reports, is a dropped copy: wait and go again.
+			_ = g.propose(ctx, seq, data)
+		}
+		bound = min(2*bound, maxResendAfter)
 	}
 }
+
+// Installs is how many snapshots this group has installed since it started.
+// A snapshot moves the state machine past entries it never applied one by
+// one, so a proposer whose wait spanned one may have had its proposal
+// applied without an answer.
+func (g *Group) Installs() uint64 { return g.installs.Load() }
 
 // ack delivers an apply result to a waiting proposer, if there is one. The
 // channel is buffered, so this never blocks the loop goroutine even when the
@@ -525,7 +593,7 @@ func (g *Group) ReadIndexWait(ctx context.Context) (uint64, error) {
 	// Registered before the request is issued: drainReady runs immediately
 	// after do() hands the closure to the loop, so a barrier registered
 	// afterwards can miss its own ReadState.
-	if err := g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
+	if err := g.doCtx(ctx, func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
 		return 0, err
 	}
 	select {
@@ -766,6 +834,7 @@ func (g *Group) drainReady() error {
 						g.cfg.PartitionID, idx, err)
 				}
 			}
+			g.installs.Add(1)
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index

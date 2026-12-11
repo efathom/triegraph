@@ -40,7 +40,7 @@ const ReadBarrierTimeout = 5 * time.Second
 // Adoption follows on the next heartbeat.
 func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
 	var vid uint64
-	err := n.Write(ctx, pid, func(x *kv.Txn) error {
+	alloc := func(x *kv.Txn) error {
 		r := kv.FullRange()
 		v, err := x.Get(kv.PartitionRangeKey(pid))
 		switch {
@@ -59,8 +59,15 @@ func (n *Node) NextVertexID(ctx context.Context, pid uint32) (uint64, error) {
 		}
 		vid, err = x.NextVertexIDIn(pid, r)
 		return err
-	})
-	return vid, err
+	}
+	for {
+		err := n.Write(ctx, pid, alloc)
+		// An allocation that may have landed is simply made again: the id
+		// nobody heard of is a gap, as an aborted transaction's is.
+		if !errors.Is(err, ErrOutcomeUnknown) || ctx.Err() != nil {
+			return vid, err
+		}
+	}
 }
 
 // ReadBarrier blocks until this node has applied everything the group had

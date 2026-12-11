@@ -47,7 +47,7 @@ func (n *Node) applyClose(pid uint32, index uint64, c *rpc.CloseCommand) error {
 // proposeClose replicates a close of pid at a fresh store timestamp, or at
 // first (0: allocate one) when the caller took one for several closes.
 func (n *Node) proposeClose(ctx context.Context, pid uint32, first uint64) error {
-	return n.proposeFreshFrom(ctx, pid, first, func(ts uint64) ([]byte, error) {
+	return n.proposeWith(ctx, pid, proposeOpts{first: first, idempotent: true}, func(ts uint64) ([]byte, error) {
 		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Close{
 			Close: &rpc.CloseCommand{StoreTs: ts},
 		}})

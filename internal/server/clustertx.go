@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc/codes"
@@ -718,10 +719,22 @@ func (t *ClusterTx) route(vid uint64) (uint32, error) {
 
 // allocate takes a fresh id from the base partition's vertex counter, in
 // its recorded range: its own committed write, outside the transaction.
+//
+// Bounded by allocTimeout: a session's context has no deadline, and a
+// partition that has lost its quorum answers nobody.
 func (t *ClusterTx) allocate() (uint64, error) {
-	id, err := t.d.cn.NextVertexID(t.context(), t.d.base.pid)
+	ctx, cancel := context.WithTimeout(t.context(), allocTimeout)
+	defer cancel()
+	id, err := t.d.cn.NextVertexID(ctx, t.d.base.pid)
+	if err != nil && t.context().Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return 0, fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
+	}
 	return id, allocError(err, t.d.cn.PDLinked())
 }
+
+// allocTimeout is how long one id allocation may take: long past any
+// failover.
+const allocTimeout = 30 * time.Second
 
 // allocError classifies a failed id allocation. Two failures are passing
 // states of the cluster, not of the statement, and the client is told it
@@ -735,7 +748,8 @@ func (t *ClusterTx) allocate() (uint64, error) {
 // would only run the driver out of time; the ranges must be set (SetRange).
 func allocError(err error, pdLinked bool) error {
 	switch {
-	case errors.Is(err, raft.ErrProposalDropped):
+	case errors.Is(err, raft.ErrProposalDropped), errors.Is(err, cluster.ErrWriteConflict):
+		// A conflict only when the barrier between two attempts failed.
 		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)
 	case errors.Is(err, cluster.ErrNoRange) && pdLinked:
 		return fmt.Errorf("%w: allocate a vertex id: %w", exec.ErrTransient, err)

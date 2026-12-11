@@ -40,7 +40,8 @@ func (n *Node) applyGC(pid uint32, index uint64, c *rpc.GCCommand) error {
 // ProposeGC replicates a GC of pid at safePoint. Only the leader can
 // propose; a follower gets raft's error.
 func (n *Node) ProposeGC(ctx context.Context, pid uint32, safePoint uint64) error {
-	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+	// Idempotent: a second GC at one safe point finds nothing to drop.
+	return n.proposeWith(ctx, pid, proposeOpts{idempotent: true}, func(ts uint64) ([]byte, error) {
 		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Gc{
 			Gc: &rpc.GCCommand{Pid: pid, SafePoint: safePoint, CommitTs: ts},
 		}})

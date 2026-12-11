@@ -105,7 +105,13 @@ type Node struct {
 	// The cost is one in-flight write per partition. That is the honest
 	// price of making read-then-write closures sound; TiKV pays it as
 	// per-key latches, which is finer-grained and much more machinery.
-	writeMu map[uint32]*sync.Mutex
+	//
+	// It is an economy, not the guarantee: the reads a batch carries are
+	// what refuse a closure that decided from moved state (see Write). So
+	// it is given up once a proposal turns out slow -- a failover can take
+	// as long as it likes, and one lost proposal must not hold up every
+	// write behind it.
+	writeMu map[uint32]*latch
 	// newest is each partition's L, the newest store timestamp it has
 	// applied, mirrored from its applied state; see newestTS. Managed
 	// stores only.
@@ -132,7 +138,7 @@ func Open(cfg Config) (*Node, error) {
 	n := &Node{
 		cfg:       cfg,
 		groups:    map[uint32]*raftx.Group{},
-		writeMu:   map[uint32]*sync.Mutex{},
+		writeMu:   map[uint32]*latch{},
 		pdRemoved: map[uint32]bool{},
 		pdStrikes: map[uint32]int{},
 		newest:    map[uint32]uint64{},
@@ -514,7 +520,7 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	n.mu.Lock()
 	n.groups[pid] = g
 	if _, ok := n.writeMu[pid]; !ok {
-		n.writeMu[pid] = &sync.Mutex{}
+		n.writeMu[pid] = newLatch()
 	}
 	n.mu.Unlock()
 	return nil
@@ -530,18 +536,34 @@ func (n *Node) ServeErr() error {
 	return n.serveErr
 }
 
+// latch is a mutex whose wait ends with a context.
+type latch struct{ c chan struct{} }
+
+func newLatch() *latch { return &latch{c: make(chan struct{}, 1)} }
+
+// lock takes the latch and returns what releases it, which is safe to call
+// more than once.
+func (l *latch) lock(ctx context.Context) (unlock func(), err error) {
+	select {
+	case l.c <- struct{}{}:
+		return sync.OnceFunc(func() { <-l.c }), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // writeLock returns the per-partition write latch.
 //
 // Lock ordering is n.mu -> per-partition latch, never the reverse: writeLock
 // takes n.mu to look the latch up, so holding a latch across anything that
 // acquires n.mu (startGroup, group, Close) deadlocks. The latch serialises
 // Simulate+propose per partition; see writeMu.
-func (n *Node) writeLock(pid uint32) *sync.Mutex {
+func (n *Node) writeLock(pid uint32) *latch {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	m, ok := n.writeMu[pid]
 	if !ok {
-		m = &sync.Mutex{}
+		m = newLatch()
 		n.writeMu[pid] = m
 	}
 	return m
@@ -651,24 +673,50 @@ func StaleRetries() uint64 { return staleRetries.Load() }
 // a timestamped command comes through here (Write via writeOnce), so the
 // verdict never reaches a caller except as the cause of a context ending.
 //
-// On an unmanaged store commitTS is zero, the rule does not apply, and
-// this is one ProposeWait.
+// A proposal can also be LOST, with no error to anyone, when the leader
+// that accepted it stops being one. Each attempt is therefore bounded, and
+// one that has not applied here in time is proposed again, under ctx. The
+// copies are the same bytes at the same timestamp, so on a managed store
+// requireFresh lets at most one of them through, whichever command it is:
+// after any copy is applied or refused, L is at least their timestamp. On
+// an unmanaged store nothing refuses a late copy, which could land on top
+// of a write that came after it, so only a command that is harmless twice
+// (proposeOpts.idempotent) is sent again and any other waits for ctx.
+//
+// On an unmanaged store commitTS is zero and there is no stale verdict.
 func (n *Node) proposeFresh(ctx context.Context, pid uint32, encode func(ts uint64) ([]byte, error)) error {
-	return n.proposeFreshFrom(ctx, pid, 0, encode)
+	return n.proposeWith(ctx, pid, proposeOpts{}, encode)
 }
 
-// proposeFreshFrom is proposeFresh with a timestamp already allocated
-// (first, 0 for none) for the first attempt: a caller closing many
-// partitions at once takes one and shares it. A stale verdict allocates
-// afresh, as always.
-func (n *Node) proposeFreshFrom(ctx context.Context, pid uint32, first uint64, encode func(ts uint64) ([]byte, error)) error {
+// ErrOutcomeUnknown is a proposal that may or may not have been applied,
+// for a caller that must not simply propose it again.
+var ErrOutcomeUnknown = errors.New("cluster: the proposal's outcome is unknown")
+
+// proposeOpts tunes proposeWith.
+type proposeOpts struct {
+	// first, if not 0, is a timestamp already allocated, for the first
+	// attempt: a caller closing many partitions at once takes one and
+	// shares it. A stale verdict allocates afresh, as always.
+	first uint64
+	// idempotent says a command applied a second time, at a later
+	// timestamp, after other commands have come between, changes nothing
+	// or writes what it wrote before.
+	idempotent bool
+	// onSlow, if set, is called once, when an attempt has gone
+	// unanswered for a whole resend bound.
+	onSlow func()
+}
+
+// proposeWith is proposeFresh with options.
+func (n *Node) proposeWith(ctx context.Context, pid uint32, o proposeOpts, encode func(ts uint64) ([]byte, error)) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err
 	}
+	resend := n.data.Managed() || o.idempotent
 	for {
-		ts := first
-		first = 0
+		ts := o.first
+		o.first = 0
 		if ts == 0 {
 			var err error
 			if ts, err = n.commitTS(ctx, pid); err != nil {
@@ -679,9 +727,17 @@ func (n *Node) proposeFreshFrom(ctx context.Context, pid uint32, first uint64, e
 		if err != nil {
 			return err
 		}
-		err = g.ProposeWait(ctx, b)
+		installs := g.Installs()
+		err = g.ProposeResend(ctx, b, resend, o.onSlow)
 		if !errors.Is(err, ErrStaleTimestamp) {
 			return err
+		}
+		// Refused: nothing at this timestamp was applied -- unless a
+		// snapshot installed meanwhile carried this state machine past an
+		// earlier copy, whose verdict nobody here then saw.
+		if !o.idempotent && g.Installs() != installs {
+			return fmt.Errorf("%w: partition %d caught up by snapshot while waiting: %w",
+				ErrOutcomeUnknown, pid, err)
 		}
 		staleRetries.Add(1)
 		if cerr := ctx.Err(); cerr != nil {
@@ -730,7 +786,10 @@ func (n *Node) Write(ctx context.Context, pid uint32, fn func(*kv.Txn) error) er
 		if !errors.Is(err, ErrWriteConflict) {
 			return err
 		}
-		if berr := n.ReadBarrier(ctx, pid); berr != nil {
+		// The barrier is itself bounded, and a failover can outlast it.
+		// Nothing depends on it but progress, so running out of its time
+		// with the caller's left only means trying the closure again.
+		if berr := n.ReadBarrier(ctx, pid); berr != nil && (ctx.Err() != nil || !errors.Is(berr, context.DeadlineExceeded)) {
 			return fmt.Errorf("%w (retry %d: barrier: %v)", err, attempt+1, berr)
 		}
 		select {
@@ -752,9 +811,12 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 	// node; the reads carried in the batch are what exclude the others --
 	// see WriteBatch.reads. The latch stays because it turns a local
 	// contention into a wait rather than a conflict-and-retry.
-	lk := n.writeLock(pid)
-	lk.Lock()
-	defer lk.Unlock()
+	// Given up early if the propose turns out slow: see writeMu.
+	unlock, err := n.writeLock(pid).lock(ctx)
+	if err != nil {
+		return fmt.Errorf("cluster: partition %d: waiting for the write latch: %w", pid, err)
+	}
+	defer unlock()
 
 	ops, reads, err := n.data.SimulateReads(fn)
 	if err != nil {
@@ -791,7 +853,7 @@ func (n *Node) writeOnce(ctx context.Context, pid uint32, fn func(*kv.Txn) error
 	// and checked nothing, and the reads are checked again, at apply, for
 	// the new entry. A conflict is a different verdict, returned to Write,
 	// which re-runs fn.
-	if err := n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+	if err := n.proposeWith(ctx, pid, proposeOpts{onSlow: unlock}, func(ts uint64) ([]byte, error) {
 		return encodeCheckedBatch(pid, ops, reads, ts)
 	}); err != nil {
 		return err
@@ -832,7 +894,11 @@ func (n *Node) WriteTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand) erro
 	// TagTxnWrite, the GC safe point) is written through here; graph rows
 	// go through Write. That matters to the delta stream, which sees graph
 	// rows only.
-	return n.proposeFresh(ctx, pid, func(ts uint64) ([]byte, error) {
+	// Idempotent, every step of both keyspaces: each finds its lock or its
+	// decision already there and answers as it did before, or finds the
+	// transaction decided and is refused. Coordinators and forwarders have
+	// always retried them on an unanswered attempt.
+	return n.proposeWith(ctx, pid, proposeOpts{idempotent: true}, func(ts uint64) ([]byte, error) {
 		c.StoreTs = ts
 		return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Txn{Txn: c}})
 	})
