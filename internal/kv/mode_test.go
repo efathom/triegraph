@@ -25,7 +25,7 @@ func TestALegacyManagedMarkerIsManaged(t *testing.T) {
 		t.Fatalf("ResolveMode = %v, %v; want managed", m, err)
 	}
 	_, err := ResolveMode(dir, false, boolp(false), nil)
-	if err == nil || !strings.Contains(err.Error(), "managed") || !strings.Contains(err.Error(), "unmanaged") {
+	if err == nil || !strings.Contains(err.Error(), "its "+LegacyManagedFile+" file") || !strings.Contains(err.Error(), "managed") || !strings.Contains(err.Error(), "unmanaged") {
 		t.Fatalf("explicit unmanaged over MANAGED = %v, want a refusal naming both", err)
 	}
 }

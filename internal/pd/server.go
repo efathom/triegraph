@@ -45,6 +45,9 @@ type Server struct {
 	rpc.UnimplementedPdServer
 	n *Node
 
+	// partMu serialises heartbeats' updates of the directory's entries.
+	partMu sync.Mutex
+
 	// topoMu guards topoIndex: per partition, the range_index of the last
 	// heartbeat report PD acted on as a topology change (see
 	// PartitionMetaPb.range_index). In memory only: after a PD failover the
@@ -185,6 +188,11 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if err := s.n.Propose(ctx, b); err != nil {
 		return nil, toStatus(err)
 	}
+	// One heartbeat at a time from here: each entry is read, changed and
+	// written back whole, and two at once would undo each other's change (a
+	// replica's stopped mark, say, until its next heartbeat).
+	s.partMu.Lock()
+	defer s.partMu.Unlock()
 	for _, pp := range req.GetPartitions() {
 		cur, ok := s.n.State().Directory().Partitions[pp.GetId()]
 		if !ok {

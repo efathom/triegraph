@@ -255,9 +255,13 @@ func ResolveMode(dir string, inMemory bool, explicit, dflt *bool) (bool, error) 
 	switch state {
 	case DirMarked:
 		if explicit != nil && *explicit != marked {
-			return false, fmt.Errorf("kv: data directory %s is %s (its %s marker) and the configuration asks for %s; "+
+			marker := ModeFile
+			if _, err := os.Stat(filepath.Join(dir, ModeFile)); err != nil {
+				marker = LegacyManagedFile
+			}
+			return false, fmt.Errorf("kv: data directory %s is %s (its %s file) and the configuration asks for %s; "+
 				"a directory's mode cannot change -- reload the data into a new directory to convert it",
-				dir, modeName(marked), ModeFile, modeName(*explicit))
+				dir, modeName(marked), marker, modeName(*explicit))
 		}
 		return marked, nil
 	case DirLegacy:

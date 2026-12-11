@@ -403,6 +403,9 @@ enum TxnStepResult {
   // TOO_LARGE: a direct prewrite over the per-partition size bound
   // (txn.ErrTxnTooLarge). Retrying the same transaction cannot succeed.
   TXN_STEP_RESULT_TOO_LARGE = 8;
+  // MALFORMED: the step is structurally wrong (txn.ErrMalformedCommand), a
+  // verdict no retry changes.
+  TXN_STEP_RESULT_MALFORMED = 9;
 }
 
 message TxnCheckPrimaryRequest {

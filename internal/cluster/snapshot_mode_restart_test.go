@@ -119,4 +119,8 @@ func TestAStoppedGroupIsReportedStoppedToPD(t *testing.T) {
 	if p.GetLeader() != 0 {
 		t.Fatalf("a stopped group reported leader %d, want 0", p.GetLeader())
 	}
+	// checkRemovals asks the same: a stopped group is one to ask PD about.
+	if l := leaderHeard(g); l != 0 {
+		t.Fatalf("a stopped group hears leader %d, want none", l)
+	}
 }

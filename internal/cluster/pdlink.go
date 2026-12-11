@@ -135,10 +135,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		// counts a replica that never answers as healthy and never
 		// replaces it; reported stopped, PD schedules the replacement.
 		stopped := g.Err() != nil
-		lead := g.LeaderID()
-		if stopped {
-			lead = 0
-		}
+		lead := leaderHeard(g)
 		if lead == n.cfg.NodeID {
 			leaders++
 		}

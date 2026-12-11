@@ -117,6 +117,10 @@ func stepResponse(err error) *rpc.TxnStepResponse {
 		return &rpc.TxnStepResponse{
 			Result: rpc.TxnStepResult_TXN_STEP_RESULT_TOO_LARGE, Error: err.Error()}
 	}
+	if errors.Is(err, txn.ErrMalformedCommand) {
+		return &rpc.TxnStepResponse{
+			Result: rpc.TxnStepResult_TXN_STEP_RESULT_MALFORMED, Error: err.Error()}
+	}
 	if l, key, ok := txn.IsLocked(err); ok {
 		return &rpc.TxnStepResponse{
 			Result: rpc.TxnStepResult_TXN_STEP_RESULT_LOCKED, Lock: l.Encode(), LockedKey: key,

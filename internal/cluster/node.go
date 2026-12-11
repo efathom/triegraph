@@ -409,8 +409,14 @@ func (n *Node) emit(pid uint32, storeTS, index uint64, ops []kv.Op, topo *Topolo
 	if ts == 0 {
 		ts = index
 	}
-	// A failed read leaves NewestTS at zero: "no promise", the safe side.
-	l, _ := n.closedTS(pid)
+	// Zero is what an unmanaged store reports, and a listener then takes
+	// the batch's own timestamp for L. On a managed store that would be a
+	// promise nobody made, so a failed read reports a floor that moves
+	// nothing.
+	l, err := n.closedTS(pid)
+	if err != nil && n.data.Managed() {
+		l = 1
+	}
 	ev := ApplyEvent{PID: pid, TS: ts, Ops: ops, NewestTS: l, Topology: topo}
 	for _, fn := range ls {
 		fn(ev)
