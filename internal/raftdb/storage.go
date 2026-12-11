@@ -233,10 +233,22 @@ func (s *Storage) Applied() uint64 {
 	return s.applied
 }
 
+// SnapshotIndex is the index of the newest snapshot, 0 when there is none.
+func (s *Storage) SnapshotIndex() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.GetMetadata().GetIndex()
+}
+
 func (s *Storage) Term(i uint64) (uint64, error) {
 	s.mu.RLock()
 	st := s.st
 	s.mu.RUnlock()
+	return s.termAt(st, i)
+}
+
+// termAt is Term against the log boundaries st.
+func (s *Storage) termAt(st indexState, i uint64) (uint64, error) {
 	switch {
 	case i < st.truncIndex:
 		return 0, raft.ErrCompacted

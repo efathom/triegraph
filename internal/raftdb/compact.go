@@ -13,19 +13,33 @@ import (
 
 // Compact discards every entry at or below index, recording that entry's term
 // so raft can still match a follower's log against it.
+//
+// It runs beside the group's own loop, which may be compacting, or
+// installing a snapshot (Save), at the same moment: the truncation point is
+// moved under the lock, so that it only ever moves forward.
 func (s *Storage) Compact(index uint64) error {
-	s.mu.Lock()
-	st := s.st
-	s.mu.Unlock()
+	if err := s.truncate(index); err != nil {
+		return err
+	}
+	// Only after the truncation is on disk and FirstIndex hides them: a
+	// crash before this leaves entries below FirstIndex, which the next GC
+	// pass removes; the reverse order leaves a gap a reader would call a
+	// hole.
+	return s.deleteEntries(0, index)
+}
 
-	if index <= st.truncIndex {
+// truncate moves the truncation point to index.
+func (s *Storage) truncate(index uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index <= s.st.truncIndex {
 		return raft.ErrCompacted
 	}
-	if index > st.lastIndex {
+	if index > s.st.lastIndex {
 		return fmt.Errorf("raftdb: group %d: compact to %d is beyond last index %d",
-			s.group, index, st.lastIndex)
+			s.group, index, s.st.lastIndex)
 	}
-	term, err := s.Term(index)
+	term, err := s.termAt(s.st, index)
 	if err != nil {
 		return err
 	}
@@ -36,18 +50,10 @@ func (s *Storage) Compact(index uint64) error {
 	if err != nil {
 		return err
 	}
-	// The truncation record commits BEFORE the entries are deleted. A crash
-	// between the two leaves entries below FirstIndex, which the next GC pass
-	// removes; the reverse order leaves a gap the reader would call a hole.
 	if err := s.put(TruncKey(s.group), b); err != nil {
 		return err
 	}
-	if err := s.deleteEntries(0, index); err != nil {
-		return err
-	}
-	s.mu.Lock()
 	s.st.truncIndex, s.st.truncTerm = index, term
-	s.mu.Unlock()
 	return nil
 }
 
@@ -99,7 +105,8 @@ func (c GCConfig) withDefaults() GCConfig {
 	return c
 }
 
-// RunGC truncates every group's log to its applied index on a timer, until
+// RunGC truncates every group's log on a timer -- to KeepEntries below its
+// applied index, and never past its newest snapshot -- until
 // stop closes. Run one per node.
 func (d *DB) RunGC(stop <-chan struct{}, cfg GCConfig) {
 	cfg = cfg.withDefaults()
@@ -145,6 +152,10 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 				target = floor
 			}
 		}
+		// Nor past the newest snapshot: a follower behind the truncation
+		// can be caught up by nothing else. raftx takes one every
+		// GroupConfig.SnapshotEntries applied, which bounds the log.
+		target = min(target, s.SnapshotIndex())
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue

@@ -58,6 +58,10 @@ type startOptions struct {
 	placement map[uint32][]uint64
 	// ranges overrides ShardBounds, one per partition. See WithRanges.
 	ranges []kv.VIDRange
+	// snapshotEntries and gcInterval: see WithProductionSnapshots and
+	// WithGCInterval.
+	snapshotEntries uint64
+	gcInterval      time.Duration
 	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
 	ringBytes map[uint64]int
 }
@@ -132,6 +136,19 @@ func WithDonorRetention(d time.Duration) Option {
 	return func(o *startOptions) { o.donorRetention = d }
 }
 
+// WithProductionSnapshots takes raft snapshots as often as production does,
+// instead of every 64 entries: a test of what the log keeps must not have
+// a snapshot covering it at every turn.
+func WithProductionSnapshots() Option {
+	return func(o *startOptions) { o.snapshotEntries = 0 }
+}
+
+// WithGCInterval sets how often the Raft log is truncated
+// (cluster.Config.GCInterval).
+func WithGCInterval(d time.Duration) Option {
+	return func(o *startOptions) { o.gcInterval = d }
+}
+
 // WithLearners adds `n` extra nodes that are NON-VOTING replicas of every
 // partition.
 //
@@ -154,7 +171,7 @@ func WithNonHostingNode() Option {
 // voter in every partition, and waits for each partition to elect.
 func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	t.Helper()
-	var o startOptions
+	o := startOptions{snapshotEntries: 64}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -240,7 +257,8 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// progress entirely. That is what failed PR #5's CI — a test
 			// that kills a FOLLOWER saw the leader step down anyway.
 			TickMS:          100,
-			SnapshotEntries: 64,
+			SnapshotEntries: o.snapshotEntries,
+			GCInterval:      o.gcInterval,
 			ManagedStore:    cluster.StoreMode(o.managed),
 		}
 		if o.services != nil {

@@ -2,6 +2,7 @@ package raftx
 
 import (
 	"encoding/binary"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -258,4 +259,49 @@ func TestASnapshotOvertakenByCompactionBeforeItsAckIsResent(t *testing.T) {
 	})
 	net.release()
 	awaitCaughtUp(t, net, groups, leader)
+}
+
+// A group takes a snapshot every SnapshotEntries applied, however slowly
+// they come and whatever has truncated its log meanwhile: the count is from
+// the last snapshot, not from where the log starts. That is what bounds the
+// log, since nothing is truncated that no snapshot covers.
+func TestASlowGroupStillSnapshots(t *testing.T) {
+	sm := &counterSM{}
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1, Peers: []raft.Peer{{ID: 1}}, TickMS: 1, Storage: st,
+		Apply: sm.apply, Snapshot: sm.snapshot, Install: sm.install, SnapshotEntries: 64,
+		Transport: &recordingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	waitFor(t, "leader elected", func() bool { return g.LeaderID() == 1 })
+	snapIndex := func() uint64 {
+		snap, err := st.Snapshot()
+		if err != nil {
+			return 0
+		}
+		return snap.GetMetadata().GetIndex()
+	}
+	for i := 0; i < 300; i++ {
+		propose(t, g, 1)
+		// One entry's grace: the snapshot is taken after the apply is seen.
+		applied := g.AppliedIndex()
+		if snap := snapIndex(); applied > snap+64+1 {
+			t.Fatalf("applied %d and the newest snapshot is at %d", applied, snap)
+		}
+		if i >= 100 && i < 250 && applied > 16 { // a GC loop, keeping 16
+			if err := st.Compact(applied - 16); err != nil && !errors.Is(err, raft.ErrCompacted) {
+				t.Fatal(err)
+			}
+		}
+	}
+	first, _ := st.FirstIndex()
+	last, _ := st.LastIndex()
+	if last-first > 64+8+1 || first > snapIndex()+1 {
+		t.Fatalf("the log holds [%d,%d] with a snapshot at %d", first, last, snapIndex())
+	}
 }

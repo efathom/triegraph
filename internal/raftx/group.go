@@ -164,6 +164,11 @@ type Group struct {
 	reports  []peerReport
 	reportc  chan struct{}
 
+	// snapIndex is the index of the newest snapshot in the store, and
+	// snapTried what was applied when one was last attempted. Loop
+	// goroutine only, once started. See maybeSnapshot.
+	snapIndex, snapTried uint64
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -246,6 +251,12 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	// store's own copy is an upper bound that a crash can leave above the
 	// state machine, and AppliedIndex is what read barriers poll.
 	g.applied.Store(applied)
+	switch snap, err := st.Snapshot(); {
+	case err == nil:
+		g.snapIndex = snap.GetMetadata().GetIndex()
+	case !errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable):
+		return nil, fmt.Errorf("raftx: partition %d: read snapshot: %w", cfg.PartitionID, err)
+	}
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -835,6 +846,7 @@ func (g *Group) drainReady() error {
 				}
 			}
 			g.installs.Add(1)
+			g.snapIndex = idx
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
@@ -932,12 +944,17 @@ func (g *Group) drainReady() error {
 }
 
 // maybeSnapshot takes a snapshot once enough has been applied past the last
-// one, and compacts the log to it.
+// one, and compacts the log behind it.
 //
-// This is what makes truncation survivable. The GC loop discards applied
-// entries; without a snapshot behind them, a follower that falls further
-// behind than the retained window can never be caught up, because the leader
-// has neither the entries nor a state dump to send.
+// This is what makes truncation survivable: raftdb's GC loop, like the
+// compaction here, discards nothing the newest snapshot does not cover, so
+// a follower the log no longer reaches can always be sent one. And it is
+// what bounds the log, on an idle group as on a busy one: the count is from
+// the last snapshot, so every group takes one in the end.
+//
+// A log already truncated past its newest snapshot -- the GC loop used to
+// cut a slow group's without one -- gets a snapshot at once. Until it has
+// one, a follower behind the truncation is stuck.
 func (g *Group) maybeSnapshot() error {
 	if g.cfg.Snapshot == nil {
 		return nil
@@ -946,10 +963,14 @@ func (g *Group) maybeSnapshot() error {
 	if err != nil {
 		return err
 	}
-	applied := g.st.Applied()
-	if applied < first || applied-first+1 < g.cfg.SnapshotEntries {
+	applied := g.applied.Load()
+	uncovered := g.snapIndex+1 < first && g.snapTried == 0
+	// Counted from the last attempt too: one that came to nothing costs a
+	// dump of the whole state machine, and is not repeated every Ready.
+	if !uncovered && applied < max(g.snapIndex, g.snapTried)+g.cfg.SnapshotEntries {
 		return nil
 	}
+	g.snapTried = applied
 
 	index, data, err := g.cfg.Snapshot()
 	if err != nil {
@@ -964,7 +985,8 @@ func (g *Group) maybeSnapshot() error {
 	}
 	// The state machine may be behind what raft has applied; snapshotting
 	// past what it actually holds would claim durability it does not have.
-	if index < first {
+	// Below what the log was truncated to, its snapshot helps nobody.
+	if index+1 < first {
 		return nil
 	}
 	_, cs, err := g.st.InitialState()
@@ -972,15 +994,24 @@ func (g *Group) maybeSnapshot() error {
 		return err
 	}
 	if _, err := g.st.CreateSnapshot(index, cs, data); err != nil {
-		if errors.Is(err, raft.ErrSnapOutOfDate) {
-			return nil // another pass already covered this index
+		if !errors.Is(err, raft.ErrSnapOutOfDate) { // another pass already covered this index
+			// Not fatal: a dump too big to record loses nothing but the
+			// truncation it would have allowed.
+			log.Printf("raftx: partition %d: record snapshot at %d (%d bytes): %v; the log is kept",
+				g.cfg.PartitionID, index, len(data), err)
 		}
-		return fmt.Errorf("raftx: partition %d: record snapshot at %d: %w",
-			g.cfg.PartitionID, index, err)
+		return nil
 	}
-	if err := g.st.Compact(index); err != nil && !errors.Is(err, raft.ErrCompacted) {
+	g.snapIndex = index
+	// Short of the snapshot, so that a follower a little behind catches up
+	// from the log instead of being sent the whole state machine.
+	keep := g.cfg.SnapshotEntries / 8
+	if index < first+keep {
+		return nil
+	}
+	if err := g.st.Compact(index - keep); err != nil && !errors.Is(err, raft.ErrCompacted) {
 		return fmt.Errorf("raftx: partition %d: compact to %d: %w",
-			g.cfg.PartitionID, index, err)
+			g.cfg.PartitionID, index-keep, err)
 	}
 	return nil
 }
