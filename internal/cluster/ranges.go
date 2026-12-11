@@ -133,27 +133,34 @@ func (n *Node) rangeRecord(pid uint32) (kv.VIDRange, uint64, error) {
 	var r kv.VIDRange
 	var idx uint64
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
-		v, err := x.Get(kv.PartitionRangeKey(pid))
-		if errors.Is(err, kv.ErrNotFound) {
-			r = kv.FullRange()
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if len(v) != 16 && len(v) != 24 {
-			return fmt.Errorf("cluster: partition %d range record is %d bytes, want 16 or 24", pid, len(v))
-		}
-		r = kv.VIDRange{
-			Lo: binary.BigEndian.Uint64(v[0:8]),
-			Hi: binary.BigEndian.Uint64(v[8:16]),
-		}
-		if len(v) == 24 {
-			idx = binary.BigEndian.Uint64(v[16:24])
-		}
-		return nil
+		var err error
+		r, idx, err = readRange(x, pid)
+		return err
 	})
 	return r, idx, err
+}
+
+// readRange is rangeRecord inside a read transaction, for a caller that
+// needs the range and the rows it covers as of one moment.
+func readRange(x *kv.Txn, pid uint32) (r kv.VIDRange, idx uint64, err error) {
+	v, err := x.Get(kv.PartitionRangeKey(pid))
+	if errors.Is(err, kv.ErrNotFound) {
+		return kv.FullRange(), 0, nil
+	}
+	if err != nil {
+		return r, 0, err
+	}
+	if len(v) != 16 && len(v) != 24 {
+		return r, 0, fmt.Errorf("cluster: partition %d range record is %d bytes, want 16 or 24", pid, len(v))
+	}
+	r = kv.VIDRange{
+		Lo: binary.BigEndian.Uint64(v[0:8]),
+		Hi: binary.BigEndian.Uint64(v[8:16]),
+	}
+	if len(v) == 24 {
+		idx = binary.BigEndian.Uint64(v[16:24])
+	}
+	return r, idx, nil
 }
 
 // hasRangeRecord reports whether the partition's range has ever been
@@ -200,11 +207,14 @@ func checkRange(pid uint32, r kv.VIDRange, ops []kv.Op) error {
 			continue
 		}
 		if !r.Contains(vid) {
-			return fmt.Errorf("%w: vertex %d, partition %d holds [%d,%d)",
-				ErrOutOfRange, vid, pid, r.Lo, r.Hi)
+			return outOfRange(pid, r, vid)
 		}
 	}
 	return nil
+}
+
+func outOfRange(pid uint32, r kv.VIDRange, vid uint64) error {
+	return fmt.Errorf("%w: vertex %d, partition %d holds [%d,%d)", ErrOutOfRange, vid, pid, r.Lo, r.Hi)
 }
 
 // SetRange replicates a partition's ownership range.

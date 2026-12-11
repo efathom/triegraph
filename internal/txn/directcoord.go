@@ -43,6 +43,8 @@ var ErrAborted = errors.New("txn: aborted before commit")
 // DirectRouter is how a direct coordinator reaches partitions. Every method
 // but Status is one replicated step; cluster.TxnRouter implements it.
 type DirectRouter interface {
+	// RouteKey reports which partition holds a key now.
+	RouteKey(ctx context.Context, key []byte) (uint32, error)
 	// DirectPrewrite stages one partition's share (see txn.DirectPrewrite).
 	DirectPrewrite(ctx context.Context, pid uint32, muts []Mutation, reads [][]byte,
 		vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttlMillis uint64) error
@@ -436,7 +438,7 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 	if commitStage != nil {
 		commitStage(StageBeforePrimary, len(writes))
 	}
-	if err := t.commitPrimary(ctx, order[0], commitTS); err != nil {
+	if err := t.commitPrimary(ctx, order[0], primary, commitTS); err != nil {
 		if IsRejection(err) {
 			// Refused, so not committed: ErrNoLock is a resolver having
 			// rolled the primary back after its TTL, anything else a
@@ -458,10 +460,18 @@ func (t *DirectTxn) Commit(ctx context.Context) (uint64, error) {
 // is not a verdict: an unanswered commit may or may not have applied, and a
 // retry is idempotent (it finds the decision recorded). It must apply
 // before the transaction can be reported committed.
-func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, commitTS uint64) error {
+//
+// Each retry goes where the primary is NOW. A partition is neither split
+// nor merged while this transaction holds a lock on a row that would move,
+// so a share that has moved at all -- ErrMoved, or a partition that is gone
+// -- has been decided already, by an earlier attempt of this commit or by a
+// resolver, and its record moved with the primary. All that is left is to
+// learn which, so the primary's new owner is asked about the primary alone.
+func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, primary []byte, commitTS uint64) error {
 	backoff := 5 * time.Millisecond
+	pid, keys := s.pid, keysOf(s.muts)
 	for {
-		err := t.c.router.DirectCommit(ctx, s.pid, keysOf(s.muts), true, t.startTS, commitTS)
+		err := t.c.router.DirectCommit(ctx, pid, keys, true, t.startTS, commitTS)
 		if err == nil {
 			return nil
 		}
@@ -469,7 +479,16 @@ func (t *DirectTxn) commitPrimary(ctx context.Context, s directShare, commitTS u
 			if errors.Is(err, ErrNoLock) {
 				return fmt.Errorf("txn: transaction %d was rolled back before its commit applied: %w", t.startTS, err)
 			}
-			return fmt.Errorf("txn: commit partition %d: %w", s.pid, err)
+			return fmt.Errorf("txn: commit partition %d: %w", pid, err)
+		}
+		if errors.Is(err, ErrMoved) {
+			keys = [][]byte{primary}
+		}
+		// A route that cannot be had now (no directory, a key in no known
+		// range) leaves the last one: this is a retry loop, and a partition
+		// that does not own the primary refuses.
+		if at, rerr := t.c.router.RouteKey(ctx, primary); rerr == nil && at != pid {
+			pid, keys = at, [][]byte{primary}
 		}
 		if werr := sleepCtx(ctx, &backoff); werr != nil {
 			return fmt.Errorf("%w: transaction %d: %w (last: %w)", ErrCommitInDoubt, t.startTS, werr, err)
@@ -494,8 +513,11 @@ func (t *DirectTxn) commitSecondaries(ctx context.Context, shares []directShare,
 			backoff := 5 * time.Millisecond
 			for {
 				err := t.c.router.DirectCommit(ctx, s.pid, keysOf(s.muts), false, t.startTS, commitTS)
-				if err == nil || IsRejection(err) {
-					return // committed, already resolved, or a verdict a retry cannot change
+				if err == nil || IsRejection(err) || errors.Is(err, ErrMoved) {
+					// Committed; already resolved; a verdict a retry cannot
+					// change; or moved, which no row of this share can be while
+					// its lock is held, so it is resolved too.
+					return
 				}
 				if sleepCtx(ctx, &backoff) != nil {
 					return
@@ -517,7 +539,13 @@ func (t *DirectTxn) rollbackShares(ctx context.Context, shares []directShare) {
 		if len(s.muts) == 0 {
 			continue
 		}
-		_ = t.c.router.DirectRollback(rctx, s.pid, keysOf(s.muts), i == 0, t.startTS)
+		err := t.c.router.DirectRollback(rctx, s.pid, keysOf(s.muts), i == 0, t.startTS)
+		if i == 0 && (errors.Is(err, ErrAlreadyCommitted) || errors.Is(err, ErrAlreadyRolledBack)) {
+			// The primary has committed (across the wire the two are one
+			// class, and a rollback is never refused for the other): the
+			// secondaries must be rolled forward, never back.
+			return
+		}
 	}
 }
 

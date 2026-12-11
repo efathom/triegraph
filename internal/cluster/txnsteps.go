@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 	"triegraph/internal/txn"
@@ -49,21 +48,10 @@ func (s *txnStepsServer) CheckPrimary(ctx context.Context, req *rpc.TxnCheckPrim
 		r := stepResponse(err)
 		return &rpc.TxnCheckPrimaryResponse{Result: r.Result, Error: r.Error}, nil
 	}
-	var (
-		st       txn.Status
-		commitTS uint64
-		serr     error
-	)
-	if err := s.n.Read(pid, func(x *kv.Txn) error {
-		st, commitTS, serr = txn.PrimaryStatus(x, pid, req.GetPrimary(), req.GetStartTs())
-		return nil
-	}); err != nil {
-		return &rpc.TxnCheckPrimaryResponse{
-			Result: rpc.TxnStepResult_TXN_STEP_RESULT_ERROR, Error: err.Error()}, nil
-	}
-	if serr != nil {
-		return &rpc.TxnCheckPrimaryResponse{
-			Result: rpc.TxnStepResult_TXN_STEP_RESULT_ERROR, Error: serr.Error()}, nil
+	st, commitTS, err := s.n.primaryStatus(pid, req.GetPrimary(), req.GetStartTs())
+	if err != nil {
+		r := stepResponse(err)
+		return &rpc.TxnCheckPrimaryResponse{Result: r.Result, Error: r.Error}, nil
 	}
 	return &rpc.TxnCheckPrimaryResponse{
 		Result:   rpc.TxnStepResult_TXN_STEP_RESULT_OK,

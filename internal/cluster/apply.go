@@ -470,6 +470,17 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		return n.rejectTxn(pid, index, c.GetStoreTs(),
 			fmt.Errorf("%w: partition %d: %v", ErrDirectNeedsManagedStore, pid, c.GetOp()))
 	}
+	// The keys the command NAMES, before it runs: see checkNamed. A verdict
+	// like any other -- the range is replicated state, so every replica
+	// reaches it from the same entry -- recorded the same way, applied index
+	// included.
+	r, err := n.Range(pid)
+	if err != nil {
+		return err
+	}
+	if err := checkNamed(pid, r, c); err != nil {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+	}
 	var (
 		verdict error
 		// rows is a direct commit's rows, each at Version=commit_ts.
@@ -512,16 +523,7 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	// Same stale-routing guard Write applies, and better placed: here it is
 	// checked against the range as of this entry rather than as of whenever
 	// the proposer happened to look.
-	r, err := n.Range(pid)
-	if err != nil {
-		return err
-	}
 	if err := checkRange(pid, r, ops); err != nil {
-		// A verdict like any other: the range is replicated state, so every
-		// replica reaches this from the same entry. It goes through the same
-		// path as a write conflict, applied index included — the previous
-		// version returned here directly, leaving the data store's applied
-		// index behind until some later command advanced it.
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
@@ -539,6 +541,49 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 		ts = c.GetCommitTs()
 	}
 	n.notifyApplied(pid, ts, index, ops)
+	return nil
+}
+
+// checkNamed refuses a step that names a key this partition does not own,
+// whatever the step would have produced.
+//
+// checkRange looks at a step's effects, and the steps that matter most here
+// have none: CHECK_PRIMARY asks for a decision, and a retried commit or
+// rollback finds its locks gone. On the parent of a split, which holds
+// neither the lock nor the record of a transaction whose primary moved to
+// the child, all three answered "rolled back" -- for a transaction that
+// had committed, so a resolver rolled its other half back, and a
+// coordinator retrying a commit whose reply was lost was told it had
+// conflicted. A partition that does not own a key knows nothing about it
+// and says so: the refusal is ErrOutOfRange, which the router reports as
+// txn.ErrMoved, and the caller asks the key's owner.
+//
+// A key with no owning vertex (an external-id row) cannot be judged and is
+// let through, as in checkRange. The Percolator steps other than
+// CHECK_PRIMARY are left to checkRange.
+func checkNamed(pid uint32, r kv.VIDRange, c *rpc.TxnCommand) error {
+	if r == kv.FullRange() {
+		return nil
+	}
+	var keys [][]byte
+	switch c.GetOp() {
+	case rpc.TxnOp_TXN_OP_CHECK_PRIMARY:
+		keys = [][]byte{c.GetPrimary()}
+	case rpc.TxnOp_TXN_OP_DIRECT_COMMIT, rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:
+		keys = c.GetKeys()
+	case rpc.TxnOp_TXN_OP_DIRECT_PREWRITE:
+		keys = c.GetReads()
+		for _, v := range c.GetVertices() {
+			if !r.Contains(v.GetVid()) {
+				return outOfRange(pid, r, v.GetVid())
+			}
+		}
+	}
+	for _, k := range keys {
+		if vid, ok := kv.OwnerVID(k); ok && !r.Contains(vid) {
+			return outOfRange(pid, r, vid)
+		}
+	}
 	return nil
 }
 

@@ -290,11 +290,17 @@ func twoManagedPartitions(t *testing.T, vids ...uint64) *Node {
 		t.Fatal(err)
 	}
 	waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
-	var next atomic.Uint64
-	next.Store(max(rawNewestTS(t, n, 1), rawNewestTS(t, n, 2)))
-	f := func(context.Context) (uint64, error) { return next.Add(1), nil }
+	f := counterFrom(max(rawNewestTS(t, n, 1), rawNewestTS(t, n, 2)))
 	n.tsFn.Store(&f)
 	return n
+}
+
+// counterFrom is a timestamp source that orders across partitions, as PD's
+// does: one counter, starting above from.
+func counterFrom(from uint64) func(context.Context) (uint64, error) {
+	var next atomic.Uint64
+	next.Store(from)
+	return func(context.Context) (uint64, error) { return next.Add(1), nil }
 }
 
 // A merge would move the donor's locks under keys that still name the

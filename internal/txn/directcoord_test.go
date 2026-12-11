@@ -38,6 +38,19 @@ type fakeDirectRouter struct {
 	commitErrs map[uint32][]error
 	// commitAlways fails every commit of a partition, once commitErrs runs out.
 	commitAlways map[uint32]error
+	// route answers RouteKey; a key it does not list routes nowhere.
+	route map[string]uint32
+	// rollbackErr refuses a partition's rollbacks.
+	rollbackErr map[uint32]error
+}
+
+func (f *fakeDirectRouter) RouteKey(_ context.Context, key []byte) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if pid, ok := f.route[string(key)]; ok {
+		return pid, nil
+	}
+	return 0, errors.New("no route")
 }
 
 func (f *fakeDirectRouter) DirectPrewrite(_ context.Context, pid uint32, muts []Mutation, reads [][]byte,
@@ -70,7 +83,7 @@ func (f *fakeDirectRouter) DirectRollback(_ context.Context, pid uint32, keys []
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, directCall{op: "rollback", pid: pid, keys: strs(keys), primary: primary})
-	return nil
+	return f.rollbackErr[pid]
 }
 
 func (f *fakeDirectRouter) Status(context.Context, []byte, uint64) (Status, uint64, error) {
@@ -549,5 +562,74 @@ func TestTheCarryHookMayReadTheBuffer(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Commit deadlocked on a hook that reads the buffer")
+	}
+}
+
+// A primary commit whose reply was lost, retried after its partition
+// split: the old owner refuses it as moved, and the decision is asked of
+// the primary's new owner. The old owner's refusal is not a rollback.
+func TestAPrimaryCommitFollowsItsPrimaryAcrossASplit(t *testing.T) {
+	f := &fakeDirectRouter{
+		commitErrs: map[uint32][]error{1: {errors.New("reply lost"), fmt.Errorf("%w: split", ErrMoved)}},
+		route:      map[string]uint32{"a": 3},
+	}
+	f.commitAlways = map[uint32]error{1: fmt.Errorf("%w: split", ErrMoved)}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(1, []byte("b"), []byte("2"))
+	tx.Put(2, []byte("c"), []byte("3"))
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatalf("Commit = %v, want it committed at the new owner", err)
+	}
+	var at3 *directCall
+	for _, c := range f.log() {
+		if c.op == "rollback" {
+			t.Errorf("a committed transaction was rolled back on partition %d", c.pid)
+		}
+		if c.op == "commit" && c.pid == 3 {
+			at3 = &c
+		}
+	}
+	if at3 == nil || !at3.primary || !slices.Equal(at3.keys, []string{"a"}) {
+		t.Errorf("the new owner was asked %+v, want the primary key alone; calls %+v", at3, f.log())
+	}
+}
+
+// Part of the primary's share moved and the primary did not: its own
+// partition still answers for it, about it alone.
+func TestAPrimaryThatStayedAnswersForAShareThatMoved(t *testing.T) {
+	f := &fakeDirectRouter{
+		commitErrs: map[uint32][]error{1: {errors.New("reply lost"), fmt.Errorf("%w: split", ErrMoved)}},
+		route:      map[string]uint32{"a": 1},
+	}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(1, []byte("b"), []byte("2"))
+	if _, err := tx.Commit(directCtx(t)); err != nil {
+		t.Fatalf("Commit = %v", err)
+	}
+	calls := f.log()
+	last := calls[len(calls)-1]
+	if last.op != "commit" || !slices.Equal(last.keys, []string{"a"}) {
+		t.Errorf("the last call is %+v, want a commit of the primary key alone", last)
+	}
+}
+
+// A rollback the primary refuses as committed must leave the secondaries.
+func TestARollbackTheCommittedPrimaryRefusesStops(t *testing.T) {
+	f := &fakeDirectRouter{
+		commitAlways: map[uint32]error{1: fmt.Errorf("%w: x", ErrMalformedCommand)},
+		rollbackErr:  map[uint32]error{1: ErrAlreadyRolledBack},
+	}
+	tx := beginDirect(t, f)
+	tx.Put(1, []byte("a"), []byte("1"))
+	tx.Put(2, []byte("b"), []byte("2"))
+	if _, err := tx.Commit(directCtx(t)); err == nil {
+		t.Fatal("Commit succeeded, want the verdict")
+	}
+	for _, c := range f.log() {
+		if c.op == "rollback" && c.pid == 2 {
+			t.Errorf("the secondary was rolled back though the primary's rollback was refused")
+		}
 	}
 }

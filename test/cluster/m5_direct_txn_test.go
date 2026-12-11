@@ -3,6 +3,8 @@ package clustertest
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,5 +262,123 @@ func TestACommittedPrimaryRollsItsSecondaryForwardBeforeTheTTL(t *testing.T) {
 	}
 	if v, ok := d.readAt(t, 2, commitTS, secondary); !ok || v != "s" {
 		t.Errorf("secondary = %q (found %v) at commitTS, want it rolled forward", v, ok)
+	}
+}
+
+// splitPrimary splits partition 1 at v1, giving v1 to partition 3. PD
+// learns of it only when a test heartbeats (reportTopology).
+func (d *directCluster) splitPrimary(t *testing.T) {
+	t.Helper()
+	d.c.SplitPartition(t, 1, 3, d.v1)
+}
+
+// The window a stale directory leaves after a split: T's primary has
+// committed on partition 1, its secondary lock on partition 2 is still
+// held, and partition 1 splits below the primary, which takes T's decision
+// to partition 3. PD has not heard. A reader held up by the secondary asks
+// partition 1, which holds neither lock nor record any more; that must not
+// read as rolled back, or half of an acknowledged transaction is undone.
+func TestASplitBelowACommittedPrimaryDoesNotRollBackItsSecondary(t *testing.T) {
+	d := startDirectCluster(t)
+	ctx := testCtx(t)
+	primary, secondary, start := d.prewriteAcross(t, 200)
+	commitTS := d.ts(t)
+	if err := d.r.DirectCommit(ctx, 1, [][]byte{primary}, true, start, commitTS); err != nil {
+		t.Fatalf("commit primary: %v", err)
+	}
+	d.splitPrimary(t)
+	time.Sleep(300 * time.Millisecond) // past the TTL: a resolver may decide
+
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := d.c.Node(1).Settle(sctx, 2, d.ts(t)); err == nil {
+		t.Errorf("Settle succeeded while nobody can know where the primary is; want it to wait")
+	}
+	if held := d.c.Node(1).HeldLocks(2); len(held) != 1 {
+		t.Errorf("partition 2 holds %+v, want the secondary's lock untouched", held)
+	}
+
+	reportTopology(t, d.c, d.p, 1, 2, 3)
+	if v, ok := d.readAt(t, 2, d.ts(t), secondary); !ok || v != "s" {
+		t.Errorf("secondary = %q (found %v) once PD knows the split, want it rolled forward", v, ok)
+	}
+	if v, ok := d.readAt(t, 2, commitTS, secondary); !ok || v != "s" {
+		t.Errorf("secondary = %q (found %v) at commitTS, want it there", v, ok)
+	}
+	moved := kv.VertexStubKey(3, d.v1)
+	if v, ok := d.readAt(t, 3, d.ts(t), moved); !ok || v != "p" {
+		t.Errorf("primary row = %q (found %v) in the child, want p", v, ok)
+	}
+}
+
+// lostReplyRouter applies the primary's first commit, splits its partition
+// below it, and then reports the reply lost.
+type lostReplyRouter struct {
+	txn.DirectRouter
+	once  sync.Once
+	after func()
+}
+
+func (l *lostReplyRouter) DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error {
+	err := l.DirectRouter.DirectCommit(ctx, pid, keys, primary, startTS, commitTS)
+	if primary && err == nil {
+		l.once.Do(func() {
+			l.after()
+			err = errors.New("reply lost")
+		})
+	}
+	return err
+}
+
+func TestAPrimaryCommitWhoseReplyWasLostIsRetriedWhereThePrimaryMoved(t *testing.T) {
+	for _, primaryMoves := range []bool{true, false} {
+		t.Run(fmt.Sprintf("primary moves=%v", primaryMoves), func(t *testing.T) {
+			d := startDirectCluster(t)
+			ctx, cancel := context.WithTimeout(testCtx(t), 30*time.Second)
+			defer cancel()
+			lost := &lostReplyRouter{DirectRouter: d.r, after: func() {
+				d.splitPrimary(t)
+				go func() {
+					// PD hears of it only while the coordinator is retrying.
+					// Repeatedly: the first may come before the child leads.
+					for ctx.Err() == nil {
+						time.Sleep(500 * time.Millisecond)
+						for _, n := range d.c.Nodes() {
+							_ = n.ReportToPD(ctx, d.p.Client())
+						}
+					}
+				}()
+			}}
+			coord := txn.NewDirectCoordinator(d.p.Client(), lost, 10_000)
+			tx, err := coord.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Partition 1's share straddles the split; the smallest key is
+			// the primary.
+			stays, moves := d.v1-5, d.v1
+			owner := moves
+			if !primaryMoves {
+				owner = stays
+			}
+			tx.Put(1, kv.AdjOutKey(1, owner, 7, d.v2, 0), []byte("o")) // the primary
+			tx.Put(1, kv.VertexStubKey(1, moves), []byte("p"))
+			tx.Put(1, kv.VertexStubKey(1, stays), []byte("q"))
+			in := kv.AdjInKey(2, d.v2, 7, owner, 0)
+			tx.Put(2, in, []byte("s"))
+			if _, err := tx.Commit(ctx); err != nil {
+				t.Fatalf("Commit = %v, want the committed transaction found committed", err)
+			}
+			reportTopology(t, d.c, d.p, 1, 2, 3)
+			for _, row := range []struct {
+				pid uint32
+				key []byte
+				val string
+			}{{3, kv.VertexStubKey(3, moves), "p"}, {1, kv.VertexStubKey(1, stays), "q"}, {2, in, "s"}} {
+				if v, ok := d.readAt(t, row.pid, d.ts(t), row.key); !ok || v != row.val {
+					t.Errorf("partition %d: %x = %q (found %v), want %q", row.pid, row.key, v, ok, row.val)
+				}
+			}
+		})
 	}
 }

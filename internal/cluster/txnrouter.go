@@ -221,7 +221,7 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 		// propose on and no raft message to forward. Ask a holder, whose
 		// group does the replication. This is the txn-forwarding RPC the
 		// status register carried as open debt.
-		return r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
+		err := r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
 			res, err := p.TxnSteps().Step(ctx, &rpc.TxnStepRequest{Cmd: c})
 			if err != nil {
 				// A transport error may have hidden an apply; every step
@@ -232,6 +232,10 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 			stepErr := stepError(res)
 			return errors.Is(stepErr, ErrNotHosted), stepErr
 		})
+		if errors.Is(err, txn.ErrMoved) {
+			r.invalidateRoute(pid) // as below: the route sent it there
+		}
+		return err
 	}
 	err := r.Node.WriteTxn(ctx, pid, c)
 	if err != nil && pd.IsStaleRoute(err) {
@@ -513,19 +517,47 @@ func (r *TxnRouter) checkPrimary(ctx context.Context, pid uint32, l txn.Lock, no
 		txn.CheckPrimaryCommand(pid, l.Primary, l.StartTS, nowMillis)); err != nil {
 		return txn.StatusPending, 0, err
 	}
+	st, commitTS, err := r.Node.primaryStatus(pid, l.Primary, l.StartTS)
+	if errors.Is(err, txn.ErrMoved) {
+		r.invalidateRoute(pid)
+	}
+	return st, commitTS, err
+}
+
+// primaryStatus reads a transaction's decision from this replica's copy of
+// its primary's partition, after a CHECK_PRIMARY applied here.
+//
+// The command checked that the partition owned the primary, but this is a
+// second step, and a split or a merge may have applied between the two:
+// the record is then gone from here, which reads as "rolled back" and is
+// no decision at all. So ownership is checked again, in the same read
+// transaction as the record: a split narrows the range in a batch of its
+// own before it drops the rows, so a read that misses the record sees the
+// range without it. A merge's donor keeps its rows until it retires, which
+// stops its group first; the hosting check after the read is for that.
+func (n *Node) primaryStatus(pid uint32, primary []byte, startTS uint64) (txn.Status, uint64, error) {
 	var (
 		st       txn.Status
 		commitTS uint64
-		serr     error
 	)
-	if err := r.Node.Read(pid, func(x *kv.Txn) error {
-		st, commitTS, serr = txn.PrimaryStatus(x, pid, l.Primary, l.StartTS)
-		return nil
+	if err := n.Read(pid, func(x *kv.Txn) error {
+		if vid, ok := kv.OwnerVID(primary); ok {
+			r, _, err := readRange(x, pid)
+			if err != nil {
+				return err
+			}
+			if !r.Contains(vid) {
+				return movedErr(pid, fmt.Sprintf("vertex %d is outside its range [%d,%d)", vid, r.Lo, r.Hi))
+			}
+		}
+		var err error
+		st, commitTS, err = txn.PrimaryStatus(x, pid, primary, startTS)
+		return err
 	}); err != nil {
 		return txn.StatusPending, 0, err
 	}
-	if serr != nil {
-		return txn.StatusPending, 0, serr
+	if !n.Hosts(pid) {
+		return txn.StatusPending, 0, fmt.Errorf("%w: %d", ErrNotHosted, pid)
 	}
 	return st, commitTS, nil
 }
