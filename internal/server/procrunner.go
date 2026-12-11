@@ -278,10 +278,14 @@ func (p *procRunner) runLocal(ctx context.Context, req PIERequest) (map[uint64][
 	if err != nil {
 		return nil, err
 	}
+	// One moment for the whole run: every superstep reads the store at the
+	// same timestamp (0, latest, on an unmanaged store).
+	ts, release := p.node.pin()
+	defer release()
 	// A nil edge-type list is not "every type", it is a cursor that yields
 	// nothing — every fragment would see an edgeless graph and the run would
 	// converge in one superstep to a plausible wrong answer.
-	kvSrc := exec.NewKVCursorSource(p.node.Store(), 0, uint32(pid), etypes)
+	kvSrc := exec.NewKVCursorSource(p.node.Store(), ts, uint32(pid), etypes)
 	defer kvSrc.Close()
 
 	// Read through the Tier-1 snapshot when there is one, exactly as a
@@ -307,7 +311,7 @@ func (p *procRunner) runLocal(ctx context.Context, req PIERequest) (map[uint64][
 			func(vid uint64) bool { _, ok := dirty[vid]; return ok })
 	}
 
-	frag := newNodeFragment(pid, src, p.node)
+	frag := newNodeFragment(pid, src, p.node, ts)
 	runner, err := build(RunConfig{
 		RunID: "local", Params: req.Params, Frag: frag, Self: pid,
 		All: []pie.PartitionID{pid}, MaxSupersteps: req.MaxSupersteps,
@@ -347,14 +351,15 @@ func (p *procRunner) runLocal(ctx context.Context, req PIERequest) (map[uint64][
 type nodeFragment struct {
 	pid   pie.PartitionID
 	node  *Node
+	ts    uint64 // what to read at; 0 for latest
 	graph analytics.GraphView
 
 	mu  sync.Mutex
 	err error
 }
 
-func newNodeFragment(pid pie.PartitionID, src exec.CursorSource, n *Node) *nodeFragment {
-	f := &nodeFragment{pid: pid, node: n}
+func newNodeFragment(pid pie.PartitionID, src exec.CursorSource, n *Node, ts uint64) *nodeFragment {
+	f := &nodeFragment{pid: pid, node: n, ts: ts}
 	f.graph = cursorGraph{src: src, record: f.record}
 	return f
 }
@@ -372,7 +377,7 @@ func (f *nodeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
 }
 
 func (f *nodeFragment) Vertices(yield func(v uint64) bool) {
-	err := f.node.Store().ViewAt(0, func(x *kv.Txn) error {
+	err := f.node.Store().ViewAt(f.ts, func(x *kv.Txn) error {
 		prefix := kv.PartitionTagPrefix(uint32(f.pid), kv.TagVertexStub)
 		return x.ScanPrefix(prefix, func(k, _ []byte) error {
 			vid, ok := kv.OwnerVID(k)

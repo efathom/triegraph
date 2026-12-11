@@ -39,6 +39,8 @@ type LocalTx struct {
 	read     *kv.Txn
 	buf      *localBuffer
 	w        *txWrites
+	// unpin lets the discard point past startTS.
+	unpin func()
 
 	mu      sync.Mutex
 	results []*opResult
@@ -55,12 +57,8 @@ type LocalTx struct {
 
 // BeginTx starts a write transaction.
 //
-// Its snapshot is not registered with a safe point, and need not be: on a
-// node opened with Open nothing ever calls SetDiscardBelow (only
-// Distributed advances the discard point, over the cluster's store), so no
-// version under a live startTS is reclaimed. BeginTxn refuses a start below
-// the discard point regardless. Task 10's cluster transaction must pin its
-// startTS, as Distributed's queries do.
+// Its snapshot is pinned against the discard point until it ends; see
+// Node.pin.
 func (n *Node) BeginTx(ctx context.Context) (*LocalTx, error) { return n.beginTx(ctx, false) }
 
 // beginTx starts a transaction; a read-only one refuses every write.
@@ -68,13 +66,16 @@ func (n *Node) beginTx(ctx context.Context, readOnly bool) (*LocalTx, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Pinned first, so the snapshot is at or above the pin.
+	_, unpin := n.pin()
 	x, ts, err := n.store.BeginTxn()
 	if err != nil {
+		unpin()
 		return nil, err
 	}
 	buf := newLocalBuffer()
 	x.SetOverlay(buf)
-	t := &LocalTx{n: n, startTS: ts, readOnly: readOnly, read: x, buf: buf}
+	t := &LocalTx{n: n, startTS: ts, readOnly: readOnly, read: x, buf: buf, unpin: unpin}
 	t.w = &txWrites{s: t, cat: n.cat, live: t.live}
 	return t, nil
 }
@@ -193,16 +194,23 @@ func (t *LocalTx) finish(drain bool) error {
 // Commit lands the transaction. A conflict returns an error matching
 // exec.ErrConflict, and nothing was written.
 func (t *LocalTx) Commit(ctx context.Context) error {
-	if err := t.finish(true); err != nil {
-		if errors.Is(err, errTxFinished) {
-			return err
-		}
+	err := t.finish(true)
+	if errors.Is(err, errTxFinished) {
+		return err
+	}
+	// Pinned through the commit: it checks for versions newer than the
+	// start, tombstones included.
+	defer t.unpin()
+	if err != nil {
 		return fmt.Errorf("server: transaction failed and was rolled back: %w", err)
 	}
 	ops, reads, vertices, counters := t.buf.freeze(t.n.pid)
 	if len(ops) == 0 {
 		return nil // read-only: nothing to land
 	}
+	// Marked whatever the outcome: a commit that could not be synced has
+	// still landed, and a vertex marked for nothing is only read slower.
+	defer t.n.markDirty(t.touched)
 	ts, err := t.n.store.CommitTxn(t.startTS, ops, reads, vertices, counters)
 	if err != nil {
 		if errors.Is(err, kv.ErrConflict) {
@@ -211,7 +219,6 @@ func (t *LocalTx) Commit(ctx context.Context) error {
 		return err
 	}
 	t.commitTS = ts
-	t.n.markDirty(t.touched)
 	return nil
 }
 
@@ -229,7 +236,9 @@ func (t *LocalTx) CommitTS() uint64 {
 // nothing to undo, and a statement's failure is not the rollback's.
 // Rolling back a finished transaction is a no-op.
 func (t *LocalTx) Rollback(ctx context.Context) error {
-	_ = t.finish(false)
+	if err := t.finish(false); !errors.Is(err, errTxFinished) {
+		t.unpin()
+	}
 	return nil
 }
 

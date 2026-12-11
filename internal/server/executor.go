@@ -51,6 +51,12 @@ type Node struct {
 	// the store closes it. See Attach.
 	ownsStore bool
 
+	// pins holds the timestamp of every open transaction and query, by an
+	// arbitrary id. See pin.
+	pinMu  sync.Mutex
+	pins   map[uint64]uint64
+	pinSeq uint64
+
 	snapMu   sync.RWMutex
 	snapshot *index.Ring // Tier-1 immutable snapshot
 	// snapshotTS is the read timestamp the current snapshot was built at;
@@ -134,6 +140,7 @@ func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
 		lru:   list.New(),
 		cap:   size,
 		dirty: map[uint64]struct{}{},
+		pins:  map[uint64]uint64{},
 	}
 	return n, nil
 }
@@ -168,6 +175,39 @@ func (n *Node) Close() error {
 		return nil
 	}
 	return n.store.Close()
+}
+
+// pin takes the store's current timestamp and holds the discard point at
+// or below it until release, which then moves the point up to the oldest
+// timestamp still pinned -- or, with none, to the newest commit. That is
+// what lets compaction reclaim old versions on a single node. There is no
+// expiry: a transaction or query holds its snapshot until it ends.
+//
+// Only a node with a managed store of its own does this. Over a cluster's
+// store (Attach) the timestamp is 0, latest, and Distributed owns the
+// discard point.
+func (n *Node) pin() (ts uint64, release func()) {
+	if !n.ownsStore || !n.store.Managed() {
+		return 0, func() {}
+	}
+	// One step with respect to a release: it sees this pin, or sets a
+	// point this timestamp is not below.
+	n.pinMu.Lock()
+	defer n.pinMu.Unlock()
+	ts = n.store.LastCommit()
+	n.pinSeq++
+	id := n.pinSeq
+	n.pins[id] = ts
+	return ts, sync.OnceFunc(func() {
+		n.pinMu.Lock()
+		defer n.pinMu.Unlock()
+		delete(n.pins, id)
+		target := n.store.LastCommit()
+		for _, ts := range n.pins {
+			target = min(target, ts)
+		}
+		n.store.SetDiscardBelow(target)
+	})
 }
 
 // Store exposes the underlying store for read-only use.
@@ -486,6 +526,7 @@ func (n *Node) Explain(query string) (string, error) {
 // which matches Bolt's one-PULL-at-a-time model), builds a cursor source,
 // compiles, and adapts the operator to bolt.Result.
 func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (bolt.Result, error) {
+	_, release := n.pin()
 	cols := plan.Columns(lp)
 	etypes := planEdgeTypes(lp)
 	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
@@ -503,6 +544,7 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 	txn, err := n.store.NewReadTxn(0)
 	if err != nil {
 		kvSrc.Close()
+		release()
 		return nil, err
 	}
 	rd := n.cat.Reader()
@@ -522,9 +564,10 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 	if err != nil {
 		txn.Discard()
 		kvSrc.Close()
+		release()
 		return nil, err
 	}
-	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx,
+	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx, release: release,
 		rel: relationshipOf(exec.NewKVPropertySource(txn, n.pid), rd)}, nil
 }
 
