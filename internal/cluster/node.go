@@ -207,6 +207,11 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}()
 
+	// Before anything below reads a partition's rows.
+	torn, err := n.recoverInstalls()
+	if err != nil {
+		return fail(err)
+	}
 	for pid, p := range cfg.Partitions {
 		if !cfg.Hosts(pid) {
 			continue
@@ -246,7 +251,7 @@ func Open(cfg Config) (*Node, error) {
 
 	// Partitions created by a split are not in the static config; their
 	// range record is the evidence they exist.
-	discovered, err := n.discoverPartitions()
+	discovered, err := n.discoverPartitions(torn)
 	if err != nil {
 		return fail(err)
 	}

@@ -286,13 +286,19 @@ func (n *Node) Partitions() []uint32 {
 // would silently drop half its data on restart. Voters are inherited from
 // the configured partitions, which is correct while split keeps the same
 // voters; Move is what changes them.
-func (n *Node) discoverPartitions() (map[uint32][]uint64, error) {
+//
+// torn are partitions hosted here whose rows, the range record among them,
+// an interrupted snapshot install left incomplete; see recoverInstalls.
+func (n *Node) discoverPartitions(torn []uint32) (map[uint32][]uint64, error) {
 	out := map[uint32][]uint64{}
 	var voters []uint64
 	for _, p := range n.cfg.Partitions {
 		if len(p.Voters) > len(voters) {
 			voters = p.Voters
 		}
+	}
+	for _, pid := range torn {
+		out[pid] = voters
 	}
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(nil, func(k, _ []byte) error {

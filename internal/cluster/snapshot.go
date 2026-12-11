@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -133,7 +134,26 @@ func (n *Node) checkSnapshot(pid uint32, data []byte) (ops []kv.Op, newest, top 
 	return ops, newest, top, nil
 }
 
+// installRows writes a snapshot's rows. A variable so that a test can kill
+// an install part way.
+var installRows = (*kv.Store).ApplyVersionedOps
+
 // InstallSnapshot replaces a partition's data with a snapshot's.
+//
+// The rows are more than one Badger commit can hold, so a kill can land in
+// the middle of them, and what makes that harmless is that a torn install
+// never looks finished:
+//
+//   - The applied state is written LAST, in a commit of its own. The dump
+//     carries the sender's, as a row like any other, and it is left out
+//     here: landing among the first rows it would say "applied through
+//     N" over a fraction of N's rows, for good -- nothing would ever be
+//     installed over it again, and reads here would be short.
+//   - A marker outside the partition's prefix says the install is under
+//     way. The rows include the partition's range record, by which a
+//     partition born of a split is found at the next start, and its seal,
+//     by which a merged-away one is found and dropped: a torn copy of
+//     either is wrong. See recoverInstalls.
 //
 // It DROPS the prefix first. Merging would leave behind whatever this node
 // holds that the snapshot does not — state from a history it is abandoning,
@@ -145,41 +165,72 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	}
 	// Dropped only once the payload has been read and checked in full, so
 	// every refusal above leaves this replica's state as it was.
+	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
+		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
-	// The index is written explicitly as well as riding in the dump: a
-	// snapshot generated before the applied-index key existed would
-	// otherwise install with no position at all.
-	if !n.data.Managed() {
-		newest = 0
+	managed := n.data.Managed()
+	if !managed {
+		newest, top = 0, index // listeners hear of an unmanaged install by its index
 	}
-	idx := appliedOp(pid, index, newest)
-	if !n.data.Managed() {
-		if err := n.data.ApplyOps(append(ops, idx)); err != nil {
-			return err
-		}
-		if err := n.rebuildLocks(pid); err != nil {
-			return err
-		}
-		return n.installed(pid, index)
+	// The rows, each at the version it had on the sender, so this replica's
+	// history matches its peers' -- without the sender's applied state.
+	applied := kv.AppliedIndexKey(pid)
+	rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
+	if err := installRows(n.data, rows); err != nil {
+		return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 	}
-	// Each row at the version it had on the sender, so this replica's
-	// history matches its peers'.
-	idx.Version = top
-	if err := n.data.ApplyVersionedOps(append(ops, idx)); err != nil {
-		return err
-	}
-	// The installed locks hold L back, so they are indexed before L is.
+	// The installed locks hold L back, so they are indexed before L is set.
 	if err := n.rebuildLocks(pid); err != nil {
 		return err
 	}
-	// Set, not merely forgotten, once the rows are in: the install runs on
-	// the partition's own apply loop, so no check races it, and an
-	// unconditional set overrides whatever a concurrent NewestAppliedTS
-	// cached from the store while the prefix was dropped.
-	n.setNewestTS(pid, newest)
+	// Now it is complete, and says so.
+	idx := appliedOp(pid, index, newest)
+	if managed {
+		idx.Version = top
+	}
+	if err := n.data.ApplyVersionedOps([]kv.Op{idx}); err != nil {
+		return fmt.Errorf("cluster: partition %d: install: record applied: %w", pid, err)
+	}
+	if err := n.data.SetAuto(kv.InstallingKey(pid), nil); err != nil {
+		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
+	}
+	if managed {
+		// Set, not merely forgotten, once the rows are in: the install runs
+		// on the partition's own apply loop, so no check races it, and an
+		// unconditional set overrides whatever a concurrent
+		// NewestAppliedTS cached from the store while the prefix was
+		// dropped.
+		n.setNewestTS(pid, newest)
+	}
 	return n.installed(pid, top)
+}
+
+// recoverInstalls finds the partitions whose snapshot install a kill cut
+// off, drops what was installed of each, and returns them: they are hosted
+// here, whatever their rows say. raftx persists a snapshot before
+// installing it, so starting such a partition's group with nothing applied
+// installs it again. Run at open, before anything reads the rows.
+func (n *Node) recoverInstalls() ([]uint32, error) {
+	var torn []uint32
+	if err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(kv.InstallingPrefix(), func(k, v []byte) error {
+			if len(v) > 0 {
+				torn = append(torn, kv.RetiredPIDOf(k))
+			}
+			return nil
+		})
+	}); err != nil {
+		return nil, err
+	}
+	for _, pid := range torn {
+		if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
+			return nil, fmt.Errorf("cluster: partition %d: drop an unfinished install: %w", pid, err)
+		}
+	}
+	return torn, nil
 }
 
 // installed finishes an install: the partition's catalog rows were replaced

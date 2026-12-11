@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +46,9 @@ import (
 // until it ends at 64, which puts the accounts in two partitions and most
 // transfers across both. From there the nemesis splits and merges them
 // under load.
+//
+// Every node also CREATEs nodes of its own, with an invariant of their own:
+// each acknowledged one is there exactly once.
 func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	dur := nemesisDuration(t)
 	const nodes, accounts = 6, 128
@@ -88,7 +93,11 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	t.Logf("cypher bank: nemesis seed %d, duration %s — replay with CHAOS_SEED=%d", seed, dur, seed)
 
 	// The workers: one per node, each on its own node's Bolt port.
+	// Besides its transfers, every node CREATEs: an id allocation is a
+	// write of its own, proposed outside the transaction, and the one step
+	// a failover could hang a session on for good.
 	ledger := &cypherLedger{}
+	created := &createLedger{status: map[string]string{}}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, id := range d.AllIDs() {
@@ -96,6 +105,11 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 		go func(node uint64) {
 			defer wg.Done()
 			cypherWorker(drivers[node], node, seed, accounts, ledger, stop)
+		}(id)
+		wg.Add(1)
+		go func(node uint64) {
+			defer wg.Done()
+			createWorker(drivers[node], node, created, stop)
 		}(id)
 	}
 
@@ -151,6 +165,18 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 			counts[StatusCommitted])
 	}
 
+	tally := map[string]int{}
+	for _, st := range created.all() {
+		tally[st]++
+	}
+	t.Logf("workload: %d CREATEs attempted: %d committed, %d aborted, %d unknown outcome; longest %s",
+		len(created.all()), tally[StatusCommitted], tally[StatusAborted], tally[StatusUnknown], created.longest)
+	if tally[StatusCommitted] < 50 {
+		d.DumpLogs(t, 40)
+		t.Fatalf("only %d CREATEs committed; the workload was not exercising the cluster",
+			tally[StatusCommitted])
+	}
+
 	bal, err := cypherBalances(t, d, drivers, 90*time.Second)
 	if err != nil {
 		d.DumpLogs(t, 40)
@@ -167,6 +193,25 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 		// the replay counts all of them: read timestamp 0.
 		explainDrift(t, ops, bal, ids, 0)
 		evidence = preserveCypherEvidence(t, d, seed, ops, bal)
+		dumpEvents(t, events)
+		d.DumpLogs(t, 20)
+	}
+
+	// INVARIANT: every acknowledged CREATE is there exactly once, every
+	// refused one is not, and one whose outcome is unknown is there at most
+	// once. And nothing is there that nobody created.
+	got, err := createdNodes(t, d, drivers, 90*time.Second)
+	if err != nil {
+		d.DumpLogs(t, 40)
+		dumpEvents(t, events)
+		t.Fatalf("reading the created nodes: %v — the run is INCONCLUSIVE: "+
+			"the CREATE invariant was not checked", err)
+	}
+	if err := checkCreated(created.all(), got); err != nil {
+		t.Errorf("CYPHER CREATE INVARIANT VIOLATED (seed %d): %v", seed, err)
+		if evidence == "" {
+			evidence = preserveCypherEvidence(t, d, seed, ops, bal)
+		}
 		dumpEvents(t, events)
 		d.DumpLogs(t, 20)
 	}
@@ -293,6 +338,115 @@ func cypherWorker(drv neo4j.DriverWithContext, node uint64, seed int64, accounts
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
+}
+
+// createLedger is what each attempted CREATE, by its key, was told.
+type createLedger struct {
+	mu      sync.Mutex
+	status  map[string]string
+	longest time.Duration
+}
+
+func (l *createLedger) add(key, status string, took time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.status[key] = status
+	l.longest = max(l.longest, took)
+}
+
+func (l *createLedger) all() map[string]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return maps.Clone(l.status)
+}
+
+// createWorker creates nodes through one node until stop closes, each with
+// a key of its own.
+func createWorker(drv neo4j.DriverWithContext, node uint64, ledger *createLedger, stop <-chan struct{}) {
+	for seq := 0; ; seq++ {
+		select {
+		case <-stop:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+		key := fmt.Sprintf("%d-%d", node, seq)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		sess := drv.NewSession(ctx, neo4j.SessionConfig{})
+		start := time.Now()
+		_, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+			res, err := tx.Run(ctx, "CREATE (:Made {key: $key, node: $node})",
+				map[string]any{"key": key, "node": int64(node)})
+			if err != nil {
+				return nil, err
+			}
+			_, err = res.Consume(ctx)
+			return nil, err
+		})
+		_ = sess.Close(context.Background())
+		cancel()
+		ledger.add(key, transferOutcome(err), time.Since(start))
+	}
+}
+
+// createdNodes counts the nodes the create workers made, by key, in one
+// snapshot.
+func createdNodes(t *testing.T, d *Daemons, drivers map[uint64]neo4j.DriverWithContext,
+	within time.Duration) (map[string]int, error) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		for _, id := range d.Alive() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			sess := drivers[id].NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
+			out, err := sess.ExecuteRead(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+				res, err := tx.Run(ctx, "MATCH (m:Made) RETURN m.key", nil)
+				if err != nil {
+					return nil, err
+				}
+				got := map[string]int{}
+				for res.Next(ctx) {
+					key, _ := res.Record().Values[0].(string)
+					got[key]++
+				}
+				return got, res.Err()
+			})
+			_ = sess.Close(context.Background())
+			cancel()
+			if err == nil {
+				return out.(map[string]int), nil
+			}
+			lastErr = fmt.Errorf("node %d: %w", id, err)
+			t.Logf("reading the created nodes: %v", lastErr)
+		}
+		time.Sleep(time.Second)
+	}
+	return nil, lastErr
+}
+
+// checkCreated compares what each CREATE was told with how many nodes it
+// left.
+func checkCreated(status map[string]string, got map[string]int) error {
+	var bad []string
+	for key, st := range status {
+		n := got[key]
+		switch {
+		case st == StatusCommitted && n != 1,
+			st == StatusAborted && n != 0,
+			st == StatusUnknown && n > 1:
+			bad = append(bad, fmt.Sprintf("%s: %s, found %d", key, st, n))
+		}
+	}
+	for key, n := range got {
+		if _, ok := status[key]; !ok {
+			bad = append(bad, fmt.Sprintf("%q: never created, found %d", key, n))
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	sort.Strings(bad)
+	return fmt.Errorf("%d of %d CREATEs: %s", len(bad), len(status), strings.Join(bad[:min(len(bad), 20)], "; "))
 }
 
 // transferOutcome reads what ExecuteWrite's error says about the transfer.
