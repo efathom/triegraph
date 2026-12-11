@@ -117,3 +117,28 @@ func TestARestartedReplicaCatchesUpOnGC(t *testing.T) {
 		return err == nil && sp == 25 && converged(t, c, 1)
 	})
 }
+
+// GC on one node waits for what the others hold: node 1 asks node 2 about
+// partition 2, which it does not host, and gets no answer once it is down.
+func TestGCAsksPartitionsHostedElsewhere(t *testing.T) {
+	w := startWriteCluster(t)
+	n := w.c.Node(1)
+	if n.Hosts(2) {
+		t.Fatal("partition 2 is meant to be hosted elsewhere")
+	}
+	ts, err := n.CommitTSForTest(testCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(testCtx(t), 20*time.Second)
+	defer cancel()
+	if err := n.DecisionsSettledForTest(ctx, ts); err != nil {
+		t.Errorf("with every partition idle: %v", err)
+	}
+	w.c.Kill(2)
+	ctx, cancel = context.WithTimeout(testCtx(t), 5*time.Second)
+	defer cancel()
+	if err := n.DecisionsSettledForTest(ctx, ts); err == nil {
+		t.Error("partition 2 is out of reach, and its locks are said to need nothing")
+	}
+}
