@@ -3,11 +3,18 @@ package kv
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	badger "github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/ristretto/v2/z"
 
 	"triegraph/internal/index"
 )
@@ -333,14 +340,88 @@ func (s *Store) CommitTxn(startTS uint64, ops []Op, reads [][]byte, vertices []V
 	return commitTS, s.syncCommit()
 }
 
-// syncCommit makes a commit durable. Callers hold autoMu, so no other
-// write of this kind can move the log it is in out of Badger's reach (only
-// the active memtable's log is synced) before it runs.
+// syncCommit makes a commit durable, with everything written before it: the
+// ids and the names it uses were allocated by writes of their own, unsynced.
+// Callers hold autoMu.
 func (s *Store) syncCommit() error {
-	if err := s.syncLog(); err != nil {
+	err := s.syncLog()
+	if err == nil {
+		err = s.syncSealed()
+	}
+	if err != nil {
 		return fmt.Errorf("kv: the commit landed but could not be made durable: %w", err)
 	}
 	return nil
+}
+
+// syncSealed makes durable the write-ahead logs that Badger's Sync leaves
+// out: Sync is only of the active memtable's, and a memtable that has
+// filled up waits in memory, its log unsynced, until it is flushed. Any
+// write can fill one, between a commit and its sync or between the
+// allocation a commit depends on and the commit.
+//
+// Called after Sync. Whatever was written before Sync ran is in the log it
+// synced, in an older one, synced here, or in a table that Badger synced
+// before it removed the log. (A value log is synced when it fills up.)
+func (s *Store) syncSealed() error {
+	if s.dir == "" {
+		return nil
+	}
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	var ids []int
+	for _, e := range ents {
+		// Numbered in order; the newest is the active one.
+		if num, ok := strings.CutSuffix(e.Name(), ".mem"); ok {
+			id, err := strconv.Atoi(num)
+			if err != nil {
+				return fmt.Errorf("kv: log %s: %w", e.Name(), err)
+			}
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	logs, changed := make(map[int]bool, len(ids)), len(ids) != len(s.logs)
+	for i, id := range ids {
+		synced, known := s.logs[id]
+		changed = changed || !known
+		if sealed := i < len(ids)-1; sealed && !synced {
+			// Gone: flushed since it was listed.
+			path := filepath.Join(s.dir, fmt.Sprintf("%05d.mem", id))
+			if err := s.syncFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			synced = true // and it is never written again
+		}
+		logs[id] = synced
+	}
+	if changed { // the directory too: a new log, or the table that replaced one
+		if err := z.SyncDir(s.dir); err != nil {
+			return err
+		}
+	}
+	s.logs = logs
+	return nil
+}
+
+// msyncFile writes a memory-mapped file's pages to disk.
+func msyncFile(path string) (err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return err
+	}
+	b, err := z.Mmap(f, false, st.Size())
+	if err != nil {
+		return err
+	}
+	return errors.Join(z.Msync(b), z.Munmap(b))
 }
 
 // LastCommit is the newest timestamp BeginTxn could hand out now: nothing
