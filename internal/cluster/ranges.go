@@ -91,17 +91,28 @@ func (n *Node) nextFreeID(pid uint32, r kv.VIDRange) (next uint64, err error) {
 	return next, err
 }
 
-// pastVertices is next, raised above every vertex among ops: a vertex can
-// be there without its id having come from the counter, as a bulk load's
-// can.
+// pastVertices is next, raised above every vertex among ops, which come
+// newest version first per key: a vertex can be there without its id having
+// come from the counter, as a bulk load's can.
+//
+// A deleted vertex does not count. Its rows are still among ops on a
+// replica that has not compacted them away and not on one that has, and
+// every replica must come to the same answer.
 func pastVertices(next uint64, ops []kv.Op) uint64 {
+	deleted := map[uint64]bool{}
 	for _, op := range ops {
 		if len(op.Key) != kv.HdrLen+8 || kv.Tag(op.Key[kv.PIDLen]) != kv.TagVertexStub {
 			continue
 		}
-		if vid, ok := kv.OwnerVID(op.Key); ok && vid >= next && vid < ^uint64(0) {
-			next = vid + 1
+		vid, ok := kv.OwnerVID(op.Key)
+		if !ok || vid < next || vid == ^uint64(0) || deleted[vid] {
+			continue
 		}
+		if op.Delete {
+			deleted[vid] = true
+			continue
+		}
+		next = vid + 1
 	}
 	return next
 }
