@@ -27,6 +27,25 @@ type SnapshotFiles interface {
 	// FreeBytes is the free space where copies are staged, so a receiver can
 	// refuse a copy that would fill the disk.
 	FreeBytes() (uint64, error)
+	// Held is how many bytes of the copy are already on this node: what a
+	// resumed Stage would start from, or d.Size for a copy already staged.
+	// It is read before staging so that the space check charges a resume
+	// only for what is still to come.
+	Held(group uint64, d snapfile.Descriptor) (int64, error)
+}
+
+// SnapshotStallTimeout is how long a copy transfer may go without progress,
+// on either end, before it is abandoned. Without it a peer that stops
+// reading, or stops sending, pins a transfer slot for good and leaves raft
+// waiting on a snapshot that will never report. It is a variable so tests can
+// shorten it; production code never writes to it.
+var SnapshotStallTimeout = 30 * time.Second
+
+// finishAllowance is the extra time the sender gives the receiver to verify
+// a whole file after the last chunk, per byte: it assumes the receiver reads
+// at no less than 20 MiB/s.
+func finishAllowance(size uint64) time.Duration {
+	return time.Duration(size/(20<<20)+1) * time.Second
 }
 
 // SnapshotStage is the receiving side of one copy. *snapfile.Stage is one.
@@ -144,6 +163,12 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 	// return end it through the context.
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
+	// A peer that stops reading or answering would otherwise hold this slot
+	// for good, and raft would wait on the snapshot with no report. Every
+	// sign of progress below pushes the deadline back.
+	stall := SnapshotStallTimeout
+	wd := time.AfterFunc(stall, cancel)
+	defer wd.Stop()
 	s, err := p.Snapshots().Send(ctx)
 	if err != nil {
 		return true, err
@@ -158,6 +183,7 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 	if err != nil {
 		return true, err
 	}
+	wd.Reset(stall)
 	if reply.GetError() != "" {
 		return false, errors.New(reply.GetError())
 	}
@@ -172,9 +198,13 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 		if _, err := r.ReadAt(buf[:n], off); err != nil {
 			return false, fmt.Errorf("read copy at %d: %w", off, err)
 		}
+		// Waiting for the bandwidth cap is this side's own doing, not a
+		// stall by the peer.
+		wd.Stop()
 		if err := t.pace.wait(ctx, int(n)); err != nil {
 			return false, err
 		}
+		wd.Reset(stall)
 		chunk := &SnapshotUpload{Body: &SnapshotUpload_Chunk{Chunk: &SnapshotChunk{
 			Offset: uint64(off), //nolint:gosec // off is non-negative
 			Data:   buf[:n],
@@ -185,8 +215,11 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 			return false, upErr(s, err)
 		}
 		off += n
+		wd.Reset(stall)
 	}
 	_ = s.CloseSend()
+	// The receiver now verifies the whole file before it answers.
+	wd.Reset(stall + finishAllowance(d.Size))
 	reply, err = s.Recv()
 	if err != nil {
 		return false, err
@@ -207,6 +240,12 @@ type SnapshotServer struct {
 	router Router
 	files  SnapshotFiles
 	slots  chan struct{}
+
+	// reserved is the bytes the receives in flight still expect to write.
+	// Each space check subtracts it from the free space, or two copies that
+	// each fit alone would both be accepted onto a disk that holds one.
+	spaceMu  sync.Mutex
+	reserved uint64
 }
 
 // NewSnapshotServer builds the receiver. maxReceives bounds how many copies
@@ -242,6 +281,10 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	if !ok {
 		return refuse(stream, "the message does not name a copy")
 	}
+	if uint64(d.Partition) != begin.GetGroup() {
+		return refuse(stream, "the copy is of partition %d but the transfer is for group %d",
+			d.Partition, begin.GetGroup())
+	}
 	if s.files == nil {
 		return refuse(stream, "this node cannot receive copies")
 	}
@@ -253,14 +296,19 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 
 	// Checked before anything is staged: a copy that cannot fit must cost
-	// the receiver nothing, not a file it then has to clean up.
-	free, err := s.files.FreeBytes()
+	// the receiver nothing, not a file it then has to clean up. Bytes already
+	// held count as used, so a resume needs only what is still to come, and
+	// bytes other receives have yet to write are not free.
+	held, err := s.files.Held(begin.GetGroup(), d)
 	if err != nil {
-		return refuse(stream, "cannot tell how much disk is free: %v", err)
+		return refuse(stream, "cannot tell how much of the copy is held: %v", err)
 	}
-	if need := d.Size + snapfile.Margin(d.Size); free < need {
-		return refuse(stream, "not enough disk for a %d byte copy: %d free, %d needed", d.Size, free, need)
+	remaining := d.Size - min(d.Size, uint64(max(held, 0))) //nolint:gosec // held is clamped non-negative
+	release, err := s.reserve(remaining, d.Size)
+	if err != nil {
+		return refuse(stream, "%v", err)
 	}
+	defer release()
 	st, err := s.files.Stage(begin.GetGroup(), d)
 	if err != nil {
 		return refuse(stream, "cannot stage the copy: %v", err)
@@ -270,23 +318,61 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	if err := stream.Send(&SnapshotReply{Offset: uint64(st.Offset())}); err != nil { //nolint:gosec // never negative
 		return err
 	}
+	// Recv runs in its own goroutine so that a sender that goes silent can be
+	// abandoned: returning from this handler is what ends the stream and
+	// unblocks that Recv.
+	type upload struct {
+		up  *SnapshotUpload
+		err error
+	}
+	ups := make(chan upload)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			up, err := stream.Recv()
+			select {
+			case ups <- upload{up, err}:
+			case <-done:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	stall := time.NewTimer(SnapshotStallTimeout)
+	defer stall.Stop()
 	for uint64(st.Offset()) < d.Size { //nolint:gosec // never negative
-		up, err := stream.Recv()
-		if err != nil {
+		var u upload
+		select {
+		case u = <-ups:
+		case <-stall.C:
+			// What was received stays staged; the next attempt resumes.
+			return refuse(stream, "no chunk arrived for %v", SnapshotStallTimeout)
+		}
+		if u.err != nil {
 			// The sender went away. What was received stays staged, and
 			// the next attempt resumes from it.
-			if errors.Is(err, io.EOF) {
+			if errors.Is(u.err, io.EOF) {
 				return nil
 			}
-			return err
+			return u.err
 		}
-		c := up.GetChunk()
+		c := u.up.GetChunk()
 		if c == nil {
 			return refuse(stream, "expected a chunk")
 		}
 		if err := st.WriteAt(int64(c.GetOffset()), c.GetData(), c.GetCrc32C()); err != nil { //nolint:gosec // WriteAt rejects what does not fit
 			return refuse(stream, "%v", err)
 		}
+		if !stall.Stop() {
+			select {
+			case <-stall.C:
+			default:
+			}
+		}
+		stall.Reset(SnapshotStallTimeout)
 	}
 	// The group sees the MsgSnap only now, after Finish has checked the whole
 	// file: raft never holds a snapshot whose copy is incomplete.
@@ -314,4 +400,27 @@ func upErr(s SnapshotTransfer_SendClient, err error) error {
 		return errors.New(r.GetError())
 	}
 	return err
+}
+
+// reserve claims the space a receive still needs, refusing it when the free
+// space, less what other receives have claimed, cannot hold it with the
+// margin. The returned func gives the claim back, and must run on every exit.
+func (s *SnapshotServer) reserve(remaining, size uint64) (release func(), err error) {
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	free, err := s.files.FreeBytes()
+	if err != nil {
+		return nil, fmt.Errorf("cannot tell how much disk is free: %w", err)
+	}
+	need := remaining + snapfile.Margin(size)
+	if free < s.reserved || free-s.reserved < need {
+		return nil, fmt.Errorf("not enough disk for the %d bytes of a %d byte copy still to come: %d free, %d promised to other copies, %d needed",
+			remaining, size, free, s.reserved, need)
+	}
+	s.reserved += remaining
+	return func() {
+		s.spaceMu.Lock()
+		s.reserved -= remaining
+		s.spaceMu.Unlock()
+	}, nil
 }

@@ -87,7 +87,36 @@ func (f *fakeFiles) Open(_ uint64, d snapfile.Descriptor) (io.ReaderAt, func(), 
 	return genReader{size: int64(d.Size)}, func() {}, nil //nolint:gosec // test sizes are small
 }
 
-func (f *fakeFiles) FreeBytes() (uint64, error) { return f.free, nil }
+func (f *fakeFiles) FreeBytes() (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.free, nil
+}
+
+func (f *fakeFiles) Held(_ uint64, d snapfile.Descriptor) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.held[d.ID()], nil
+}
+
+func (f *fakeFiles) setFree(n uint64) {
+	f.mu.Lock()
+	f.free = n
+	f.mu.Unlock()
+}
+
+func (f *fakeFiles) setHeld(d snapfile.Descriptor, n int64) {
+	f.mu.Lock()
+	f.held[d.ID()] = n
+	f.mu.Unlock()
+}
+
+// counts reads the counters a test asserts on.
+func (f *fakeFiles) counts() (stages, writes, maxActive int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stageCalls, f.writes, f.maxActive
+}
 
 func (f *fakeFiles) Stage(_ uint64, d snapfile.Descriptor) (SnapshotStage, error) {
 	f.mu.Lock()
@@ -236,6 +265,7 @@ type rig struct {
 	router    *signalRouter
 	rep       *chanReporter
 	addr      string
+	srv       *SnapshotServer
 }
 
 // newRig wires node 1's transport to a live server for node 2.
@@ -250,7 +280,8 @@ func newRig(t *testing.T, opts TransportOptions, maxReceives int, srvOpts ...grp
 	r.addr = lis.Addr().String()
 	gsrv := grpc.NewServer(append(ServerOptions(), srvOpts...)...)
 	RegisterRaftTransportServer(gsrv, NewServer(r.router))
-	RegisterSnapshotTransferServer(gsrv, NewSnapshotServer(r.router, r.rcv, maxReceives))
+	r.srv = NewSnapshotServer(r.router, r.rcv, maxReceives)
+	RegisterSnapshotTransferServer(gsrv, r.srv)
 	go func() { _ = gsrv.Serve(lis) }()
 	t.Cleanup(gsrv.Stop)
 	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: r.addr}, DialOptions()...)
@@ -392,8 +423,7 @@ func rawBegin(t *testing.T, r *rig, group uint64, d snapfile.Descriptor) (Snapsh
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := contextWithCancel(t)
-	_ = cancel
+	ctx := contextWithCancel(t)
 	s, err := p.Snapshots().Send(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -430,8 +460,8 @@ func TestAThirdIncomingTransferIsRefused(t *testing.T) {
 	if to := recvWithin(t, r.rep.failed, "the failure report"); to != 2 {
 		t.Errorf("failure reported for %d, want 2", to)
 	}
-	if r.rcv.stageCalls != 2 {
-		t.Errorf("%d copies were staged, want 2", r.rcv.stageCalls)
+	if stages, _, _ := r.rcv.counts(); stages != 2 {
+		t.Errorf("%d copies were staged, want 2", stages)
 	}
 }
 
@@ -445,18 +475,19 @@ func TestAThirdOutgoingTransferWaitsOrFails(t *testing.T) {
 	}
 	// Two are on the wire and the third is parked for a slot. Nothing else
 	// can move it, so what is seen now is stable.
-	for r.tr.waitingSends.Load() != 1 || r.send.opens.Load() != 2 {
+	until(t, "two transfers open and a third waiting", func() bool {
 		select {
 		case <-r.rep.failed:
 			t.Fatal("a transfer failed")
-		case <-time.After(time.Millisecond):
+		default:
 		}
-	}
+		return r.tr.waitingSends.Load() == 1 && r.send.opens.Load() == 2
+	})
 	close(r.rcv.gate)
 	for i := 0; i < 3; i++ {
 		recvWithin(t, r.rep.finished, "a finish report")
 	}
-	if got := r.rcv.maxActive; got > 2 {
+	if _, _, got := r.rcv.counts(); got > 2 {
 		t.Errorf("%d copies were open at once, want at most 2", got)
 	}
 }
@@ -464,15 +495,15 @@ func TestAThirdOutgoingTransferWaitsOrFails(t *testing.T) {
 func TestTooLittleDiskRefusesBeforeAnyChunk(t *testing.T) {
 	smallChunks(t)
 	r := newRig(t, TransportOptions{}, 0)
-	r.rcv.free = 1 << 20 // less than the margin alone
+	r.rcv.setFree(1 << 20) // less than the margin alone
 	d := descOf(7, 4*64<<10)
 	if _, reply := rawBegin(t, r, 7, d); reply.GetError() == "" {
 		t.Error("a copy was accepted with too little disk")
 	}
 	r.group(7).Send([]*raftpb.Message{copyMsg(2, d)})
 	recvWithin(t, r.rep.failed, "the failure report")
-	if r.rcv.stageCalls != 0 || r.rcv.writes != 0 {
-		t.Errorf("staged %d times and wrote %d chunks, want none", r.rcv.stageCalls, r.rcv.writes)
+	if stages, writes, _ := r.rcv.counts(); stages != 0 || writes != 0 {
+		t.Errorf("staged %d times and wrote %d chunks, want none", stages, writes)
 	}
 }
 
@@ -566,8 +597,149 @@ func TestTheBandwidthCapHolds(t *testing.T) {
 	}
 }
 
-func contextWithCancel(t *testing.T) (context.Context, context.CancelFunc) {
+func contextWithCancel(t *testing.T) context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return ctx, cancel
+	return ctx
+}
+
+// shortStall makes a stalled transfer give up in a fraction of a second.
+func shortStall(t *testing.T) {
+	old := SnapshotStallTimeout
+	SnapshotStallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { SnapshotStallTimeout = old })
+}
+
+// until polls cond until it holds, failing the test after wait.
+func until(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A sender that begins a copy and then goes silent must not hold a receive
+// slot for good.
+func TestASilentSenderFreesTheReceiveSlot(t *testing.T) {
+	smallChunks(t)
+	shortStall(t)
+	r := newRig(t, TransportOptions{}, 1)
+	d := descOf(1, 4*64<<10)
+	if _, reply := rawBegin(t, r, 1, d); reply.GetError() != "" {
+		t.Fatal(reply.GetError())
+	}
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	// The one slot is usable again, and the partial was kept for a resume.
+	r.group(2).Send([]*raftpb.Message{copyMsg(2, descOf(2, 64<<10))})
+	recvWithin(t, r.rep.finished, "the next copy")
+}
+
+// A receiver that stops reading mid-transfer must not hold a send slot for
+// good, and raft must hear that the snapshot failed.
+func TestAStalledReceiverFreesBothSlotsAndIsReported(t *testing.T) {
+	smallChunks(t)
+	shortStall(t)
+	r := newRig(t, TransportOptions{MaxSnapshotSends: 1}, 1)
+	gate := make(chan struct{})
+	r.rcv.gate = gate
+	// Far more than the flow-control windows hold, so the sender blocks.
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, descOf(1, 64<<20))})
+	if to := recvWithin(t, r.rep.failed, "the failure report"); to != 2 {
+		t.Fatalf("failure reported for %d, want 2", to)
+	}
+	until(t, "the send slot to free itself", func() bool { return len(r.tr.sendSlots) == 0 })
+	// The receiver was stuck in its disk; it comes back and finds the
+	// stream gone.
+	close(gate)
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	r.group(2).Send([]*raftpb.Message{copyMsg(2, descOf(2, 64<<10))})
+	recvWithin(t, r.rep.finished, "the next copy")
+}
+
+// A resume is charged only for the bytes still to come, and a copy that is
+// already whole only for the margin.
+func TestAResumeNeedsOnlyTheRemainingSpace(t *testing.T) {
+	smallChunks(t)
+	r := newRig(t, TransportOptions{}, 4)
+	const chunk = 64 << 10
+	d := descOf(1, 10*chunk)
+	margin := snapfile.Margin(d.Size)
+
+	// Room for the last chunk and the margin, not for the whole copy.
+	r.rcv.setHeld(d, 9*chunk)
+	r.rcv.setFree(chunk + margin + 1)
+	s, reply := rawBegin(t, r, 1, d)
+	if reply.GetError() != "" {
+		t.Fatalf("a resume with room for what remains was refused: %s", reply.GetError())
+	}
+	if reply.GetOffset() != 9*chunk {
+		t.Errorf("resumed at %d, want %d", reply.GetOffset(), 9*chunk)
+	}
+	_ = s
+
+	// Claims from receives in flight would blur the next cases, so each
+	// gets its own receiver.
+	r = newRig(t, TransportOptions{}, 4)
+	whole := descOf(2, 10*chunk)
+	r.rcv.setHeld(whole, int64(whole.Size)) //nolint:gosec // small
+	r.rcv.setFree(margin)
+	s, reply = rawBegin(t, r, 2, whole)
+	if reply.GetError() != "" {
+		t.Fatalf("a whole copy was refused with the margin free: %s", reply.GetError())
+	}
+	if up, err := s.Recv(); err != nil || !up.GetDone() {
+		t.Errorf("a whole copy was not completed: %v %v", up, err)
+	}
+
+	r = newRig(t, TransportOptions{}, 4)
+	r.rcv.setFree(chunk + margin + 1)
+	if _, reply := rawBegin(t, r, 3, descOf(3, 10*chunk)); reply.GetError() == "" {
+		t.Error("a copy with nothing held was accepted without room for all of it")
+	}
+}
+
+// Two copies that each fit alone must not both be accepted onto a disk that
+// holds one.
+func TestConcurrentReceivesShareTheFreeSpace(t *testing.T) {
+	smallChunks(t)
+	r := newRig(t, TransportOptions{}, 4)
+	const chunk = 64 << 10
+	size := uint64(4 * chunk)
+	r.rcv.setFree(size + snapfile.Margin(size) + chunk) // one copy, not two
+	if _, reply := rawBegin(t, r, 1, descOf(1, size)); reply.GetError() != "" {
+		t.Fatalf("the first copy was refused: %s", reply.GetError())
+	}
+	if _, reply := rawBegin(t, r, 2, descOf(2, size)); reply.GetError() == "" {
+		t.Error("the second copy was accepted although the first has claimed the space")
+	}
+}
+
+func TestACopyForAnotherGroupIsRefused(t *testing.T) {
+	r := newRig(t, TransportOptions{}, 0)
+	if _, reply := rawBegin(t, r, 9, descOf(1, 100)); reply.GetError() == "" {
+		t.Error("a copy of partition 1 was accepted for group 9")
+	}
+}
+
+// Closing the transport ends every transfer, in flight or waiting for a
+// slot, and each reports its failure.
+func TestClosingTheTransportFailsEveryTransfer(t *testing.T) {
+	smallChunks(t)
+	r := newRig(t, TransportOptions{MaxSnapshotSends: 1}, 4)
+	gate := make(chan struct{})
+	r.rcv.gate = gate
+	defer close(gate)
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, descOf(1, 3*64<<10))})
+	r.group(2).Send([]*raftpb.Message{copyMsg(2, descOf(2, 3*64<<10))})
+	until(t, "one transfer open and one waiting", func() bool {
+		return r.tr.waitingSends.Load() == 1 && r.send.opens.Load() == 1
+	})
+	r.tr.Close()
+	for i := 0; i < 2; i++ {
+		recvWithin(t, r.rep.failed, "a failure report")
+	}
 }

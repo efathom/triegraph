@@ -67,7 +67,7 @@ const (
 	// SnapshotSendMethod carries one partition copy between two nodes. A
 	// copy of tens of gigabytes takes far longer than MaxDeadline, and its
 	// bound is the receiver's resume, not a timer.
-	SnapshotSendMethod = "/triegraph.rpc.v1.SnapshotTransfer/Send"
+	SnapshotSendMethod = SnapshotTransfer_Send_FullMethodName
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
