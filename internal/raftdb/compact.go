@@ -93,10 +93,13 @@ type GCConfig struct {
 	//
 	// Nil means no floor is known and only KeepEntries applies.
 	AppliedFloor func(group uint64) uint64
-	// SyncData makes the data store durable. It runs once per pass, before
-	// any AppliedFloor is read, because the data store runs without fsync
-	// and its applied index is only a floor on what a crash keeps once it
-	// has been synced. An error skips the pass. Nil skips the sync.
+	// SyncData makes the data store durable. It runs once per pass, AFTER
+	// every group's AppliedFloor has been read and before any log is
+	// truncated: the data store runs without fsync, so a floor is only a
+	// floor on what a crash keeps once a sync that began after the read has
+	// returned. Syncing first would not do, as writes applied after the
+	// sync are counted by a later read yet were never synced. An error skips
+	// the pass. Nil skips the sync.
 	SyncData func() error
 }
 
@@ -144,14 +147,16 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 	}
 	d.mu.Unlock()
 
-	// Before any floor is read, so a floor is never above what a crash keeps.
-	if cfg.SyncData != nil {
-		if err := cfg.SyncData(); err != nil {
-			return err
-		}
+	// Read every group's applied index and floor first, then sync once, then
+	// truncate to what was read. The data store runs without fsync and its
+	// applied index moves while we work, so a floor read after the sync could
+	// count writes the sync never saw. A floor read before it is durable once
+	// the sync returns.
+	type pending struct {
+		s      *Storage
+		target uint64
 	}
-
-	var firstErr error
+	var work []pending
 	for _, s := range groups {
 		applied := s.Applied()
 		if applied <= cfg.KeepEntries {
@@ -164,6 +169,17 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 				target = floor
 			}
 		}
+		work = append(work, pending{s, target})
+	}
+	if cfg.SyncData != nil {
+		if err := cfg.SyncData(); err != nil {
+			return err
+		}
+	}
+
+	var firstErr error
+	for _, w := range work {
+		s, target := w.s, w.target
 		// Nor past what the leader's slowest active follower still needs,
 		// and, while the group's snapshot bound is on, not past the newest
 		// snapshot: a follower behind the truncation can be caught up by

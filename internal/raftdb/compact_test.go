@@ -272,16 +272,22 @@ func seedGroup(t *testing.T, db *DB, group, n uint64) *Storage {
 	return s
 }
 
-// The data store runs without fsync, so the floor is only honest once it has
-// been synced: SyncData must run before AppliedFloor is read, and a failed
-// sync must truncate nothing.
-func TestGCSyncsDataBeforeReadingTheFloor(t *testing.T) {
+// The data store runs without fsync, so a floor is only durable once a sync
+// that began after it was read has returned: SyncData runs after AppliedFloor
+// and before any truncation, and a failed sync must truncate nothing.
+func TestGCSyncsDataAfterReadingTheFloorAndBeforeTruncating(t *testing.T) {
 	db := openTestDB(t)
 	s := seedGroup(t, db, 1, 200)
 	var order []string
 	cfg := GCConfig{
 		KeepEntries: 20,
-		SyncData:    func() error { order = append(order, "sync"); return nil },
+		SyncData: func() error {
+			order = append(order, "sync")
+			if first, _ := s.FirstIndex(); first != 1 {
+				t.Errorf("log truncated to %d before the sync", first)
+			}
+			return nil
+		},
 		AppliedFloor: func(uint64) uint64 {
 			order = append(order, "floor")
 			return 1000
@@ -291,8 +297,8 @@ func TestGCSyncsDataBeforeReadingTheFloor(t *testing.T) {
 	if err := db.gcOnce(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(order) < 2 || order[0] != "sync" || order[1] != "floor" {
-		t.Errorf("call order = %v, want sync first, then floor", order)
+	if len(order) != 2 || order[0] != "floor" || order[1] != "sync" {
+		t.Errorf("call order = %v, want floor, then sync", order)
 	}
 	if first, _ := s.FirstIndex(); first != 181 {
 		t.Errorf("FirstIndex = %d, want 181", first)
@@ -307,11 +313,6 @@ func TestGCSyncsDataBeforeReadingTheFloor(t *testing.T) {
 	}
 	if first, _ := s2.FirstIndex(); first != 1 {
 		t.Errorf("FirstIndex after a failed sync = %d, want 1", first)
-	}
-	for _, c := range order {
-		if c == "floor" {
-			t.Errorf("floor read after a failed sync: %v", order)
-		}
 	}
 }
 

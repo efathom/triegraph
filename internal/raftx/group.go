@@ -1099,6 +1099,7 @@ func (g *Group) snapFits() {
 		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
 		g.tooLarge = false
 		g.st.SetSnapshotBound(true)
+		g.pinLog() // a stale pin lifts now, not on the next tick
 	}
 }
 
