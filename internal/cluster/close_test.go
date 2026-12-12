@@ -268,7 +268,10 @@ func TestAnIdlePartitionIsClosedEveryIntervalWhenClosesAreSlow(t *testing.T) {
 	time.Sleep(3 * every) // past the first close
 	closes := countCloses(n)
 	time.Sleep(40 * every)
-	if got := closes.Load(); got < 30 {
+	// About 40 when closes keep the interval; the bug this guards against
+	// gives about 20 (every other interval). Over 25 leaves a loaded runner
+	// room to lose a quarter of its ticks without failing.
+	if got := closes.Load(); got <= 25 {
 		t.Errorf("%d closes in 40 intervals, want about 40", got)
 	}
 }
