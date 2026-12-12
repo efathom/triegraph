@@ -215,7 +215,7 @@ func (s *Storage) saveLocked(snap *raftpb.Snapshot, hs *raftpb.HardState, entrie
 		s.hs = hs
 	}
 	if snap != nil {
-		s.snap = snap
+		s.setSnapLocked(snap)
 		if cs := snap.GetMetadata().GetConfState(); cs != nil {
 			s.cs = cs
 		}
@@ -320,7 +320,7 @@ func (s *Storage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*
 		return nil, err
 	}
 	s.mu.Lock()
-	s.snap = snap
+	s.setSnapLocked(snap)
 	s.mu.Unlock()
 	return snap, nil
 }

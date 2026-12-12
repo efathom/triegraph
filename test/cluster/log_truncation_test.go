@@ -115,3 +115,30 @@ func TestALogTruncatedWithoutASnapshotHeals(t *testing.T) {
 	}
 	Eventually(t, "the replica to catch up", func() bool { return converged(t, c, 1) })
 }
+
+// A partition too big to snapshot is not dumped and kept in memory: it
+// records no snapshot, its log is still truncated, and it keeps serving.
+func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
+	c := Start(t, 3, 1, WithMaxSnapshotBytes(4096), WithGCInterval(50*time.Millisecond))
+	leader := c.LeaderID(1)
+	writeMany(t, c, leader, 3000)
+	Eventually(t, "every log to be truncated", func() bool {
+		for _, n := range c.Nodes() {
+			entries, _, _, err := n.RaftLogForTest(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entries > 1024+256 {
+				return false
+			}
+		}
+		return true
+	})
+	for _, n := range c.Nodes() {
+		if _, idx, size, err := n.RaftLogForTest(1); err != nil || size > 4096 {
+			t.Errorf("node %d recorded a snapshot at %d of %d bytes over a 4096-byte limit (%v)", n.ID(), idx, size, err)
+		}
+	}
+	writeMany(t, c, leader, 100)
+	Eventually(t, "the replicas to converge", func() bool { return converged(t, c, 1) })
+}

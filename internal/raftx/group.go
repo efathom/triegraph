@@ -100,6 +100,10 @@ type GroupConfig struct {
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
 
+	// MaxSnapshotBytes is the largest snapshot payload that can be sent to
+	// a peer; 0 means no limit. A larger one is neither recorded nor kept.
+	MaxSnapshotBytes int
+
 	// ResendAfter is how long ProposeResend waits for a proposal to be
 	// applied before it presumes it lost; the wait doubles up to
 	// maxResendAfter from there. 0 means 2 seconds: longer than an election
@@ -178,6 +182,12 @@ type Group struct {
 	// snapTried what was applied when one was last attempted. Loop
 	// goroutine only, once started. See maybeSnapshot.
 	snapIndex, snapTried uint64
+	// snapWait is how many applied entries past snapTried the next attempt
+	// waits for: SnapshotEntries, doubled after each dump too large to
+	// send, up to maxSnapBackoff times that. tooLarge says the last one
+	// was. Loop goroutine only.
+	snapWait uint64
+	tooLarge bool
 
 	mu      sync.Mutex
 	lead    uint64
@@ -193,6 +203,11 @@ type request struct {
 }
 
 var ErrStopped = errors.New("raftx: group stopped")
+
+// ErrSnapshotTooLarge is what a SnapshotFunc returns when the dump would be
+// larger than GroupConfig.MaxSnapshotBytes. It is not a failure of the
+// group: see maybeSnapshot.
+var ErrSnapshotTooLarge = errors.New("raftx: snapshot too large to send")
 
 // StartGroup creates (or recovers) a group. On first boot, Bootstrap(peers)
 // seeds membership; on restart, the Storage must already hold HardState and
@@ -261,18 +276,18 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	// store's own copy is an upper bound that a crash can leave above the
 	// state machine, and AppliedIndex is what read barriers poll.
 	g.applied.Store(applied)
-	switch snap, err := st.Snapshot(); {
-	case err == nil:
-		g.snapIndex = snap.GetMetadata().GetIndex()
-	case !errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable):
-		return nil, fmt.Errorf("raftx: partition %d: read snapshot: %w", cfg.PartitionID, err)
+	g.snapWait = cfg.SnapshotEntries
+	// One too large to send, recorded before there was a limit, is as good
+	// as none: the group takes another as soon as it can.
+	if idx, size := st.SnapshotInfo(); !g.oversize(size) {
+		g.snapIndex = idx
 	}
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
 		ElectionTick:    10,
 		HeartbeatTick:   1,
-		Storage:         st,
+		Storage:         sendable{Storage: st, g: g},
 		Applied:         applied,
 		MaxSizePerMsg:   1 << 20,
 		MaxInflightMsgs: 256,
@@ -859,6 +874,7 @@ func (g *Group) drainReady() error {
 			}
 			g.installs.Add(1)
 			g.snapIndex = idx
+			g.snapFits()
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
@@ -979,12 +995,16 @@ func (g *Group) maybeSnapshot() error {
 	uncovered := g.snapIndex+1 < first && g.snapTried == 0
 	// Counted from the last attempt too: one that came to nothing costs a
 	// dump of the whole state machine, and is not repeated every Ready.
-	if !uncovered && applied < max(g.snapIndex, g.snapTried)+g.cfg.SnapshotEntries {
+	if !uncovered && applied < max(g.snapIndex+g.cfg.SnapshotEntries, g.snapTried+g.snapWait) {
 		return nil
 	}
 	g.snapTried = applied
 
 	index, data, err := g.cfg.Snapshot()
+	if errors.Is(err, ErrSnapshotTooLarge) || err == nil && g.oversize(len(data)) {
+		g.snapTooLarge()
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("raftx: partition %d: generate snapshot: %w", g.cfg.PartitionID, err)
 	}
@@ -1015,6 +1035,7 @@ func (g *Group) maybeSnapshot() error {
 		return nil
 	}
 	g.snapIndex = index
+	g.snapFits()
 	// Short of the snapshot, so that a follower a little behind catches up
 	// from the log instead of being sent the whole state machine.
 	keep := g.cfg.SnapshotEntries / 8
@@ -1026,6 +1047,63 @@ func (g *Group) maybeSnapshot() error {
 			g.cfg.PartitionID, index-keep, err)
 	}
 	return nil
+}
+
+// maxSnapBackoff bounds how far apart attempts at a snapshot too large to
+// send get, in multiples of SnapshotEntries.
+const maxSnapBackoff = 64
+
+// oversize says whether a snapshot payload of size bytes is too large to
+// send.
+func (g *Group) oversize(size int) bool {
+	return g.cfg.MaxSnapshotBytes > 0 && size > g.cfg.MaxSnapshotBytes
+}
+
+// snapTooLarge handles a dump too large to send: nothing is recorded, the
+// log is truncated without one (as it was before truncation waited for a
+// snapshot), and the next attempt waits twice as long. A replica that falls
+// behind the log can then not be caught up; docs/partition-size-limits.md.
+func (g *Group) snapTooLarge() {
+	if !g.tooLarge {
+		log.Printf("raftx: partition %d: snapshot over the %d-byte limit; its log is truncated "+
+			"without one, and a replica that falls behind the log cannot be caught up",
+			g.cfg.PartitionID, g.cfg.MaxSnapshotBytes)
+		g.tooLarge = true
+		g.st.TruncateUncovered(true)
+	}
+	g.snapWait = min(2*g.snapWait, maxSnapBackoff*g.cfg.SnapshotEntries)
+}
+
+// snapFits records that the group has a snapshot it can send again.
+func (g *Group) snapFits() {
+	g.snapWait = g.cfg.SnapshotEntries
+	if g.tooLarge {
+		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
+		g.tooLarge = false
+		g.st.TruncateUncovered(false)
+	}
+}
+
+// sendable is the Storage raft reads. It offers raft only a snapshot that
+// can be sent and that still covers where the log starts: a follower sent
+// one older would ask again forever.
+type sendable struct {
+	Storage
+	g *Group
+}
+
+func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
+	idx, size := s.SnapshotInfo()
+	if first, err := s.FirstIndex(); err != nil || idx == 0 || idx+1 < first || s.g.oversize(size) {
+		return nil, raft.ErrSnapshotTemporarilyUnavailable
+	}
+	snap, err := s.Storage.Snapshot()
+	if err != nil && !errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable) {
+		// raft panics on any other error.
+		log.Printf("raftx: partition %d: %v", s.g.cfg.PartitionID, err)
+		return nil, raft.ErrSnapshotTemporarilyUnavailable
+	}
+	return snap, err
 }
 
 // applyConfChange decodes and applies a membership entry, then persists the

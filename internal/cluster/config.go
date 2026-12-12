@@ -109,6 +109,10 @@ type Config struct {
 	// SnapshotEntries is how many applied entries to accumulate before
 	// taking a snapshot; 0 means raftx's default.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
+	// MaxSnapshotBytes is the largest snapshot a partition takes: one
+	// larger cannot be sent in one message. 0 means rpc.MaxSnapshotBytes;
+	// tests set less. See docs/partition-size-limits.md.
+	MaxSnapshotBytes int `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the

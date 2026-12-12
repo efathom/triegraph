@@ -513,6 +513,9 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
 		CheckSnapshot:   func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		SnapshotEntries: n.cfg.SnapshotEntries,
+		// Not GenerateSnapshot's limit alone: a payload raft cannot send
+		// must not be recorded either.
+		MaxSnapshotBytes: n.snapshotLimit(),
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
 		// gets no more entries, so what it keeps for subscribers -- its
 		// delta ring -- is dead weight. The group itself stays: it holds
@@ -979,6 +982,25 @@ func (n *Node) AppliedThrough(ctx context.Context, pid uint32) (uint64, error) {
 // timestamp minted outside a transaction orders nothing.
 func (n *Node) CommitTSForTest(ctx context.Context, pid uint32) (uint64, error) {
 	return n.commitTS(ctx, pid)
+}
+
+// snapshotLimit is Config.MaxSnapshotBytes with its default.
+func (n *Node) snapshotLimit() int {
+	if n.cfg.MaxSnapshotBytes > 0 {
+		return n.cfg.MaxSnapshotBytes
+	}
+	return rpc.MaxSnapshotBytes
+}
+
+// RaftLogForTest reports how many entries partition pid's raft log holds and
+// its newest snapshot's index and size. TEST-ONLY, as CommitTSForTest.
+func (n *Node) RaftLogForTest(pid uint32) (entries, snapIndex uint64, snapSize int, err error) {
+	st, err := n.raft.Storage(uint64(pid))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	snapIndex, snapSize = st.SnapshotInfo()
+	return st.LogSize(), snapIndex, snapSize, nil
 }
 
 // Deliver routes an inbound raft message to its group (rpc.Router).

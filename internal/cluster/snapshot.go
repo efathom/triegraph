@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"slices"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -21,17 +23,29 @@ import (
 // it rides along and the dump is self-describing.
 //
 // LIMIT: one message. A partition larger than the 32 MiB gRPC cap
-// (spec §11.4) cannot be transferred this way. Chunked streaming is plan 2.
+// (spec §11.4) cannot be transferred this way, and the dump stops with
+// raftx.ErrSnapshotTooLarge as soon as it passes Config.MaxSnapshotBytes,
+// holding no more than that. Chunked streaming is plan 2; see
+// docs/partition-size-limits.md.
 func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
+	limit := n.snapshotLimit()
 	var (
 		ops   []kv.Op
 		index uint64
+		size  int
+		one   rpc.Op
 	)
 	// Every VERSION of every key, tombstones included. On a managed store
 	// a snapshot of latest values would install a replica that answers a
 	// read at an old timestamp differently from the peers it was copied
 	// from. On an unmanaged store this is the plain scan it always was.
 	err := n.data.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+		// What the op adds to the encoded batch, exactly.
+		one.Key, one.Val, one.Del, one.Version = op.Key, op.Val, op.Delete, op.Version
+		size += protowire.SizeBytes(proto.Size(&one)) + 1
+		if size > limit {
+			return fmt.Errorf("%w: partition %d is over %d bytes", raftx.ErrSnapshotTooLarge, pid, limit)
+		}
 		ops = append(ops, op)
 		return nil
 	})
@@ -68,6 +82,9 @@ func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
 	data, err := encodeSnapshotBatch(pid, ops)
 	if err != nil {
 		return 0, nil, err
+	}
+	if len(data) > limit {
+		return 0, nil, fmt.Errorf("%w: partition %d is %d bytes, over %d", raftx.ErrSnapshotTooLarge, pid, len(data), limit)
 	}
 	return index, data, nil
 }

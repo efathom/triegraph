@@ -154,8 +154,11 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 		}
 		// Nor past the newest snapshot: a follower behind the truncation
 		// can be caught up by nothing else. raftx takes one every
-		// GroupConfig.SnapshotEntries applied, which bounds the log.
-		target = min(target, s.SnapshotIndex())
+		// GroupConfig.SnapshotEntries applied, which bounds the log --
+		// unless the group cannot take one that can be sent, and says so.
+		if !s.truncatesUncovered() {
+			target = min(target, s.SnapshotIndex())
+		}
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue

@@ -61,6 +61,7 @@ type startOptions struct {
 	// snapshotEntries and gcInterval: see WithProductionSnapshots and
 	// WithGCInterval.
 	snapshotEntries uint64
+	maxSnapshot     int
 	gcInterval      time.Duration
 	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
 	ringBytes map[uint64]int
@@ -141,6 +142,11 @@ func WithDonorRetention(d time.Duration) Option {
 // a snapshot covering it at every turn.
 func WithProductionSnapshots() Option {
 	return func(o *startOptions) { o.snapshotEntries = 0 }
+}
+
+// WithMaxSnapshotBytes caps snapshots (cluster.Config.MaxSnapshotBytes).
+func WithMaxSnapshotBytes(n int) Option {
+	return func(o *startOptions) { o.maxSnapshot = n }
 }
 
 // WithGCInterval sets how often the Raft log is truncated
@@ -256,10 +262,11 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// leader resign, and the resulting election churn can stop
 			// progress entirely. That is what failed PR #5's CI — a test
 			// that kills a FOLLOWER saw the leader step down anyway.
-			TickMS:          100,
-			SnapshotEntries: o.snapshotEntries,
-			GCInterval:      o.gcInterval,
-			ManagedStore:    cluster.StoreMode(o.managed),
+			TickMS:           100,
+			SnapshotEntries:  o.snapshotEntries,
+			MaxSnapshotBytes: o.maxSnapshot,
+			GCInterval:       o.gcInterval,
+			ManagedStore:     cluster.StoreMode(o.managed),
 		}
 		if o.services != nil {
 			cfg := c.cfgs[id]

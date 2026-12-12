@@ -50,6 +50,14 @@ type Storage interface {
 
 	// Compact discards every entry at or below index, keeping its term.
 	Compact(index uint64) error
+
+	// SnapshotInfo is the newest recorded snapshot's index and payload
+	// size, without reading the payload: (0, 0) when there is none.
+	SnapshotInfo() (index uint64, size int)
+
+	// TruncateUncovered says whether log truncation may pass the newest
+	// snapshot. It may when the group cannot take one that can be sent.
+	TruncateUncovered(bool)
 }
 
 // memStorage adapts raft.MemoryStorage to Storage. The ConfState and applied
@@ -120,3 +128,15 @@ func (m *memStorage) Applied() uint64 {
 	defer m.mu.Unlock()
 	return m.applied
 }
+
+func (m *memStorage) SnapshotInfo() (uint64, int) {
+	snap, err := m.Snapshot()
+	if err != nil {
+		return 0, 0
+	}
+	return snap.GetMetadata().GetIndex(), len(snap.GetData())
+}
+
+// TruncateUncovered does nothing: nothing truncates a memStorage but its
+// group.
+func (m *memStorage) TruncateUncovered(bool) {}
