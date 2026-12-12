@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -251,6 +252,40 @@ type SnapshotServer struct {
 	// each fit alone would both be accepted onto a disk that holds one.
 	spaceMu  sync.Mutex
 	reserved uint64
+
+	// inUse is the copies being received, from accept until their stage is
+	// closed. A second receive of the same copy would share its .part file,
+	// so it is refused; this includes a copy whose verify was abandoned but
+	// is still running.
+	useMu sync.Mutex
+	inUse map[string]bool
+}
+
+// markUse claims a copy id, reporting false if it is already in use.
+func (s *SnapshotServer) markUse(id string) bool {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	if s.inUse[id] {
+		return false
+	}
+	if s.inUse == nil {
+		s.inUse = map[string]bool{}
+	}
+	s.inUse[id] = true
+	return true
+}
+
+func (s *SnapshotServer) clearUse(id string) {
+	s.useMu.Lock()
+	delete(s.inUse, id)
+	s.useMu.Unlock()
+}
+
+// busy reports whether a copy id is in use.
+func (s *SnapshotServer) busy(id string) bool {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	return s.inUse[id]
 }
 
 // NewSnapshotServer builds the receiver. maxReceives bounds how many copies
@@ -299,6 +334,18 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	default:
 		return refuse(stream, "too many copies are arriving; try again later")
 	}
+
+	if !s.markUse(d.ID()) {
+		return refuse(stream, "copy %s is already being received or verified; try again later", d.ID())
+	}
+	// Cleared when the stage is closed, which for an abandoned verify is
+	// later, by the goroutine that is still running it.
+	clearUse := true
+	defer func() {
+		if clearUse {
+			s.clearUse(d.ID())
+		}
+	}()
 
 	// Checked before anything is staged: a copy that cannot fit must cost
 	// the receiver nothing, not a file it then has to clean up. Bytes already
@@ -391,8 +438,13 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 	// The group sees the MsgSnap only now, after Finish has checked the whole
 	// file: raft never holds a snapshot whose copy is incomplete.
-	if abandoned, err := finishWithProgress(stream, st); err != nil {
+	late := func() {
+		st.Close()
+		s.clearUse(d.ID())
+	}
+	if abandoned, err := finishWithProgress(stream, st, late); err != nil {
 		if abandoned {
+			clearUse = false
 			// Finish is still running against the file, so closing the
 			// stage under it would race. The file is lost to a hung disk
 			// either way.
@@ -410,10 +462,20 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 // telling the sender how many bytes it has verified. The sender treats only a
 // rising count as progress, so this gives up the same way when the count stops
 // rising for SnapshotStallTimeout: a hung disk must not hold a receive slot.
-// abandoned is true when it returned while Finish was still running.
-func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage) (abandoned bool, err error) {
+// abandoned is true when it returned while Finish was still running; late
+// then runs when Finish does return, to release what it was using.
+func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, late func()) (abandoned bool, err error) {
+	const running, finished, gaveUp = 0, 1, 2
+	var state atomic.Int32
 	res := make(chan error, 1)
-	go func() { res <- st.Finish() }()
+	go func() {
+		err := st.Finish()
+		if state.CompareAndSwap(running, finished) {
+			res <- err
+			return
+		}
+		late()
+	}()
 	tick := time.NewTicker(SnapshotStallTimeout / 3)
 	defer tick.Stop()
 	last, advanced := int64(0), time.Now()
@@ -426,6 +488,10 @@ func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage) (a
 			if v > last {
 				last, advanced = v, time.Now()
 			} else if time.Since(advanced) >= SnapshotStallTimeout {
+				if !state.CompareAndSwap(running, gaveUp) {
+					// Finish returned in the instant before; take its result.
+					return false, <-res
+				}
 				return true, fmt.Errorf("no progress verifying for %v", SnapshotStallTimeout)
 			}
 			if err := stream.Send(&SnapshotReply{Offset: uint64(last)}); err != nil { //nolint:gosec // never negative

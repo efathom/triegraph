@@ -406,7 +406,9 @@ func (x *SnapshotChunk) GetCrc32C() uint32 {
 type SnapshotReply struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// How much of the copy the receiver holds. The first reply tells the
-	// sender where to resume.
+	// sender where to resume. While the receiver verifies the finished file it
+	// carries the number of bytes verified so far instead, and the sender
+	// counts only a rising value as progress.
 	Offset uint64 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
 	// The copy is complete, verified and delivered to its group.
 	Done bool `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`

@@ -71,7 +71,10 @@ type fakeFiles struct {
 	failWrite  int  // the nth WriteAt fails, 0 for never
 	failFinish bool // Finish reports the copy did not verify
 	finishTook time.Duration
-	finishHang chan struct{} // Finish verifies some bytes, then never returns
+	finishHang chan struct{} // the first Finish verifies some bytes, then blocks until this closes
+	finishes   atomic.Int64
+	finishing  atomic.Int64 // Finish calls running now
+	maxFinish  atomic.Int64 // the most that ran at once
 	gate       chan struct{}
 	staged     chan struct{} // one value per Stage call
 	opens      atomic.Int64
@@ -184,7 +187,11 @@ func (s *fakeStage) WriteAt(off int64, p []byte, crc uint32) error {
 func (s *fakeStage) Finish() error {
 	// Stands for reading a large file back: slowly, in steps, or until the
 	// disk hangs.
-	if s.f.finishHang != nil {
+	n := s.f.finishing.Add(1)
+	defer s.f.finishing.Add(-1)
+	for m := s.f.maxFinish.Load(); n > m && !s.f.maxFinish.CompareAndSwap(m, n); m = s.f.maxFinish.Load() {
+	}
+	if s.f.finishHang != nil && s.f.finishes.Add(1) == 1 {
 		s.verified.Store(1)
 		<-s.f.finishHang
 		return errors.New("the disk never answered")
@@ -853,5 +860,40 @@ func TestAHungVerifyIsAStall(t *testing.T) {
 	case d := <-r.router.got:
 		t.Errorf("a copy whose verify hung was delivered: %v", d.m.GetType())
 	default:
+	}
+}
+
+// A retry must not share a .part file with a verify the receiver gave up on
+// but that is still running against it.
+func TestARetryWaitsForAnAbandonedVerify(t *testing.T) {
+	smallChunks(t)
+	shortStall(t)
+	r := newRig(t, TransportOptions{}, 4)
+	hang := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hang) }) }
+	defer release()
+	r.rcv.finishHang = hang
+	d := descOf(1, 3*64<<10)
+	g := r.group(1)
+
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.rep.failed, "the first failure")
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+
+	// The verify is still running, so a retry is refused without staging.
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.rep.failed, "the refusal of the retry")
+	if stages, _, _ := r.rcv.counts(); stages != 1 {
+		t.Errorf("the copy was staged %d times while its verify ran, want 1", stages)
+	}
+
+	release()
+	until(t, "the copy to be released", func() bool { return !r.srv.busy(d.ID()) })
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.router.got, "the MsgSnap")
+	recvWithin(t, r.rep.finished, "the finish report")
+	if m := r.rcv.maxFinish.Load(); m != 1 {
+		t.Errorf("%d verifies of one copy ran at once", m)
 	}
 }

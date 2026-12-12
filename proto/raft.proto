@@ -93,7 +93,9 @@ message SnapshotChunk {
 
 message SnapshotReply {
   // How much of the copy the receiver holds. The first reply tells the
-  // sender where to resume.
+  // sender where to resume. While the receiver verifies the finished file it
+  // carries the number of bytes verified so far instead, and the sender
+  // counts only a rising value as progress.
   uint64 offset = 1;
   // The copy is complete, verified and delivered to its group.
   bool done = 2;
