@@ -287,6 +287,9 @@ func Open(cfg Config) (*Node, error) {
 		// raftdb's index: the two diverge after a crash, and recovery
 		// replays from the data store's. See GCConfig.AppliedFloor.
 		AppliedFloor: n.appliedFloor,
+		// The data store runs without fsync; the floor is read only after
+		// this has made what it reports durable.
+		SyncData: n.data.Sync,
 	})
 	horizon := cfg.MVCCGCHorizon
 	if horizon == 0 {

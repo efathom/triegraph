@@ -93,6 +93,11 @@ type GCConfig struct {
 	//
 	// Nil means no floor is known and only KeepEntries applies.
 	AppliedFloor func(group uint64) uint64
+	// SyncData makes the data store durable. It runs once per pass, before
+	// any AppliedFloor is read, because the data store runs without fsync
+	// and its applied index is only a floor on what a crash keeps once it
+	// has been synced. An error skips the pass. Nil skips the sync.
+	SyncData func() error
 }
 
 func (c GCConfig) withDefaults() GCConfig {
@@ -106,8 +111,8 @@ func (c GCConfig) withDefaults() GCConfig {
 }
 
 // RunGC truncates every group's log on a timer -- to KeepEntries below its
-// applied index, and never past its newest snapshot -- until
-// stop closes. Run one per node.
+// applied index, and never past its pin or, while a group's
+// snapshot bound is on, its newest snapshot -- until stop closes. Run one per node.
 func (d *DB) RunGC(stop <-chan struct{}, cfg GCConfig) {
 	cfg = cfg.withDefaults()
 	t := time.NewTicker(cfg.Interval)
@@ -139,6 +144,13 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 	}
 	d.mu.Unlock()
 
+	// Before any floor is read, so a floor is never above what a crash keeps.
+	if cfg.SyncData != nil {
+		if err := cfg.SyncData(); err != nil {
+			return err
+		}
+	}
+
 	var firstErr error
 	for _, s := range groups {
 		applied := s.Applied()
@@ -152,16 +164,13 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 				target = floor
 			}
 		}
-		// Nor past the newest snapshot: a follower behind the truncation
-		// can be caught up by nothing else. raftx takes one every
-		// GroupConfig.SnapshotEntries applied, which bounds the log --
-		// unless the group cannot take one that can be sent, and says so.
-		// Then it stops at what the leader's active followers still need.
-		if pin, ok := s.uncoveredLimit(); ok {
-			target = min(target, pin)
-		} else {
-			target = min(target, s.SnapshotIndex())
-		}
+		// Nor past what the leader's slowest active follower still needs,
+		// and, while the group's snapshot bound is on, not past the newest
+		// snapshot: a follower behind the truncation can be caught up by
+		// nothing else. A group that builds copies on demand turns the
+		// bound off and is truncated as it applies.
+		pin, snap := s.truncationLimits()
+		target = min(target, pin, snap)
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue

@@ -77,7 +77,7 @@ func TestGCTruncatesPastTheSnapshotWhenAskedTo(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustSnapshot(t, s, 50)
-	s.TruncateUncovered(true)
+	s.SetSnapshotBound(false)
 	s.PinLog(120) // a follower that has 120 and is still answering
 	if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestGCTruncatesPastTheSnapshotWhenAskedTo(t *testing.T) {
 	if first, _ := s.FirstIndex(); first != 181 {
 		t.Errorf("FirstIndex after GC = %d, want 181", first)
 	}
-	s.TruncateUncovered(false)
+	s.SetSnapshotBound(true)
 	mustSnapshot(t, s, 190)
 	if err := db.gcOnce(GCConfig{KeepEntries: 5}); err != nil {
 		t.Fatal(err)

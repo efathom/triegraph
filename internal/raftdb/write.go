@@ -325,6 +325,27 @@ func (s *Storage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*
 	return snap, nil
 }
 
+// SetSnapshotData rewrites the stored snapshot's payload, keeping its
+// metadata. It does nothing when there is no snapshot. raftx uses it to drop
+// the payload of a legacy snapshot once copies are built on demand.
+func (s *Storage) SetSnapshotData(data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snap == nil || raft.IsEmptySnap(s.snap) {
+		return nil
+	}
+	snap := &raftpb.Snapshot{Data: data, Metadata: s.snap.GetMetadata()}
+	b, err := proto.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	if err := s.put(SnapshotKey(s.group), b); err != nil {
+		return err
+	}
+	s.setSnapLocked(snap)
+	return nil
+}
+
 // deleteTailLocked removes the entries above n, from the top down, in as
 // many commits as they take, and moves lastIndex down with them.
 func (s *Storage) deleteTailLocked(n uint64) error {

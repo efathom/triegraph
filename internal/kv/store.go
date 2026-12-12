@@ -374,6 +374,11 @@ func Open(opts Options) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Sync makes every committed write durable. The store runs without fsync
+// per commit, so a caller that must not rely on a write surviving a crash
+// calls it first. It is the same on a managed and an unmanaged store.
+func (s *Store) Sync() error { return s.db.Sync() }
+
 // Managed reports whether the store was opened in managed mode.
 func (s *Store) Managed() bool { return s.managed }
 

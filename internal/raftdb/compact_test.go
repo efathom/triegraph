@@ -251,3 +251,161 @@ func TestGCKeepsEntriesARecoveringNodeMustReplay(t *testing.T) {
 			honestApplied+1, fi, honestApplied, honestApplied+1, lastIndex, err)
 	}
 }
+
+// seedGroup gives group a log of n one-term entries, all applied.
+func seedGroup(t *testing.T, db *DB, group, n uint64) *Storage {
+	t.Helper()
+	s, err := db.Storage(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= n; i++ {
+		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1)})
+	}
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApplied(n); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The data store runs without fsync, so the floor is only honest once it has
+// been synced: SyncData must run before AppliedFloor is read, and a failed
+// sync must truncate nothing.
+func TestGCSyncsDataBeforeReadingTheFloor(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 200)
+	var order []string
+	cfg := GCConfig{
+		KeepEntries: 20,
+		SyncData:    func() error { order = append(order, "sync"); return nil },
+		AppliedFloor: func(uint64) uint64 {
+			order = append(order, "floor")
+			return 1000
+		},
+	}
+	s.SetSnapshotBound(false)
+	if err := db.gcOnce(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) < 2 || order[0] != "sync" || order[1] != "floor" {
+		t.Errorf("call order = %v, want sync first, then floor", order)
+	}
+	if first, _ := s.FirstIndex(); first != 181 {
+		t.Errorf("FirstIndex = %d, want 181", first)
+	}
+
+	s2 := seedGroup(t, db, 2, 200)
+	s2.SetSnapshotBound(false)
+	order = nil
+	cfg.SyncData = func() error { order = append(order, "sync"); return errors.New("disk") }
+	if err := db.gcOnce(cfg); err == nil {
+		t.Error("gcOnce returned nil after a failed sync")
+	}
+	if first, _ := s2.FirstIndex(); first != 1 {
+		t.Errorf("FirstIndex after a failed sync = %d, want 1", first)
+	}
+	for _, c := range order {
+		if c == "floor" {
+			t.Errorf("floor read after a failed sync: %v", order)
+		}
+	}
+}
+
+func TestTruncationIgnoresTheSnapshotWhenTheBoundIsOff(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 5000)
+	s.SetSnapshotBound(false)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s.FirstIndex(); first != 5000-1024+1 {
+		t.Errorf("FirstIndex with the bound off = %d, want %d", first, 5000-1024+1)
+	}
+
+	s2 := seedGroup(t, db, 2, 5000)
+	mustSnapshot(t, s2, 100)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s2.FirstIndex(); first != 101 {
+		t.Errorf("FirstIndex with the bound on = %d, want 101", first)
+	}
+}
+
+func TestAPinHoldsTruncationWithoutTruncateUncovered(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 5000)
+	s.SetSnapshotBound(false)
+	s.PinLog(100)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s.FirstIndex(); first != 101 {
+		t.Errorf("FirstIndex pinned at 100 = %d, want 101", first)
+	}
+
+	// The pin applies with the bound on as well.
+	s2 := seedGroup(t, db, 2, 5000)
+	mustSnapshot(t, s2, 4000)
+	s2.PinLog(100)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s2.FirstIndex(); first != 101 {
+		t.Errorf("FirstIndex pinned at 100 with a snapshot = %d, want 101", first)
+	}
+}
+
+// raft asks for the term of the entry just below the log to check a append's
+// match, so truncation must keep answering it.
+func TestTheTermBeforeTheFirstIndexSurvivesTruncation(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 3000)
+	s.SetSnapshotBound(false)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := s.FirstIndex()
+	if first <= 1 {
+		t.Fatalf("nothing was truncated: first = %d", first)
+	}
+	term, err := s.Term(first - 1)
+	if err != nil || term != 1 {
+		t.Errorf("Term(%d) = %d, %v; want 1, nil", first-1, term, err)
+	}
+}
+
+func TestSetSnapshotDataKeepsTheMetadata(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 50)
+	want, err := s.CreateSnapshot(30, nil, []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSnapshotData(nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.GetData()) != 0 {
+		t.Errorf("data = %q, want none", got.GetData())
+	}
+	if !proto.Equal(got.GetMetadata(), want.GetMetadata()) {
+		t.Errorf("metadata = %v, want %v", got.GetMetadata(), want.GetMetadata())
+	}
+	if idx, size := s.SnapshotInfo(); idx != 30 || size != 0 {
+		t.Errorf("SnapshotInfo = %d, %d; want 30, 0", idx, size)
+	}
+	if err := s.SetSnapshotData([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if _, size := s.SnapshotInfo(); size != 3 {
+		t.Errorf("size = %d, want 3", size)
+	}
+}

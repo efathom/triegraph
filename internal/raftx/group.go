@@ -1087,7 +1087,7 @@ func (g *Group) snapTooLarge() {
 			g.cfg.PartitionID, g.cfg.MaxSnapshotBytes)
 		g.tooLarge = true
 		g.pinLog() // before truncation may pass the snapshot
-		g.st.TruncateUncovered(true)
+		g.st.SetSnapshotBound(false)
 	}
 	g.snapWait = min(2*g.snapWait, maxSnapBackoff*g.cfg.SnapshotEntries)
 }
@@ -1098,7 +1098,7 @@ func (g *Group) snapFits() {
 	if g.tooLarge {
 		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
 		g.tooLarge = false
-		g.st.TruncateUncovered(false)
+		g.st.SetSnapshotBound(true)
 	}
 }
 
