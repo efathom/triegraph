@@ -123,7 +123,10 @@ func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
 	c := Start(t, 3, 1, WithMaxSnapshotBytes(4096), WithGCInterval(50*time.Millisecond))
 	leader := c.LeaderID(1)
 	writeMany(t, c, leader, 3000)
-	Eventually(t, "every log to be truncated", func() bool {
+	// Not a race against the clock under -race: first every replica has
+	// what the leader applied, and only then is the log expected short.
+	caughtUp(t, c, leader)
+	eventuallyWithin(t, time.Minute, "every log to be truncated", func() bool {
 		for _, n := range c.Nodes() {
 			entries, _, _, err := n.RaftLogForTest(1)
 			if err != nil {
@@ -141,7 +144,35 @@ func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
 		}
 	}
 	writeMany(t, c, leader, 100)
+	caughtUp(t, c, leader)
 	Eventually(t, "the replicas to converge", func() bool { return convergedBetweenGCs(t, c, 1) })
+}
+
+// caughtUp waits for every replica of partition 1 to apply what the
+// leader had applied when it was called.
+func caughtUp(t *testing.T, c *Cluster, leader uint64) {
+	t.Helper()
+	want := c.AppliedIndex(t, leader, 1)
+	eventuallyWithin(t, time.Minute, "every replica to apply what the leader has", func() bool {
+		for _, n := range c.Nodes() {
+			if c.AppliedIndex(t, n.ID(), 1) < want {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// eventuallyWithin is Eventually with its own deadline.
+func eventuallyWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // convergedBetweenGCs is converged, but blind to the two keys every MVCC

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1113,14 +1114,25 @@ const NoPin = ^uint64(0)
 // while this node leads, the log is pinned at the lowest match of the
 // followers heard from within HoldLaggingFor. One heard from longer ago is
 // presumed gone and pins nothing: the log is bounded by time, not only by
-// the slowest replica. Followers pin nothing; only the leader knows who is
+// the slowest replica. One already behind the log's start pins nothing
+// either. Followers pin nothing; only the leader knows who is
 // behind.
 func (g *Group) pinLog() {
 	pin := NoPin
 	if g.tooLarge && g.rn.BasicStatus().RaftState == raft.StateLeader {
 		now := time.Now()
+		first, err := g.st.FirstIndex()
+		if err != nil {
+			first = 0 // pin as though nobody were stranded
+		}
+		seen := map[uint64]bool{}
 		g.rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
-			if id == g.cfg.Self {
+			seen[id] = true
+			// A follower whose next entry the log no longer holds is
+			// stranded already: pinning cannot help it, and it would stop
+			// truncation for as long as it answers. Next, not Match: right
+			// after an election every Match is 0 and Next is the last index.
+			if id == g.cfg.Self || pr.Next < first {
 				return
 			}
 			// raft sets RecentActive on any message from the follower and
@@ -1134,6 +1146,8 @@ func (g *Group) pinLog() {
 				pin = min(pin, pr.Match)
 			}
 		})
+		// Removed peers: a later one with the same id starts afresh.
+		maps.DeleteFunc(g.heard, func(id uint64, _ time.Time) bool { return !seen[id] })
 	} else {
 		clear(g.heard)
 	}

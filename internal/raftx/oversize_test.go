@@ -137,3 +137,20 @@ func TestAGoneFollowerPinsTheLogForAWhileOnly(t *testing.T) {
 		return leader.st.(interface{ LogSize() uint64 }).LogSize() < 100
 	})
 }
+
+// A follower already behind the start of the log cannot be caught up, and
+// must not stop truncation for as long as it answers: here, one back after
+// HoldLaggingFor.
+func TestAStrandedFollowerDoesNotPinTheLog(t *testing.T) {
+	net := &memNet{isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{}, dropApp: map[uint64]bool{}}
+	groups, leader := oversizeTrio(t, net, 300*time.Millisecond)
+	gone := follower(groups, leader)
+	size := func() uint64 { return leader.st.(interface{ LogSize() uint64 }).LogSize() }
+	propose(t, leader, 50)
+	net.set(func() { net.isolated[gone] = true })
+	propose(t, leader, 400)
+	waitFor(t, "the leader's log to be truncated", func() bool { return size() < 100 })
+	net.set(func() { net.isolated[gone] = false })
+	propose(t, leader, 600)
+	waitFor(t, "the leader's log to be truncated with the stranded follower back", func() bool { return size() < 100 })
+}

@@ -23,18 +23,22 @@ would be larger cannot be sent. Chunked snapshots are not implemented.
   what a follower still needs if it has heard from that follower in the
   last 5 minutes (`raftx.GroupConfig.HoldLaggingFor`). A follower that is
   slow but alive (loaded disk, slow network, pause) is therefore not cut
-  off. One silent for longer is presumed gone and stops holding the log, so
-  a dead follower holds the log for 5 minutes of writes at most. A live
-  follower that stays slower than the write rate holds it for as long as
-  it lags: watch raft log size on such partitions. Followers truncate
-  their own logs freely.
+  off. One silent for longer is presumed gone and stops holding the log:
+  a dead follower holds it for 5 minutes of writes, counted afresh from
+  each leadership change (a new leader has heard from nobody yet). A
+  follower already behind the start of the leader's log holds nothing,
+  even while it answers: it cannot be caught up (below), and holding the
+  log would not change that. A live follower that stays slower than the
+  write rate holds the log for as long as it lags: watch raft log size on
+  such partitions. Followers truncate their own logs freely.
 - A snapshot recorded before the partition grew is not sent once the log
   has been truncated past it.
 
 The cost: **a replica of such a partition that is out of touch with the
 leader for more than 5 minutes and falls more than about 1024 entries
 behind cannot be caught up** -- nor can one that is behind when leadership
-moves to a node whose own log was already truncated past it. It stays
+moves to a node whose own log was already truncated past it, nor a replica
+or learner PD adds to such a partition. It stays
 behind, and the partition runs on its other replicas. The server logs
 
     raftx: partition N: snapshot over the M-byte limit; ... a replica that
