@@ -339,10 +339,14 @@ func TestAPrimaryCommitWhoseReplyWasLostIsRetriedWhereThePrimaryMoved(t *testing
 		t.Run(fmt.Sprintf("primary moves=%v", primaryMoves), func(t *testing.T) {
 			d := startDirectCluster(t)
 			ctx, cancel := context.WithTimeout(testCtx(t), 30*time.Second)
-			defer cancel()
+			// The reporter below is joined before the cluster stops
+			// (cleanups run last-registered first): it reads the
+			// cluster's node map, which Stop clears.
+			var reporter sync.WaitGroup
+			t.Cleanup(func() { cancel(); reporter.Wait() })
 			lost := &lostReplyRouter{DirectRouter: d.r, after: func() {
 				d.splitPrimary(t)
-				go func() {
+				reporter.Go(func() {
 					// PD hears of it only while the coordinator is retrying.
 					// Repeatedly: the first may come before the child leads.
 					for ctx.Err() == nil {
@@ -351,7 +355,7 @@ func TestAPrimaryCommitWhoseReplyWasLostIsRetriedWhereThePrimaryMoved(t *testing
 							_ = n.ReportToPD(ctx, d.p.Client())
 						}
 					}
-				}()
+				})
 			}}
 			coord := txn.NewDirectCoordinator(d.p.Client(), lost, 10_000)
 			tx, err := coord.Begin(ctx)
