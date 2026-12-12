@@ -67,9 +67,6 @@ func (s *Server) deliverBatch(batch *RaftBatch) (*RaftAck, error) {
 		}
 		if err := s.router.Deliver(gm.GetGroup(), &m); err != nil {
 			failed++
-			if m.GetType() == raftpb.MsgSnap {
-				ack.RefusedSnapshots = append(ack.RefusedSnapshots, gm.GetGroup())
-			}
 			if firstErr == "" {
 				firstErr = fmt.Sprintf("group %d: %v", gm.GetGroup(), err)
 			}

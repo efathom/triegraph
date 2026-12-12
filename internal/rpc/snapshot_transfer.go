@@ -1,0 +1,317 @@
+package rpc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"sync"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/snapfile"
+)
+
+// SnapshotFiles is what the transfer stream needs from the node's copy
+// files: the sending side opens a finished copy to read, the receiving side
+// stages one to write.
+type SnapshotFiles interface {
+	// Open returns the copy for reading. release must be called when the
+	// reader is no longer needed; until then the copy is not deleted.
+	Open(group uint64, d snapfile.Descriptor) (r io.ReaderAt, release func(), err error)
+	// Stage opens or resumes the receiving side of a copy.
+	Stage(group uint64, d snapfile.Descriptor) (SnapshotStage, error)
+	// FreeBytes is the free space where copies are staged, so a receiver can
+	// refuse a copy that would fill the disk.
+	FreeBytes() (uint64, error)
+}
+
+// SnapshotStage is the receiving side of one copy. *snapfile.Stage is one.
+type SnapshotStage interface {
+	// Offset is how many bytes are already held; the sender resumes there.
+	Offset() int64
+	WriteAt(off int64, p []byte, crc uint32) error
+	// Finish verifies the whole file and makes it durable.
+	Finish() error
+	Close()
+}
+
+// copyDescriptor returns the descriptor of a MsgSnap that names a copy file.
+// Any other message, including a legacy MsgSnap with the data in line, is not
+// a copy.
+func copyDescriptor(m *raftpb.Message) (snapfile.Descriptor, bool) {
+	if m.GetType() != raftpb.MsgSnap || !snapfile.IsDescriptor(m.GetSnapshot().GetData()) {
+		return snapfile.Descriptor{}, false
+	}
+	d, err := snapfile.ParseDescriptor(m.GetSnapshot().GetData())
+	return d, err == nil
+}
+
+// pacer spaces sends so that their average rate stays at or below a limit.
+// It is a token bucket with no burst: each send reserves the time its bytes
+// would take, and the next send starts after that. One pacer is shared by
+// every transfer, so the cap holds for the node, not per copy.
+type pacer struct {
+	mu   sync.Mutex
+	rate int64 // bytes per second; 0 means unlimited
+	next time.Time
+}
+
+func newPacer(rate int64) *pacer { return &pacer{rate: rate} }
+
+// wait blocks until n bytes may be sent, or ctx ends.
+func (p *pacer) wait(ctx context.Context, n int) error {
+	if p.rate <= 0 {
+		return ctx.Err()
+	}
+	p.mu.Lock()
+	now := time.Now()
+	start := p.next
+	if start.Before(now) {
+		start = now
+	}
+	p.next = start.Add(time.Duration(int64(n) * int64(time.Second) / p.rate))
+	p.mu.Unlock()
+	if d := time.Until(start); d > 0 {
+		tm := time.NewTimer(d)
+		defer tm.Stop()
+		select {
+		case <-tm.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
+}
+
+// startTransfer hands a copy MsgSnap to a background sender. It runs on the
+// group's loop goroutine and so must not block: the goroutine, not this call,
+// waits for a free send slot.
+func (t *Transport) startTransfer(from *groupTransport, peer uint64, msg []byte, d snapfile.Descriptor) {
+	item := &queued{snap: true, from: from}
+	t.xferMu.Lock()
+	if t.xferClosed {
+		t.xferMu.Unlock()
+		t.failed(peer, []*queued{item}, false)
+		return
+	}
+	t.xfers.Add(1)
+	t.xferMu.Unlock()
+	go func() {
+		defer t.xfers.Done()
+		unreachable, err := t.transfer(from.group, peer, msg, d)
+		if err != nil {
+			if t.ctx.Err() == nil {
+				log.Printf("rpc: copy %s to node %d failed: %v", d.ID(), peer, err)
+			}
+			t.failed(peer, []*queued{item}, unreachable)
+			return
+		}
+		if r := from.reporter(); r != nil {
+			r.ReportSnapshotFinish(peer)
+		}
+	}()
+}
+
+// transfer sends one copy and returns once the receiver has delivered it.
+// unreachable is true when the peer could not be reached at all.
+func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descriptor) (unreachable bool, err error) {
+	t.waitingSends.Add(1)
+	select {
+	case t.sendSlots <- struct{}{}:
+		t.waitingSends.Add(-1)
+		defer func() { <-t.sendSlots }()
+	case <-t.ctx.Done():
+		t.waitingSends.Add(-1)
+		return false, t.ctx.Err()
+	}
+
+	files := t.opts.Snapshots
+	r, release, err := files.Open(group, d)
+	if err != nil {
+		return false, fmt.Errorf("open copy: %w", err)
+	}
+	defer release()
+
+	p, err := t.reg.Peer(peer)
+	if err != nil {
+		return true, err
+	}
+	// The stream is exempt from the deadline rule; Close and this function's
+	// return end it through the context.
+	ctx, cancel := context.WithCancel(t.ctx)
+	defer cancel()
+	s, err := p.Snapshots().Send(ctx)
+	if err != nil {
+		return true, err
+	}
+	begin := &SnapshotUpload{Body: &SnapshotUpload_Begin{Begin: &SnapshotBegin{
+		From: t.reg.Self(), Group: group, Msg: msg,
+	}}}
+	if err := s.Send(begin); err != nil {
+		return true, upErr(s, err)
+	}
+	reply, err := s.Recv()
+	if err != nil {
+		return true, err
+	}
+	if reply.GetError() != "" {
+		return false, errors.New(reply.GetError())
+	}
+
+	off := int64(reply.GetOffset()) //nolint:gosec // bounded by the size check below
+	if off < 0 || uint64(off) > d.Size {
+		return false, fmt.Errorf("receiver resumes at %d of a %d byte copy", off, d.Size)
+	}
+	buf := make([]byte, snapfile.ChunkBytes)
+	for uint64(off) < d.Size {
+		n := min(int64(len(buf)), int64(d.Size)-off) //nolint:gosec // size fits int64
+		if _, err := r.ReadAt(buf[:n], off); err != nil {
+			return false, fmt.Errorf("read copy at %d: %w", off, err)
+		}
+		if err := t.pace.wait(ctx, int(n)); err != nil {
+			return false, err
+		}
+		chunk := &SnapshotUpload{Body: &SnapshotUpload_Chunk{Chunk: &SnapshotChunk{
+			Offset: uint64(off), //nolint:gosec // off is non-negative
+			Data:   buf[:n],
+			Crc32C: snapfile.ChunkCRC(buf[:n]),
+		}}}
+		if err := s.Send(chunk); err != nil {
+			// The receiver ended the stream; its reply says why.
+			return false, upErr(s, err)
+		}
+		off += n
+	}
+	_ = s.CloseSend()
+	reply, err = s.Recv()
+	if err != nil {
+		return false, err
+	}
+	if reply.GetError() != "" {
+		return false, errors.New(reply.GetError())
+	}
+	if !reply.GetDone() {
+		return false, errors.New("receiver ended the transfer without finishing it")
+	}
+	return false, nil
+}
+
+// SnapshotServer is the SnapshotTransfer service: the receiving end of copy
+// transfers.
+type SnapshotServer struct {
+	UnimplementedSnapshotTransferServer
+	router Router
+	files  SnapshotFiles
+	slots  chan struct{}
+}
+
+// NewSnapshotServer builds the receiver. maxReceives bounds how many copies
+// may arrive at once, 0 meaning 2; one more is refused rather than queued, so
+// a burst of senders cannot pin streams open on a node that cannot take them.
+func NewSnapshotServer(r Router, files SnapshotFiles, maxReceives int) *SnapshotServer {
+	if maxReceives <= 0 {
+		maxReceives = 2
+	}
+	return &SnapshotServer{router: r, files: files, slots: make(chan struct{}, maxReceives)}
+}
+
+func refuse(s SnapshotTransfer_SendServer, format string, args ...any) error {
+	return s.Send(&SnapshotReply{Error: fmt.Sprintf(format, args...)})
+}
+
+// Send receives one copy. Any failure is told to the sender as a reply and
+// ends the call cleanly, since the stream itself is not at fault.
+func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	begin := first.GetBegin()
+	if begin == nil {
+		return refuse(stream, "the first message of a copy transfer must be a begin")
+	}
+	var m raftpb.Message
+	if err := proto.Unmarshal(begin.GetMsg(), &m); err != nil {
+		return refuse(stream, "undecodable message from node %d: %v", begin.GetFrom(), err)
+	}
+	d, ok := copyDescriptor(&m)
+	if !ok {
+		return refuse(stream, "the message does not name a copy")
+	}
+	if s.files == nil {
+		return refuse(stream, "this node cannot receive copies")
+	}
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		return refuse(stream, "too many copies are arriving; try again later")
+	}
+
+	// Checked before anything is staged: a copy that cannot fit must cost
+	// the receiver nothing, not a file it then has to clean up.
+	free, err := s.files.FreeBytes()
+	if err != nil {
+		return refuse(stream, "cannot tell how much disk is free: %v", err)
+	}
+	if need := d.Size + snapfile.Margin(d.Size); free < need {
+		return refuse(stream, "not enough disk for a %d byte copy: %d free, %d needed", d.Size, free, need)
+	}
+	st, err := s.files.Stage(begin.GetGroup(), d)
+	if err != nil {
+		return refuse(stream, "cannot stage the copy: %v", err)
+	}
+	defer st.Close()
+
+	if err := stream.Send(&SnapshotReply{Offset: uint64(st.Offset())}); err != nil { //nolint:gosec // never negative
+		return err
+	}
+	for uint64(st.Offset()) < d.Size { //nolint:gosec // never negative
+		up, err := stream.Recv()
+		if err != nil {
+			// The sender went away. What was received stays staged, and
+			// the next attempt resumes from it.
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		c := up.GetChunk()
+		if c == nil {
+			return refuse(stream, "expected a chunk")
+		}
+		if err := st.WriteAt(int64(c.GetOffset()), c.GetData(), c.GetCrc32C()); err != nil { //nolint:gosec // WriteAt rejects what does not fit
+			return refuse(stream, "%v", err)
+		}
+	}
+	// The group sees the MsgSnap only now, after Finish has checked the whole
+	// file: raft never holds a snapshot whose copy is incomplete.
+	if err := st.Finish(); err != nil {
+		return refuse(stream, "the copy did not verify: %v", err)
+	}
+	if err := s.router.Deliver(begin.GetGroup(), &m); err != nil {
+		return refuse(stream, "group %d: %v", begin.GetGroup(), err)
+	}
+	return stream.Send(&SnapshotReply{Offset: d.Size, Done: true})
+}
+
+// upErr explains a failed Send. A stream that ends under a sender reports
+// io.EOF, which says nothing; the reason is the receiver's last reply, or the
+// stream's own status.
+func upErr(s SnapshotTransfer_SendClient, err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	r, rerr := s.Recv()
+	if rerr != nil {
+		return rerr
+	}
+	if r.GetError() != "" {
+		return errors.New(r.GetError())
+	}
+	return err
+}

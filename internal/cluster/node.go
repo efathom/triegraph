@@ -195,6 +195,9 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
+	// No copy files yet: a node refuses an incoming copy until it has
+	// somewhere to stage one.
+	rpc.RegisterSnapshotTransferServer(n.gsrv, rpc.NewSnapshotServer(n, nil, 0))
 	rpc.RegisterExpansionServer(n.gsrv, rpc.NewExpansionService(n))
 	rpc.RegisterTxnStepsServer(n.gsrv, &txnStepsServer{n: n})
 	// Extra services go on before Serve: grpc-go panics on a

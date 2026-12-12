@@ -63,6 +63,11 @@ const (
 	// SubscribeDeltasMethod is a change feed: open for as long as the
 	// trainer wants changes.
 	SubscribeDeltasMethod = Sampling_SubscribeDeltas_FullMethodName
+
+	// SnapshotSendMethod carries one partition copy between two nodes. A
+	// copy of tens of gigabytes takes far longer than MaxDeadline, and its
+	// bound is the receiver's resume, not a timer.
+	SnapshotSendMethod = "/triegraph.rpc.v1.SnapshotTransfer/Send"
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
@@ -80,6 +85,7 @@ var LongLivedStreams = map[string]bool{
 	ExpandStreamMethod:    true,
 	PieAwaitReleaseMethod: true,
 	SubscribeDeltasMethod: true,
+	SnapshotSendMethod:    true,
 }
 
 // ServerOptions is the whole server-side policy: deadline enforcement, trace

@@ -24,6 +24,15 @@ type TransportOptions struct {
 	QueueDepth int
 	// BatchMax is the most messages coalesced into one RaftBatch.
 	BatchMax int
+	// Snapshots serves the copy files a descriptor MsgSnap names. Nil means
+	// such a MsgSnap cannot be sent and is reported failed at once.
+	Snapshots SnapshotFiles
+	// MaxSnapshotSends is how many copies may be on the wire at once; 0
+	// means 2. Further transfers wait their turn.
+	MaxSnapshotSends int
+	// SnapshotBytesPerSec caps the bandwidth of all copy transfers together;
+	// 0 means no cap.
+	SnapshotBytesPerSec int64
 }
 
 func (o TransportOptions) withDefaults() TransportOptions {
@@ -32,6 +41,9 @@ func (o TransportOptions) withDefaults() TransportOptions {
 	}
 	if o.BatchMax <= 0 {
 		o.BatchMax = 256
+	}
+	if o.MaxSnapshotSends <= 0 {
+		o.MaxSnapshotSends = 2
 	}
 	return o
 }
@@ -43,10 +55,6 @@ type Transport struct {
 	opts TransportOptions
 
 	queues map[uint64]chan *queued
-	// groups are the adapters ForGroup handed out, so an ack naming a
-	// group can reach that group's reporter.
-	groupsMu sync.Mutex
-	groups   map[uint64]*groupTransport
 	stop   chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
@@ -57,6 +65,18 @@ type Transport struct {
 	paused atomic.Bool
 
 	closeOnce sync.Once
+
+	// xfers tracks the copy transfers. xferMu orders their wg.Add against
+	// Close's Wait, which a bare WaitGroup does not.
+	xferMu     sync.Mutex
+	xferClosed bool
+	xfers      sync.WaitGroup
+	sendSlots  chan struct{}
+	pace       *pacer
+	// waitingSends counts transfers parked for a send slot. It exists for
+	// tests, which cannot otherwise tell a transfer that is waiting from one
+	// that has not started yet.
+	waitingSends atomic.Int64
 }
 
 // NewTransport starts one sender goroutine per peer.
@@ -81,10 +101,12 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 		reg:    reg,
 		opts:   opts,
 		queues: map[uint64]chan *queued{},
-		groups: map[uint64]*groupTransport{},
 		stop:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
+
+		sendSlots: make(chan struct{}, opts.MaxSnapshotSends),
+		pace:      newPacer(opts.SnapshotBytesPerSec),
 	}
 	// Stored before a single loop starts, so the first thing each one does
 	// is check this and park.
@@ -107,11 +129,7 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 // It is a raftx.ReportingTransport: a message it fails to deliver is
 // reported back to the group (see failed).
 func (t *Transport) ForGroup(group uint64) raftx.Transport {
-	g := &groupTransport{t: t, group: group}
-	t.groupsMu.Lock()
-	t.groups[group] = g
-	t.groupsMu.Unlock()
-	return g
+	return &groupTransport{t: t, group: group}
 }
 
 type groupTransport struct {
@@ -174,6 +192,13 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 	for _, m := range msgs {
 		to := m.GetTo()
 		item := &queued{snap: m.GetType() == raftpb.MsgSnap, from: from}
+		d, isCopy := copyDescriptor(m)
+		if isCopy && t.opts.Snapshots == nil {
+			// Nothing can serve the file, so say so now rather than leave
+			// raft waiting on a snapshot that will never move.
+			t.failed(to, []*queued{item}, false)
+			continue
+		}
 		q, ok := t.queues[to]
 		if !ok {
 			// Either an unknown peer, or addressed to this node. The
@@ -194,6 +219,12 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 		if err != nil {
 			t.drop(to)
 			t.failed(to, []*queued{item}, false)
+			continue
+		}
+		if isCopy {
+			// A copy never goes on the raft stream: it would hold up every
+			// heartbeat behind it. A background sender takes it instead.
+			t.startTransfer(from, to, b, d)
 			continue
 		}
 		item.gm = &GroupMessage{Group: from.group, Msg: b}
@@ -383,19 +414,6 @@ func (t *Transport) readAcks(peer uint64, s *peerStream) {
 		if e := ack.GetError(); e != "" {
 			log.Printf("rpc: node %d reports: %s", peer, e)
 		}
-		// A snapshot the peer refused never reached its group there; the
-		// sender's raft must hear so, or it waits on it for good.
-		for _, group := range ack.GetRefusedSnapshots() {
-			t.groupsMu.Lock()
-			g := t.groups[group]
-			t.groupsMu.Unlock()
-			if g == nil {
-				continue
-			}
-			if r := g.reporter(); r != nil {
-				r.ReportSnapshotFailure(peer)
-			}
-		}
 	}
 }
 
@@ -404,7 +422,11 @@ func (t *Transport) Close() {
 	t.closeOnce.Do(func() {
 		close(t.stop)
 		t.cancel() // tears down every peer stream
+		t.xferMu.Lock()
+		t.xferClosed = true
+		t.xferMu.Unlock()
 		t.wg.Wait()
+		t.xfers.Wait()
 	})
 }
 

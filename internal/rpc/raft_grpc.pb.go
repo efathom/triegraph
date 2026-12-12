@@ -127,3 +127,117 @@ var RaftTransport_ServiceDesc = grpc.ServiceDesc{
 	},
 	Metadata: "proto/raft.proto",
 }
+
+const (
+	SnapshotTransfer_Send_FullMethodName = "/triegraph.rpc.v1.SnapshotTransfer/Send"
+)
+
+// SnapshotTransferClient is the client API for SnapshotTransfer service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// SnapshotTransfer carries a partition copy file between two nodes, beside
+// the raft stream rather than on it, so a copy of any size never delays a
+// heartbeat and a broken connection resumes instead of restarting.
+//
+// One call is one copy: the sender opens with a SnapshotBegin, learns from
+// the first reply how much the receiver already holds, then sends chunks from
+// that offset. The receiver delivers the MsgSnap to its group only after the
+// whole file has been verified, and then replies done.
+type SnapshotTransferClient interface {
+	Send(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SnapshotUpload, SnapshotReply], error)
+}
+
+type snapshotTransferClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewSnapshotTransferClient(cc grpc.ClientConnInterface) SnapshotTransferClient {
+	return &snapshotTransferClient{cc}
+}
+
+func (c *snapshotTransferClient) Send(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SnapshotUpload, SnapshotReply], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SnapshotTransfer_ServiceDesc.Streams[0], SnapshotTransfer_Send_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SnapshotUpload, SnapshotReply]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SnapshotTransfer_SendClient = grpc.BidiStreamingClient[SnapshotUpload, SnapshotReply]
+
+// SnapshotTransferServer is the server API for SnapshotTransfer service.
+// All implementations must embed UnimplementedSnapshotTransferServer
+// for forward compatibility.
+//
+// SnapshotTransfer carries a partition copy file between two nodes, beside
+// the raft stream rather than on it, so a copy of any size never delays a
+// heartbeat and a broken connection resumes instead of restarting.
+//
+// One call is one copy: the sender opens with a SnapshotBegin, learns from
+// the first reply how much the receiver already holds, then sends chunks from
+// that offset. The receiver delivers the MsgSnap to its group only after the
+// whole file has been verified, and then replies done.
+type SnapshotTransferServer interface {
+	Send(grpc.BidiStreamingServer[SnapshotUpload, SnapshotReply]) error
+	mustEmbedUnimplementedSnapshotTransferServer()
+}
+
+// UnimplementedSnapshotTransferServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedSnapshotTransferServer struct{}
+
+func (UnimplementedSnapshotTransferServer) Send(grpc.BidiStreamingServer[SnapshotUpload, SnapshotReply]) error {
+	return status.Error(codes.Unimplemented, "method Send not implemented")
+}
+func (UnimplementedSnapshotTransferServer) mustEmbedUnimplementedSnapshotTransferServer() {}
+func (UnimplementedSnapshotTransferServer) testEmbeddedByValue()                          {}
+
+// UnsafeSnapshotTransferServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to SnapshotTransferServer will
+// result in compilation errors.
+type UnsafeSnapshotTransferServer interface {
+	mustEmbedUnimplementedSnapshotTransferServer()
+}
+
+func RegisterSnapshotTransferServer(s grpc.ServiceRegistrar, srv SnapshotTransferServer) {
+	// If the following call panics, it indicates UnimplementedSnapshotTransferServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&SnapshotTransfer_ServiceDesc, srv)
+}
+
+func _SnapshotTransfer_Send_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SnapshotTransferServer).Send(&grpc.GenericServerStream[SnapshotUpload, SnapshotReply]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SnapshotTransfer_SendServer = grpc.BidiStreamingServer[SnapshotUpload, SnapshotReply]
+
+// SnapshotTransfer_ServiceDesc is the grpc.ServiceDesc for SnapshotTransfer service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var SnapshotTransfer_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "triegraph.rpc.v1.SnapshotTransfer",
+	HandlerType: (*SnapshotTransferServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Send",
+			Handler:       _SnapshotTransfer_Send_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "proto/raft.proto",
+}

@@ -146,13 +146,9 @@ type RaftAck struct {
 	// shutting down). Per-message errors are not reported: raft recovers from
 	// a dropped message on its own, and reporting them would cost a round trip
 	// on the hot path.
-	Error string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
-	// The groups whose snapshot (MsgSnap) in this batch the receiver refused
-	// to deliver. Unlike other messages, a lost snapshot is not something
-	// raft retransmits on its own: the sender must report it.
-	RefusedSnapshots []uint64 `protobuf:"varint,3,rep,packed,name=refused_snapshots,json=refusedSnapshots,proto3" json:"refused_snapshots,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	Error         string `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RaftAck) Reset() {
@@ -199,11 +195,276 @@ func (x *RaftAck) GetError() string {
 	return ""
 }
 
-func (x *RaftAck) GetRefusedSnapshots() []uint64 {
+type SnapshotUpload struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Body:
+	//
+	//	*SnapshotUpload_Begin
+	//	*SnapshotUpload_Chunk
+	Body          isSnapshotUpload_Body `protobuf_oneof:"body"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotUpload) Reset() {
+	*x = SnapshotUpload{}
+	mi := &file_proto_raft_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotUpload) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotUpload) ProtoMessage() {}
+
+func (x *SnapshotUpload) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[3]
 	if x != nil {
-		return x.RefusedSnapshots
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotUpload.ProtoReflect.Descriptor instead.
+func (*SnapshotUpload) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *SnapshotUpload) GetBody() isSnapshotUpload_Body {
+	if x != nil {
+		return x.Body
 	}
 	return nil
+}
+
+func (x *SnapshotUpload) GetBegin() *SnapshotBegin {
+	if x != nil {
+		if x, ok := x.Body.(*SnapshotUpload_Begin); ok {
+			return x.Begin
+		}
+	}
+	return nil
+}
+
+func (x *SnapshotUpload) GetChunk() *SnapshotChunk {
+	if x != nil {
+		if x, ok := x.Body.(*SnapshotUpload_Chunk); ok {
+			return x.Chunk
+		}
+	}
+	return nil
+}
+
+type isSnapshotUpload_Body interface {
+	isSnapshotUpload_Body()
+}
+
+type SnapshotUpload_Begin struct {
+	Begin *SnapshotBegin `protobuf:"bytes,1,opt,name=begin,proto3,oneof"`
+}
+
+type SnapshotUpload_Chunk struct {
+	Chunk *SnapshotChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
+}
+
+func (*SnapshotUpload_Begin) isSnapshotUpload_Body() {}
+
+func (*SnapshotUpload_Chunk) isSnapshotUpload_Body() {}
+
+type SnapshotBegin struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Sending node id.
+	From uint64 `protobuf:"varint,1,opt,name=from,proto3" json:"from,omitempty"`
+	// Partition id the MsgSnap is for.
+	Group uint64 `protobuf:"varint,2,opt,name=group,proto3" json:"group,omitempty"`
+	// A marshalled raftpb.MsgSnap whose Snapshot.Data is a snapfile descriptor.
+	// Opaque for the same reason as GroupMessage.msg.
+	Msg           []byte `protobuf:"bytes,3,opt,name=msg,proto3" json:"msg,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotBegin) Reset() {
+	*x = SnapshotBegin{}
+	mi := &file_proto_raft_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotBegin) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotBegin) ProtoMessage() {}
+
+func (x *SnapshotBegin) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotBegin.ProtoReflect.Descriptor instead.
+func (*SnapshotBegin) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SnapshotBegin) GetFrom() uint64 {
+	if x != nil {
+		return x.From
+	}
+	return 0
+}
+
+func (x *SnapshotBegin) GetGroup() uint64 {
+	if x != nil {
+		return x.Group
+	}
+	return 0
+}
+
+func (x *SnapshotBegin) GetMsg() []byte {
+	if x != nil {
+		return x.Msg
+	}
+	return nil
+}
+
+type SnapshotChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Byte offset of data within the copy file.
+	Offset uint64 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
+	Data   []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	// CRC32C of data.
+	Crc32C        uint32 `protobuf:"varint,3,opt,name=crc32c,proto3" json:"crc32c,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotChunk) Reset() {
+	*x = SnapshotChunk{}
+	mi := &file_proto_raft_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotChunk) ProtoMessage() {}
+
+func (x *SnapshotChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotChunk) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SnapshotChunk) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *SnapshotChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetCrc32C() uint32 {
+	if x != nil {
+		return x.Crc32C
+	}
+	return 0
+}
+
+type SnapshotReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// How much of the copy the receiver holds. The first reply tells the
+	// sender where to resume.
+	Offset uint64 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
+	// The copy is complete, verified and delivered to its group.
+	Done bool `protobuf:"varint,2,opt,name=done,proto3" json:"done,omitempty"`
+	// Non-empty when the transfer failed or was refused. It is the last reply.
+	Error         string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotReply) Reset() {
+	*x = SnapshotReply{}
+	mi := &file_proto_raft_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotReply) ProtoMessage() {}
+
+func (x *SnapshotReply) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_raft_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotReply.ProtoReflect.Descriptor instead.
+func (*SnapshotReply) Descriptor() ([]byte, []int) {
+	return file_proto_raft_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *SnapshotReply) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *SnapshotReply) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+func (x *SnapshotReply) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
 }
 
 var File_proto_raft_proto protoreflect.FileDescriptor
@@ -216,13 +477,30 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x04msgs\x18\x02 \x03(\v2\x1e.triegraph.rpc.v1.GroupMessageR\x04msgs\"6\n" +
 	"\fGroupMessage\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\x04R\x05group\x12\x10\n" +
-	"\x03msg\x18\x02 \x01(\fR\x03msg\"h\n" +
+	"\x03msg\x18\x02 \x01(\fR\x03msg\"T\n" +
 	"\aRaftAck\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\x04R\baccepted\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\x12+\n" +
-	"\x11refused_snapshots\x18\x03 \x03(\x04R\x10refusedSnapshots2U\n" +
+	"\x05error\x18\x02 \x01(\tR\x05errorJ\x04\b\x03\x10\x04R\x11refused_snapshots\"\x8a\x01\n" +
+	"\x0eSnapshotUpload\x127\n" +
+	"\x05begin\x18\x01 \x01(\v2\x1f.triegraph.rpc.v1.SnapshotBeginH\x00R\x05begin\x127\n" +
+	"\x05chunk\x18\x02 \x01(\v2\x1f.triegraph.rpc.v1.SnapshotChunkH\x00R\x05chunkB\x06\n" +
+	"\x04body\"K\n" +
+	"\rSnapshotBegin\x12\x12\n" +
+	"\x04from\x18\x01 \x01(\x04R\x04from\x12\x14\n" +
+	"\x05group\x18\x02 \x01(\x04R\x05group\x12\x10\n" +
+	"\x03msg\x18\x03 \x01(\fR\x03msg\"S\n" +
+	"\rSnapshotChunk\x12\x16\n" +
+	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
+	"\x06crc32c\x18\x03 \x01(\rR\x06crc32c\"Q\n" +
+	"\rSnapshotReply\x12\x16\n" +
+	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x12\n" +
+	"\x04done\x18\x02 \x01(\bR\x04done\x12\x14\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error2U\n" +
 	"\rRaftTransport\x12D\n" +
-	"\x06Stream\x12\x1b.triegraph.rpc.v1.RaftBatch\x1a\x19.triegraph.rpc.v1.RaftAck(\x010\x01B\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
+	"\x06Stream\x12\x1b.triegraph.rpc.v1.RaftBatch\x1a\x19.triegraph.rpc.v1.RaftAck(\x010\x012a\n" +
+	"\x10SnapshotTransfer\x12M\n" +
+	"\x04Send\x12 .triegraph.rpc.v1.SnapshotUpload\x1a\x1f.triegraph.rpc.v1.SnapshotReply(\x010\x01B\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
 var (
 	file_proto_raft_proto_rawDescOnce sync.Once
@@ -236,21 +514,29 @@ func file_proto_raft_proto_rawDescGZIP() []byte {
 	return file_proto_raft_proto_rawDescData
 }
 
-var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_proto_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_proto_raft_proto_goTypes = []any{
-	(*RaftBatch)(nil),    // 0: triegraph.rpc.v1.RaftBatch
-	(*GroupMessage)(nil), // 1: triegraph.rpc.v1.GroupMessage
-	(*RaftAck)(nil),      // 2: triegraph.rpc.v1.RaftAck
+	(*RaftBatch)(nil),      // 0: triegraph.rpc.v1.RaftBatch
+	(*GroupMessage)(nil),   // 1: triegraph.rpc.v1.GroupMessage
+	(*RaftAck)(nil),        // 2: triegraph.rpc.v1.RaftAck
+	(*SnapshotUpload)(nil), // 3: triegraph.rpc.v1.SnapshotUpload
+	(*SnapshotBegin)(nil),  // 4: triegraph.rpc.v1.SnapshotBegin
+	(*SnapshotChunk)(nil),  // 5: triegraph.rpc.v1.SnapshotChunk
+	(*SnapshotReply)(nil),  // 6: triegraph.rpc.v1.SnapshotReply
 }
 var file_proto_raft_proto_depIdxs = []int32{
 	1, // 0: triegraph.rpc.v1.RaftBatch.msgs:type_name -> triegraph.rpc.v1.GroupMessage
-	0, // 1: triegraph.rpc.v1.RaftTransport.Stream:input_type -> triegraph.rpc.v1.RaftBatch
-	2, // 2: triegraph.rpc.v1.RaftTransport.Stream:output_type -> triegraph.rpc.v1.RaftAck
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	4, // 1: triegraph.rpc.v1.SnapshotUpload.begin:type_name -> triegraph.rpc.v1.SnapshotBegin
+	5, // 2: triegraph.rpc.v1.SnapshotUpload.chunk:type_name -> triegraph.rpc.v1.SnapshotChunk
+	0, // 3: triegraph.rpc.v1.RaftTransport.Stream:input_type -> triegraph.rpc.v1.RaftBatch
+	3, // 4: triegraph.rpc.v1.SnapshotTransfer.Send:input_type -> triegraph.rpc.v1.SnapshotUpload
+	2, // 5: triegraph.rpc.v1.RaftTransport.Stream:output_type -> triegraph.rpc.v1.RaftAck
+	6, // 6: triegraph.rpc.v1.SnapshotTransfer.Send:output_type -> triegraph.rpc.v1.SnapshotReply
+	5, // [5:7] is the sub-list for method output_type
+	3, // [3:5] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_proto_raft_proto_init() }
@@ -258,15 +544,19 @@ func file_proto_raft_proto_init() {
 	if File_proto_raft_proto != nil {
 		return
 	}
+	file_proto_raft_proto_msgTypes[3].OneofWrappers = []any{
+		(*SnapshotUpload_Begin)(nil),
+		(*SnapshotUpload_Chunk)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_raft_proto_rawDesc), len(file_proto_raft_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   7,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_proto_raft_proto_goTypes,
 		DependencyIndexes: file_proto_raft_proto_depIdxs,

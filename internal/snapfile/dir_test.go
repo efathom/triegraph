@@ -524,8 +524,13 @@ func TestStagingAnotherCopyKeepsAnExistingStagedFile(t *testing.T) {
 	defer release()
 	whole, _ := io.ReadAll(f)
 	dst, path := newDir(t)
-	st, _ := dst.Stage(a)
-	_ = st.WriteAt(0, whole, ChunkCRC(whole))
+	st, err := dst.Stage(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteAt(0, whole, ChunkCRC(whole)); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Finish(); err != nil {
 		t.Fatal(err)
 	}
