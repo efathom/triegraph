@@ -16,22 +16,27 @@ type mapMeta struct {
 	labels map[uint64]map[uint16]bool
 	exists map[uint64]bool
 	err    error
+	// readAt records every timestamp a read was asked at.
+	readAt []uint64
 }
 
-func (m *mapMeta) VertexExists(_ uint32, vid uint64) (bool, error) {
+func (m *mapMeta) VertexExists(ts uint64, _ uint32, vid uint64) (bool, error) {
+	m.readAt = append(m.readAt, ts)
 	if m.err != nil {
 		return false, m.err
 	}
 	return m.exists[vid], nil
 }
-func (m *mapMeta) VertexProp(_ uint32, vid uint64, p uint16) ([]byte, bool, error) {
+func (m *mapMeta) VertexProp(ts uint64, _ uint32, vid uint64, p uint16) ([]byte, bool, error) {
+	m.readAt = append(m.readAt, ts)
 	if m.err != nil {
 		return nil, false, m.err
 	}
 	v, ok := m.props[vid][p]
 	return v, ok, nil
 }
-func (m *mapMeta) VertexHasLabel(_ uint32, vid uint64, l uint16) (bool, error) {
+func (m *mapMeta) VertexHasLabel(ts uint64, _ uint32, vid uint64, l uint16) (bool, error) {
+	m.readAt = append(m.readAt, ts)
 	if m.err != nil {
 		return false, m.err
 	}
@@ -228,4 +233,27 @@ func (f *fakeMetaClient) FetchVertexMeta(ctx context.Context, in *rpc.FetchVerte
 		out.Vertices = append(out.Vertices, v)
 	}
 	return out, nil
+}
+
+// A local partition's metadata is read at the query's read timestamp, so a
+// query sees nothing committed above it.
+func TestLocalMetadataIsReadAtTheQueryReadTS(t *testing.T) {
+	local := &mapMeta{
+		exists: map[uint64]bool{5: true},
+		props:  map[uint64]map[uint16][]byte{5: {1: EncodeValue(Str("x"))}},
+		labels: map[uint64]map[uint16]bool{5: {3: true}},
+	}
+	f := newFetcher(t, local, nil)
+	f.SetReadTS(42)
+	if _, err := f.Lookup(5); err != nil {
+		t.Fatal(err)
+	}
+	if len(local.readAt) == 0 {
+		t.Fatal("no local read")
+	}
+	for _, ts := range local.readAt {
+		if ts != 42 {
+			t.Fatalf("local reads at %v, want every one at the read timestamp 42", local.readAt)
+		}
+	}
 }

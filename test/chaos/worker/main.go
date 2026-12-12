@@ -3,9 +3,9 @@
 // Command worker is a triegraph cluster node that also drives the chaos
 // harness's bank workload.
 //
-// One process, because there is no alternative: plan.Compile builds
-// exec.NewKVWriteSource(env.Txn) and Distributed.Run hands it a READ
-// transaction, so MERGE over the distributed engine fails; and
+// One process, because there is no alternative: the distributed engine
+// has no write transaction yet (Distributed.Run compiles without a
+// Writer, so a MERGE or any other write clause is refused); and
 // cluster.TxnRouter writes by calling Node.WriteTxn directly, and there is
 // no RPC that does the same from outside. Until the cluster grows a write
 // RPC, a transactional workload has to live inside a node.

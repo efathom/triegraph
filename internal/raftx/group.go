@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,16 @@ type GroupConfig struct {
 	// reads its own applied index back out of kvdb) sets this and wins.
 	Applied uint64
 
+	// Volatile says the state machine keeps nothing across a restart, so
+	// that Applied is taken as given: 0 is "nothing", and the group starts
+	// from its snapshot and replays its log. Otherwise an Applied of 0 is
+	// "unknown", and the Raft store's own record stands in for it.
+	Volatile bool
+
+	// NoProposalForwarding refuses a proposal on a node that does not lead
+	// with raft.ErrProposalDropped, instead of passing it to the leader.
+	NoProposalForwarding bool
+
 	// Storage is the group's durable log. Nil means NewMemStorage(): a
 	// volatile group, for tests and single-node runs.
 	Storage Storage
@@ -76,9 +87,34 @@ type GroupConfig struct {
 	Snapshot SnapshotFunc
 	Install  InstallFunc
 
+	// CheckSnapshot, if set, refuses a received snapshot Install would
+	// refuse -- undecodable, for another partition, from a replica in the
+	// other store mode -- and is called BEFORE the snapshot is persisted.
+	// A snapshot is persisted before it is installed (see drainReady), and
+	// one persisted that can never install would fail every restart: the
+	// check keeps it off the disk, so refusing it stops this group and
+	// nothing else, as a refused install did before. Install must still
+	// refuse what this accepts and it does not; this is a precheck.
+	CheckSnapshot func(index uint64, data []byte) error
+
 	// SnapshotEntries is how many applied entries to accumulate past the
 	// last snapshot before taking another. 0 means 8192.
 	SnapshotEntries uint64
+
+	// MaxSnapshotBytes is the largest snapshot payload that can be sent to
+	// a peer; 0 means no limit. A larger one is neither recorded nor kept.
+	MaxSnapshotBytes int
+
+	// HoldLaggingFor applies to a group that cannot take a snapshot it can
+	// send, while it leads: its log is not truncated past what a follower
+	// heard from within this long still needs. 0 means 5 minutes.
+	HoldLaggingFor time.Duration
+
+	// ResendAfter is how long ProposeResend waits for a proposal to be
+	// applied before it presumes it lost; the wait doubles up to
+	// maxResendAfter from there. 0 means 2 seconds: longer than an election
+	// takes, so a proposal still on its way is seldom sent twice.
+	ResendAfter time.Duration
 
 	// OnConfChange, if set, sees the configuration each applied
 	// membership change produces (a clone). It runs on the apply
@@ -129,6 +165,9 @@ type Group struct {
 	// applied is what the STATE MACHINE has applied, which is not always
 	// what the Raft store recorded. See AppliedIndex.
 	applied atomic.Uint64
+	// installs counts the snapshots this group has installed while
+	// running. See Installs.
+	installs atomic.Uint64
 
 	readMu  sync.Mutex
 	readers map[string]chan uint64
@@ -145,6 +184,21 @@ type Group struct {
 	reports  []peerReport
 	reportc  chan struct{}
 
+	// snapIndex is the index of the newest snapshot in the store, and
+	// snapTried what was applied when one was last attempted. Loop
+	// goroutine only, once started. See maybeSnapshot.
+	snapIndex, snapTried uint64
+	// snapWait is how many applied entries past snapTried the next attempt
+	// waits for: SnapshotEntries, doubled after each dump too large to
+	// send, up to maxSnapBackoff times that. tooLarge says the last one
+	// was. Loop goroutine only.
+	snapWait uint64
+	tooLarge bool
+	// heard is when each follower was last seen active, and pin the log
+	// index last handed to Storage.PinLog. Loop goroutine only. See pinLog.
+	heard map[uint64]time.Time
+	pin   uint64
+
 	mu      sync.Mutex
 	lead    uint64
 	state   *raftpb.ConfState
@@ -160,6 +214,11 @@ type request struct {
 
 var ErrStopped = errors.New("raftx: group stopped")
 
+// ErrSnapshotTooLarge is what a SnapshotFunc returns when the dump would be
+// larger than GroupConfig.MaxSnapshotBytes. It is not a failure of the
+// group: see maybeSnapshot.
+var ErrSnapshotTooLarge = errors.New("raftx: snapshot too large to send")
+
 // StartGroup creates (or recovers) a group. On first boot, Bootstrap(peers)
 // seeds membership; on restart, the Storage must already hold HardState and
 // entries, and Peers must be empty so Bootstrap is not called again.
@@ -172,6 +231,12 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	if cfg.SnapshotEntries == 0 {
 		cfg.SnapshotEntries = 8192
+	}
+	if cfg.ResendAfter == 0 {
+		cfg.ResendAfter = 2 * time.Second
+	}
+	if cfg.HoldLaggingFor == 0 {
+		cfg.HoldLaggingFor = 5 * time.Minute
 	}
 	st := cfg.Storage
 	if st == nil {
@@ -186,6 +251,8 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		pending: map[uint64]chan error{},
+		heard:   map[uint64]time.Time{},
+		pin:     NoPin,
 		readers: map[string]chan uint64{},
 		waiters: map[uint64][]chan struct{}{},
 	}
@@ -200,24 +267,49 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	fresh := raft.IsEmptyHardState(hs) && len(cs.GetVoters()) == 0
 
 	applied := cfg.Applied
-	if applied == 0 {
+	if applied == 0 && !cfg.Volatile {
 		applied = st.Applied()
+	}
+	if fresh && len(cfg.Peers) > 0 {
+		if err := repairInterruptedBootstrap(cfg, st, applied); err != nil {
+			return nil, err
+		}
+	}
+	if applied, err = catchUpToSnapshot(cfg, st, applied); err != nil {
+		// Stopped, not failed: one partition whose state machine cannot
+		// catch up to its log must not keep the node's others down. The
+		// group answers every call with this error, as a group the Ready
+		// pump stopped does, and is logged the same way. raft is not
+		// started: it refuses a state machine below its first index.
+		log.Printf("raftx: partition %d STOPPED and will not recover: %v", cfg.PartitionID, err)
+		g.failErr = err
+		g.state = cs
+		close(g.done)
+		return g, nil
 	}
 	// Seed the reported index from the SAME value raft replays from. The
 	// store's own copy is an upper bound that a crash can leave above the
 	// state machine, and AppliedIndex is what read barriers poll.
 	g.applied.Store(applied)
+	g.snapWait = cfg.SnapshotEntries
+	// One too large to send, recorded before there was a limit, is as good
+	// as none: the group takes another as soon as it can.
+	if idx, size := st.SnapshotInfo(); !g.oversize(size) {
+		g.snapIndex = idx
+	}
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
 		ElectionTick:    10,
 		HeartbeatTick:   1,
-		Storage:         st,
+		Storage:         sendable{Storage: st, g: g},
 		Applied:         applied,
 		MaxSizePerMsg:   1 << 20,
 		MaxInflightMsgs: 256,
 		PreVote:         true, // avoid disruptive elections after netsplit
 		CheckQuorum:     true,
+
+		DisableProposalForwarding: cfg.NoProposalForwarding,
 	}
 	rn, err := raft.NewRawNode(rc)
 	if err != nil {
@@ -241,17 +333,101 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	return g, nil
 }
 
+// repairInterruptedBootstrap empties a log a bootstrap left without its
+// hard state, so the bootstrap can run again.
+//
+// An empty hard state, no membership and entries is what a binary that
+// persisted a Ready's entries and hard state as two writes left when killed
+// between them on a bootstrap. raft refuses to bootstrap over it ("can't
+// bootstrap a nonempty Storage"), on every restart.
+//
+// Discarding those entries is safe because nothing in them was ever
+// promised to anyone. A Ready's messages are sent only after its entries
+// AND hard state are persisted, so with no hard state on disk no message
+// acknowledging an entry, and no vote, left this node from any Ready that
+// wrote one; committed entries are applied after the same writes, so the
+// state machine has seen none of them either (applied is 0, checked). With
+// no truncation point there was no snapshot. The node is, to everyone
+// else, one that never started -- which is the state it is put back in.
+func repairInterruptedBootstrap(cfg GroupConfig, st Storage, applied uint64) error {
+	last, err := st.LastIndex()
+	if err != nil {
+		return err
+	}
+	if last == 0 {
+		return nil
+	}
+	first, err := st.FirstIndex()
+	if err != nil {
+		return err
+	}
+	if first != 1 || applied != 0 {
+		return fmt.Errorf("raftx: partition %d: log holds entries up to %d with no hard state "+
+			"and no membership, but it was truncated at %d or applied to %d; not an interrupted "+
+			"bootstrap, and not repaired", cfg.PartitionID, last, first-1, applied)
+	}
+	if err := st.ResetLog(); err != nil {
+		return fmt.Errorf("raftx: partition %d: discard an interrupted bootstrap: %w", cfg.PartitionID, err)
+	}
+	return nil
+}
+
+// catchUpToSnapshot re-installs the persisted snapshot when the state
+// machine is behind it, and returns the applied index raft starts from.
+//
+// drainReady persists a snapshot before installing it, so a kill between
+// the two leaves the log truncated at N with the state machine still below
+// N. raft cannot replay what was truncated, and refuses to start applied
+// below its first index; the snapshot on disk is what the state machine is
+// missing.
+func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, error) {
+	first, err := st.FirstIndex()
+	if err != nil {
+		return 0, err
+	}
+	if applied >= first-1 {
+		return applied, nil
+	}
+	snap, err := st.Snapshot()
+	if err != nil {
+		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
+			"and the snapshot is unreadable: %w", cfg.PartitionID, applied, first, err)
+	}
+	idx := snap.GetMetadata().GetIndex()
+	if raft.IsEmptySnap(snap) || idx < first-1 {
+		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
+			"and no snapshot covers the gap", cfg.PartitionID, applied, first)
+	}
+	if cfg.Install != nil {
+		if err := cfg.Install(idx, snap.GetData()); err != nil {
+			return 0, fmt.Errorf("raftx: partition %d: re-install snapshot at %d: %w",
+				cfg.PartitionID, idx, err)
+		}
+	}
+	return idx, nil
+}
+
 // do runs fn on the loop goroutine and returns its result.
 func (g *Group) do(fn func(*raft.RawNode) error) error {
+	return g.doCtx(context.Background(), fn)
+}
+
+// doCtx is do, for a caller that may stop waiting. fn may still run after
+// ctx ends.
+func (g *Group) doCtx(ctx context.Context, fn func(*raft.RawNode) error) error {
 	req := request{fn: fn, reply: make(chan error, 1)}
 	select {
 	case <-g.done:
 		return g.stoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	case g.reqc <- req:
 	}
 	select {
 	case <-g.done:
 		return g.stoppedErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	case err := <-req.reply:
 		return err
 	}
@@ -259,16 +435,16 @@ func (g *Group) do(fn func(*raft.RawNode) error) error {
 
 // propose envelopes data and hands it to raft. seq 0 means no acknowledgement
 // is expected.
-func (g *Group) propose(seq uint64, data []byte) error {
+func (g *Group) propose(ctx context.Context, seq uint64, data []byte) error {
 	env := encodeProposal(g.cfg.Self, seq, data)
-	return g.do(func(rn *raft.RawNode) error { return rn.Propose(env) })
+	return g.doCtx(ctx, func(rn *raft.RawNode) error { return rn.Propose(env) })
 }
 
 // Propose replicates data through the group without waiting for it to commit
 // (leader-only; raft enforces). It returns once raft has ACCEPTED the
 // proposal, which is not the same as the write having happened — use
 // ProposeWait when the answer has to mean something to a client.
-func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
+func (g *Group) Propose(data []byte) error { return g.propose(context.Background(), 0, data) }
 
 // ProposeWait replicates data and returns once THIS node has applied it.
 //
@@ -276,13 +452,35 @@ func (g *Group) Propose(data []byte) error { return g.propose(0, data) }
 // reaches the caller instead of being swallowed by the apply loop.
 //
 // A proposal can be lost without any error: a leader that loses an election
-// discards what it accepted but never committed. There is no notification for
-// that, so ctx is the only thing that ends the wait, and the caller retries.
-// Retries are safe because a replicated batch is a set of key/value ops —
-// applying it twice writes the same bytes twice.
+// discards what it accepted but never committed, and a follower's forward to
+// a leader that just died goes nowhere. There is no notification for that,
+// so ctx is the only thing that ends this wait. ProposeResend is for a
+// caller that wants the proposal sent again.
 func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
+	return g.ProposeResend(ctx, data, false, nil)
+}
+
+// maxResendAfter bounds how long ProposeResend waits between copies.
+const maxResendAfter = 10 * time.Second
+
+// ProposeResend is ProposeWait with each attempt bounded. A proposal not
+// applied here within GroupConfig.ResendAfter is presumed lost: onSlow, if
+// set, is called once, and if resend is set the same bytes are proposed
+// again, and again with the wait doubling, until ctx ends.
+//
+// The presumption can be wrong, so a resent command can be applied TWICE.
+// The caller asks for it only for a command that is harmless so: one the
+// state machine refuses the second time, or one that writes what the first
+// wrote. The copies are one proposal to the waiter, which is answered by
+// whichever is applied first; what the state machine makes of a later one
+// is seen by nobody.
+//
+// The first attempt's refusal by raft (ErrProposalDropped: no leader to
+// take it) is returned at once, nothing having been proposed. A resend's
+// refusal is not the proposal's: an earlier copy may be on its way.
+func (g *Group) ProposeResend(ctx context.Context, data []byte, resend bool, onSlow func()) error {
 	if ctx == nil {
-		return errors.New("raftx: ProposeWait requires a context")
+		return errors.New("raftx: proposing with a wait requires a context")
 	}
 	seq := g.seq.Add(1)
 	ch := make(chan error, 1)
@@ -295,18 +493,42 @@ func (g *Group) ProposeWait(ctx context.Context, data []byte) error {
 		g.pendMu.Unlock()
 	}()
 
-	if err := g.propose(seq, data); err != nil {
+	if err := g.propose(ctx, seq, data); err != nil {
 		return err
 	}
-	select {
-	case err := <-ch:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-g.done:
-		return g.stoppedErr()
+	bound := g.cfg.ResendAfter
+	for {
+		t := time.NewTimer(bound)
+		select {
+		case err := <-ch:
+			t.Stop()
+			return err
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-g.done:
+			t.Stop()
+			return g.stoppedErr()
+		case <-t.C:
+		}
+		if onSlow != nil {
+			onSlow()
+			onSlow = nil
+		}
+		if resend {
+			// Any error but a stopped group or an ended ctx, which the
+			// select above reports, is a dropped copy: wait and go again.
+			_ = g.propose(ctx, seq, data)
+		}
+		bound = min(2*bound, maxResendAfter)
 	}
 }
+
+// Installs is how many snapshots this group has installed since it started.
+// A snapshot moves the state machine past entries it never applied one by
+// one, so a proposer whose wait spanned one may have had its proposal
+// applied without an answer.
+func (g *Group) Installs() uint64 { return g.installs.Load() }
 
 // ack delivers an apply result to a waiting proposer, if there is one. The
 // channel is buffered, so this never blocks the loop goroutine even when the
@@ -424,7 +646,7 @@ func (g *Group) ReadIndexWait(ctx context.Context) (uint64, error) {
 	// Registered before the request is issued: drainReady runs immediately
 	// after do() hands the closure to the loop, so a barrier registered
 	// afterwards can miss its own ReadState.
-	if err := g.do(func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
+	if err := g.doCtx(ctx, func(rn *raft.RawNode) error { rn.ReadIndex(rctx); return nil }); err != nil {
 		return 0, err
 	}
 	select {
@@ -571,6 +793,7 @@ func (g *Group) loop() {
 			continue
 		case <-t.C:
 			g.rn.Tick()
+			g.pinLog()
 		case req := <-g.reqc:
 			req.reply <- req.fn(g.rn)
 		case <-g.reportc:
@@ -626,27 +849,48 @@ func (g *Group) drainReady() error {
 	for g.rn.HasReady() {
 		rd := g.rn.Ready()
 
-		// 1. Persist. The snapshot must reach storage BEFORE the entries
-		//    that follow it: ApplySnapshot resets the log, so appending
-		//    first and applying the snapshot afterwards discards the
-		//    entries just written.
+		// 1. Persist the snapshot, entries and hard state in ONE write (see
+		//    Storage.Save: a kill between any two of them can be
+		//    permanent), then install the snapshot into the state machine.
+		//
+		//    Persisted first, installed second. A kill between the two
+		//    leaves a truncation point the state machine has not reached,
+		//    and StartGroup re-installs the persisted snapshot for exactly
+		//    that case. The reverse order leaves a state machine AHEAD of
+		//    the log's commit, which raft refuses on restart -- it panics
+		//    on an applied index above the committed one.
+		var snap *raftpb.Snapshot
 		if !raft.IsEmptySnap(rd.Snapshot) {
-			idx := rd.Snapshot.GetMetadata().GetIndex()
-			// The state machine is replaced BEFORE the metadata is
-			// recorded. A crash between the two re-installs on restart,
-			// which is idempotent; the reverse order leaves a truncation
-			// point with no data behind it — a log claiming entries were
-			// safely discarded when what they described never landed.
+			snap = rd.Snapshot
+		}
+		var hs *raftpb.HardState
+		if !raft.IsEmptyHardState(rd.HardState) {
+			hs = rd.HardState
+		}
+		if snap != nil && g.cfg.CheckSnapshot != nil {
+			idx := snap.GetMetadata().GetIndex()
+			if err := g.cfg.CheckSnapshot(idx, snap.GetData()); err != nil {
+				return fmt.Errorf("raftx: partition %d: refuse snapshot at %d: %w",
+					g.cfg.PartitionID, idx, err)
+			}
+		}
+		if snap != nil || hs != nil || len(rd.Entries) > 0 {
+			if err := g.st.Save(snap, hs, rd.Entries); err != nil {
+				return fmt.Errorf("raftx: partition %d: persist ready (snapshot %v, %d entries): %w",
+					g.cfg.PartitionID, snap != nil, len(rd.Entries), err)
+			}
+		}
+		if snap != nil {
+			idx := snap.GetMetadata().GetIndex()
 			if g.cfg.Install != nil {
-				if err := g.cfg.Install(idx, rd.Snapshot.GetData()); err != nil {
+				if err := g.cfg.Install(idx, snap.GetData()); err != nil {
 					return fmt.Errorf("raftx: partition %d: install snapshot at %d: %w",
 						g.cfg.PartitionID, idx, err)
 				}
 			}
-			if err := g.st.ApplySnapshot(rd.Snapshot); err != nil {
-				return fmt.Errorf("raftx: partition %d: persist snapshot at %d: %w",
-					g.cfg.PartitionID, idx, err)
-			}
+			g.installs.Add(1)
+			g.snapIndex = idx
+			g.snapFits()
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
@@ -654,18 +898,6 @@ func (g *Group) drainReady() error {
 			if idx > g.applied.Load() {
 				g.applied.Store(idx)
 				g.wakeApplied(idx)
-			}
-		}
-		if len(rd.Entries) > 0 {
-			if err := g.st.Append(rd.Entries); err != nil {
-				return fmt.Errorf("raftx: partition %d: append %d entries at %d: %w",
-					g.cfg.PartitionID, len(rd.Entries), rd.Entries[0].GetIndex(), err)
-			}
-		}
-		if !raft.IsEmptyHardState(rd.HardState) {
-			if err := g.st.SetHardState(rd.HardState); err != nil {
-				return fmt.Errorf("raftx: partition %d: persist hard state: %w",
-					g.cfg.PartitionID, err)
 			}
 		}
 
@@ -751,17 +983,23 @@ func (g *Group) drainReady() error {
 		g.mu.Lock()
 		g.lead = lead
 		g.mu.Unlock()
+		g.pinLog() // a new leader pins before its next tick
 	}
 	return nil
 }
 
 // maybeSnapshot takes a snapshot once enough has been applied past the last
-// one, and compacts the log to it.
+// one, and compacts the log behind it.
 //
-// This is what makes truncation survivable. The GC loop discards applied
-// entries; without a snapshot behind them, a follower that falls further
-// behind than the retained window can never be caught up, because the leader
-// has neither the entries nor a state dump to send.
+// This is what makes truncation survivable: raftdb's GC loop, like the
+// compaction here, discards nothing the newest snapshot does not cover, so
+// a follower the log no longer reaches can always be sent one. And it is
+// what bounds the log, on an idle group as on a busy one: the count is from
+// the last snapshot, so every group takes one in the end.
+//
+// A log already truncated past its newest snapshot -- the GC loop used to
+// cut a slow group's without one -- gets a snapshot at once. Until it has
+// one, a follower behind the truncation is stuck.
 func (g *Group) maybeSnapshot() error {
 	if g.cfg.Snapshot == nil {
 		return nil
@@ -770,12 +1008,20 @@ func (g *Group) maybeSnapshot() error {
 	if err != nil {
 		return err
 	}
-	applied := g.st.Applied()
-	if applied < first || applied-first+1 < g.cfg.SnapshotEntries {
+	applied := g.applied.Load()
+	uncovered := g.snapIndex+1 < first && g.snapTried == 0
+	// Counted from the last attempt too: one that came to nothing costs a
+	// dump of the whole state machine, and is not repeated every Ready.
+	if !uncovered && applied < max(g.snapIndex+g.cfg.SnapshotEntries, g.snapTried+g.snapWait) {
 		return nil
 	}
+	g.snapTried = applied
 
 	index, data, err := g.cfg.Snapshot()
+	if errors.Is(err, ErrSnapshotTooLarge) || err == nil && g.oversize(len(data)) {
+		g.snapTooLarge()
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("raftx: partition %d: generate snapshot: %w", g.cfg.PartitionID, err)
 	}
@@ -788,7 +1034,8 @@ func (g *Group) maybeSnapshot() error {
 	}
 	// The state machine may be behind what raft has applied; snapshotting
 	// past what it actually holds would claim durability it does not have.
-	if index < first {
+	// Below what the log was truncated to, its snapshot helps nobody.
+	if index+1 < first {
 		return nil
 	}
 	_, cs, err := g.st.InitialState()
@@ -796,17 +1043,140 @@ func (g *Group) maybeSnapshot() error {
 		return err
 	}
 	if _, err := g.st.CreateSnapshot(index, cs, data); err != nil {
-		if errors.Is(err, raft.ErrSnapOutOfDate) {
-			return nil // another pass already covered this index
+		if !errors.Is(err, raft.ErrSnapOutOfDate) { // another pass already covered this index
+			// Not fatal: a dump too big to record loses nothing but the
+			// truncation it would have allowed.
+			log.Printf("raftx: partition %d: record snapshot at %d (%d bytes): %v; the log is kept",
+				g.cfg.PartitionID, index, len(data), err)
 		}
-		return fmt.Errorf("raftx: partition %d: record snapshot at %d: %w",
-			g.cfg.PartitionID, index, err)
+		return nil
 	}
-	if err := g.st.Compact(index); err != nil && !errors.Is(err, raft.ErrCompacted) {
+	g.snapIndex = index
+	g.snapFits()
+	// Short of the snapshot, so that a follower a little behind catches up
+	// from the log instead of being sent the whole state machine.
+	keep := g.cfg.SnapshotEntries / 8
+	if index < first+keep {
+		return nil
+	}
+	if err := g.st.Compact(index - keep); err != nil && !errors.Is(err, raft.ErrCompacted) {
 		return fmt.Errorf("raftx: partition %d: compact to %d: %w",
-			g.cfg.PartitionID, index, err)
+			g.cfg.PartitionID, index-keep, err)
 	}
 	return nil
+}
+
+// maxSnapBackoff bounds how far apart attempts at a snapshot too large to
+// send get, in multiples of SnapshotEntries.
+const maxSnapBackoff = 64
+
+// oversize says whether a snapshot payload of size bytes is too large to
+// send.
+func (g *Group) oversize(size int) bool {
+	return g.cfg.MaxSnapshotBytes > 0 && size > g.cfg.MaxSnapshotBytes
+}
+
+// snapTooLarge handles a dump too large to send: nothing is recorded, the
+// log is truncated without one (as it was before truncation waited for a
+// snapshot), and the next attempt waits twice as long. A replica that falls
+// behind the log can then not be caught up; docs/partition-size-limits.md.
+func (g *Group) snapTooLarge() {
+	if !g.tooLarge {
+		log.Printf("raftx: partition %d: snapshot over the %d-byte limit; its log is truncated "+
+			"without one, and a replica that falls behind the log cannot be caught up",
+			g.cfg.PartitionID, g.cfg.MaxSnapshotBytes)
+		g.tooLarge = true
+		g.pinLog() // before truncation may pass the snapshot
+		g.st.TruncateUncovered(true)
+	}
+	g.snapWait = min(2*g.snapWait, maxSnapBackoff*g.cfg.SnapshotEntries)
+}
+
+// snapFits records that the group has a snapshot it can send again.
+func (g *Group) snapFits() {
+	g.snapWait = g.cfg.SnapshotEntries
+	if g.tooLarge {
+		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
+		g.tooLarge = false
+		g.st.TruncateUncovered(false)
+	}
+}
+
+// NoPin is the Storage.PinLog value that pins nothing.
+const NoPin = ^uint64(0)
+
+// pinLog keeps the log of a group that cannot send a snapshot from being
+// truncated past what its active followers still need.
+//
+// Truncation without a snapshot strands a follower behind it for good, and
+// a follower that is merely slow -- a loaded disk, a slow network, a GC
+// pause -- falls more than the GC's window behind under ordinary load. So
+// while this node leads, the log is pinned at the lowest match of the
+// followers heard from within HoldLaggingFor. One heard from longer ago is
+// presumed gone and pins nothing: the log is bounded by time, not only by
+// the slowest replica. One already behind the log's start pins nothing
+// either. Followers pin nothing; only the leader knows who is
+// behind.
+func (g *Group) pinLog() {
+	pin := NoPin
+	if g.tooLarge && g.rn.BasicStatus().RaftState == raft.StateLeader {
+		now := time.Now()
+		first, err := g.st.FirstIndex()
+		if err != nil {
+			first = 0 // pin as though nobody were stranded
+		}
+		seen := map[uint64]bool{}
+		g.rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+			seen[id] = true
+			// A follower whose next entry the log no longer holds is
+			// stranded already: pinning cannot help it, and it would stop
+			// truncation for as long as it answers. Next, not Match: right
+			// after an election every Match is 0 and Next is the last index.
+			if id == g.cfg.Self || pr.Next < first {
+				return
+			}
+			// raft sets RecentActive on any message from the follower and
+			// clears it every election timeout (CheckQuorum).
+			// A follower first seen now counts as heard: a new leader has
+			// heard from nobody yet, and must not truncate past anyone meanwhile.
+			if _, seen := g.heard[id]; pr.RecentActive || !seen {
+				g.heard[id] = now
+			}
+			if at, ok := g.heard[id]; ok && now.Sub(at) < g.cfg.HoldLaggingFor {
+				pin = min(pin, pr.Match)
+			}
+		})
+		// Removed peers: a later one with the same id starts afresh.
+		maps.DeleteFunc(g.heard, func(id uint64, _ time.Time) bool { return !seen[id] })
+	} else {
+		clear(g.heard)
+	}
+	if pin != g.pin {
+		g.pin = pin
+		g.st.PinLog(pin)
+	}
+}
+
+// sendable is the Storage raft reads. It offers raft only a snapshot that
+// can be sent and that still covers where the log starts: a follower sent
+// one older would ask again forever.
+type sendable struct {
+	Storage
+	g *Group
+}
+
+func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
+	idx, size := s.SnapshotInfo()
+	if first, err := s.FirstIndex(); err != nil || idx == 0 || idx+1 < first || s.g.oversize(size) {
+		return nil, raft.ErrSnapshotTemporarilyUnavailable
+	}
+	snap, err := s.Storage.Snapshot()
+	if err != nil && !errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable) {
+		// raft panics on any other error.
+		log.Printf("raftx: partition %d: %v", s.g.cfg.PartitionID, err)
+		return nil, raft.ErrSnapshotTemporarilyUnavailable
+	}
+	return snap, err
 }
 
 // applyConfChange decodes and applies a membership entry, then persists the

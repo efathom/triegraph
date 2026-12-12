@@ -17,11 +17,11 @@ import (
 // other's. M2-7 made the same split for adjacency (rpc.LocalStore against
 // exec.LocalSources).
 type LocalMeta interface {
-	VertexExists(pid uint32, vid uint64) (bool, error)
+	VertexExists(ts uint64, pid uint32, vid uint64) (bool, error)
 	// VertexProp returns a property's stored bytes in EncodeValue's
 	// encoding. ok is false when it is unset.
-	VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
-	VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error)
+	VertexProp(ts uint64, pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
+	VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error)
 }
 
 // MetaKeys is every attribute the query mentions.
@@ -47,6 +47,9 @@ type MetaFetcher struct {
 	local LocalMeta
 	keys  MetaKeys
 	cache *MetaCache
+	// readTS is the query's read timestamp, which a remote partition is
+	// settled at before it answers. See SetReadTS.
+	readTS uint64
 }
 
 func NewMetaFetcher(ctx context.Context, loc Locator, dial Dialer, local LocalMeta,
@@ -54,6 +57,11 @@ func NewMetaFetcher(ctx context.Context, loc Locator, dial Dialer, local LocalMe
 	return &MetaFetcher{ctx: ctx, loc: loc, dial: dial, local: local,
 		keys: keys, cache: cache}
 }
+
+// SetReadTS fixes the timestamp every partition's metadata is read at,
+// locally and remotely; the nodes serving remote partitions settle at it
+// before answering. Zero is latest and settles nothing.
+func (f *MetaFetcher) SetReadTS(ts uint64) { f.readTS = ts }
 
 // Lookup returns a vertex's metadata, fetching it if it is not cached.
 func (f *MetaFetcher) Lookup(vid uint64) (VertexMeta, error) {
@@ -117,7 +125,7 @@ func (f *MetaFetcher) fetchGroup(g *metaGroup) error {
 
 func (f *MetaFetcher) fetchLocal(g *metaGroup) error {
 	for _, vid := range g.vids {
-		exists, err := f.local.VertexExists(g.loc.PID, vid)
+		exists, err := f.local.VertexExists(f.readTS, g.loc.PID, vid)
 		if err != nil {
 			return fmt.Errorf("exec: vertex %d in partition %d: %w", vid, g.loc.PID, err)
 		}
@@ -128,7 +136,7 @@ func (f *MetaFetcher) fetchLocal(g *metaGroup) error {
 		}
 		if exists {
 			for _, p := range f.keys.Props {
-				raw, ok, err := f.local.VertexProp(g.loc.PID, vid, p)
+				raw, ok, err := f.local.VertexProp(f.readTS, g.loc.PID, vid, p)
 				if err != nil {
 					return fmt.Errorf("exec: property %d of vertex %d: %w", p, vid, err)
 				}
@@ -143,7 +151,7 @@ func (f *MetaFetcher) fetchLocal(g *metaGroup) error {
 				m.Props[p] = v
 			}
 			for _, l := range f.keys.Labels {
-				has, err := f.local.VertexHasLabel(g.loc.PID, vid, l)
+				has, err := f.local.VertexHasLabel(f.readTS, g.loc.PID, vid, l)
 				if err != nil {
 					return fmt.Errorf("exec: label %d of vertex %d: %w", l, vid, err)
 				}
@@ -170,9 +178,11 @@ func (f *MetaFetcher) fetchRemote(cl rpc.ExpansionClient, g *metaGroup) error {
 	for start := 0; start < len(g.vids); start += rpc.MaxVertexMetaFetch {
 		end := min(start+rpc.MaxVertexMetaFetch, len(g.vids))
 		chunk := g.vids[start:end]
-		resp, err := cl.FetchVertexMeta(f.ctx, &rpc.FetchVertexMetaRequest{
-			Pid: g.loc.PID, Vids: chunk, Props: props, Labels: labels,
+		ctx, cancel := unaryCallCtx(f.ctx)
+		resp, err := cl.FetchVertexMeta(ctx, &rpc.FetchVertexMetaRequest{
+			Pid: g.loc.PID, Vids: chunk, Props: props, Labels: labels, ReadTs: f.readTS,
 		})
+		cancel()
 		if err != nil {
 			return fmt.Errorf("exec: vertex metadata from partition %d on node %d: %w",
 				g.loc.PID, g.loc.Node, err)

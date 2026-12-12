@@ -21,9 +21,48 @@ built at a timestamp too, so analytics does not inherit the inconsistency
 queries just shed.
 
 This runs on Badger's **managed mode**, which was implemented in
-`internal/kv` and had never been switched on. It is **off by default**:
-`cluster.Config.ManagedStore` opts in, and an unmanaged cluster behaves
-exactly as before, with zero meaning "latest" throughout.
+`internal/kv` and had never been switched on. It was off by default when
+this was written; since M5-1 it is the default for a **new** directory —
+see [The `managed_store` setting](#the-managed_store-setting) below. An
+unmanaged store behaves as before, with zero meaning "latest" throughout.
+
+## The `managed_store` setting
+
+Cypher write transactions commit at timestamps, so they need a managed
+store. A data directory's mode is fixed when it is created and recorded
+in a `store-mode` file inside it (`managed` or `unmanaged`; a `MANAGED`
+file from an older `triegraph-bench load --managed` counts as `managed`).
+
+- **A new directory** on a node that is the whole cluster (one peer, the
+  only voter of every partition) is managed when there is a timestamp
+  source — PD (`pd` in the config, or `--pd`), or exactly one partition —
+  and unmanaged otherwise. Single-node `triegraphd` (no
+  `--cluster-config`) creates managed directories, and an in-memory store
+  is managed.
+- **A new directory on a node with peers** has no default: it could be
+  joining an existing cluster in either mode, and replicas of one
+  partition must share it. Such a node refuses to start until
+  `managed_store` is set in its cluster config — to the mode of the
+  cluster's existing stores, which is `false` for stores created before
+  the marker. A replica that meets the other mode anyway (a command or a
+  snapshot from it) stops its group with an error naming `managed_store`
+  rather than diverging.
+- **An existing directory keeps its mode.** One with data and no marker —
+  every directory created before M5-1, including single-node
+  `triegraphd --data` directories — stays **unmanaged**: it serves reads
+  and Go-API writes, and refuses Cypher write statements with
+  `Neo.ClientError.Statement.NotSupported`. Setting `managed_store`
+  against a directory's marker is refused at startup.
+- **Migrating** an unmanaged directory means reloading its data into a
+  new directory: start the new one managed (the default, or
+  `"managed_store": true`) and load through the loaders
+  (`triegraph-bench load --managed`, `ogb load --managed`). There is no
+  in-place conversion. Setting `"managed_store": true` on an unmarked
+  directory that holds data is honoured only because some directories
+  were loaded managed before the marker existed (`bench load --managed`
+  wrote `MANAGED`); set it only on a directory you know was written
+  managed — on unmanaged data it is the wrong-mode open the marker exists
+  to prevent.
 
 ## Why not the transactional keyspace
 
@@ -147,6 +186,17 @@ above their p50s — and none of it should be read as an improvement.
   a write landing atomically on two partitions, or "saw one and not the
   other" is a legitimate observation of a real intermediate state rather
   than an inconsistency, and the engine does not write through 2PC.
+- **Ext-id entries dropped by earlier merges are not recovered.** Before
+  `8260bd4` (2026-12-05) a split or merge never moved the external-id
+  dictionary (tag 0x0A): each entry stayed in the partition that created
+  its vertex, and was dropped with that partition when it merged away as
+  the donor. Those entries are gone, and nothing rebuilds them. The
+  vertices are intact and still found by a label scan, but `MATCH (n:L
+  {id: k})` no longer finds them, and `k` can be given to another vertex.
+  Entries that survived, still in their creating partition, keep
+  resolving: a seek asks every partition's dictionary. From that commit
+  on, entries move with their vertex. See
+  `internal_docs/2026-12-05-cypher-bank-split-loss-investigation.md`.
 - **Managed mode is measured at SF1 only, single node.** See below. A
   cluster adds a PD round trip per write that a single node does not pay;
   that is not measured here.

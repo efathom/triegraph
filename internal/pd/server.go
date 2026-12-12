@@ -45,6 +45,9 @@ type Server struct {
 	rpc.UnimplementedPdServer
 	n *Node
 
+	// partMu serialises heartbeats' updates of the directory's entries.
+	partMu sync.Mutex
+
 	// topoMu guards topoIndex: per partition, the range_index of the last
 	// heartbeat report PD acted on as a topology change (see
 	// PartitionMetaPb.range_index). In memory only: after a PD failover the
@@ -88,6 +91,9 @@ func (s *Server) requireLeader() error {
 func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc.BootstrapResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
 	}
 	if len(s.n.State().Directory().Partitions) > 0 {
 		resp := directoryToResponse(s.n.State().Directory())
@@ -185,6 +191,20 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if err := s.n.Propose(ctx, b); err != nil {
 		return nil, toStatus(err)
 	}
+	// From here the directory is read to decide what to write to it, so this
+	// node must lead and have applied what earlier leaders committed.
+	term, err := s.n.leading()
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
+	}
+	// One heartbeat at a time from here: each entry is read, changed and
+	// written back whole, and two at once would undo each other's change (a
+	// replica's stopped mark, say, until its next heartbeat).
+	s.partMu.Lock()
+	defer s.partMu.Unlock()
 	for _, pp := range req.GetPartitions() {
 		cur, ok := s.n.State().Directory().Partitions[pp.GetId()]
 		if !ok {
@@ -213,9 +233,24 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			// before the leader's own heartbeat arrives.
 			next.Leader = pp.GetLeader()
 		}
+		// A store speaks for its OWN replica's health: one stopped (its
+		// group failed for good) is recorded against it, so the scheduler
+		// replaces it; one running again is cleared. Only a voter's mark
+		// counts, and the leader's membership report drops marks on
+		// stores that are no longer voters.
+		self := sp.GetId()
+		marked := slices.Contains(next.StoppedReplicas, self)
+		switch {
+		case pp.GetStopped() && !marked && next.HasVoter(self):
+			next.StoppedReplicas = append(next.StoppedReplicas, self)
+		case !pp.GetStopped() && marked:
+			next.StoppedReplicas = slices.DeleteFunc(next.StoppedReplicas, func(id uint64) bool { return id == self })
+		}
+		next.StoppedReplicas = slices.DeleteFunc(next.StoppedReplicas, func(id uint64) bool { return !next.HasVoter(id) })
 		if next.Leader == cur.Leader && next.ConfVer == cur.ConfVer &&
 			slices.Equal(sortedCopy(next.Voters), sortedCopy(cur.Voters)) &&
-			slices.Equal(sortedCopy(next.Learners), sortedCopy(cur.Learners)) {
+			slices.Equal(sortedCopy(next.Learners), sortedCopy(cur.Learners)) &&
+			slices.Equal(sortedCopy(next.StoppedReplicas), sortedCopy(cur.StoppedReplicas)) {
 			continue
 		}
 		b, err := EncodePutPartition(next)
@@ -293,14 +328,16 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		}
 	}
 
-	ops := s.n.operatorsFor(sp.GetId())
+	ops := s.n.operatorsFor(sp.GetId(), term)
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue
 	// the same id for a different split.
+	split := false
 	for _, op := range ops {
 		if op.GetKind() != rpc.Operator_SPLIT {
 			continue
 		}
+		split = true
 		b, err := EncodeAllocPartitionID(op.GetNewPartitionId())
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -309,13 +346,23 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
+	if split {
+		// An id is this split's alone only if no other leader chose one
+		// between its choice here and its commit.
+		if err := s.n.stillLeading(ctx, term); err != nil {
+			return nil, toStatus(err)
+		}
+	}
 	return &rpc.StoreHeartbeatResponse{Operators: ops}, nil
 }
 
 // RequestOperator queues a manual SPLIT or MERGE. See Scheduler.Request.
-func (s *Server) RequestOperator(_ context.Context, req *rpc.RequestOperatorRequest) (*rpc.RequestOperatorResponse, error) {
+func (s *Server) RequestOperator(ctx context.Context, req *rpc.RequestOperatorRequest) (*rpc.RequestOperatorResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
 	}
 	if _, ok := s.n.State().Directory().Partitions[req.GetPartitionId()]; !ok {
 		return nil, status.Errorf(codes.NotFound, "pd: no partition %d", req.GetPartitionId())
@@ -326,9 +373,13 @@ func (s *Server) RequestOperator(_ context.Context, req *rpc.RequestOperatorRequ
 	return &rpc.RequestOperatorResponse{}, nil
 }
 
-func (s *Server) GetDirectory(_ context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
+func (s *Server) GetDirectory(ctx context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
+	}
+	// Not below a directory another leader has already served.
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
 	}
 	return directoryToResponse(s.n.State().Directory()), nil
 }

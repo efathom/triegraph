@@ -168,21 +168,22 @@ func (n *Node) setNewestTS(pid uint32, l uint64) {
 	n.mu.Unlock()
 }
 
-// forgetNewestTS drops the cached L of a partition whose rows are gone.
+// forgetNewestTS drops the cached L, and the published closed timestamp,
+// of a partition whose rows are gone.
 func (n *Node) forgetNewestTS(pid uint32) {
 	n.mu.Lock()
 	delete(n.newest, pid)
+	delete(n.published, pid)
 	n.mu.Unlock()
 }
 
-// NewestAppliedTS is pid's L: the newest store timestamp this replica has
-// applied to it, and a promise that nothing it applies later is at or
-// below it. Zero on an unmanaged store.
+// NewestAppliedTS is pid's published L: everything stamped at or below it
+// has applied on this replica, and nothing it applies later -- a direct
+// transaction's rows at commit_ts included -- is at or below it. It is
+// ClosedTS: the raw newest store timestamp, held back below any lock a
+// transaction still holds here. Zero on an unmanaged store.
 func (n *Node) NewestAppliedTS(pid uint32) (uint64, error) {
-	if _, err := n.group(pid); err != nil {
-		return 0, err
-	}
-	return n.newestTS(pid)
+	return n.ClosedTS(pid)
 }
 
 // requireFresh is the rule, and it runs FIRST in every apply function that
@@ -194,11 +195,14 @@ func (n *Node) NewestAppliedTS(pid uint32) (uint64, error) {
 // (Recording the index instead would have to record L too, and then a
 // stale command would be indistinguishable from an accepted one.)
 //
-// A zero timestamp on a managed store is not judged here: it is a
-// programming error, refused by applyOps with its own message, and a
-// proposer must not read it as "take a fresh timestamp and retry".
+// It first checks that the proposer ran in this replica's mode (sameMode):
+// a mismatch fails the apply outright, never a stale verdict a proposer
+// would retry.
 func (n *Node) requireFresh(pid uint32, ts uint64) error {
-	if !n.data.Managed() || ts == 0 {
+	if err := n.sameMode(pid, ts); err != nil {
+		return err
+	}
+	if !n.data.Managed() {
 		return nil
 	}
 	l, err := n.newestTS(pid)
@@ -216,12 +220,20 @@ func (n *Node) requireFresh(pid uint32, ts uint64) error {
 // recorded command goes through here -- accepted, or rejected with a
 // verdict other than staleness -- so every recorded command advances L.
 // On an unmanaged store L is written as zero.
+//
+// The lock index is updated between the two: a lock the batch staged is
+// in the index before L moves past the batch, so published L never
+// passes a lock's start, and a lock the batch removed goes only once the
+// rows it guarded have landed.
 func (n *Node) landApplied(pid uint32, index, ts uint64, ops []kv.Op) error {
 	newest := ts
 	if !n.data.Managed() {
 		newest = 0
 	}
 	if err := n.applyOps(pid, ts, append(ops, appliedOp(pid, index, newest))); err != nil {
+		return err
+	}
+	if err := n.locks.note(pid, ops); err != nil {
 		return err
 	}
 	n.setNewestTS(pid, newest)
@@ -242,14 +254,27 @@ func (n *Node) recordApplied(pid uint32, index uint64, storeTS uint64) error {
 // paths of applySplit and applyMerge included (they record the index at
 // the command's store_ts). Zero reaches here on a managed store only from
 // a command that never carried one, which is a proposer bug.
+//
+// An op carrying its own Version keeps it -- a direct commit's rows, at
+// commit_ts -- and the rest land at storeTS. That is two atomic commits,
+// not one (see kv.Store.ApplyOpsVersionsFirst): the rows first, then the
+// lock removal, counters, decision and applied state. A crash between them
+// leaves the rows landed and the entry unapplied; the replay finds the
+// locks still there and writes the same rows at the same commit_ts again,
+// then the rest. Neither commit is ever split: one over Badger's
+// single-transaction limit fails the apply, which stops the group, and
+// txn.MaxDirectTxnBytes, enforced at prewrite, keeps a commit from
+// reaching it.
 func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 	var err error
+	if err := n.sameMode(pid, storeTS); err != nil {
+		return err
+	}
 	switch {
 	case !n.data.Managed():
 		err = n.data.ApplyOps(ops)
-	case storeTS == 0:
-		return raftx.Reject(fmt.Errorf(
-			"cluster: partition %d: managed apply carries no store timestamp", pid))
+	case hasVersioned(ops):
+		err = n.data.ApplyOpsVersionsFirst(storeTS, ops)
 	default:
 		err = n.data.ApplyOpsAt(storeTS, ops)
 	}
@@ -260,6 +285,40 @@ func (n *Node) applyOps(pid uint32, storeTS uint64, ops []kv.Op) error {
 		catalog.NoteWrites(n.data, ops)
 	}
 	return err
+}
+
+// ErrModeMismatch is a command or snapshot from a replica running in the
+// other store mode (managed_store) reaching this one. The replicas of a
+// partition must share one mode: a managed replica cannot land an
+// unmanaged proposer's rows (they carry no timestamp) and an unmanaged one
+// would land a managed proposer's rows unversioned. Either way they would
+// diverge, so the apply fails -- stopping this replica's group, loudly --
+// rather than reject the command (which the proposer applied) or land it.
+var ErrModeMismatch = errors.New("cluster: replicas of one partition run in different store modes (managed_store)")
+
+// sameMode checks a replicated command's store timestamp against this
+// replica's mode: a managed proposer always stamps one (commitTS), an
+// unmanaged one never does.
+func (n *Node) sameMode(pid uint32, storeTS uint64) error {
+	switch managed := n.data.Managed(); {
+	case managed && storeTS == 0:
+		return fmt.Errorf("%w: partition %d: this replica is managed and the command carries "+
+			"no store timestamp (an unmanaged proposer)", ErrModeMismatch, pid)
+	case !managed && storeTS != 0:
+		return fmt.Errorf("%w: partition %d: this replica is unmanaged and the command carries "+
+			"store timestamp %d (a managed proposer)", ErrModeMismatch, pid, storeTS)
+	}
+	return nil
+}
+
+// hasVersioned reports whether any op carries its own version.
+func hasVersioned(ops []kv.Op) bool {
+	for _, op := range ops {
+		if op.Version != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // apply is the state machine: it runs on every replica, including the one
@@ -335,6 +394,23 @@ func (n *Node) applyWrite(pid uint32, index uint64, wb *rpc.WriteBatch) error {
 	}
 	ops := make([]kv.Op, 0, len(wb.GetOps())+1)
 	for _, op := range wb.GetOps() {
+		// A key a transaction has locked is the transaction's until it
+		// commits or rolls back: writing it now would either be overwritten
+		// by the commit's row (a lost update) or land above a row the
+		// commit then places beneath it. A conflict, so Write re-runs its
+		// closure once the lock is gone. In log order, from replicated
+		// state, so every replica refuses alike.
+		if n.locks.held(pid, op.GetKey()) {
+			return n.rejectTxn(pid, index, wb.GetCommitTs(),
+				fmt.Errorf("%w: %x is locked by a transaction", ErrWriteConflict, op.GetKey()))
+		}
+		// Likewise a row of a vertex a transaction is deleting: the
+		// delete validated the vertex's rows at its prewrite and removes
+		// only those, so a row added now would dangle once it commits.
+		if n.locks.deleting(pid, op.GetKey()) {
+			return n.rejectTxn(pid, index, wb.GetCommitTs(),
+				fmt.Errorf("%w: %x belongs to a vertex a transaction is deleting", ErrWriteConflict, op.GetKey()))
+		}
 		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel()})
 	}
 	// The applied index rides in the SAME batch as the data. kv.ApplyOps is
@@ -386,9 +462,39 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	if err := n.requireUnsealed(pid); err != nil {
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
-	var verdict error
+	direct := isDirectStep(c.GetOp())
+	if direct && !n.data.Managed() {
+		// A direct step reads version timestamps (LatestVersion), which an
+		// unmanaged store does not keep. The store's mode is the same on
+		// every replica of a cluster, so this is a verdict like any other.
+		return n.rejectTxn(pid, index, c.GetStoreTs(),
+			fmt.Errorf("%w: partition %d: %v", ErrDirectNeedsManagedStore, pid, c.GetOp()))
+	}
+	// The keys the command NAMES, before it runs: see checkNamed. A verdict
+	// like any other -- the range is replicated state, so every replica
+	// reaches it from the same entry -- recorded the same way, applied index
+	// included.
+	r, err := n.Range(pid)
+	if err != nil {
+		return err
+	}
+	if err := checkNamed(pid, r, c); err != nil {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
+	}
+	var (
+		verdict error
+		// rows is a direct commit's rows, each at Version=commit_ts.
+		rows []kv.Op
+	)
+	// On a managed store Simulate reads at latest (MaxUint64), which is what
+	// the direct steps' version checks need: every committed version, rows
+	// at a commit_ts below raw L included. See docs/snapshot-reads.md.
 	ops, err := n.data.Simulate(func(x *kv.Txn) error {
-		verdict = txn.ApplyCommand(x, pid, c)
+		if c.GetOp() == rpc.TxnOp_TXN_OP_DIRECT_COMMIT {
+			rows, verdict = txn.ApplyDirectCommit(x, pid, c)
+		} else {
+			verdict = txn.ApplyCommand(x, pid, c)
+		}
 		// Returned so Simulate discards the partial effects of a step that
 		// gave up half way through its keys.
 		return verdict
@@ -411,28 +517,88 @@ func (n *Node) applyTxn(pid uint32, index uint64, c *rpc.TxnCommand) error {
 	if err != nil {
 		return err
 	}
+	// A direct commit's rows go first, so a listener reads the graph change
+	// before the bookkeeping that came with it.
+	ops = append(rows, ops...)
 	// Same stale-routing guard Write applies, and better placed: here it is
 	// checked against the range as of this entry rather than as of whenever
 	// the proposer happened to look.
-	r, err := n.Range(pid)
-	if err != nil {
-		return err
-	}
 	if err := checkRange(pid, r, ops); err != nil {
-		// A verdict like any other: the range is replicated state, so every
-		// replica reaches this from the same entry. It goes through the same
-		// path as a write conflict, applied index included — the previous
-		// version returned here directly, leaving the data store's applied
-		// index behind until some later command advanced it.
 		return n.rejectTxn(pid, index, c.GetStoreTs(), err)
 	}
 	// The applied index rides in the SAME batch as the data, so either both
-	// land or neither does.
+	// land or neither does. A direct commit's rows at commit_ts land in a
+	// commit of their own just before it; see applyOps for why a crash
+	// between the two is safe.
 	if err := n.landApplied(pid, index, c.GetStoreTs(), ops); err != nil {
 		return err
 	}
-	n.notifyApplied(pid, c.GetStoreTs(), index, ops)
+	// A commit is reported where its rows are, at commit_ts. The event's
+	// NewestTS is published L, which the lock held below start_ts until
+	// this entry, so the event is never below a watermark already given.
+	ts := c.GetStoreTs()
+	if len(rows) > 0 {
+		ts = c.GetCommitTs()
+	}
+	n.notifyApplied(pid, ts, index, ops)
 	return nil
+}
+
+// checkNamed refuses a step that names a key this partition does not own,
+// whatever the step would have produced.
+//
+// checkRange looks at a step's effects, and the steps that matter most here
+// have none: CHECK_PRIMARY asks for a decision, and a retried commit or
+// rollback finds its locks gone. On the parent of a split, which holds
+// neither the lock nor the record of a transaction whose primary moved to
+// the child, all three answered "rolled back" -- for a transaction that
+// had committed, so a resolver rolled its other half back, and a
+// coordinator retrying a commit whose reply was lost was told it had
+// conflicted. A partition that does not own a key knows nothing about it
+// and says so: the refusal is ErrOutOfRange, which the router reports as
+// txn.ErrMoved, and the caller asks the key's owner.
+//
+// A key with no owning vertex (an external-id row) cannot be judged and is
+// let through, as in checkRange. The Percolator steps other than
+// CHECK_PRIMARY are left to checkRange.
+func checkNamed(pid uint32, r kv.VIDRange, c *rpc.TxnCommand) error {
+	if r == kv.FullRange() {
+		return nil
+	}
+	var keys [][]byte
+	switch c.GetOp() {
+	case rpc.TxnOp_TXN_OP_CHECK_PRIMARY:
+		keys = [][]byte{c.GetPrimary()}
+	case rpc.TxnOp_TXN_OP_DIRECT_COMMIT, rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:
+		keys = c.GetKeys()
+	case rpc.TxnOp_TXN_OP_DIRECT_PREWRITE:
+		keys = c.GetReads()
+		for _, v := range c.GetVertices() {
+			if !r.Contains(v.GetVid()) {
+				return outOfRange(pid, r, v.GetVid())
+			}
+		}
+	}
+	for _, k := range keys {
+		if vid, ok := kv.OwnerVID(k); ok && !r.Contains(vid) {
+			return outOfRange(pid, r, vid)
+		}
+	}
+	return nil
+}
+
+// ErrDirectNeedsManagedStore is the verdict on a direct-mode transaction
+// step applied to an unmanaged store, which keeps no versions to check or
+// to land rows at.
+var ErrDirectNeedsManagedStore = errors.New("cluster: direct-mode transactions need a managed store")
+
+// isDirectStep reports whether op is a direct-mode transaction step.
+func isDirectStep(op rpc.TxnOp) bool {
+	switch op {
+	case rpc.TxnOp_TXN_OP_DIRECT_PREWRITE, rpc.TxnOp_TXN_OP_DIRECT_COMMIT, rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:
+		return true
+	}
+	return false
 }
 
 // rejectTxn records a rejected step's applied index and marks the reason as

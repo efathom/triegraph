@@ -130,7 +130,12 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if err != nil {
 			continue
 		}
-		lead := g.LeaderID()
+		// A stopped group still holds its vote, and LeaderID is whatever
+		// it last saw -- possibly itself. Reported like a running one, PD
+		// counts a replica that never answers as healthy and never
+		// replaces it; reported stopped, PD schedules the replacement.
+		stopped := g.Err() != nil
+		lead := leaderHeard(g)
 		if lead == n.cfg.NodeID {
 			leaders++
 		}
@@ -159,6 +164,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			RangeHi:  r.Hi,
 			// The topology index: see rangeRecord.
 			RangeIndex: rangeIndex,
+			Stopped:    stopped,
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz
@@ -257,6 +263,10 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	}()
 	return nil
 }
+
+// PDLinked reports whether StartPDLink has linked this node to PD: whether
+// its heartbeat loop, which adopts partition ranges, is running.
+func (n *Node) PDLinked() bool { return n.pd.Load() != nil }
 
 // ErrNoRange means a partition has not adopted its range from PD yet.
 var ErrNoRange = errors.New("cluster: partition has no range record yet")

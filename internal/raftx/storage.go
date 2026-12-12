@@ -1,6 +1,7 @@
 package raftx
 
 import (
+	"errors"
 	"sync"
 
 	"go.etcd.io/raft/v3"
@@ -16,14 +17,23 @@ import (
 type Storage interface {
 	raft.Storage
 
-	// Append persists log entries, discarding any conflicting suffix. raft
-	// re-sends entries a follower already has, and after a leader change it
-	// sends entries that CONFLICT with what is stored.
-	Append(entries []*raftpb.Entry) error
+	// Save persists one Ready -- its snapshot, its log entries and its
+	// hard state, any of which may be empty -- as ONE durable write, all of
+	// it before the Ready's messages acknowledge any of it to a peer. A
+	// snapshot replaces the log; entries discard any conflicting suffix
+	// (raft re-sends entries a follower already has, and after a leader
+	// change sends entries that CONFLICT with what is stored).
+	//
+	// One write, because a kill between two of them can be permanent:
+	// a bootstrap's entries without the hard state committing them read as
+	// a fresh node, which raft refuses to bootstrap over a nonempty log;
+	// and a snapshot's truncation point beside the previous hard state,
+	// whose Commit is below it, makes raft panic on every restart.
+	Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error
 
-	// SetHardState persists term, vote and commit. It must be durable before
-	// the entries of the same Ready are acknowledged to a peer.
-	SetHardState(hs *raftpb.HardState) error
+	// ResetLog discards every entry of a log that no hard state covers,
+	// and refuses any other. See StartGroup.
+	ResetLog() error
 
 	// SetConfState persists membership as of the last applied conf change.
 	SetConfState(cs *raftpb.ConfState) error
@@ -35,14 +45,23 @@ type Storage interface {
 	// Applied reports what SetApplied last recorded, or 0 if never.
 	Applied() uint64
 
-	// ApplySnapshot replaces the log with a snapshot.
-	ApplySnapshot(snap *raftpb.Snapshot) error
-
 	// CreateSnapshot records a snapshot the application generated at index i.
 	CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*raftpb.Snapshot, error)
 
 	// Compact discards every entry at or below index, keeping its term.
 	Compact(index uint64) error
+
+	// SnapshotInfo is the newest recorded snapshot's index and payload
+	// size, without reading the payload: (0, 0) when there is none.
+	SnapshotInfo() (index uint64, size int)
+
+	// TruncateUncovered says whether log truncation may pass the newest
+	// snapshot. It may when the group cannot take one that can be sent.
+	TruncateUncovered(bool)
+
+	// PinLog stops truncation past the snapshot (TruncateUncovered) from
+	// discarding any entry above index; NoPin lifts it.
+	PinLog(index uint64)
 }
 
 // memStorage adapts raft.MemoryStorage to Storage. The ConfState and applied
@@ -61,6 +80,37 @@ type memStorage struct {
 // durability configures nothing.
 func NewMemStorage() Storage {
 	return &memStorage{MemoryStorage: raft.NewMemoryStorage()}
+}
+
+func (m *memStorage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	if snap != nil && !raft.IsEmptySnap(snap) {
+		if err := m.ApplySnapshot(snap); err != nil {
+			return err
+		}
+	}
+	if len(entries) > 0 {
+		if err := m.Append(entries); err != nil {
+			return err
+		}
+	}
+	if hs != nil {
+		return m.SetHardState(hs)
+	}
+	return nil
+}
+
+// ResetLog swaps in an empty log. It runs before raft is started on the
+// storage, so nothing else holds the one it replaces.
+func (m *memStorage) ResetLog() error {
+	hs, _, err := m.InitialState()
+	if err != nil {
+		return err
+	}
+	if !raft.IsEmptyHardState(hs) {
+		return errors.New("raftx: refusing to reset a log with a hard state")
+	}
+	m.MemoryStorage = raft.NewMemoryStorage()
+	return nil
 }
 
 func (m *memStorage) SetConfState(cs *raftpb.ConfState) error {
@@ -82,3 +132,18 @@ func (m *memStorage) Applied() uint64 {
 	defer m.mu.Unlock()
 	return m.applied
 }
+
+func (m *memStorage) SnapshotInfo() (uint64, int) {
+	snap, err := m.Snapshot()
+	if err != nil {
+		return 0, 0
+	}
+	return snap.GetMetadata().GetIndex(), len(snap.GetData())
+}
+
+// TruncateUncovered does nothing: nothing truncates a memStorage but its
+// group.
+func (m *memStorage) TruncateUncovered(bool) {}
+
+// PinLog does nothing, as TruncateUncovered.
+func (m *memStorage) PinLog(uint64) {}

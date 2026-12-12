@@ -36,12 +36,6 @@ func (b *builder) planMatch(in Node, m *cypher.Match) (Node, error) {
 	if len(p.Vars) == 0 {
 		return in, nil
 	}
-	if len(p.RelVars) > 0 {
-		// Binding a relationship needs an edge identity in the row, which
-		// the M1 cursor stack does not carry (cursors collapse parallel
-		// edges). Say so rather than binding it to null.
-		return nil, errRelVar(p.RelVars[0])
-	}
 
 	// The predicate set: the clause's WHERE plus every inline `{k: v}` map.
 	// Split into conjuncts once, here, so nothing rewrites the caller's AST.
@@ -72,6 +66,15 @@ func (b *builder) planMatch(in Node, m *cypher.Match) (Node, error) {
 			}
 		}
 		cur = pend.emitReady(cur, bound)
+	}
+
+	// A relationship variable is bound only by an Expand, which walks edge
+	// rows. One that ended up on an intersection leg (or on no leg at all)
+	// has no edge identity in the row; refuse it rather than bind null.
+	for _, rv := range p.RelVars {
+		if !bound[rv] {
+			return nil, errRelVar(rv)
+		}
 	}
 
 	// Cypher's relationship isomorphism: distinct pattern relationships must
@@ -134,6 +137,7 @@ func relsWithVars(p *Pattern) []RelRef {
 			To:    to,
 			Types: e.Types,
 			Both:  e.Dir == cypher.DirBoth,
+			Var:   e.Var,
 		})
 	}
 	return out
@@ -179,7 +183,12 @@ func (b *builder) planComponent(p *Pattern, comp []int, bound map[string]bool,
 			}
 		case len(legs) == 1:
 			cur = &ExpandOp{Input: cur, From: legs[0].Var, To: v,
-				Types: legs[0].Types, Dir: legs[0].Dir}
+				Types: legs[0].Types, Dir: legs[0].Dir, Rel: legs[0].Rel}
+			if r := legs[0].Rel; r != "" {
+				bound[r] = true
+				b.bound[r] = true
+				b.rels[r] = true
+			}
 		default:
 			// Two or more bound neighbours: the intersection of their
 			// adjacency is exactly the conjunction of those relationships.
@@ -270,6 +279,28 @@ func rewrite(n Node, fn func(Node) Node) Node {
 	case *UnwindOp:
 		t.Input = rewrite(t.Input, fn)
 	case *MergeOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *CreateOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *SetOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *RemoveOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *DeleteOp:
+		if t.Input != nil {
+			t.Input = rewrite(t.Input, fn)
+		}
+	case *EagerOp:
+		t.Input = rewrite(t.Input, fn)
+	case *EmptyResultOp:
 		t.Input = rewrite(t.Input, fn)
 	case *ProductOp:
 		t.Left = rewrite(t.Left, fn)
@@ -345,9 +376,9 @@ func legsInto(v string, p *Pattern, bound map[string]bool) []IntersectLeg {
 		from, to := p.Vars[e.From], p.Vars[e.To]
 		switch {
 		case to == v && bound[from]:
-			out = append(out, IntersectLeg{Var: from, Types: e.Types, Dir: e.Dir})
+			out = append(out, IntersectLeg{Var: from, Types: e.Types, Dir: e.Dir, Rel: e.Var})
 		case from == v && bound[to]:
-			out = append(out, IntersectLeg{Var: to, Types: e.Types, Dir: flip(e.Dir)})
+			out = append(out, IntersectLeg{Var: to, Types: e.Types, Dir: flip(e.Dir), Rel: e.Var})
 		}
 	}
 	return out
@@ -424,7 +455,8 @@ func walkExpr(e cypher.Expr, fn func(cypher.Expr)) {
 // errRelVar is the error for a relationship variable. It is its own
 // function so the message stays identical wherever the limitation bites.
 func errRelVar(name string) error {
-	return fmt.Errorf("plan: relationship variable %q is not supported yet: "+
-		"M1 cursors yield neighbours, not edge identities, so %q cannot be bound",
+	return fmt.Errorf("plan: relationship variable %q is not supported here: "+
+		"it closes a cycle or joins two bound variables, which is planned as an "+
+		"intersection of neighbour sets that carries no edge identity, so %q cannot be bound",
 		name, name)
 }

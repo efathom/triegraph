@@ -51,12 +51,12 @@ func (n *Node) LabelVertices(readTs uint64, pid uint32, label uint16) ([]uint64,
 // The stub (tag 0x04) is the only row that says a vertex belongs to a
 // partition at all. A vertex with no properties and none of the tested
 // labels is otherwise indistinguishable from one that was never here.
-func (n *Node) VertexExists(pid uint32, vid uint64) (bool, error) {
+func (n *Node) VertexExists(ts uint64, pid uint32, vid uint64) (bool, error) {
 	if !n.Hosts(pid) {
 		return false, ErrNotHosted
 	}
 	var found bool
-	err := n.Read(pid, func(x *kv.Txn) error {
+	err := n.readAt(ts, pid, func(x *kv.Txn) error {
 		ok, err := x.VertexExists(pid, vid)
 		found = ok
 		return err
@@ -66,7 +66,7 @@ func (n *Node) VertexExists(pid uint32, vid uint64) (bool, error) {
 
 // VertexProp returns a property's stored bytes, still in exec.EncodeValue's
 // encoding. ok is false when the property is unset.
-func (n *Node) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
+func (n *Node) VertexProp(ts uint64, pid uint32, vid uint64, prop uint16) ([]byte, bool, error) {
 	if !n.Hosts(pid) {
 		return nil, false, ErrNotHosted
 	}
@@ -74,7 +74,7 @@ func (n *Node) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, er
 		out []byte
 		ok  bool
 	)
-	err := n.Read(pid, func(x *kv.Txn) error {
+	err := n.readAt(ts, pid, func(x *kv.Txn) error {
 		b, err := x.Get(kv.VertexPropKey(pid, vid, prop))
 		if errors.Is(err, kv.ErrNotFound) {
 			return nil
@@ -92,12 +92,12 @@ func (n *Node) VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, er
 }
 
 // VertexHasLabel is a point lookup in the label index (tag 0x05).
-func (n *Node) VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error) {
+func (n *Node) VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error) {
 	if !n.Hosts(pid) {
 		return false, ErrNotHosted
 	}
 	var has bool
-	err := n.Read(pid, func(x *kv.Txn) error {
+	err := n.readAt(ts, pid, func(x *kv.Txn) error {
 		_, err := x.Get(kv.LabelIndexKey(pid, label, vid))
 		if errors.Is(err, kv.ErrNotFound) {
 			return nil
@@ -109,6 +109,40 @@ func (n *Node) VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error
 		return nil
 	})
 	return has, err
+}
+
+// RowGet reads one raw row of pid as of ts (zero: latest). A write
+// transaction on a node that does not host pid reads through it.
+func (n *Node) RowGet(ts uint64, pid uint32, key []byte) ([]byte, bool, error) {
+	if !n.Hosts(pid) {
+		return nil, false, ErrNotHosted
+	}
+	var (
+		out []byte
+		ok  bool
+	)
+	err := n.readAt(ts, pid, func(x *kv.Txn) error {
+		b, err := x.Get(key)
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		out, ok = append([]byte(nil), b...), true
+		return nil
+	})
+	return out, ok, err
+}
+
+// RowScan calls fn with every raw row of pid under prefix as of ts (zero:
+// latest), in key order, from the first key at or after seek (nil: the
+// prefix's start).
+func (n *Node) RowScan(ts uint64, pid uint32, prefix, seek []byte, fn func(k, v []byte) error) error {
+	if !n.Hosts(pid) {
+		return ErrNotHosted
+	}
+	return n.readAt(ts, pid, func(x *kv.Txn) error { return x.ScanFrom(prefix, seek, fn) })
 }
 
 // Store exposes the data store for read-only use by the query engine.

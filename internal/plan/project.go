@@ -299,6 +299,10 @@ func (b *builder) projection(in Node, items []cypher.ReturnItem, distinct bool,
 		cur = s
 	}
 	if skip != nil || lim != nil {
+		if b.wrote {
+			// A LIMIT drops rows, never the writes that made them.
+			cur = b.eager(cur)
+		}
 		l := &LimitOp{Input: cur, Take: -1}
 		if skip != nil {
 			l.Skip = *skip
@@ -322,6 +326,7 @@ func (b *builder) projection(in Node, items []cypher.ReturnItem, distinct bool,
 // a WITH, only what was projected is in scope.
 func (b *builder) rebind(aliases []string) {
 	b.bound = make(map[string]bool, len(aliases))
+	b.rels = map[string]bool{}
 	for _, a := range aliases {
 		b.bound[a] = true
 	}

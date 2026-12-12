@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"triegraph/internal/pd"
+	"triegraph/internal/raftx"
 )
 
 // removalStrikes is how many consecutive PD checks must agree that this
@@ -20,7 +21,7 @@ const removalStrikes = 2
 // not help: its log does not hold the removal either.
 //
 // checkRemovals closes that gap through PD. Only partitions whose local
-// group has no leader are checked -- a member hears from its leader, a
+// group has no leader (or has stopped) are checked -- a member hears from its leader, a
 // removed node never does -- so a healthy node costs PD nothing. A
 // partition PD's directory places elsewhere (a leader that is not this
 // node, and a membership without it) on removalStrikes consecutive checks
@@ -44,7 +45,7 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 		n.mu.RLock()
 		verdict, strikes := n.pdRemoved[pid], n.pdStrikes[pid]
 		n.mu.RUnlock()
-		lead := g.LeaderID()
+		lead := leaderHeard(g)
 		if lead != 0 && !verdict && strikes == 0 {
 			continue
 		}
@@ -87,6 +88,15 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 	}
 }
 
+// leaderHeard is the leader g hears from, 0 for none. A stopped group hears
+// nobody, though it still remembers whom it last heard -- possibly itself.
+func leaderHeard(g *raftx.Group) uint64 {
+	if g.Err() != nil {
+		return 0
+	}
+	return g.LeaderID()
+}
+
 // withdrawRemoval clears a removal verdict PD's view led to. The ring was
 // dropped meanwhile, so it is reset as lost through L: a subscriber behind
 // that resyncs instead of reading a gap as quiet.
@@ -99,7 +109,7 @@ func (n *Node) withdrawRemoval(pid uint32) {
 	if !was {
 		return
 	}
-	ts, err := n.newestTS(pid)
+	ts, err := n.closedTS(pid)
 	if err != nil {
 		ts = 0
 	}

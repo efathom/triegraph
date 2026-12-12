@@ -15,7 +15,7 @@ import (
 // was supposed to support quietly returns the wrong moment.
 func TestAManagedMultiPartitionClusterRefusesWithoutPD(t *testing.T) {
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.Partitions = map[uint32]Partition{
 			1: {Voters: []uint64{1}},
 			2: {Voters: []uint64{1}},
@@ -35,7 +35,7 @@ func TestAManagedMultiPartitionClusterRefusesWithoutPD(t *testing.T) {
 // One partition has nothing to order against, so it keeps working with no
 // PD. Refusing here would break every single-node deployment.
 func TestASinglePartitionManagedClusterWorksWithoutPD(t *testing.T) {
-	n := newNode(t, func(c *Config) { c.ManagedStore = true })
+	n := newNode(t, func(c *Config) { c.ManagedStore = StoreMode(true) })
 	ctx := context.Background()
 	if err := n.Write(ctx, 1, func(x *kv.Txn) error {
 		return x.Set(kv.VertexPropKey(1, 7, 1), []byte("v"))
@@ -74,7 +74,7 @@ func TestTheFallbackCounterStartsAboveTheStoresExistingVersions(t *testing.T) {
 
 	// The restart.
 	n := newNode(t, func(c *Config) {
-		c.ManagedStore = true
+		c.ManagedStore = StoreMode(true)
 		c.DataDir = dataDir
 	})
 	ts, err := n.commitTS(context.Background(), 1)

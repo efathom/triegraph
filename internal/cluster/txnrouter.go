@@ -52,7 +52,10 @@ type TxnRouter struct {
 	barriers  map[barrierKey]barrierVal
 }
 
-var _ txn.Router = (*TxnRouter)(nil)
+var (
+	_ txn.Router       = (*TxnRouter)(nil)
+	_ txn.DirectRouter = (*TxnRouter)(nil)
+)
 
 // barrierKey identifies one transaction's barrier on one partition.
 type barrierKey struct {
@@ -178,6 +181,15 @@ func (r *TxnRouter) RouteKey(ctx context.Context, key []byte) (uint32, error) {
 	if !ok {
 		return 0, fmt.Errorf("txn: key %x belongs to no vertex, so it cannot be routed", key)
 	}
+	if r.PD == nil {
+		// No directory. A node without PD runs one partition (a second
+		// would have no timestamps that order across them), so that is
+		// where every key lives.
+		if pids := r.Node.Partitions(); len(pids) == 1 {
+			return pids[0], nil
+		}
+		return 0, fmt.Errorf("txn: key %x cannot be routed: no PD directory on a node hosting several partitions", key)
+	}
 	d, err := r.PD.Directory(ctx)
 	if err != nil {
 		return 0, err
@@ -209,7 +221,7 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 		// propose on and no raft message to forward. Ask a holder, whose
 		// group does the replication. This is the txn-forwarding RPC the
 		// status register carried as open debt.
-		return r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
+		err := r.forward(ctx, pid, func(ctx context.Context, p *rpc.Peer) (bool, error) {
 			res, err := p.TxnSteps().Step(ctx, &rpc.TxnStepRequest{Cmd: c})
 			if err != nil {
 				// A transport error may have hidden an apply; every step
@@ -220,6 +232,10 @@ func (r *TxnRouter) writeTxn(ctx context.Context, pid uint32, c *rpc.TxnCommand)
 			stepErr := stepError(res)
 			return errors.Is(stepErr, ErrNotHosted), stepErr
 		})
+		if errors.Is(err, txn.ErrMoved) {
+			r.invalidateRoute(pid) // as below: the route sent it there
+		}
+		return err
 	}
 	err := r.Node.WriteTxn(ctx, pid, c)
 	if err != nil && pd.IsStaleRoute(err) {
@@ -296,7 +312,7 @@ func (r *TxnRouter) forward(ctx context.Context, pid uint32,
 			last = err
 			continue
 		}
-		retry, err := call(ctx, peer)
+		retry, err := callPeer(ctx, peer, call)
 		if err == nil {
 			return nil
 		}
@@ -309,6 +325,20 @@ func (r *TxnRouter) forward(ctx context.Context, pid uint32,
 		return r.notHostedError(ctx, pid)
 	}
 	return fmt.Errorf("%w: partition %d: %w", ErrNotHosted, pid, last)
+}
+
+// callPeer makes one forwarded call. The server refuses a unary call
+// without a deadline (spec §11.4), and a transaction's context often has
+// none -- a Bolt session's never does -- so one without gets rpc.MaxDeadline,
+// the most the server allows a call. A deadline the caller set is kept.
+func callPeer(ctx context.Context, p *rpc.Peer,
+	call func(ctx context.Context, p *rpc.Peer) (bool, error)) (bool, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, rpc.MaxDeadline)
+		defer cancel()
+	}
+	return call(ctx, p)
 }
 
 // stepError reconstructs the step's error from the wire. The classes are
@@ -326,6 +356,12 @@ func stepError(res *rpc.TxnStepResponse) error {
 		return fmt.Errorf("%w: %s", txn.ErrMoved, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_NOT_HOSTED:
 		return fmt.Errorf("%w: %s", ErrNotHosted, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_NO_LOCK:
+		return fmt.Errorf("%w: %s", txn.ErrNoLock, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_TOO_LARGE:
+		return fmt.Errorf("%w: %s", txn.ErrTxnTooLarge, res.GetError())
+	case rpc.TxnStepResult_TXN_STEP_RESULT_MALFORMED:
+		return fmt.Errorf("%w: %s", txn.ErrMalformedCommand, res.GetError())
 	case rpc.TxnStepResult_TXN_STEP_RESULT_LOCKED:
 		l, err := txn.DecodeLock(res.GetLock())
 		if err != nil {
@@ -458,30 +494,9 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 		return txn.StatusPending, err
 	}
 
-	var (
-		st       txn.Status
-		commitTS uint64
-	)
-	if !r.Node.Hosts(primaryPID) {
-		st, commitTS, err = r.forwardCheckPrimary(ctx, primaryPID, l, nowMillis)
-		if err != nil {
-			return txn.StatusPending, err
-		}
-	} else {
-		if err := r.writeTxn(ctx, primaryPID,
-			txn.CheckPrimaryCommand(primaryPID, l.Primary, l.StartTS, nowMillis)); err != nil {
-			return txn.StatusPending, err
-		}
-		var serr error
-		if err := r.Node.Read(primaryPID, func(x *kv.Txn) error {
-			st, commitTS, serr = txn.PrimaryStatus(x, primaryPID, l.Primary, l.StartTS)
-			return nil
-		}); err != nil {
-			return txn.StatusPending, err
-		}
-		if serr != nil {
-			return txn.StatusPending, serr
-		}
+	st, commitTS, err := r.checkPrimary(ctx, primaryPID, l, nowMillis)
+	if err != nil {
+		return txn.StatusPending, err
 	}
 	if st == txn.StatusPending {
 		return st, nil
@@ -492,6 +507,79 @@ func (r *TxnRouter) Resolve(ctx context.Context, key []byte, l txn.Lock, nowMill
 		return st, err
 	}
 	return st, r.writeTxn(ctx, pid, txn.ResolveCommand(pid, key, l.StartTS, st, commitTS))
+}
+
+// checkPrimary applies a CHECK_PRIMARY on the primary's partition and reads
+// the decision back on the node that applied it. See Resolve.
+func (r *TxnRouter) checkPrimary(ctx context.Context, pid uint32, l txn.Lock, nowMillis uint64) (txn.Status, uint64, error) {
+	if !r.Node.Hosts(pid) {
+		return r.forwardCheckPrimary(ctx, pid, l, nowMillis)
+	}
+	if err := r.writeTxn(ctx, pid,
+		txn.CheckPrimaryCommand(pid, l.Primary, l.StartTS, nowMillis)); err != nil {
+		return txn.StatusPending, 0, err
+	}
+	st, commitTS, err := r.Node.primaryStatus(pid, l.Primary, l.StartTS)
+	if errors.Is(err, txn.ErrMoved) {
+		r.invalidateRoute(pid)
+	}
+	return st, commitTS, err
+}
+
+// primaryStatus reads a transaction's decision from this replica's copy of
+// its primary's partition, after a CHECK_PRIMARY applied here.
+//
+// The command checked that the partition owned the primary, but this is a
+// second step, and a split or a merge may have applied between the two:
+// the record is then gone from here, which reads as "rolled back" and is
+// no decision at all. So ownership is checked again, in the same read
+// transaction as the record: a split narrows the range in a batch of its
+// own before it drops the rows, so a read that misses the record sees the
+// range without it. A merge's donor keeps its rows until it retires, which
+// stops its group first; the hosting check after the read is for that.
+func (n *Node) primaryStatus(pid uint32, primary []byte, startTS uint64) (txn.Status, uint64, error) {
+	var (
+		st       txn.Status
+		commitTS uint64
+	)
+	if err := n.Read(pid, func(x *kv.Txn) error {
+		if vid, ok := kv.OwnerVID(primary); ok {
+			r, _, err := readRange(x, pid)
+			if err != nil {
+				return err
+			}
+			if !r.Contains(vid) {
+				return movedErr(pid, fmt.Sprintf("vertex %d is outside its range [%d,%d)", vid, r.Lo, r.Hi))
+			}
+		}
+		var err error
+		st, commitTS, err = txn.PrimaryStatus(x, pid, primary, startTS)
+		return err
+	}); err != nil {
+		return txn.StatusPending, 0, err
+	}
+	if !n.Hosts(pid) {
+		return txn.StatusPending, 0, fmt.Errorf("%w: %d", ErrNotHosted, pid)
+	}
+	return st, commitTS, nil
+}
+
+// Status reads a transaction's decision from its primary, deciding nothing:
+// committed (with its commit timestamp), rolled back, or pending while the
+// primary's lock is held.
+//
+// It is a CHECK_PRIMARY at time zero, at which no lock has expired, so the
+// command writes nothing; it is replicated only so that the read-back sees
+// every decision the primary's partition had recorded when it was issued.
+// A direct lock's expiry is judged by the resolver (Node.Settle), which
+// then rolls back with a direct step: CHECK_PRIMARY's own rollback is the
+// Percolator one.
+func (r *TxnRouter) Status(ctx context.Context, primary []byte, startTS uint64) (txn.Status, uint64, error) {
+	pid, err := r.RouteKey(ctx, primary)
+	if err != nil {
+		return txn.StatusPending, 0, err
+	}
+	return r.checkPrimary(ctx, pid, txn.Lock{Primary: primary, StartTS: startTS}, 0)
 }
 
 func (r *TxnRouter) Get(ctx context.Context, key []byte, readTS uint64) ([]byte, bool, error) {
@@ -570,4 +658,26 @@ func (r *TxnRouter) readLocal(ctx context.Context, pid uint32, key []byte, readT
 		return nil, false, err
 	}
 	return val, found, gerr
+}
+
+// DirectPrewrite stages a direct-mode transaction's mutations on one
+// partition, validating reads without locking them and storing the
+// partition's counter deltas with one of its locks. See txn.DirectPrewrite.
+func (r *TxnRouter) DirectPrewrite(ctx context.Context, pid uint32, muts []txn.Mutation, reads [][]byte,
+	vertices []kv.VertexRead, counters []txn.CounterDelta, carried []kv.Op, primary []byte, startTS, ttl uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectPrewriteCommand(pid, muts, reads, vertices, counters, carried, primary, startTS, ttl))
+}
+
+// DirectCommit commits a direct-mode transaction's locks on one partition:
+// its rows land at commitTS, its stored counter deltas and the lock removal
+// at the command's store timestamp. primary marks the partition holding the
+// primary key, whose commit decides the transaction.
+func (r *TxnRouter) DirectCommit(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS, commitTS uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectCommitCommand(pid, keys, primary, startTS, commitTS))
+}
+
+// DirectRollback aborts a direct-mode transaction's locks on one partition;
+// with primary set it also records the rollback that makes the abort final.
+func (r *TxnRouter) DirectRollback(ctx context.Context, pid uint32, keys [][]byte, primary bool, startTS uint64) error {
+	return r.writeTxn(ctx, pid, txn.DirectRollbackCommand(pid, keys, primary, startTS))
 }

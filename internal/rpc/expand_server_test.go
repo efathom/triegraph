@@ -3,6 +3,8 @@ package rpc
 import (
 	"context"
 	"errors"
+	"sort"
+	"strings"
 	"testing"
 
 	"triegraph/internal/index"
@@ -17,6 +19,7 @@ type fakeLocal struct {
 	labels   []uint64
 	counters map[uint16]uint64 // label counts, for PartitionStats
 	vertices uint64
+	rows     map[string][]byte
 	err      error
 }
 
@@ -30,11 +33,43 @@ func (f *fakeLocal) PartitionCounters(uint32) (labels, etypes, outSrc, inSrc map
 
 // No expansion test exercises metadata, so these are zero-value stubs that
 // exist only to satisfy LocalStore.
-func (f *fakeLocal) VertexExists(uint32, uint64) (bool, error) { return false, nil }
-func (f *fakeLocal) VertexProp(uint32, uint64, uint16) ([]byte, bool, error) {
+func (*fakeLocal) Settle(context.Context, uint32, uint64) error { return nil }
+
+func (f *fakeLocal) VertexExists(uint64, uint32, uint64) (bool, error) { return false, nil }
+func (f *fakeLocal) VertexProp(uint64, uint32, uint64, uint16) ([]byte, bool, error) {
 	return nil, false, nil
 }
-func (f *fakeLocal) VertexHasLabel(uint32, uint64, uint16) (bool, error) { return false, nil }
+func (f *fakeLocal) VertexHasLabel(uint64, uint32, uint64, uint16) (bool, error) {
+	return false, nil
+}
+
+// rows backs RowGet and RowScan: raw rows, read in key order.
+func (f *fakeLocal) RowGet(_ uint64, _ uint32, key []byte) ([]byte, bool, error) {
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	v, ok := f.rows[string(key)]
+	return v, ok, nil
+}
+
+func (f *fakeLocal) RowScan(_ uint64, _ uint32, prefix, seek []byte, fn func(k, v []byte) error) error {
+	if f.err != nil {
+		return f.err
+	}
+	keys := make([]string, 0, len(f.rows))
+	for k := range f.rows {
+		if strings.HasPrefix(k, string(prefix)) && k >= string(seek) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := fn([]byte(k), f.rows[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func (f *fakeLocal) LabelVertices(_ uint64, _ uint32, _ uint16) ([]uint64, error) {
 	if f.err != nil {

@@ -122,6 +122,15 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// applying it.
 		return n.recordApplied(pid, index, c.GetStoreTs())
 	}
+	// A lock on a row that would move is refused, not moved: the lock
+	// names its row under this partition's key, and a commit re-routed to
+	// the child would land the row there. The index is derived from the
+	// log, so every replica refuses alike. (Once claimed, the split was
+	// accepted and must finish.)
+	if !claimed && n.locks.inRange(pid, splitAt, r.Hi) {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), fmt.Errorf(
+			"%w: partition %d, splitting at %d", ErrLocksHeld, pid, splitAt))
+	}
 
 	// STEP 1: the new partition's rows and its range record, in one batch.
 	// Skipped when the record exists: the rows went in with it, and
@@ -149,6 +158,16 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// The child's applied index is zero -- its own log has applied
 		// nothing -- and its L is the split's timestamp (zero on an
 		// unmanaged store).
+		// Its ids count on from its parent's, which may have issued some
+		// of the range that moves.
+		next, err := n.nextFreeID(pid, r)
+		if err != nil {
+			return err
+		}
+		idBase, err := n.idBaseOp(newPID, pastVertices(max(next, splitAt), moved))
+		if err != nil {
+			return err
+		}
 		childL := c.GetStoreTs()
 		if !n.data.Managed() {
 			childL = 0
@@ -160,12 +179,18 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
+			idBase,
 		}, n.carriedOps(newPID, c.GetNames())...)); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
 		// A catalog handle opened before the names landed has not seen them.
 		if err := catalog.Refresh(n.data, newPID); err != nil {
 			return fmt.Errorf("cluster: split %d: reload catalog: %w", pid, err)
+		}
+		// The moved rows include the locks on them, which hold the child's
+		// L back from the moment it has one.
+		if err := n.rebuildLocks(newPID); err != nil {
+			return err
 		}
 		n.setNewestTS(newPID, childL)
 		// The child is reported here, after its L is set. The parent is
@@ -208,6 +233,11 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 	// an older timestamp.
 	if err := n.data.DeleteRange(pid, splitAt, oldHi, c.GetStoreTs()); err != nil {
 		return fmt.Errorf("cluster: split %d: drop moved range: %w", pid, err)
+	}
+	// The moved locks went with their rows, and no longer hold the
+	// parent's L back.
+	if err := n.rebuildLocks(pid); err != nil {
+		return err
 	}
 	log.Printf("cluster: node %d: partition %d split at %d; partition %d holds [%d,%d)",
 		n.cfg.NodeID, pid, splitAt, newPID, splitAt, oldHi)
@@ -256,13 +286,19 @@ func (n *Node) Partitions() []uint32 {
 // would silently drop half its data on restart. Voters are inherited from
 // the configured partitions, which is correct while split keeps the same
 // voters; Move is what changes them.
-func (n *Node) discoverPartitions() (map[uint32][]uint64, error) {
+//
+// torn are partitions hosted here whose rows, the range record among them,
+// an interrupted snapshot install left incomplete; see recoverInstalls.
+func (n *Node) discoverPartitions(torn []uint32) (map[uint32][]uint64, error) {
 	out := map[uint32][]uint64{}
 	var voters []uint64
 	for _, p := range n.cfg.Partitions {
 		if len(p.Voters) > len(voters) {
 			voters = p.Voters
 		}
+	}
+	for _, pid := range torn {
+		out[pid] = voters
 	}
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(nil, func(k, _ []byte) error {

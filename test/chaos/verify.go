@@ -27,6 +27,17 @@ type Digest struct {
 	Sum     string
 }
 
+// openStore opens a stopped node's data directory in the mode its marker
+// records: the Cypher bank's stores are managed, the Percolator bank's are
+// not, and Badger must be told which.
+func openStore(dir string) (*kv.Store, error) {
+	_, managed, err := kv.StoredMode(dir)
+	if err != nil {
+		return nil, err
+	}
+	return kv.Open(kv.Options{Dir: dir, Managed: managed})
+}
+
 // appliedIndex reads the Raft index this partition's data reflects.
 //
 // Absent means nothing has applied yet, which is 0 rather than an error — a
@@ -52,7 +63,7 @@ func appliedIndex(x *kv.Txn, pid uint32) (uint64, error) {
 // Opening it at all is half the test: a store that cannot be reopened after
 // a SIGKILL is itself the failure this harness exists to find.
 func StoreDigest(dir string, pid uint32) (Digest, error) {
-	s, err := kv.Open(kv.Options{Dir: dir})
+	s, err := openStore(dir)
 	if err != nil {
 		return Digest{}, fmt.Errorf("chaos: reopen %s: %w", dir, err)
 	}
@@ -95,7 +106,7 @@ func StoreDigest(dir string, pid uint32) (Digest, error) {
 // possibly gone; digesting a fixed id would compare the wrong thing or
 // nothing.
 func StoreDigests(dir string) (map[uint32]Digest, error) {
-	s, err := kv.Open(kv.Options{Dir: dir})
+	s, err := openStore(dir)
 	if err != nil {
 		return nil, fmt.Errorf("chaos: reopen %s: %w", dir, err)
 	}
@@ -316,7 +327,7 @@ func (k KeyState) VisibleAt(readTS uint64) (int64, Visibility) {
 // this can only be called after the cluster is down — which is also when the
 // replica digests are taken.
 func DumpKey(dir string, pid uint32, key []byte, max int) (KeyState, error) {
-	s, err := kv.Open(kv.Options{Dir: dir})
+	s, err := openStore(dir)
 	if err != nil {
 		return KeyState{}, fmt.Errorf("chaos: reopen %s: %w", dir, err)
 	}

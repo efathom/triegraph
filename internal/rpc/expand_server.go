@@ -2,7 +2,10 @@ package rpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -31,17 +34,77 @@ type LocalStore interface {
 	LabelVertices(readTs uint64, pid uint32, label uint16) ([]uint64, error)
 	// VertexExists reports whether the vertex stub (tag 0x04) is here. It
 	// is the only row that says a vertex belongs to this partition at all.
-	VertexExists(pid uint32, vid uint64) (bool, error)
+	//
+	// The three metadata reads below are as of ts; zero means latest.
+	VertexExists(ts uint64, pid uint32, vid uint64) (bool, error)
 	// VertexProp returns a property's stored bytes, still in
 	// exec.EncodeValue's encoding. ok is false when it is unset.
-	VertexProp(pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
+	VertexProp(ts uint64, pid uint32, vid uint64, prop uint16) ([]byte, bool, error)
 	// VertexHasLabel is a point lookup in the label index (tag 0x05).
-	VertexHasLabel(pid uint32, vid uint64, label uint16) (bool, error)
+	VertexHasLabel(ts uint64, pid uint32, vid uint64, label uint16) (bool, error)
 	// PartitionCounters reads one partition's cardinality counters for the
 	// cost model. The four maps are label id, edge-type id, out-source and
 	// in-source counts; the scalar is the vertex population.
 	PartitionCounters(pid uint32) (labels, etypes, outSrc, inSrc map[uint16]uint64,
 		vertices uint64, err error)
+	// Settle returns once a read of pid at ts here is final: nothing
+	// stamped at or below ts can still apply, and no transaction that
+	// could commit at or below ts still holds a lock. It is the read gate
+	// every timestamped request passes before reading; see
+	// cluster.Node.Settle.
+	Settle(ctx context.Context, pid uint32, ts uint64) error
+	// RowGet reads one raw row of pid as of ts; ok is false when absent.
+	RowGet(ts uint64, pid uint32, key []byte) ([]byte, bool, error)
+	// RowScan calls fn with every raw row of pid under prefix as of ts, in
+	// key order, from the first key at or after seek (nil: the prefix's
+	// start).
+	RowScan(ts uint64, pid uint32, prefix, seek []byte, fn func(k, v []byte) error) error
+}
+
+// ReadGateTimeout bounds one partition's read gate: how long a read waits
+// for the partition to settle at its timestamp.
+//
+// A live transaction's lock holds a partition back for up to its TTL (ten
+// seconds by default), after which the waiting reader resolves it. Two and
+// a half TTLs leaves room for that and for the resolution itself; a wait
+// longer than that is a partition that cannot resolve (no quorum on it or
+// on the transaction's primary), and the reader is told so -- retryably --
+// rather than left waiting on a context that, for a Bolt session, never
+// ends. Below MaxDeadline, the longest a unary RPC may run, so a remote
+// read gate answers with its own error before the call's deadline does.
+const ReadGateTimeout = 25 * time.Second
+
+// ErrReadGateTimeout is a read that waited past ReadGateTimeout for its
+// partition to settle. The read can be retried: the lock that held it
+// back is resolved or expires.
+var ErrReadGateTimeout = errors.New("read gate: the partition did not settle in time; a transaction's lock is holding it back; retry")
+
+// settle passes pid's read gate at ts, server side: the querying node does
+// not host pid and cannot settle it. Zero (unmanaged, or latest) settles
+// nothing.
+//
+// Bounded by ReadGateTimeout, or the call's own deadline if that comes
+// first. The status code says what a caller may do: a timeout is
+// DeadlineExceeded and carries ReadGateReason, which FromWire turns back
+// into ErrReadGateTimeout on the calling node; anything else is Unavailable --
+// either way retryable, and never Internal, which would read as a broken
+// store.
+func (s *ExpansionService) settle(ctx context.Context, pid uint32, ts uint64) error {
+	if ts == 0 {
+		return nil
+	}
+	gctx, cancel := context.WithTimeout(ctx, ReadGateTimeout)
+	defer cancel()
+	err := s.local.Settle(gctx, pid, ts)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return readGateStatus(fmt.Sprintf("rpc: partition %d at %d: %v: %v",
+			pid, ts, ErrReadGateTimeout, err))
+	default:
+		return status.Errorf(codes.Unavailable, "rpc: settle partition %d at %d: %v", pid, ts, err)
+	}
 }
 
 // ExpansionService answers adjacency requests from remote queries
@@ -70,6 +133,9 @@ func (s *ExpansionService) ExpandBatch(ctx context.Context, req *ExpandBatchRequ
 	limit := int(req.GetLimitPerVertex())
 	if limit <= 0 || limit > MaxNeighboursPerVertex {
 		limit = MaxNeighboursPerVertex
+	}
+	if err := s.settle(ctx, req.GetPid(), req.GetReadTs()); err != nil {
+		return nil, err
 	}
 
 	out := &ExpandBatchResponse{Expansions: make([]*VertexExpansion, 0, len(req.GetVids()))}
@@ -159,7 +225,7 @@ func (s *ExpansionService) Expand(stream Expansion_ExpandServer) error {
 				return status.Error(codes.InvalidArgument,
 					"rpc: a cursor stream may be opened once")
 			}
-			cur, err = s.openCursor(r.Open)
+			cur, err = s.openCursor(stream.Context(), r.Open)
 			if err != nil {
 				return err
 			}
@@ -196,14 +262,20 @@ func (s *ExpansionService) Expand(stream Expansion_ExpandServer) error {
 	}
 }
 
-func (s *ExpansionService) openCursor(o *OpenCursor) (index.Cursor, error) {
+func (s *ExpansionService) openCursor(ctx context.Context, o *OpenCursor) (index.Cursor, error) {
 	if len(o.GetEtypes()) == 0 {
 		return nil, status.Error(codes.InvalidArgument,
 			"rpc: expansion needs at least one edge type")
 	}
+	if err := s.settle(ctx, o.GetPid(), o.GetReadTs()); err != nil {
+		return nil, err
+	}
 	cs := make([]index.Cursor, 0, len(o.GetEtypes()))
 	for _, et := range o.GetEtypes() {
-		c, err := s.local.AdjCursor(0, o.GetPid(), o.GetVid(), uint16(et), o.GetOut())
+		// At the caller's read timestamp, like ExpandBatch: a cursor read at
+		// latest would let one hop of a traversal see a different moment
+		// from the rest.
+		c, err := s.local.AdjCursor(o.GetReadTs(), o.GetPid(), o.GetVid(), uint16(et), o.GetOut())
 		if err != nil {
 			index.CloseAll(cs)
 			return nil, status.Errorf(codes.Internal, "rpc: open cursor: %v", err)
@@ -223,6 +295,9 @@ func (s *ExpansionService) ScanLabel(ctx context.Context, req *ScanLabelRequest)
 	if req.GetLabel() == 0 {
 		return nil, status.Error(codes.InvalidArgument,
 			"rpc: a scan needs a label; an unlabelled scan has no index to drive it")
+	}
+	if err := s.settle(ctx, req.GetPid(), req.GetReadTs()); err != nil {
+		return nil, err
 	}
 	vids, err := s.local.LabelVertices(req.GetReadTs(), req.GetPid(), uint16(req.GetLabel()))
 	if err != nil {

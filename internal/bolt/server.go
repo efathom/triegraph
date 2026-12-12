@@ -54,9 +54,31 @@ type Result interface {
 	Close()
 }
 
-// Executor compiles and runs a Cypher string. The coordinator implements it.
+// Executor compiles and runs Cypher. The single-node and cluster engines
+// implement it.
 type Executor interface {
+	// Run executes one read-only statement outside any transaction; it is
+	// for callers other than a Bolt session.
 	Run(ctx context.Context, query string, params map[string]any) (Result, error)
+	// Begin opens a transaction. A read-only one refuses every write.
+	Begin(ctx context.Context, readOnly bool) (Tx, error)
+}
+
+// Tx is one transaction: every statement Run in it reads one snapshot
+// with the transaction's own earlier writes laid over it, and Commit
+// lands all of its writes or none.
+//
+// The transaction owns the results it returns: Commit drains a result
+// nobody finished reading (its writes are the transaction's) and closes
+// it, and Rollback closes it.
+type Tx interface {
+	Run(ctx context.Context, query string, params map[string]any) (Result, error)
+	// Commit lands the transaction, returning once it is durably decided,
+	// with a bookmark naming the commit.
+	Commit(ctx context.Context) (bookmark string, err error)
+	// Rollback abandons the transaction. Rolling back a finished one is a
+	// no-op.
+	Rollback(ctx context.Context) error
 }
 
 type Server struct {

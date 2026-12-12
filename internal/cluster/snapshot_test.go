@@ -3,10 +3,13 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 )
 
 // dumpPartition returns every key/value under a partition, for comparing two
@@ -161,5 +164,32 @@ func TestGroupSnapshotsAndCompactsAutomatically(t *testing.T) {
 	}
 	if len(snap.GetData()) == 0 {
 		t.Error("the snapshot carries no state-machine payload")
+	}
+}
+
+// A dump over the limit stops with ErrSnapshotTooLarge; one at it is whole.
+func TestGenerateSnapshotStopsAtTheLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	limit := 0
+	n := newNode(t, func(c *Config) { c.MaxSnapshotBytes = limit })
+	for i := 0; i < 200; i++ {
+		key := kv.DataKey(1, fmt.Appendf(nil, "row-%d", i), 1)
+		if err := n.Write(ctx, 1, func(x *kv.Txn) error { return x.Set(key, []byte("value")) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, data, err := n.GenerateSnapshot(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := len(data)
+	n.cfg.MaxSnapshotBytes = size
+	if _, data, err := n.GenerateSnapshot(1); err != nil || len(data) != size {
+		t.Errorf("a %d-byte dump at a %d-byte limit gave %d bytes, %v", size, size, len(data), err)
+	}
+	n.cfg.MaxSnapshotBytes = size - 1
+	if _, data, err := n.GenerateSnapshot(1); !errors.Is(err, raftx.ErrSnapshotTooLarge) || data != nil {
+		t.Errorf("a %d-byte dump over a %d-byte limit gave %d bytes, %v", size, size-1, len(data), err)
 	}
 }

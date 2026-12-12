@@ -3,8 +3,6 @@ package kv
 import (
 	"encoding/binary"
 	"errors"
-
-	"github.com/dgraph-io/badger/v4"
 )
 
 // errShortLabelKey is a label-index row too short to hold a vid.
@@ -25,8 +23,12 @@ var errShortLabelKey = errors.New("kv: label index key is too short to carry a v
 // self-opened transaction would read a snapshot taken at a different moment.
 // The caller closes the cursor before the transaction it came from.
 type LabelCursor struct {
-	it     *badger.Iterator
+	// it walks the index merged with the transaction's overlay, if any.
+	it     *mergeIter
 	prefix []byte
+	// vidAt is where the vid sits in a row's key: after the label for the
+	// label index, straight after the header for the vertex stubs.
+	vidAt  int
 	closed bool
 	// err is the sticky failure reported by Err. Badger surfaces read
 	// errors at iterator creation rather than mid-scan, so what remains
@@ -42,11 +44,21 @@ type LabelCursor struct {
 // order IS vid order within one label — no sort, and Seek is a real seek.
 func (x *Txn) LabelCursor(pid uint32, label uint16) *LabelCursor {
 	prefix := LabelIndexPrefix(pid, label)
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	opts.PrefetchValues = false // label-index rows carry no value
-	c := &LabelCursor{it: x.t.NewIterator(opts), prefix: prefix}
-	c.it.Rewind()
+	// Label-index rows carry no value: no prefetch.
+	c := &LabelCursor{it: newMergeIter(x.t, prefix, false, x.overlay), prefix: prefix, vidAt: HdrLen + 2}
+	c.it.seek(nil)
+	return c
+}
+
+// VertexCursor opens a cursor over every vertex of the partition,
+// ascending: the vertex stubs (tag 0x04). It is the scan behind an anchor
+// with no label, and the same cursor type as a label scan, so everything
+// that streams a label streams this.
+func (x *Txn) VertexCursor(pid uint32) *LabelCursor {
+	prefix := PartitionTagPrefix(pid, TagVertexStub)
+	// Stubs carry no value: no prefetch.
+	c := &LabelCursor{it: newMergeIter(x.t, prefix, false, x.overlay), prefix: prefix, vidAt: HdrLen}
+	c.it.seek(nil)
 	return c
 }
 
@@ -54,7 +66,7 @@ func (c *LabelCursor) AtEnd() bool {
 	if c.closed || c.err != nil {
 		return true
 	}
-	return !c.it.ValidForPrefix(c.prefix)
+	return !c.it.valid
 }
 
 // Key returns the current vid. Valid only when !AtEnd().
@@ -62,22 +74,22 @@ func (c *LabelCursor) Key() uint64 {
 	if c.AtEnd() {
 		return 0
 	}
-	k := c.it.Item().Key()
-	if len(k) < HdrLen+2+8 {
+	k := c.it.key()
+	if len(k) < c.vidAt+8 {
 		// A key too short to carry a vid is corruption. Recording it rather
 		// than slicing past the end is what keeps a damaged index from
 		// reading back as an empty label.
 		c.err = errShortLabelKey
 		return 0
 	}
-	return binary.BigEndian.Uint64(k[HdrLen+2:])
+	return binary.BigEndian.Uint64(k[c.vidAt:])
 }
 
 func (c *LabelCursor) Next() bool {
 	if c.AtEnd() {
 		return false
 	}
-	c.it.Next()
+	c.it.next()
 	return !c.AtEnd()
 }
 
@@ -89,10 +101,10 @@ func (c *LabelCursor) Seek(target uint64) {
 	// The seek key is the full (pid, label, vid) tuple, not a bare vid:
 	// prefix and target share one key space, and seeking a bare vid would
 	// land in another partition's or another label's range.
-	seek := make([]byte, len(c.prefix)+8)
+	seek := make([]byte, c.vidAt+8)
 	copy(seek, c.prefix)
-	binary.BigEndian.PutUint64(seek[len(c.prefix):], target)
-	c.it.Seek(seek)
+	binary.BigEndian.PutUint64(seek[c.vidAt:], target)
+	c.it.seek(seek)
 }
 
 func (c *LabelCursor) Err() error { return c.err }
@@ -105,5 +117,5 @@ func (c *LabelCursor) Close() {
 		return
 	}
 	c.closed = true
-	c.it.Close()
+	c.it.close()
 }

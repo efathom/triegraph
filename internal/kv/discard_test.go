@@ -2,6 +2,8 @@ package kv
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -75,5 +77,106 @@ func TestReadingBelowTheDiscardTimestampIsRefused(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Errorf("reading above the discard timestamp failed: %v", err)
+	}
+}
+
+// The discard timestamp only moves forward. Lowering it would declare
+// readable a snapshot whose versions compaction may already have
+// reclaimed, and concurrent callers that each computed their own value
+// must not leave it at the smaller one.
+func TestTheDiscardTimestampNeverGoesBack(t *testing.T) {
+	s, err := Open(Options{InMemory: true, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	s.SetDiscardBelow(100)
+	s.SetDiscardBelow(40)
+	if got := s.DiscardBelow(); got != 100 {
+		t.Fatalf("discard = %d after a lower value, want it to stay at 100", got)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	watched := make(chan error, 1)
+	go func() {
+		last := s.DiscardBelow()
+		for {
+			select {
+			case <-stop:
+				watched <- nil
+				return
+			default:
+			}
+			if now := s.DiscardBelow(); now < last {
+				watched <- fmt.Errorf("discard went back from %d to %d", last, now)
+				return
+			} else {
+				last = now
+			}
+		}
+	}()
+	for i := range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 50 {
+				s.SetDiscardBelow(uint64(100 + (i*37+j*11)%500))
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	if err := <-watched; err != nil {
+		t.Fatal(err)
+	}
+	var want uint64
+	for i := range 64 {
+		for j := range 50 {
+			want = max(want, uint64(100+(i*37+j*11)%500))
+		}
+	}
+	if got := s.DiscardBelow(); got != want {
+		t.Errorf("discard = %d after concurrent callers, want the largest, %d", got, want)
+	}
+}
+
+// A replicated write can land at a version below the discard timestamp: a
+// direct commit at its commitTS, a moved or installed row at the version
+// it had, a replica replaying its log. None of them may take the process
+// down. (Badger's conflict bookkeeping asserts every commit is at or above
+// the discard; a managed store does no conflict detection of its own.)
+func TestWritesBelowTheDiscardTimestampLand(t *testing.T) {
+	s, err := Open(Options{InMemory: true, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.ApplyOpsAt(200, []Op{{Key: []byte("a"), Val: []byte("a")}}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetDiscardBelow(100)
+
+	if err := s.ApplyOpsAt(50, []Op{{Key: []byte("b"), Val: []byte("b")}}); err != nil {
+		t.Fatalf("ApplyOpsAt below the discard: %v", err)
+	}
+	if err := s.ApplyVersionedOps([]Op{{Key: []byte("c"), Val: []byte("c"), Version: 50},
+		{Key: []byte("d"), Val: []byte("d"), Version: 150}}); err != nil {
+		t.Fatalf("ApplyVersionedOps: %v", err)
+	}
+	if err := s.ApplyOpsVersionsFirst(300, []Op{{Key: []byte("e"), Val: []byte("e"), Version: 60},
+		{Key: []byte("f"), Val: []byte("f")}}); err != nil {
+		t.Fatalf("ApplyOpsVersionsFirst: %v", err)
+	}
+	if err := s.ViewAt(300, func(x *Txn) error {
+		for _, k := range []string{"a", "b", "c", "d", "e", "f"} {
+			if _, err := x.Get([]byte(k)); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

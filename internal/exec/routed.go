@@ -57,6 +57,22 @@ type VertexScanner interface {
 	ScanLabel(label uint16) ([]uint64, error)
 }
 
+// unaryCallCtx is the context one unary expansion RPC runs under: the
+// query's, with a deadline of rpc.MaxDeadline added when it has none.
+//
+// The expansion server refuses a unary call without a deadline (spec
+// §11.4), and a query's context often has none -- a Bolt session's never
+// does -- so without this every remote scan, batch expansion and metadata
+// fetch of such a query fails. MaxDeadline is also the most the server
+// allows a call, and it leaves the server's read gate (rpc.ReadGateTimeout,
+// shorter) room to answer with its own error first.
+func unaryCallCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, rpc.MaxDeadline)
+}
+
 // LocalLabels reads a label's vertices from a partition this node serves.
 type LocalLabels interface {
 	LabelVertices(pid uint32, label uint16) ([]uint64, error)
@@ -74,6 +90,9 @@ type RoutedScanner struct {
 	loc   Locator
 	dial  Dialer
 	local LocalLabels
+	// readTS is the timestamp remote partitions are scanned at. See
+	// SetReadTS.
+	readTS uint64
 }
 
 var _ VertexScanner = (*RoutedScanner)(nil)
@@ -81,6 +100,11 @@ var _ VertexScanner = (*RoutedScanner)(nil)
 func NewRoutedScanner(ctx context.Context, loc Locator, dial Dialer, local LocalLabels) *RoutedScanner {
 	return &RoutedScanner{ctx: ctx, loc: loc, dial: dial, local: local}
 }
+
+// SetReadTS fixes the timestamp every remote partition is scanned at, and
+// settled at first by the node serving it. Zero is latest. The local
+// partitions are LocalLabels' to read at the same one.
+func (r *RoutedScanner) SetReadTS(ts uint64) { r.readTS = ts }
 
 func (r *RoutedScanner) ScanLabel(label uint16) ([]uint64, error) {
 	parts := r.loc.Partitions()
@@ -126,7 +150,9 @@ func (r *RoutedScanner) scanOne(l Location, label uint16) ([]uint64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("exec: reach node %d: %w", l.Node, err)
 	}
-	resp, err := cl.ScanLabel(r.ctx, &rpc.ScanLabelRequest{Pid: l.PID, Label: uint32(label)})
+	ctx, cancel := unaryCallCtx(r.ctx)
+	defer cancel()
+	resp, err := cl.ScanLabel(ctx, &rpc.ScanLabelRequest{Pid: l.PID, Label: uint32(label), ReadTs: r.readTS})
 	if err != nil {
 		return nil, fmt.Errorf("exec: scan partition %d on node %d: %w", l.PID, l.Node, err)
 	}
@@ -153,6 +179,8 @@ type RoutedCursorSource struct {
 	dial   Dialer
 	local  LocalSources
 	etypes []uint16
+	// readTS is the timestamp remote cursors read at. See SetReadTS.
+	readTS uint64
 
 	mu     sync.Mutex
 	serial uint64
@@ -167,6 +195,11 @@ func NewRoutedCursorSource(ctx context.Context, loc Locator, dial Dialer,
 	return &RoutedCursorSource{ctx: ctx, loc: loc, dial: dial, local: local,
 		etypes: etypes, open: map[uint64]index.Cursor{}}
 }
+
+// SetReadTS fixes the timestamp every remote cursor reads at, and is
+// settled at first by the node serving it. Zero is latest. Local partitions
+// are read through LocalSources, which carries its own.
+func (s *RoutedCursorSource) SetReadTS(ts uint64) { s.readTS = ts }
 
 func (s *RoutedCursorSource) Out(vid uint64) index.Cursor { return s.cursor(vid, true, s.etypes) }
 func (s *RoutedCursorSource) In(vid uint64) index.Cursor  { return s.cursor(vid, false, s.etypes) }
@@ -222,7 +255,7 @@ func (s *RoutedCursorSource) cursor(vid uint64, out bool, etypes []uint16) index
 	if err != nil {
 		return index.NewErrCursor(fmt.Errorf("exec: reach node %d: %w", l.Node, err))
 	}
-	return s.track(OpenRemoteCursor(s.ctx, cl, l.PID, vid, out, etypes))
+	return s.track(OpenRemoteCursor(s.ctx, cl, l.PID, vid, out, etypes, s.readTS))
 }
 
 // track registers a remote cursor so Close can release one the caller

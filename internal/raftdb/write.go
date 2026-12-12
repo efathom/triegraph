@@ -16,70 +16,239 @@ import (
 // Entries wholly at or below the truncation point are dropped: raft may resend
 // them, and re-creating keys compaction already removed would resurrect a log
 // prefix that FirstIndex says is gone.
-func (s *Storage) Append(entries []*raftpb.Entry) error {
-	if len(entries) == 0 {
+func (s *Storage) Append(entries []*raftpb.Entry) error { return s.Save(nil, nil, entries) }
+
+// SetHardState persists term, vote and commit. raft requires this to be
+// durable before the entries of the same Ready are acknowledged.
+func (s *Storage) SetHardState(hs *raftpb.HardState) error { return s.Save(nil, hs, nil) }
+
+// ApplySnapshot replaces the log with a snapshot: the entries are gone, the
+// truncation point moves to the snapshot's index, and membership comes from
+// the snapshot's metadata.
+func (s *Storage) ApplySnapshot(snap *raftpb.Snapshot) error { return s.Save(snap, nil, nil) }
+
+// ErrReadyTooBig is a snapshot Ready too large for one Badger transaction.
+// It is refused rather than split: see Save.
+var ErrReadyTooBig = errors.New("raftdb: a snapshot Ready does not fit in one transaction")
+
+// Save persists one Ready -- its snapshot, its entries and its hard state --
+// in ONE commit, and only then sweeps the entries a snapshot made obsolete.
+//
+// Any two of the three in separate commits leave a window a kill can land
+// in, and two of those windows are permanent:
+//
+//   - A bootstrap's membership entries without the hard state committing
+//     them read, on restart, as a node that never voted and has no
+//     membership -- a fresh one -- whose second bootstrap raft refuses
+//     ("can't bootstrap a nonempty Storage").
+//   - A snapshot's truncation point N beside the previous hard state, whose
+//     Commit is below N, makes raft panic on restart ("state.commit is out
+//     of range").
+//
+// A Ready too large for one Badger transaction (tens of thousands of
+// entries: values over the value threshold count only as pointers) is
+// handled by what it carries. Without a snapshot it is written as several
+// commits in an order that leaves a valid log after a kill at any point:
+// the conflicting suffix deleted from the top down, then the new entries
+// from the bottom up, then the hard state. A crash before the hard state is
+// a Ready that was never persisted -- nothing from it was sent, so nothing
+// was promised -- except on a bootstrap, which is a few hundred bytes and
+// always fits. With a snapshot no split order is safe. The one part that
+// can grow without bound -- the stale tail above N the snapshot discards --
+// is deleted first, on its own, and the snapshot saved after it; anything
+// still too big is refused with ErrReadyTooBig and the group stops. A raft
+// snapshot message carries no entries, so that needs one Ready to batch a
+// snapshot with that many.
+func (s *Storage) Save(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry) error {
+	if snap != nil && raft.IsEmptySnap(snap) {
+		snap = nil
+	}
+	if snap == nil && hs == nil && len(entries) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.saveLocked(snap, hs, entries, true)
+}
 
-	first, last := entries[0].GetIndex(), entries[len(entries)-1].GetIndex()
-	if last <= s.st.truncIndex {
-		return nil // entirely compacted away
-	}
-	if first <= s.st.truncIndex {
-		entries = entries[s.st.truncIndex+1-first:]
-		first = entries[0].GetIndex()
-	}
-	if first > s.st.lastIndex+1 {
-		return fmt.Errorf(
-			"raftdb: group %d: appending at index %d would leave a hole after %d",
-			s.group, first, s.st.lastIndex)
-	}
-
-	wb := s.db.NewWriteBatch()
-	defer wb.Cancel()
-
-	// Delete the conflicting suffix [first, lastIndex]. Writing over the
-	// overlap is not enough: if the new log is SHORTER, the stale tail stays
-	// and LastIndex keeps reporting entries from the previous term.
-	for i := first; i <= s.st.lastIndex; i++ {
-		if err := wb.Delete(EntryKey(s.group, i)); err != nil {
-			return err
+// saveLocked is Save under s.mu. trimTail allows the one retry that
+// deletes a snapshot's stale tail ahead of it; see the ErrTxnTooBig case.
+func (s *Storage) saveLocked(snap *raftpb.Snapshot, hs *raftpb.HardState, entries []*raftpb.Entry, trimTail bool) error {
+	// The log's boundaries as they will be once this commits.
+	st := s.st
+	var (
+		puts    []kvPair // snapshot metadata, then entries ascending
+		deletes []uint64 // descending
+	)
+	if snap != nil {
+		md := snap.GetMetadata()
+		if md.GetIndex() <= st.truncIndex {
+			return raft.ErrSnapOutOfDate
 		}
-	}
-	for _, e := range entries {
-		b, err := proto.Marshal(e)
+		sb, err := proto.Marshal(snap)
 		if err != nil {
 			return err
 		}
-		if err := wb.Set(EntryKey(s.group, e.GetIndex()), b); err != nil {
+		tb, err := proto.Marshal(&raftpb.SnapshotMetadata{
+			Index: proto.Uint64(md.GetIndex()),
+			Term:  proto.Uint64(md.GetTerm()),
+		})
+		if err != nil {
+			return err
+		}
+		puts = append(puts, kvPair{SnapshotKey(s.group), sb}, kvPair{TruncKey(s.group), tb})
+		if cs := md.GetConfState(); cs != nil {
+			cb, err := proto.Marshal(cs)
+			if err != nil {
+				return err
+			}
+			puts = append(puts, kvPair{ConfStateKey(s.group), cb})
+		}
+		// The snapshot replaces the WHOLE log, the tail above N included.
+		// raft restores one only when its own entry at N disagrees, so
+		// what lies above N is from a history the cluster abandoned; kept,
+		// raft reads it back as its own log and votes on its terms. Top
+		// down, like every delete here.
+		for i := st.lastIndex; i > md.GetIndex(); i-- {
+			deletes = append(deletes, i)
+		}
+		st.truncIndex, st.truncTerm = md.GetIndex(), md.GetTerm()
+		st.lastIndex = md.GetIndex()
+	}
+	if len(entries) > 0 {
+		first, last := entries[0].GetIndex(), entries[len(entries)-1].GetIndex()
+		switch {
+		case last <= st.truncIndex:
+			entries = nil // entirely compacted away
+		case first <= st.truncIndex:
+			entries = entries[st.truncIndex+1-first:]
+			first = entries[0].GetIndex()
+		}
+		if len(entries) > 0 {
+			if first > st.lastIndex+1 {
+				return fmt.Errorf(
+					"raftdb: group %d: appending at index %d would leave a hole after %d",
+					s.group, first, st.lastIndex)
+			}
+			// The whole conflicting suffix [first, lastIndex] goes, not just
+			// what the new entries fail to overwrite: overwritten in place,
+			// a split commit could leave new-term entries followed by
+			// old-term ones. Top down, so any prefix of the deletes leaves
+			// a shorter contiguous log rather than a hole.
+			for i := st.lastIndex; i >= first; i-- {
+				deletes = append(deletes, i)
+			}
+			for _, e := range entries {
+				b, err := proto.Marshal(e)
+				if err != nil {
+					return err
+				}
+				puts = append(puts, kvPair{EntryKey(s.group, e.GetIndex()), b})
+			}
+			st.lastIndex = last
+		}
+	}
+	var hb []byte
+	if hs != nil {
+		var err error
+		if hb, err = proto.Marshal(hs); err != nil {
 			return err
 		}
 	}
-	if err := wb.Flush(); err != nil {
-		return err
-	}
-	s.st.lastIndex = last
-	return nil
-}
 
-// SetHardState persists term, vote and commit. raft requires this to be
-// durable before the entries of the same Ready are acknowledged.
-func (s *Storage) SetHardState(hs *raftpb.HardState) error {
-	if hs == nil {
+	// Snapshot metadata, then deletes, then entries, then the hard state:
+	// in one transaction the order is moot, and split it is the order the
+	// comment above relies on.
+	nMeta := len(puts) - len(entries)
+	stage := func(set func(k, v []byte) error, del func(k []byte) error) error {
+		for _, p := range puts[:nMeta] {
+			if err := set(p.k, p.v); err != nil {
+				return err
+			}
+		}
+		for _, i := range deletes {
+			if err := del(EntryKey(s.group, i)); err != nil {
+				return err
+			}
+		}
+		for _, p := range puts[nMeta:] {
+			if err := set(p.k, p.v); err != nil {
+				return err
+			}
+		}
+		if hb != nil {
+			return set(HardStateKey(s.group), hb)
+		}
 		return nil
 	}
-	b, err := proto.Marshal(hs)
+	err := s.db.Update(func(txn *badger.Txn) error { return stage(txn.Set, txn.Delete) })
+	if errors.Is(err, badger.ErrTxnTooBig) {
+		if snap != nil {
+			n := snap.GetMetadata().GetIndex()
+			if trimTail && s.st.lastIndex > n {
+				// The stale tail above N alone can exceed a transaction,
+				// and refusing would meet the same tail on every retry of
+				// the same snapshot. It goes first, on its own, top down:
+				// raft restores only when its entry at N disagrees, so the
+				// tail is an abandoned history that can never commit, and
+				// any prefix of top-down deletes leaves a contiguous log
+				// ending at or above N. Then the snapshot, without it.
+				if err := s.deleteTailLocked(n); err != nil {
+					return err
+				}
+				return s.saveLocked(snap, hs, entries, false)
+			}
+			return fmt.Errorf("%w: group %d, snapshot at %d with %d entries",
+				ErrReadyTooBig, s.group, n, len(entries))
+		}
+		wb := s.db.NewWriteBatch()
+		defer wb.Cancel()
+		if err = stage(wb.Set, wb.Delete); err == nil {
+			err = wb.Flush()
+		}
+	}
 	if err != nil {
 		return err
 	}
-	if err := s.put(HardStateKey(s.group), b); err != nil {
+	s.st = st
+	if hs != nil {
+		s.hs = hs
+	}
+	if snap != nil {
+		s.setSnapLocked(snap)
+		if cs := snap.GetMetadata().GetConfState(); cs != nil {
+			s.cs = cs
+		}
+		// The entries the snapshot covers go after it commits: FirstIndex
+		// already hides them, and a crash before the sweep leaves keys the
+		// next compaction removes. Swept before the metadata, a crash would
+		// leave a log missing entries with no snapshot to stand for them.
+		if err := s.deleteEntries(0, snap.GetMetadata().GetIndex()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type kvPair struct{ k, v []byte }
+
+// ResetLog discards every entry of a log that no hard state ever covered:
+// the half-written bootstrap an older binary left when killed between its
+// entries and its hard state. It refuses any other log. See raftx.StartGroup
+// for why discarding is safe.
+func (s *Storage) ResetLog() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hs != nil && !raft.IsEmptyHardState(s.hs) {
+		return fmt.Errorf("raftdb: group %d: refusing to reset a log with a hard state", s.group)
+	}
+	if s.st.truncIndex != 0 || s.snap != nil {
+		return fmt.Errorf("raftdb: group %d: refusing to reset a log with a snapshot", s.group)
+	}
+	if err := s.deleteEntries(0, s.st.lastIndex); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.hs = hs
-	s.mu.Unlock()
+	s.st.lastIndex = 0
 	return nil
 }
 
@@ -113,76 +282,6 @@ func (s *Storage) SetApplied(index uint64) error {
 	}
 	s.mu.Lock()
 	s.applied = index
-	s.mu.Unlock()
-	return nil
-}
-
-// ApplySnapshot replaces the log with a snapshot: the entries are gone, the
-// truncation point moves to the snapshot's index, and membership comes from
-// the snapshot's metadata.
-func (s *Storage) ApplySnapshot(snap *raftpb.Snapshot) error {
-	if snap == nil || raft.IsEmptySnap(snap) {
-		return nil
-	}
-	md := snap.GetMetadata()
-	s.mu.Lock()
-	if md.GetIndex() <= s.st.truncIndex {
-		s.mu.Unlock()
-		return raft.ErrSnapOutOfDate
-	}
-	s.mu.Unlock()
-
-	sb, err := proto.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	tb, err := proto.Marshal(&raftpb.SnapshotMetadata{
-		Index: proto.Uint64(md.GetIndex()),
-		Term:  proto.Uint64(md.GetTerm()),
-	})
-	if err != nil {
-		return err
-	}
-	var cb []byte
-	if cs := md.GetConfState(); cs != nil {
-		if cb, err = proto.Marshal(cs); err != nil {
-			return err
-		}
-	}
-
-	if err := s.db.Update(func(txn *badger.Txn) error {
-		if err := txn.Set(SnapshotKey(s.group), sb); err != nil {
-			return err
-		}
-		if err := txn.Set(TruncKey(s.group), tb); err != nil {
-			return err
-		}
-		if cb != nil {
-			if err := txn.Set(ConfStateKey(s.group), cb); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	// Entries are dropped after the metadata commits: a crash between the two
-	// leaves entries that FirstIndex hides, which the next compaction sweeps.
-	// The reverse order would leave a truncation point with no entries and no
-	// snapshot to back it.
-	if err := s.deleteEntries(0, md.GetIndex()); err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	s.st.truncIndex, s.st.truncTerm = md.GetIndex(), md.GetTerm()
-	if s.st.lastIndex < md.GetIndex() {
-		s.st.lastIndex = md.GetIndex()
-	}
-	s.snap = snap
-	if cs := md.GetConfState(); cs != nil {
-		s.cs = cs
-	}
 	s.mu.Unlock()
 	return nil
 }
@@ -221,9 +320,26 @@ func (s *Storage) CreateSnapshot(i uint64, cs *raftpb.ConfState, data []byte) (*
 		return nil, err
 	}
 	s.mu.Lock()
-	s.snap = snap
+	s.setSnapLocked(snap)
 	s.mu.Unlock()
 	return snap, nil
+}
+
+// deleteTailLocked removes the entries above n, from the top down, in as
+// many commits as they take, and moves lastIndex down with them.
+func (s *Storage) deleteTailLocked(n uint64) error {
+	wb := s.db.NewWriteBatch()
+	defer wb.Cancel()
+	for i := s.st.lastIndex; i > n; i-- {
+		if err := wb.Delete(EntryKey(s.group, i)); err != nil {
+			return err
+		}
+	}
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	s.st.lastIndex = n
+	return nil
 }
 
 // deleteEntries removes entry keys in [lo, hi].

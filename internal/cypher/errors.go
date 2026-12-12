@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/antlr4-go/antlr/v4"
+
+	"triegraph/internal/qerr"
 )
 
 // Kind classifies parse failures for Bolt mapping (syntax vs
@@ -28,6 +30,10 @@ type Error struct {
 	Col  int // 1-based
 	Msg  string
 }
+
+// Unwrap marks every parser error as qerr.ErrSyntax, which is how the
+// Bolt layer recognises the statement's own fault without its text.
+func (e *Error) Unwrap() error { return qerr.ErrSyntax }
 
 func (e *Error) Error() string {
 	what := "syntax error"

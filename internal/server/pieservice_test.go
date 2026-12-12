@@ -36,6 +36,8 @@ func TestClusterNodeRegistersExtraServices(t *testing.T) {
 		Peers:      map[uint64]string{1: addr},
 		Partitions: map[uint32]cluster.Partition{1: {Voters: []uint64{1}}},
 		RaftDir:    t.TempDir(), DataDir: t.TempDir(),
+		// As written; one partition defaults to managed.
+		ManagedStore: cluster.StoreMode(false),
 		RegisterServices: []func(*grpc.Server, *cluster.Node){
 			func(gs *grpc.Server, n *cluster.Node) {
 				registered = true

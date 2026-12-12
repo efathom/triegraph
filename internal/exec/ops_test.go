@@ -4,8 +4,6 @@ import (
 	"math/rand"
 	"sort"
 	"testing"
-
-	"triegraph/internal/kv"
 )
 
 // rowSource serves a static row list (test double for cursor/scan sources).
@@ -344,107 +342,5 @@ func TestOptionalLeftOuter(t *testing.T) {
 	}
 	if vidOf(got3[1]["a"]) != 2 || vidOf(got3[1]["b"]) != 5 {
 		t.Fatalf("mixed: second row must be a=2,b=5, got %v", got3[1])
-	}
-}
-
-func TestMergeNode(t *testing.T) {
-	st, err := kv.Open(kv.Options{InMemory: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-
-	const pid = 1
-	person := []uint16{1} // label id 1 = Person
-
-	// Run the same MERGE twice over two unbound rows: first run creates one
-	// vertex (row 1 creates, row 2 matches it); second run must be a no-op
-	// match. Verify the bound vid is identical across runs and that only one
-	// Person vertex exists.
-	var vidRun1, vidRun2 []uint64
-	for run := 0; run < 2; run++ {
-		if err := st.Update(func(x *kv.Txn) error {
-			m := NewMergeNode(newRowSource([]Row{{}, {}}), NewKVWriteSource(x), pid, "v", person)
-			got := collect(m)
-			if err := m.Err(); err != nil {
-				return err
-			}
-			if len(got) != 2 {
-				t.Fatalf("run %d: got %d rows want 2", run, len(got))
-			}
-			for _, r := range got {
-				if _, bound := r["v"]; !bound {
-					t.Fatalf("run %d: v not bound in %v", run, r)
-				}
-			}
-			if run == 0 {
-				vidRun1 = keysOf(got, "v")
-			} else {
-				vidRun2 = keysOf(got, "v")
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if len(vidRun1) != 2 || vidRun1[0] != vidRun1[1] {
-		t.Fatalf("run 1: both rows must bind the same created vertex, got %v", vidRun1)
-	}
-	if vidRun2[0] != vidRun1[0] || vidRun2[1] != vidRun1[0] {
-		t.Fatalf("run 2 must match run 1's vertex: run1=%v run2=%v", vidRun1, vidRun2)
-	}
-
-	if err := st.ViewAt(0, func(x *kv.Txn) error {
-		verts, err := x.LabelVertices(pid, 1)
-		if err != nil {
-			return err
-		}
-		if len(verts) != 1 || verts[0] != vidRun1[0] {
-			t.Fatalf("Person label has %v, want exactly [%d]", verts, vidRun1[0])
-		}
-		exists, err := x.VertexExists(pid, vidRun1[0])
-		if err != nil || !exists {
-			t.Fatalf("VertexExists=%v,%v want true,nil", exists, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMergeNodePreBoundNoWrite(t *testing.T) {
-	st, err := kv.Open(kv.Options{InMemory: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = st.Close() }()
-
-	const pid = 2
-	if err := st.Update(func(x *kv.Txn) error {
-		m := NewMergeNode(newRowSource([]Row{{"v": VID(42)}, {"v": VID(42)}}), NewKVWriteSource(x), pid, "v", []uint16{5})
-		got := collect(m)
-		if err := m.Err(); err != nil {
-			return err
-		}
-		if len(got) != 2 || vidOf(got[0]["v"]) != 42 || vidOf(got[1]["v"]) != 42 {
-			t.Fatalf("pre-bound MERGE must pass through: got %v", got)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// No vertex was created.
-	if err := st.ViewAt(0, func(x *kv.Txn) error {
-		verts, err := x.LabelVertices(pid, 5)
-		if err != nil {
-			return err
-		}
-		if len(verts) != 0 {
-			t.Fatalf("no vertices should exist, got %v", verts)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 }

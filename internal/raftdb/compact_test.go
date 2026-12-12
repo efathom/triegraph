@@ -63,6 +63,45 @@ func TestCompactRefusesUnappliedAndOutOfRange(t *testing.T) {
 	}
 }
 
+func mustSnapshot(t *testing.T, s *Storage, index uint64) {
+	t.Helper()
+	if _, err := s.CreateSnapshot(index, nil, []byte("state")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Truncation past the newest snapshot leaves a follower behind it with
+// nothing to catch up from, so GC stops there; without one it truncates
+// nothing.
+func TestGCNeverTruncatesPastTheSnapshot(t *testing.T) {
+	db := openTestDB(t)
+	s, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= 200; i++ {
+		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)}})
+	}
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApplied(200); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ snap, first uint64 }{{0, 1}, {100, 101}, {190, 181}} {
+		if c.snap > 0 {
+			mustSnapshot(t, s, c.snap)
+		}
+		if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
+			t.Fatal(err)
+		}
+		if first, _ := s.FirstIndex(); first != c.first {
+			t.Errorf("with a snapshot at %d, FirstIndex after GC = %d, want %d", c.snap, first, c.first)
+		}
+	}
+}
+
 // The GC loop is what keeps the log bounded in a running node.
 func TestRunGCTruncatesToTheAppliedIndex(t *testing.T) {
 	db := openTestDB(t)
@@ -80,6 +119,7 @@ func TestRunGCTruncatesToTheAppliedIndex(t *testing.T) {
 	if err := s.SetApplied(150); err != nil {
 		t.Fatal(err)
 	}
+	mustSnapshot(t, s, 150)
 	if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +169,7 @@ func TestGCOneGroupFailureDoesNotStopTheOthers(t *testing.T) {
 	if err := healthy.SetApplied(150); err != nil {
 		t.Fatal(err)
 	}
+	mustSnapshot(t, healthy, 150)
 	// The failing group reports applied far past its log: its Compact target
 	// lands beyond LastIndex and fails, while the healthy group's target is
 	// compactable.
@@ -142,6 +183,7 @@ func TestGCOneGroupFailureDoesNotStopTheOthers(t *testing.T) {
 	if err := broken.SetApplied(150); err != nil {
 		t.Fatal(err)
 	}
+	broken.snap = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(150)}}
 
 	if err := db.gcOnce(GCConfig{KeepEntries: 20}); err == nil {
 		t.Fatal("gcOnce over a group compacting past LastIndex returned nil, want an error")
@@ -191,6 +233,7 @@ func TestGCKeepsEntriesARecoveringNodeMustReplay(t *testing.T) {
 	if err := s.SetApplied(raftdbApplied); err != nil {
 		t.Fatal(err)
 	}
+	mustSnapshot(t, s, raftdbApplied)
 
 	if err := db.gcOnce(GCConfig{
 		KeepEntries:  keep,

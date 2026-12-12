@@ -5,6 +5,7 @@
 package kv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -56,8 +57,9 @@ var ErrRangeExhausted = errors.New("kv: partition's vertex-id range is exhausted
 
 // NextVertexIDIn allocates a fresh vid INSIDE r.
 //
-// The counter is a per-partition offset, so the id it yields is r.Lo + n.
-// That is the whole point: pd.Directory.Route names a partition by vertex-id
+// The counter is a per-partition offset, so the id it yields is r.Lo + n,
+// or counted from where a split or a merge last put it (VertexIDBaseKey).
+// Counting within the range is the whole point: pd.Directory.Route names a partition by vertex-id
 // range, so a vid outside its own partition's range is written to one
 // partition and read from another — unreachable, with nothing reporting an
 // error. NextVertexID (which counts from 1 regardless of range) is correct
@@ -69,27 +71,75 @@ func (x *Txn) NextVertexIDIn(pid uint32, r VIDRange) (uint64, error) {
 	if r.Empty() {
 		return 0, fmt.Errorf("kv: partition %d has an empty range [%d,%d)", pid, r.Lo, r.Hi)
 	}
-	k := NextVertexIDKey(pid)
-	var n uint64
-	if v, err := x.Get(k); err == nil {
-		if len(v) != 8 {
-			return 0, fmt.Errorf("kv: vertex counter for partition %d is %d bytes, want 8", pid, len(v))
-		}
-		n = binary.BigEndian.Uint64(v)
-	} else if !errors.Is(err, ErrNotFound) {
+	next, n, err := x.nextVertexID(pid, r)
+	if err != nil {
 		return 0, err
 	}
+	if next < r.Lo || next >= r.Hi {
+		return 0, fmt.Errorf("%w: partition %d would issue %d next, in [%d,%d)",
+			ErrRangeExhausted, pid, next, r.Lo, r.Hi)
+	}
+	if err := x.Set(NextVertexIDKey(pid), binary.BigEndian.AppendUint64(nil, n+1)); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
 
-	// r.Hi - r.Lo cannot overflow: both are uint64 and Hi > Lo, checked by
-	// Empty above.
-	if n >= r.Hi-r.Lo {
-		return 0, fmt.Errorf("%w: partition %d has issued %d ids in [%d,%d)",
-			ErrRangeExhausted, pid, n, r.Lo, r.Hi)
+// VertexIDBaseKey is the record of where a partition's id counter counts
+// from, under TagStats with sub-key 7: | base:8 | count:8 |, meaning that
+// when the counter stood at count the next id was base. Absent, the next
+// id is the range's low bound plus the counter.
+//
+// A split and a merge write it, because the low bound is wrong for both. A
+// split's child is born holding ids its parent issued, and a merge widens
+// a range over ids the donor issued; counting from the low bound issued
+// every one of them again, and a CREATE landed its vertex on top of
+// another. The counter itself is left alone: it is also how many vertices
+// the partition has allocated, which the cost model reads.
+func VertexIDBaseKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+2)
+	PutStatsHdr(k, pid, 7)
+	return k
+}
+
+// EncodeVertexIDBase is the value of VertexIDBaseKey.
+func EncodeVertexIDBase(base, count uint64) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, base), count)
+}
+
+// NextFreeVertexID is the id a partition holding r would issue next, which
+// is above every id it has issued, and the counter it is derived from. It
+// issues nothing, and the id may lie outside r: the range is then
+// exhausted.
+func (x *Txn) NextFreeVertexID(pid uint32, r VIDRange) (next, count uint64, err error) {
+	return x.nextVertexID(pid, r)
+}
+
+func (x *Txn) nextVertexID(pid uint32, r VIDRange) (next, n uint64, err error) {
+	switch v, err := x.Get(NextVertexIDKey(pid)); {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		return 0, 0, err
+	case len(v) != 8:
+		return 0, 0, fmt.Errorf("kv: vertex counter for partition %d is %d bytes, want 8", pid, len(v))
+	default:
+		n = binary.BigEndian.Uint64(v)
 	}
-	if err := x.Set(k, binary.BigEndian.AppendUint64(nil, n+1)); err != nil {
-		return 0, err
+	base, from := r.Lo, uint64(0)
+	switch v, err := x.Get(VertexIDBaseKey(pid)); {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		return 0, 0, err
+	case len(v) != 16:
+		return 0, 0, fmt.Errorf("kv: vertex-id base for partition %d is %d bytes, want 16", pid, len(v))
+	default:
+		base, from = binary.BigEndian.Uint64(v[:8]), binary.BigEndian.Uint64(v[8:])
 	}
-	return r.Lo + n, nil
+	if n < from || n-from > ^uint64(0)-base {
+		return 0, 0, fmt.Errorf("kv: partition %d's vertex counter %d does not count from its base (%d at %d)",
+			pid, n, base, from)
+	}
+	return base + (n - from), n, nil
 }
 
 // CreateVertex writes the vertex stub (tag 0x04) and a label-index entry
@@ -399,48 +449,39 @@ var ErrStopScan = errors.New("kv: scan stopped")
 // scan: keys carry complemented timestamps, so seeking to the read
 // timestamp lands on the newest visible version and the caller stops there.
 func (x *Txn) ScanFrom(prefix, seek []byte, fn func(k, v []byte) error) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	it := x.t.NewIterator(opts)
-	defer it.Close()
-	rec := x.newScanRecorder()
-	for it.Seek(seek); it.ValidForPrefix(prefix); it.Next() {
-		item := it.Item()
-		v, err := item.ValueCopy(nil)
-		if err != nil {
-			return err
-		}
-		rec.visit(item.Key(), v)
-		if err := fn(item.KeyCopy(nil), v); err != nil {
-			x.recordScan(rec, prefix, seek, false)
-			return err
-		}
+	if seek == nil {
+		// nil means "the prefix's start" to mergeIter; to Badger a nil
+		// seek is the empty key, which is the same place under a prefix.
+		seek = []byte{}
 	}
-	x.recordScan(rec, prefix, seek, true)
-	return nil
+	return x.scan(prefix, seek, fn)
 }
 
 // ScanPrefix calls fn for every key/value pair under prefix, in key order.
 // The slices passed to fn are copies and remain valid after it returns.
 func (x *Txn) ScanPrefix(prefix []byte, fn func(k, v []byte) error) error {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	it := x.t.NewIterator(opts)
-	defer it.Close()
+	return x.scan(prefix, nil, fn)
+}
+
+// scan is ScanFrom and ScanPrefix: a merged walk (see SetOverlay) from
+// seek, or from the prefix's start when seek is nil.
+func (x *Txn) scan(prefix, seek []byte, fn func(k, v []byte) error) error {
+	m := newMergeIter(x.t, prefix, true, x.overlay)
+	defer m.close()
 	rec := x.newScanRecorder()
-	for it.Rewind(); it.ValidForPrefix(prefix); it.Next() {
-		item := it.Item()
-		v, err := item.ValueCopy(nil)
+	for m.seek(seek); m.valid; m.next() {
+		v, err := m.value()
 		if err != nil {
 			return err
 		}
-		rec.visit(item.Key(), v)
-		if err := fn(item.KeyCopy(nil), v); err != nil {
-			x.recordScan(rec, prefix, nil, false)
+		k := append([]byte(nil), m.key()...)
+		rec.visit(k, v)
+		if err := fn(k, v); err != nil {
+			x.recordScan(rec, prefix, seek, false)
 			return err
 		}
 	}
-	x.recordScan(rec, prefix, nil, true)
+	x.recordScan(rec, prefix, seek, true)
 	return nil
 }
 
@@ -487,4 +528,188 @@ func (x *Txn) ForEachInSourceCount(pid uint32, fn func(etype uint16, n uint64) e
 // many labels each carries.
 func (x *Txn) VertexCount(pid uint32) (uint64, error) {
 	return x.counter(NextVertexIDKey(pid))
+}
+
+// LatestVersion reports the timestamp of key's newest version visible to
+// this transaction, tombstones included: a delete is a version, and a
+// conflict check must see it. found is false when the key has never been
+// written, or every version is below the discard point.
+// Managed stores only.
+func (x *Txn) LatestVersion(key []byte) (ts uint64, found bool, err error) {
+	if !x.managed {
+		return 0, false, ErrUnmanaged
+	}
+	return x.latestVersion(key)
+}
+
+// latestVersion is LatestVersion without the mode guard. On an unmanaged
+// store the version is Badger's own commit timestamp, comparable with the
+// read timestamp of a transaction on the same store -- which is all
+// CommitTxn asks of it.
+func (x *Txn) latestVersion(key []byte) (ts uint64, found bool, err error) {
+	opts := badger.DefaultIteratorOptions
+	opts.AllVersions = true
+	opts.PrefetchValues = false
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	it.Seek(key)
+	if !it.Valid() || !bytes.Equal(it.Item().Key(), key) {
+		return 0, false, nil
+	}
+	return it.Item().Version(), true, nil
+}
+
+// dropCounter subtracts one from a statistics counter, never below zero.
+func (x *Txn) dropCounter(key []byte) error {
+	n, err := x.counter(key)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	return x.Set(key, binary.BigEndian.AppendUint64(nil, n-1))
+}
+
+// AddLabel gives a vertex a label. Idempotent: the label-index row is
+// written and the cardinality bumped only if the vertex lacked the label.
+func (x *Txn) AddLabel(pid uint32, vid uint64, label uint16) error {
+	key := LabelIndexKey(pid, label, vid)
+	if _, err := x.Get(key); err == nil {
+		return nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err := x.Set(key, nil); err != nil {
+		return err
+	}
+	return x.bumpCounter(LabelCardinalityKey(pid, label))
+}
+
+// RemoveLabel takes a label off a vertex. Idempotent: the cardinality drops
+// only if the vertex carried the label.
+func (x *Txn) RemoveLabel(pid uint32, vid uint64, label uint16) error {
+	key := LabelIndexKey(pid, label, vid)
+	if _, err := x.Get(key); errors.Is(err, ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := x.Delete(key); err != nil {
+		return err
+	}
+	return x.dropCounter(LabelCardinalityKey(pid, label))
+}
+
+// vertexPropPrefix covers every property row of one vertex.
+func vertexPropPrefix(pid uint32, vid uint64) []byte {
+	k := make([]byte, HdrLen+8)
+	putHdr(k, pid, TagVertexProp)
+	binary.BigEndian.PutUint64(k[HdrLen:], vid)
+	return k
+}
+
+// DeleteVertex removes the stub, every label-index row and every property
+// row of a vertex, decrementing each label's cardinality. It does not touch
+// adjacency: the caller decides between refusing and detaching.
+func (x *Txn) DeleteVertex(pid uint32, vid uint64) error {
+	// Collect first: deleting while iterating a Badger txn is not safe.
+	var labels []uint16
+	err := x.ForEachLabelCount(pid, func(label uint16, _ uint64) error {
+		_, err := x.Get(LabelIndexKey(pid, label, vid))
+		switch {
+		case err == nil:
+			labels = append(labels, label)
+			return nil
+		case errors.Is(err, ErrNotFound):
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, l := range labels {
+		if err := x.RemoveLabel(pid, vid, l); err != nil {
+			return err
+		}
+	}
+	var props [][]byte
+	if err := x.ScanPrefix(vertexPropPrefix(pid, vid), func(k, _ []byte) error {
+		props = append(props, k)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, k := range props {
+		if err := x.Delete(k); err != nil {
+			return err
+		}
+	}
+	return x.Delete(VertexStubKey(pid, vid))
+}
+
+// DeleteEdgeOut removes the forward half of an edge, mirroring SetEdgeOut:
+// the edge-type counter drops only if the row existed, so a replayed delete
+// does not under-count.
+func (x *Txn) DeleteEdgeOut(pid uint32, src uint64, etype uint16, dst, seq uint64) error {
+	key := AdjOutKey(pid, src, etype, dst, seq)
+	if _, err := x.Get(key); errors.Is(err, ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := x.Delete(key); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, src)
+	return x.dropCounter(EdgeTypeCountKey(pid, etype))
+}
+
+// DeleteEdgeIn removes the reverse half of an edge, mirroring SetEdgeIn:
+// no counter, idempotent.
+func (x *Txn) DeleteEdgeIn(pid uint32, dst uint64, etype uint16, src, seq uint64) error {
+	if err := x.Delete(AdjInKey(pid, dst, etype, src, seq)); err != nil {
+		return err
+	}
+	x.touched = append(x.touched, dst)
+	return nil
+}
+
+// VertexEdges calls fn for every edge row held by vid, out-rows first then
+// in-rows, with the far endpoint as other. The rows are collected before fn
+// runs, so fn may delete them.
+func (x *Txn) VertexEdges(pid uint32, vid uint64, fn func(out bool, etype uint16, other, seq uint64) error) error {
+	type row struct {
+		out        bool
+		etype      uint16
+		other, seq uint64
+	}
+	var rows []row
+	for _, tag := range []Tag{TagAdjOut, TagAdjIn} {
+		prefix := make([]byte, HdrLen+8)
+		putHdr(prefix, pid, tag)
+		binary.BigEndian.PutUint64(prefix[HdrLen:], vid)
+		err := x.ScanPrefix(prefix, func(k, _ []byte) error {
+			if len(k) != AdjKeyLen {
+				return fmt.Errorf("kv: malformed adjacency key (%d bytes)", len(k))
+			}
+			rows = append(rows, row{
+				out:   tag == TagAdjOut,
+				etype: binary.BigEndian.Uint16(k[13:]),
+				other: binary.BigEndian.Uint64(k[15:]),
+				seq:   binary.BigEndian.Uint64(k[23:]),
+			})
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, r := range rows {
+		if err := fn(r.out, r.etype, r.other, r.seq); err != nil {
+			return err
+		}
+	}
+	return nil
 }

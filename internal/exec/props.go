@@ -149,3 +149,24 @@ func (s *KVLabelSource) HasLabel(vid uint64, label uint16) (bool, error) {
 	}
 	return true, nil
 }
+
+// VertexProps returns every property of a vertex. Null-free; empty when
+// the vertex has none.
+func (p *KVPropertySource) VertexProps(vid uint64) (map[uint16]Value, error) {
+	out := map[uint16]Value{}
+	prefix := binary.BigEndian.AppendUint64(kv.PartitionTagPrefix(p.pid, kv.TagVertexProp), vid)
+	err := p.txn.ScanPrefix(prefix, func(k, v []byte) error {
+		if len(k) != len(prefix)+2 {
+			return fmt.Errorf("exec: malformed property key (%d bytes)", len(k))
+		}
+		val, err := DecodeValue(v)
+		if err != nil {
+			return err
+		}
+		if !val.IsNull() {
+			out[binary.BigEndian.Uint16(k[len(prefix):])] = val
+		}
+		return nil
+	})
+	return out, err
+}

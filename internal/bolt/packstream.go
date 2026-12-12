@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"sort"
@@ -103,10 +104,31 @@ func (p *Packer) WriteValue(v any) error {
 				return err
 			}
 		}
+	case Relationship:
+		return p.WriteStruct(tagRelationship, t.ID, t.StartID, t.EndID, t.Type, nonNilProps(t.Props))
 	default:
 		return fmt.Errorf("bolt: cannot pack %T", v)
 	}
 	return nil
+}
+
+// tagRelationship is the PackStream structure of a relationship
+// (Bolt 4: id, start node id, end node id, type, properties).
+const tagRelationship = 0x52 // 'R'
+
+// Relationship is a relationship value as Bolt sends it. The endpoint ids
+// are vertex ids; the relationship's own id is RelationshipID.
+type Relationship struct {
+	ID, StartID, EndID int64
+	Type               string
+	Props              map[string]any
+}
+
+func nonNilProps(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
 }
 
 func (p *Packer) writeInt(n int64) {
@@ -448,6 +470,11 @@ func ValueOf(v exec.Value) any {
 		return b
 	case exec.KindVector:
 		return vectorOf(v)
+	case exec.KindEdge:
+		// Identity only: the type name and properties need the catalog and
+		// the store, which the executor fills in when it has them.
+		e, _ := v.AsEdge()
+		return Relationship{ID: RelationshipID(e), StartID: int64(e.Src), EndID: int64(e.Dst)}
 	default: // KindVID — drivers see the raw id until node objects land
 		id, _ := v.AsVID()
 		return int64(id)
@@ -467,4 +494,20 @@ func vectorOf(v exec.Value) any {
 		}
 	}
 	return out
+}
+
+// RelationshipID is a relationship's Bolt id: a stable hash of its whole
+// identity, kept non-negative. Not the sequence number alone -- every edge
+// written before edges had one carries seq 0, and drivers key
+// relationships by id when they assemble a graph, so those edges would
+// collapse into one.
+func RelationshipID(e exec.EdgeRef) int64 {
+	b := make([]byte, 0, 26)
+	b = binary.BigEndian.AppendUint64(b, e.Src)
+	b = binary.BigEndian.AppendUint64(b, e.Dst)
+	b = binary.BigEndian.AppendUint16(b, e.EType)
+	b = binary.BigEndian.AppendUint64(b, e.Seq)
+	h := fnv.New64a()
+	_, _ = h.Write(b)
+	return int64(h.Sum64() >> 1)
 }

@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -51,6 +52,24 @@ type Env struct {
 	// procedure — not a panic, and not an empty result, which would read as
 	// "the graph has no vertices".
 	Procedures exec.ProcedureRunner
+	// Writer is the statement's transaction, for write clauses. nil means
+	// a read-only execution, where a write clause fails to compile.
+	Writer exec.TxWriter
+	// Ensure registers the names write clauses introduce. Read clauses
+	// keep resolving through Cat: an unknown label in a MATCH still
+	// matches nothing rather than being created.
+	Ensure exec.NameEnsurer
+	// Ctx is the query's context, for operators that make their own
+	// requests (the batched remote expansion). nil leaves them on
+	// context.Background, which is what a single-partition query wants.
+	Ctx context.Context
+	// Vertices and Edges, when set, read every partition of a partitioned
+	// graph through a write transaction's own view (a cluster write
+	// transaction): anchor scans, labelled or not, external-id seeks and
+	// MERGE's matching read Vertices, relationship variables and MERGE
+	// Edges. nil reads Txn's partition, or Scan across the cluster.
+	Vertices exec.VertexFinder
+	Edges    exec.EdgeSource
 }
 
 // Compile lowers a logical plan to a runnable operator tree.
@@ -62,16 +81,28 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 	}
 	switch t := n.(type) {
 	case *Scan:
-		if t.Label == 0 {
-			return nil, fmt.Errorf(
-				"plan: %q has no label and nothing to expand from; add a label so the scan has an index",
-				t.Var)
+		if env.Vertices != nil {
+			return inWriteTxn(env, func() (exec.Operator, error) {
+				var vids []uint64
+				err := env.Vertices.LabelVertices(t.Label, func(vid uint64) error {
+					vids = append(vids, vid)
+					return nil
+				})
+				return exec.NewVertexScan(t.Var, vids), err
+			})
 		}
 		// Single-partition scans STREAM. env.Scan is the cluster-wide
 		// scanner and still materialises — see scanVIDs — so this is the
 		// path that a large label no longer allocates whole.
 		if env.Scan == nil && env.Txn != nil {
-			return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
+			scan := func() (exec.Operator, error) {
+				if t.Label == 0 {
+					// No label: every vertex of the partition, from its stubs.
+					return exec.NewLabelScan(t.Var, env.Txn.VertexCursor(env.PID)), nil
+				}
+				return exec.NewLabelScan(t.Var, env.Txn.LabelCursor(env.PID, t.Label)), nil
+			}
+			return inWriteTxn(env, scan)
 		}
 		vids, err := scanVIDs(t, env)
 		if err != nil {
@@ -93,22 +124,36 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 			// and filter this replaced would have returned the same.
 			return exec.NewVertexScan(t.Var, nil), nil
 		}
+		if env.Vertices != nil {
+			return inWriteTxn(env, func() (exec.Operator, error) {
+				vid, found, err := env.Vertices.ExtIDVertex(t.Label, uint64(id))
+				if err != nil || !found {
+					return exec.NewVertexScan(t.Var, nil), err
+				}
+				return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+			})
+		}
 		if env.Txn == nil {
 			return nil, fmt.Errorf("plan: seeking %q by external id needs a transaction", t.Var)
 		}
-		vid, found, err := env.Txn.LookupExtID(env.PID, t.Label, uint64(id))
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return exec.NewVertexScan(t.Var, nil), nil
-		}
-		return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+		return inWriteTxn(env, func() (exec.Operator, error) {
+			vid, found, err := env.Txn.LookupExtID(env.PID, t.Label, uint64(id))
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return exec.NewVertexScan(t.Var, nil), nil
+			}
+			return exec.NewVertexScan(t.Var, []uint64{vid}), nil
+		})
 
 	case *ExpandOp:
 		in, err := Compile(t.Input, env)
 		if err != nil {
 			return nil, err
+		}
+		if t.Rel != "" {
+			return compileExpandEdges(t, in, env)
 		}
 		return compileExpand(t, in, env), nil
 
@@ -285,16 +330,50 @@ func Compile(n Node, env Env) (exec.Operator, error) {
 		}
 		return exec.NewProcedure(env.Procedures, req, aliases), nil
 
-	case *MergeOp:
+	case *CreateOp:
+		return compileCreate(t, env)
+
+	case *SetOp:
+		return compileSet(t, env)
+
+	case *RemoveOp:
+		return compileRemove(t, env)
+
+	case *DeleteOp:
+		return compileDelete(t, env)
+
+	case *EagerOp:
 		in, err := Compile(t.Input, env)
 		if err != nil {
 			return nil, err
 		}
-		return exec.NewMergeNode(in, exec.NewKVWriteSource(env.Txn), env.PID, t.Var, t.Labels), nil
+		return exec.NewEager(in), nil
+
+	case *EmptyResultOp:
+		in, err := Compile(t.Input, env)
+		if err != nil {
+			return nil, err
+		}
+		return exec.NewDrain(in), nil
+
+	case *MergeOp:
+		return compileMerge(t, env)
 
 	default:
 		return nil, fmt.Errorf("plan: cannot compile %T", n)
 	}
+}
+
+// inWriteTxn builds an anchor operator. In a write transaction it is
+// built lazily, on the statement's first pull, so it reads the
+// transaction's buffer as it stands after the clauses before it have run
+// (an Eager sits between a write and a later read; see beforeRead).
+// Read-only executions build it now, as they always have.
+func inWriteTxn(env Env, open func() (exec.Operator, error)) (exec.Operator, error) {
+	if env.Writer != nil {
+		return exec.NewLazy(open), nil
+	}
+	return open()
 }
 
 func ltjDir(d cypher.Direction) exec.LTJDir {
@@ -383,6 +462,19 @@ func compileRelUnique(in exec.Operator, t *RelUnique) (exec.Operator, error) {
 	}
 	return exec.NewFilterErr(in, func(r exec.Row) (bool, error) {
 		for _, c := range checks {
+			// Both relationships bound: they are distinct exactly when they
+			// are different edges -- two parallel edges between one pair
+			// are two relationships, which the endpoints cannot tell apart.
+			if c.a.Var != "" && c.b.Var != "" {
+				ea, aok := r[c.a.Var].AsEdge()
+				eb, bok := r[c.b.Var].AsEdge()
+				if aok && bok {
+					if ea == eb {
+						return false, nil
+					}
+					continue
+				}
+			}
 			af, at, aok := ends(r, c.a, c.unordered)
 			bf, bt, bok := ends(r, c.b, c.unordered)
 			// A non-vertex endpoint is a planner bug, not a row to keep: the
@@ -488,8 +580,9 @@ func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 		if err != nil {
 			return exec.Null(), err
 		}
-		vid, ok := base.AsVID()
-		if !ok {
+		vid, isVertex := base.AsVID()
+		edge, isEdge := base.AsEdge()
+		if !isVertex && !isEdge {
 			return exec.Null(), nil
 		}
 		pid, ok := env.Cat.PropID(t.Prop)
@@ -498,6 +591,14 @@ func EvalExpr(e cypher.Expr, row exec.Row, env Env) (exec.Value, error) {
 				return exec.Null(), err // not "unknown": nobody could say
 			}
 			return exec.Null(), nil // unknown property is null, not an error
+		}
+		if isEdge {
+			ep, ok := env.Props.(exec.EdgePropertySource)
+			if !ok {
+				return exec.Null(), fmt.Errorf(
+					"plan: relationship properties are not readable here (%s.%s)", exprName(t.Base, 0), t.Prop)
+			}
+			return ep.EdgeProp(edge, pid)
 		}
 		return env.Props.Prop(vid, pid)
 	case *cypher.LabelCheck:

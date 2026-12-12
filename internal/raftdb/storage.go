@@ -26,7 +26,11 @@ type DB struct {
 // commit, lose power, and come back having forgotten an entry a follower
 // already has — which is divergence, not data loss, and no amount of later
 // repair fixes it.
-func Open(dir string) (*DB, error) {
+func Open(dir string) (*DB, error) { return openWith(dir, nil) }
+
+// openWith is Open with a hook over the Badger options, for tests that need
+// a transaction limit small enough to reach.
+func openWith(dir string, tweak func(badger.Options) badger.Options) (*DB, error) {
 	if dir == "" {
 		return nil, errors.New("raftdb: a directory is required; the Raft log cannot be in memory")
 	}
@@ -34,6 +38,9 @@ func Open(dir string) (*DB, error) {
 		WithSyncWrites(true).
 		WithNumVersionsToKeep(1).
 		WithLogger(nil)
+	if tweak != nil {
+		opts = tweak(opts)
+	}
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("raftdb: open %s: %w", dir, err)
@@ -52,7 +59,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	if s, ok := d.groups[group]; ok {
 		return s, nil
 	}
-	s := &Storage{db: d.db, group: group}
+	s := &Storage{db: d.db, group: group, pin: ^uint64(0)}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -75,7 +82,14 @@ type Storage struct {
 	// applied is the index the state machine has durably applied. It is
 	// advanced by the apply loop, not by raft.
 	applied uint64
-	snap    *raftpb.Snapshot
+	// snap is the newest snapshot's metadata: its payload stays on disk
+	// (see Snapshot), and snapSize is how big it is.
+	snap     *raftpb.Snapshot
+	snapSize int
+	// uncovered lets the GC loop truncate past snap, though never past
+	// pin. See TruncateUncovered and PinLog.
+	uncovered bool
+	pin       uint64
 }
 
 // indexState is the log's boundaries. truncIndex/truncTerm describe the last
@@ -128,7 +142,7 @@ func (s *Storage) load() error {
 			if err := proto.Unmarshal(b, &sn); err != nil {
 				return err
 			}
-			s.snap = &sn
+			s.setSnapLocked(&sn)
 			return nil
 		}); err != nil {
 			return err
@@ -226,10 +240,63 @@ func (s *Storage) Applied() uint64 {
 	return s.applied
 }
 
+// setSnapLocked records snap as the newest snapshot, keeping its metadata
+// and size and not its payload. Caller holds mu, or owns s.
+func (s *Storage) setSnapLocked(snap *raftpb.Snapshot) {
+	s.snap = &raftpb.Snapshot{Metadata: snap.GetMetadata()}
+	s.snapSize = len(snap.GetData())
+}
+
+// SnapshotInfo is the newest snapshot's index and payload size.
+func (s *Storage) SnapshotInfo() (uint64, int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.GetMetadata().GetIndex(), s.snapSize
+}
+
+// TruncateUncovered lets the GC loop truncate past the newest snapshot, for
+// a group that cannot take one it could send: its log is bounded the way
+// it was before truncation waited for snapshots. Not persisted: the group
+// finds out again after a restart.
+func (s *Storage) TruncateUncovered(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uncovered = on
+}
+
+// PinLog keeps truncation past the snapshot from discarding any entry
+// above index: the leader's slowest active follower needs them. ^uint64(0)
+// (raftx.NoPin) pins nothing.
+func (s *Storage) PinLog(index uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pin = index
+}
+
+// uncoveredLimit is how far truncation past the snapshot may go, and
+// whether it may at all.
+func (s *Storage) uncoveredLimit() (uint64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pin, s.uncovered
+}
+
+// SnapshotIndex is the index of the newest snapshot, 0 when there is none.
+func (s *Storage) SnapshotIndex() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.GetMetadata().GetIndex()
+}
+
 func (s *Storage) Term(i uint64) (uint64, error) {
 	s.mu.RLock()
 	st := s.st
 	s.mu.RUnlock()
+	return s.termAt(st, i)
+}
+
+// termAt is Term against the log boundaries st.
+func (s *Storage) termAt(st indexState, i uint64) (uint64, error) {
 	switch {
 	case i < st.truncIndex:
 		return 0, raft.ErrCompacted
@@ -341,8 +408,19 @@ func (s *Storage) Snapshot() (*raftpb.Snapshot, error) {
 	if s.snap == nil || raft.IsEmptySnap(s.snap) {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
-	// A copy: the caller (raft's snapshot sender) retains the snapshot past
-	// the call, and mutating the shared one would corrupt the next send —
-	// or a concurrent restore — with bytes that were never persisted.
-	return proto.Clone(s.snap).(*raftpb.Snapshot), nil
+	// Read from disk on each call: raft asks only to send one, and a
+	// payload of up to the message cap is not worth holding meanwhile.
+	// Under the read lock, so it is the snapshot s.snap describes.
+	var snap raftpb.Snapshot
+	err := s.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get(SnapshotKey(s.group))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(b []byte) error { return proto.Unmarshal(b, &snap) })
+	})
+	if err != nil {
+		return nil, fmt.Errorf("raftdb: group %d: read snapshot: %w", s.group, err)
+	}
+	return &snap, nil
 }

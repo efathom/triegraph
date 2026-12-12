@@ -467,6 +467,16 @@ func (n *Node) applySeal(pid uint32, index uint64, c *rpc.SealCommand) error {
 		return n.rejectTxn(pid, index, c.GetStoreTs(),
 			fmt.Errorf("%w: partition %d is already sealed at %d for %d", ErrSealed, pid, idx, acc))
 	}
+	// A merge moves every row of the donor, its locks included, and a
+	// moved lock still names its row under the donor's key: a commit
+	// re-routed to the acceptor would land the row where no reader looks.
+	// So the donor is not sealed while it holds one, and Merge fails
+	// before sealing, with nothing to recover. The index is derived from
+	// the log, so every replica refuses alike.
+	if held := n.locks.count(pid); held > 0 {
+		return n.rejectTxn(pid, index, c.GetStoreTs(), fmt.Errorf(
+			"%w: partition %d holds %d", ErrLocksHeld, pid, held))
+	}
 	var b [sealRecordLen]byte
 	binary.BigEndian.PutUint64(b[:8], index)
 	binary.BigEndian.PutUint32(b[8:], c.GetAcceptor())
@@ -634,11 +644,39 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 				"%w: merging %d [%d,%d) into %d [%d,%d)", ErrNotAdjacent, from, b.Lo, b.Hi, pid, a.Lo, a.Hi))
 		}
 
-		moved, err := n.data.ExtractRange(from, b.Lo, b.Hi, pid)
+		// MergeRange, not ExtractRange: the acceptor may have owned this
+		// range before and still hold its split's tombstones over it,
+		// newer than the versions coming back (see kv.MergeRange).
+		moved, err := n.data.MergeRange(from, b.Lo, b.Hi, pid)
 		if err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: extract: %w", from, pid, err)
 		}
 		widened := kv.VIDRange{Lo: min(a.Lo, b.Lo), Hi: max(a.Hi, b.Hi)}
+		// The acceptor's ids count on from the last either has issued: above
+		// the upper half's, if it has issued any, for the lower half's
+		// counter would run into them. What the lower half had left is
+		// given up.
+		aNext, err := n.nextFreeID(pid, a)
+		if err != nil {
+			return err
+		}
+		bNext, err := n.nextFreeID(from, b)
+		if err != nil {
+			return err
+		}
+		bNext = pastVertices(bNext, moved)
+		loNext, hiNext, hiLo := aNext, bNext, b.Lo
+		if b.Lo < a.Lo {
+			loNext, hiNext, hiLo = bNext, aNext, a.Lo
+		}
+		next := loNext
+		if hiNext > hiLo {
+			next = max(loNext, hiNext)
+		}
+		idBase, err := n.idBaseOp(pid, next)
+		if err != nil {
+			return err
+		}
 		// The moved rows keep their own versions; the bookkeeping is a
 		// fresh write at the command's timestamp, and the donor's record
 		// goes in the same batch as the acceptor's new range, so the two
@@ -646,10 +684,16 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 		if err := n.data.ApplyVersionedOps(moved); err != nil {
 			return fmt.Errorf("cluster: merge %d into %d: write: %w", from, pid, err)
 		}
+		// The donor's locks moved with its rows and now hold the
+		// acceptor's L back, from before its L passes the merge.
+		if err := n.rebuildLocks(pid); err != nil {
+			return err
+		}
 		// The moved rows carry the donor's ids: the acceptor names them too,
 		// from the command's names (the proposer found no clash).
 		book := []kv.Op{
 			rangeOp(pid, widened, index),
+			idBase,
 			{Key: kv.PartitionRangeKey(from), Delete: true},
 		}
 		// The outcome, in the same batch: an abort of this merge arriving
@@ -749,6 +793,7 @@ func (n *Node) retireDonor(from uint32) error {
 		return fmt.Errorf("drop rows: %w", err)
 	}
 	n.forgetNewestTS(from)
+	n.locks.forget(from)
 	if err := n.raft.DropGroup(uint64(from)); err != nil {
 		return fmt.Errorf("drop raft log: %w", err)
 	}

@@ -66,12 +66,27 @@ type Config struct {
 	// ManagedStore opens the data store in Badger's managed mode, where
 	// every write carries an explicit commit timestamp and a read can ask
 	// for a specific one. It is what makes a traversal spanning partitions
-	// able to read one moment rather than each partition's latest.
+	// able to read one moment rather than each partition's latest, and
+	// what Cypher write transactions commit at.
 	//
-	// Off by default: a managed write needs a timestamp that orders across
-	// partitions, which means PD, and today a cluster can write without
-	// one.
-	ManagedStore bool `json:"managed_store,omitempty"`
+	// Nil chooses (see managedByDefault): on a node that is the whole
+	// cluster, a NEW data directory is managed when a timestamp source
+	// exists -- PD, or exactly one partition -- and unmanaged otherwise. A
+	// new directory on a node with peers has no default: it could be
+	// joining a cluster in either mode, so Open refuses it until this is
+	// set. The choice is recorded in the directory's
+	// kv.ModeFile marker at creation, and a reopen follows the marker; an
+	// explicit setting that contradicts it is refused. A directory holding
+	// data without a marker predates it and is unmanaged unless set.
+	//
+	// An unmanaged store serves reads and Go-API writes, and refuses Cypher
+	// write statements (Node.WritesSupported).
+	ManagedStore *bool `json:"managed_store,omitempty"`
+	// LinksPD says the caller will link this node to PD (StartPDLink)
+	// though PD above is empty -- triegraphd's --pd flag. It counts as a
+	// timestamp source for ManagedStore's default and nothing else. Not
+	// serialisable; a config file names PD in PD.
+	LinksPD bool `json:"-"`
 	// GCInterval is how often the Raft log is truncated; 0 means raftdb's
 	// default.
 	GCInterval time.Duration `json:"gc_interval,omitempty"`
@@ -94,6 +109,10 @@ type Config struct {
 	// SnapshotEntries is how many applied entries to accumulate before
 	// taking a snapshot; 0 means raftx's default.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
+	// MaxSnapshotBytes is the largest snapshot a partition takes: one
+	// larger cannot be sent in one message. 0 means rpc.MaxSnapshotBytes;
+	// tests set less. See docs/partition-size-limits.md.
+	MaxSnapshotBytes int `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the
@@ -135,6 +154,50 @@ type Config struct {
 	// by this point; its raft groups are not, and nothing a service does at
 	// registration time may touch them.
 	RegisterServices []func(*grpc.Server, *Node) `json:"-"`
+}
+
+// StoreMode is an explicit ManagedStore setting.
+func StoreMode(managed bool) *bool { return &managed }
+
+// managedByDefault is ManagedStore's default for a new data directory, or
+// nil when there is none this node can vouch for.
+//
+// The default is managed when commit timestamps have a source that orders
+// them -- PD, or a single partition, where the node's local counter has
+// nothing to order against (see commitTS) -- and unmanaged otherwise.
+//
+// But only a node that is the whole cluster may take it. Every replica of
+// a partition must run in one mode (applyOps and InstallSnapshot refuse a
+// command or snapshot from the other), and a new directory on a node with
+// peers cannot tell bootstrapping a new cluster from joining an existing
+// one -- a replacement replica of a cluster whose stores predate the mode
+// marker, say, which are unmanaged. Choosing from its own config would
+// bring it up in a mode its peers do not share. So it has no default, and
+// Open refuses it until managed_store is set.
+func (c Config) managedByDefault() *bool {
+	if !c.soleMember() {
+		return nil
+	}
+	return StoreMode(len(c.PD) > 0 || c.LinksPD || len(c.Partitions) == 1)
+}
+
+// soleMember reports whether this node is the cluster's only member: the
+// only peer, and the only voter of every partition, with no learners.
+func (c Config) soleMember() bool {
+	if len(c.Peers) > 1 {
+		return false
+	}
+	for _, p := range c.Partitions {
+		if len(p.Learners) > 0 {
+			return false
+		}
+		for _, v := range p.Voters {
+			if v != c.NodeID {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Validate rejects topologies that would produce a node which starts and

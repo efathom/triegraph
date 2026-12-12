@@ -86,6 +86,12 @@ const (
 	// its abort are ordered -- each consults it to reject the other. Not a
 	// vid-keyed tag, so ExtractRange never moves it.
 	TagMergeOutcome Tag = 0x13
+
+	// TagInstalling marks a partition whose snapshot install is under way.
+	// Under the RESERVED meta partition, as TagRetired is and for the same
+	// reason: an install drops the partition's own prefix. The value is
+	// one byte while the install runs and empty once it is done.
+	TagInstalling Tag = 0x14
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -123,6 +129,21 @@ func RetiredKey(pid uint32) []byte {
 	return k
 }
 
+// InstallingKey marks an unfinished snapshot install. See TagInstalling.
+func InstallingKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagInstalling)
+	binary.BigEndian.PutUint32(k[HdrLen:], pid)
+	return k
+}
+
+// InstallingPrefix is the scan prefix for every InstallingKey.
+func InstallingPrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagInstalling)
+	return k
+}
+
 // RetiredPrefix is the scan prefix for every retirement tombstone.
 func RetiredPrefix() []byte {
 	k := make([]byte, HdrLen)
@@ -130,7 +151,8 @@ func RetiredPrefix() []byte {
 	return k
 }
 
-// RetiredPIDOf reads the partition id from a RetiredKey.
+// RetiredPIDOf reads the partition id from a RetiredKey or an
+// InstallingKey.
 func RetiredPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage

@@ -7,7 +7,11 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,12 +47,22 @@ type Store struct {
 
 	// discard is the safe point: no read below it is answered, because
 	// the versions it would need may already have been reclaimed. See
-	// SetDiscardBelow.
-	discard atomic.Uint64
+	// SetDiscardBelow. discardMu orders the setters, so the value only
+	// moves forward; readers load it without the lock.
+	discard   atomic.Uint64
+	discardMu sync.Mutex
 
 	// autoTS is the commit counter UpdateAuto uses on a managed store.
 	// Seeded from MaxVersion at open; see UpdateAuto for why.
 	autoTS atomic.Uint64
+	// syncLog syncs Badger's active logs, and syncFile one sealed one:
+	// db.Sync and msyncFile, except in a test. See syncCommit, which keeps
+	// in logs which sealed ones it has synced, under autoMu.
+	syncLog  func() error
+	syncFile func(path string) error
+	logs     map[int]bool
+	// dir is where the store is; empty in memory.
+	dir string
 	// autoMu serialises UpdateAuto on a managed store; see there.
 	autoMu sync.Mutex
 
@@ -139,6 +153,182 @@ var (
 	ErrManaged = errors.New("kv: store is in managed mode (use UpdateAt)")
 )
 
+// ModeFile is the marker recording a data directory's mode: "managed" or
+// "unmanaged". See ResolveMode.
+const ModeFile = "store-mode"
+
+func modeName(managed bool) string {
+	if managed {
+		return "managed"
+	}
+	return "unmanaged"
+}
+
+// LegacyManagedFile is the marker `triegraph-bench load --managed` wrote
+// before ModeFile existed: present means managed. It is read as a ModeFile
+// saying "managed" wherever a directory's mode is looked up.
+const LegacyManagedFile = "MANAGED"
+
+// ErrNoMode is a new directory with neither an explicit mode nor a default
+// to take: nothing here can say which mode it must be created in.
+var ErrNoMode = errors.New("kv: a new data directory needs an explicit mode")
+
+// DirState is what a data directory says about its mode before it opens.
+type DirState int
+
+const (
+	// DirNew is absent or empty: its mode is still to be chosen.
+	DirNew DirState = iota
+	// DirMarked carries a ModeFile (or a LegacyManagedFile).
+	DirMarked
+	// DirLegacy holds data and no marker: it predates the marker.
+	DirLegacy
+)
+
+// StoredMode reads dir's mode without changing anything: whether it is new,
+// marked (and then managed says which mode) or legacy data without a
+// marker. A marker write that a crash interrupted leaves ModeFile+".tmp"
+// behind; it is ignored here, so the directory still reads as new.
+func StoredMode(dir string) (state DirState, managed bool, err error) {
+	path := filepath.Join(dir, ModeFile)
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		switch m := strings.TrimSpace(string(b)); m {
+		case "managed":
+			return DirMarked, true, nil
+		case "unmanaged":
+			return DirMarked, false, nil
+		default:
+			return 0, false, fmt.Errorf("kv: %s holds %q, want managed or unmanaged", path, m)
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return 0, false, fmt.Errorf("kv: read %s: %w", path, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, LegacyManagedFile)); err == nil {
+		return DirMarked, true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, false, fmt.Errorf("kv: read data directory: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, false, fmt.Errorf("kv: read data directory: %w", err)
+	}
+	for _, e := range entries {
+		if e.Name() != ModeFile+".tmp" {
+			return DirLegacy, false, nil
+		}
+	}
+	return DirNew, false, nil
+}
+
+// ResolveMode decides whether the store in dir opens managed, and on a new
+// directory records the decision in its ModeFile marker.
+//
+// A managed and an unmanaged Badger directory are not interchangeable, so
+// a directory's mode is fixed when it is created and the marker, not the
+// configuration, says what it is from then on:
+//
+//   - A new directory (absent, or empty) takes explicit if set, else dflt,
+//     and is marked. The marker is written before Badger opens the
+//     directory, so a store never exists unmarked. With neither, the
+//     answer is ErrNoMode: the caller had no default it could vouch for.
+//   - A marked directory (ModeFile, or the bench's LegacyManagedFile)
+//     takes its marker's mode. An explicit setting that contradicts it is
+//     refused, naming both.
+//   - A directory holding data without a marker predates the marker: it is
+//     unmanaged unless explicit says otherwise, and is left unmarked, since
+//     nothing here can tell what Badger wrote into it.
+//
+// An in-memory store has no directory: explicit if set, else dflt.
+func ResolveMode(dir string, inMemory bool, explicit, dflt *bool) (bool, error) {
+	choose := func() (bool, error) {
+		switch {
+		case explicit != nil:
+			return *explicit, nil
+		case dflt != nil:
+			return *dflt, nil
+		}
+		return false, ErrNoMode
+	}
+	if inMemory || dir == "" {
+		return choose()
+	}
+	state, marked, err := StoredMode(dir)
+	if err != nil {
+		return false, err
+	}
+	switch state {
+	case DirMarked:
+		if explicit != nil && *explicit != marked {
+			marker := ModeFile
+			if _, err := os.Stat(filepath.Join(dir, ModeFile)); err != nil {
+				marker = LegacyManagedFile
+			}
+			return false, fmt.Errorf("kv: data directory %s is %s (its %s file) and the configuration asks for %s; "+
+				"a directory's mode cannot change -- reload the data into a new directory to convert it",
+				dir, modeName(marked), marker, modeName(*explicit))
+		}
+		return marked, nil
+	case DirLegacy:
+		if explicit != nil {
+			return *explicit, nil
+		}
+		return false, nil
+	}
+	managed, err := choose()
+	if err != nil {
+		return false, err
+	}
+	if err := MarkMode(dir, managed); err != nil {
+		return false, err
+	}
+	return managed, nil
+}
+
+// MarkMode writes dir's ModeFile, durably: written aside, synced, renamed
+// into place, and the directory synced, so a crash leaves either no marker
+// (perhaps a stray ModeFile+".tmp", which StoredMode ignores) or the whole
+// marker. ResolveMode marks a new directory; a loader marks the directory
+// it loaded in the mode it chose.
+func MarkMode(dir string, managed bool) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("kv: create data directory: %w", err)
+	}
+	path := filepath.Join(dir, ModeFile)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("kv: write %s: %w", path, err)
+	}
+	_, err = f.WriteString(modeName(managed) + "\n")
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("kv: write %s: %w", path, err)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("kv: sync data directory: %w", err)
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("kv: sync data directory: %w", err)
+	}
+	return nil
+}
+
 func Open(opts Options) (*Store, error) {
 	o := opts.withDefaults()
 	bo := badger.DefaultOptions(o.Dir).
@@ -155,6 +345,16 @@ func Open(opts Options) (*Store, error) {
 		err error
 	)
 	if o.Managed {
+		// No Badger conflict detection on a managed store. Every write to
+		// one is ordered elsewhere -- by raft and the transaction locks, or
+		// by UpdateAuto's mutex -- and Badger's conflict bookkeeping asserts
+		// that each commit is at or above the discard timestamp, which a
+		// replicated write need not be: a direct commit lands at its
+		// commitTS, a moved or installed row at the version it had (and a
+		// managed WriteBatch commits at version 0 regardless). With it on,
+		// the first split, merge or snapshot install after a query set the
+		// discard timestamp ended the process.
+		bo = bo.WithDetectConflicts(false)
 		db, err = badger.OpenManaged(bo)
 	} else {
 		db, err = badger.Open(bo)
@@ -162,7 +362,10 @@ func Open(opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kv: open badger: %w", err)
 	}
-	st := &Store{db: db, managed: o.Managed}
+	st := &Store{db: db, managed: o.Managed, syncLog: db.Sync, syncFile: msyncFile}
+	if !o.InMemory {
+		st.dir = o.Dir
+	}
 	if o.Managed {
 		st.autoTS.Store(db.MaxVersion())
 	}
@@ -236,7 +439,7 @@ func (s *Store) Update(fn func(*Txn) error) error {
 		return ErrManaged
 	}
 	return s.write(func() error {
-		return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+		return s.db.Update(func(t *badger.Txn) error { return fn(&Txn{t: t, managed: s.managed}) })
 	})
 }
 
@@ -248,7 +451,7 @@ func (s *Store) UpdateAt(commitTs uint64, fn func(*Txn) error) error {
 	}
 	t := s.db.NewTransactionAt(commitTs, true)
 	defer t.Discard()
-	if err := fn(&Txn{t: t}); err != nil {
+	if err := fn(&Txn{t: t, managed: s.managed}); err != nil {
 		return err
 	}
 	return s.write(func() error { return t.CommitAt(commitTs, nil) })
@@ -267,19 +470,26 @@ func (s *Store) ViewAt(ts uint64, fn func(*Txn) error) error {
 		return fmt.Errorf("kv: read at ts %d: %w", ts, ErrSnapshotTooOld)
 	}
 	if ts == 0 {
-		return s.db.View(func(t *badger.Txn) error { return fn(&Txn{t: t}) })
+		return s.db.View(func(t *badger.Txn) error { return fn(&Txn{t: t, managed: s.managed}) })
 	}
 	if !s.managed {
 		return fmt.Errorf("kv: read at ts=%d: %w", ts, ErrUnmanaged)
 	}
 	t := s.db.NewTransactionAt(ts, false)
 	defer t.Discard()
-	return fn(&Txn{t: t})
+	return fn(&Txn{t: t, managed: s.managed})
 }
 
 // Txn wraps a Badger transaction with graph-aware helpers.
 type Txn struct {
 	t *badger.Txn
+	// managed mirrors the owning Store, for operations (LatestVersion) that
+	// Badger only supports on a managed DB.
+	managed bool
+
+	// overlay, when set, is a write transaction's buffer merged into every
+	// read. See SetOverlay.
+	overlay Overlay
 
 	// deferred, when non-nil, collects counter bumps instead of applying
 	// them. See DeferCounters.
@@ -544,7 +754,7 @@ func (s *Store) NewReadTxn(ts uint64) (*Txn, error) {
 	if ts != 0 && !s.managed {
 		return nil, ErrUnmanaged
 	}
-	return &Txn{t: s.readTxn(ts)}, nil
+	return &Txn{t: s.readTxn(ts), managed: s.managed}, nil
 }
 
 // readTxn opens a Badger read transaction at ts, where zero means latest
@@ -568,6 +778,14 @@ func (s *Store) readTxn(ts uint64) *badger.Txn {
 var ErrNotFound = errors.New("kv: not found")
 
 func (x *Txn) Get(key []byte) ([]byte, error) {
+	if x.overlay != nil {
+		if v, deleted, ok := x.overlay.Get(key); ok {
+			if deleted {
+				return nil, ErrNotFound
+			}
+			return append([]byte(nil), v...), nil
+		}
+	}
 	it, err := x.t.Get(key)
 	if errors.Is(err, badger.ErrKeyNotFound) {
 		x.recordRead(key, nil, true)
@@ -698,7 +916,17 @@ var ErrSnapshotTooOld = errors.New("kv: read timestamp is below the discard time
 // The caller owns the safe point. It must be at or below the oldest read
 // timestamp any in-flight or future reader can use, or a reader will ask
 // for a snapshot that no longer exists.
+//
+// It only moves forward: a value at or below the current one is ignored.
+// Lowering it would declare readable a snapshot whose versions compaction
+// may already have reclaimed, and concurrent callers that each computed a
+// safe point must not leave the smaller one standing.
 func (s *Store) SetDiscardBelow(ts uint64) {
+	s.discardMu.Lock()
+	defer s.discardMu.Unlock()
+	if ts <= s.discard.Load() {
+		return
+	}
 	s.discard.Store(ts)
 	s.db.SetDiscardTs(ts)
 }

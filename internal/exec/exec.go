@@ -441,6 +441,13 @@ func (p *Product) Next() bool {
 	}
 	if !p.primed {
 		p.primed = true
+		// The left side's first row comes before the right side is read.
+		// An empty left needs no right at all, and a left that writes (an
+		// Eager over a CREATE) must finish before a right that reads.
+		if !p.left.Next() {
+			return false
+		}
+		p.leftRow = p.left.Row()
 		for p.right.Next() {
 			p.rights = append(p.rights, p.right.Row().clone())
 		}
@@ -448,7 +455,7 @@ func (p *Product) Next() bool {
 			p.err = err
 			return false
 		}
-		p.pos = len(p.rights) // force a left advance on the first call
+		p.pos = 0
 	}
 	if len(p.rights) == 0 {
 		return false
@@ -677,3 +684,56 @@ func (s *SingleRow) Next() bool {
 func (s *SingleRow) Row() Row   { return Row{} }
 func (s *SingleRow) Err() error { return nil }
 func (s *SingleRow) Close()     {}
+
+// Lazy builds its operator on the first Next. A scan compiled through it
+// opens its cursor when the statement first asks for a row, not when the
+// statement is compiled, so it sees what earlier clauses of the same
+// statement wrote (the planner puts an Eager in front to make "earlier"
+// mean "finished").
+type Lazy struct {
+	open func() (Operator, error)
+	op   Operator
+	err  error
+	done bool
+}
+
+func NewLazy(open func() (Operator, error)) *Lazy { return &Lazy{open: open} }
+
+func (l *Lazy) Next() bool {
+	if l.err != nil || l.done {
+		return false
+	}
+	if l.op == nil {
+		op, err := l.open()
+		if err != nil {
+			l.err = err
+			return false
+		}
+		l.op = op
+	}
+	return l.op.Next()
+}
+
+func (l *Lazy) Row() Row {
+	if l.op == nil {
+		return nil
+	}
+	return l.op.Row()
+}
+
+func (l *Lazy) Err() error {
+	if l.err != nil {
+		return l.err
+	}
+	if l.op == nil {
+		return nil
+	}
+	return l.op.Err()
+}
+
+func (l *Lazy) Close() {
+	l.done = true
+	if l.op != nil {
+		l.op.Close()
+	}
+}

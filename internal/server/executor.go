@@ -51,6 +51,12 @@ type Node struct {
 	// the store closes it. See Attach.
 	ownsStore bool
 
+	// pins holds the timestamp of every open transaction and query, by an
+	// arbitrary id. See pin.
+	pinMu  sync.Mutex
+	pins   map[uint64]uint64
+	pinSeq uint64
+
 	snapMu   sync.RWMutex
 	snapshot *index.Ring // Tier-1 immutable snapshot
 	// snapshotTS is the read timestamp the current snapshot was built at;
@@ -134,6 +140,7 @@ func Attach(s *kv.Store, pid uint32, planCacheSize int) (*Node, error) {
 		lru:   list.New(),
 		cap:   size,
 		dirty: map[uint64]struct{}{},
+		pins:  map[uint64]uint64{},
 	}
 	return n, nil
 }
@@ -168,6 +175,39 @@ func (n *Node) Close() error {
 		return nil
 	}
 	return n.store.Close()
+}
+
+// pin takes the store's current timestamp and holds the discard point at
+// or below it until release, which then moves the point up to the oldest
+// timestamp still pinned -- or, with none, to the newest commit. That is
+// what lets compaction reclaim old versions on a single node. There is no
+// expiry: a transaction or query holds its snapshot until it ends.
+//
+// Only a node with a managed store of its own does this. Over a cluster's
+// store (Attach) the timestamp is 0, latest, and Distributed owns the
+// discard point.
+func (n *Node) pin() (ts uint64, release func()) {
+	if !n.ownsStore || !n.store.Managed() {
+		return 0, func() {}
+	}
+	// One step with respect to a release: it sees this pin, or sets a
+	// point this timestamp is not below.
+	n.pinMu.Lock()
+	defer n.pinMu.Unlock()
+	ts = n.store.LastCommit()
+	n.pinSeq++
+	id := n.pinSeq
+	n.pins[id] = ts
+	return ts, sync.OnceFunc(func() {
+		n.pinMu.Lock()
+		defer n.pinMu.Unlock()
+		delete(n.pins, id)
+		target := n.store.LastCommit()
+		for _, ts := range n.pins {
+			target = min(target, ts)
+		}
+		n.store.SetDiscardBelow(target)
+	})
 }
 
 // Store exposes the underlying store for read-only use.
@@ -486,6 +526,7 @@ func (n *Node) Explain(query string) (string, error) {
 // which matches Bolt's one-PULL-at-a-time model), builds a cursor source,
 // compiles, and adapts the operator to bolt.Result.
 func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (bolt.Result, error) {
+	_, release := n.pin()
 	cols := plan.Columns(lp)
 	etypes := planEdgeTypes(lp)
 	kvSrc := exec.NewKVCursorSource(n.store, 0, n.pid, etypes)
@@ -503,6 +544,7 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 	txn, err := n.store.NewReadTxn(0)
 	if err != nil {
 		kvSrc.Close()
+		release()
 		return nil, err
 	}
 	rd := n.cat.Reader()
@@ -522,9 +564,32 @@ func (n *Node) open(ctx context.Context, lp plan.Node, params map[string]any) (b
 	if err != nil {
 		txn.Discard()
 		kvSrc.Close()
+		release()
 		return nil, err
 	}
-	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx}, nil
+	return &opResult{op: op, src: kvSrc, txn: txn, cols: cols, ctx: ctx, release: release,
+		rel: relationshipOf(exec.NewKVPropertySource(txn, n.pid), rd)}, nil
+}
+
+// relationshipOf renders a bound relationship for Bolt: its type name
+// from the catalog, its properties from its own adjacency row.
+func relationshipOf(ps interface {
+	EdgeProps(exec.EdgeRef) (map[uint16]exec.Value, error)
+}, cat catalog.Catalog) func(exec.EdgeRef) (bolt.Relationship, error) {
+	return func(e exec.EdgeRef) (bolt.Relationship, error) {
+		props, err := ps.EdgeProps(e)
+		if err != nil {
+			return bolt.Relationship{}, err
+		}
+		out := make(map[string]any, len(props))
+		for id, v := range props {
+			out[cat.PropName(id)] = bolt.ValueOf(v)
+		}
+		return bolt.Relationship{
+			ID: bolt.RelationshipID(e), StartID: int64(e.Src), EndID: int64(e.Dst),
+			Type: cat.EdgeTypeName(e.EType), Props: out,
+		}, nil
+	}
 }
 
 // dirtySnapshot copies the dirty set. Callers must hold snapMu.
@@ -555,11 +620,56 @@ type opResult struct {
 	// planned: rows are pulled lazily, so an earlier release would let
 	// the versions this result is still reading be discarded.
 	release func()
+	// rel renders a relationship cell; nil leaves it to bolt.ValueOf,
+	// which knows the edge's identity but not its type name or properties.
+	rel func(exec.EdgeRef) (bolt.Relationship, error)
+	// verify, when set, runs once after the last row: a check that what
+	// was read is still right, whose failure becomes the result's error.
+	// Distributed.Run sets it on an unmanaged store, which has no snapshot
+	// to pin the topology to (see checkDirectory).
+	verify func() error
+	// live, when set, is checked per row: why no more may be read.
+	live func() error
+	// writes is set when the statement writes; see finishWrites.
+	writes bool
+	// ahead holds rows read before they were asked for, and drained says
+	// there are no others.
+	ahead   [][]any
+	drained bool
+}
+
+// finishWrites runs a transaction's earlier statements that write to their
+// end, keeping the rows nobody has pulled yet: the statement about to run
+// must see all their writes, however far the client has read. One that
+// only reads stays where it is.
+func finishWrites(results []*opResult) error {
+	for _, r := range results {
+		if !r.writes || r.done || r.drained {
+			continue
+		}
+		for r.advance() {
+			r.ahead = append(r.ahead, r.row)
+		}
+		r.drained = true
+		if err := r.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *opResult) Columns() []string { return r.cols }
 
 func (r *opResult) Next() bool {
+	if len(r.ahead) > 0 {
+		r.row, r.ahead = r.ahead[0], r.ahead[1:]
+		return true
+	}
+	return !r.drained && r.advance()
+}
+
+// advance reads the next row of the statement.
+func (r *opResult) advance() bool {
 	if r.err != nil {
 		return false
 	}
@@ -569,12 +679,31 @@ func (r *opResult) Next() bool {
 		r.err = err
 		return false
 	}
+	if r.live != nil {
+		if err := r.live(); err != nil {
+			r.err = err
+			return false
+		}
+	}
 	if !r.op.Next() {
+		if r.verify != nil && r.op.Err() == nil {
+			r.err = r.verify()
+		}
+		r.verify = nil
 		return false
 	}
 	row := r.op.Row()
 	out := make([]any, len(r.cols))
 	for i, c := range r.cols {
+		if e, ok := row[c].AsEdge(); ok && r.rel != nil {
+			rel, err := r.rel(e)
+			if err != nil {
+				r.err = err
+				return false
+			}
+			out[i] = rel
+			continue
+		}
 		out[i] = bolt.ValueOf(row[c])
 	}
 	r.row = out
@@ -597,7 +726,9 @@ func (r *opResult) Close() {
 	r.done = true
 	r.op.Close()
 	r.src.Close()
-	r.txn.Discard()
+	if r.txn != nil { // nil: a transaction's result, whose read txn is the transaction's
+		r.txn.Discard()
+	}
 	r.closeRelease()
 }
 

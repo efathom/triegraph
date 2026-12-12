@@ -252,6 +252,13 @@ func TestParseCreateMergeSetDeleteRemove(t *testing.T) {
 		t.Fatalf("on create = %+v", mg.OnCreate[0])
 	}
 
+	// A relationship MERGE parses; the planner decides what it supports.
+	st = mustParse(t, "MATCH (a), (b) MERGE (a)-[r:R {w: 1}]->(b)")
+	mg = st.Clauses[1].(*Merge)
+	if len(mg.Part.Nodes) != 2 || len(mg.Part.Rels) != 1 || mg.Part.Rels[0].Variable != "r" {
+		t.Fatalf("relationship merge part = %+v", mg.Part)
+	}
+
 	st = mustParse(t, "MATCH (n) SET n.age = 42, n += {a: 1}, n:Other RETURN n")
 	set := st.Clauses[1].(*Set)
 	if len(set.Items) != 3 || set.Items[0].Kind != SetProp || set.Items[1].Kind != SetVar || !set.Items[1].Add || set.Items[2].Kind != SetLabels {
@@ -392,7 +399,6 @@ func TestParseErrors(t *testing.T) {
 	for _, text := range []string{
 		"MATCH (n) RETURN CASE WHEN n.x > 0 THEN 1 END",
 		"RETURN [x IN [1, 2] | x * 2]",
-		"MERGE (a)-[:R]->(b)", // rel-pattern MERGE (v1 is single-vertex only)
 	} {
 		_, err := Parse(text)
 		if err == nil {

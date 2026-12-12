@@ -39,7 +39,7 @@ var _ index.Cursor = (*RemoteCursor)(nil)
 
 // OpenRemoteCursor opens a cursor against a remote partition.
 func OpenRemoteCursor(ctx context.Context, cl rpc.ExpansionClient,
-	pid uint32, vid uint64, out bool, etypes []uint16) index.Cursor {
+	pid uint32, vid uint64, out bool, etypes []uint16, readTS uint64) index.Cursor {
 	st, err := cl.Expand(ctx)
 	if err != nil {
 		return index.NewErrCursor(fmt.Errorf("exec: open remote cursor: %w", err))
@@ -50,7 +50,7 @@ func OpenRemoteCursor(ctx context.Context, cl rpc.ExpansionClient,
 		es = append(es, uint32(e))
 	}
 	c.request(&rpc.ExpandRequest{Req: &rpc.ExpandRequest_Open{Open: &rpc.OpenCursor{
-		Pid: pid, Vid: vid, Out: out, Etypes: es,
+		Pid: pid, Vid: vid, Out: out, Etypes: es, ReadTs: readTS,
 	}}})
 	return c
 }

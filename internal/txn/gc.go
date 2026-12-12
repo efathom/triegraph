@@ -58,6 +58,13 @@ type Reclaimed struct {
 // deciding one is stale is lock resolution's job -- it knows about
 // primaries and TTLs and this does not.
 //
+// The records it removes are also their transactions' decisions, and a lock
+// left on another partition is resolved from its transaction's: with the
+// record gone a committed transaction reads as rolled back. So the safe
+// point is also the caller's promise that no lock anywhere still needs a
+// decision at or below it; this cannot see the other partitions. See
+// cluster.Node.decisionsSettled.
+//
 // The safe point is the caller's promise that no reader will use a
 // timestamp below it. Zero reclaims nothing: it is the state before any
 // reader has reported, and "nothing is pinned" must not be read as

@@ -11,6 +11,10 @@ run:
   # lost data. `make chaos` proves it compiles; this is what analyses it.
   build-tags:
     - chaos
+    # The M5-1 driver gate (test/bolt) and the coordinator crashpoint the
+    # gate builds into triegraphd (internal/txn/crashpoints.go).
+    - boltgate
+    - crashpoints
 
 linters:
   enable:

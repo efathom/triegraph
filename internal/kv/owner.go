@@ -46,8 +46,10 @@ func OwnerVID(key []byte) (uint64, bool) {
 		}
 		return OwnerVID(inner)
 	default:
-		// TagStats, TagApplyState, TagExtID and anything unrecognised are
-		// per-partition, not per-vertex.
+		// TagStats, TagApplyState and anything unrecognised are
+		// per-partition, not per-vertex. TagExtID IS per-vertex, but its
+		// vertex is in the value, not the key: a split or merge finds it
+		// with extIDVersions, never here.
 		return 0, false
 	}
 }

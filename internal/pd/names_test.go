@@ -261,7 +261,10 @@ func TestNamesSurviveASnapshot(t *testing.T) {
 
 // threePD is a three-voter PD over loopback, for failover. Listeners are
 // bound before any node starts: peers need each other's addresses first.
-func threePD(t *testing.T) map[uint64]*Node {
+func threePD(t testing.TB) map[uint64]*Node { return threePDWith(t, nil) }
+
+// threePDWith is threePD with a tweak to each config before Open.
+func threePDWith(t testing.TB, tweak func(*Config)) map[uint64]*Node {
 	t.Helper()
 	addrs := map[uint64]string{}
 	lis := map[uint64]net.Listener{}
@@ -274,10 +277,14 @@ func threePD(t *testing.T) map[uint64]*Node {
 	}
 	nodes := map[uint64]*Node{}
 	for id := uint64(1); id <= 3; id++ {
-		n, err := Open(Config{
+		cfg := Config{
 			NodeID: id, Addr: addrs[id], Listener: lis[id], Peers: addrs,
 			RaftDir: t.TempDir(), TickMS: 100,
-		})
+		}
+		if tweak != nil {
+			tweak(&cfg)
+		}
+		n, err := Open(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

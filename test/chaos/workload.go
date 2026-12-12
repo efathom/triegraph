@@ -3,7 +3,6 @@
 package chaos
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -13,9 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"triegraph/internal/kv"
 	"triegraph/internal/pd"
-	"triegraph/internal/rpc"
 )
 
 // Cluster is a supervised set of nodes that are ALSO the workload drivers.
@@ -79,7 +76,7 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	// fails every transaction. Bootstrapping from the supervisor keeps it
 	// out of the workers, where N of them racing to do it would be N-1
 	// wasted round trips.
-	bootstrapPD(t, pdc, s.ids, s.partitions())
+	bootstrapPD(t, pdc, s.ids, s.partitions(), nil, nil)
 	// Exactly one worker seeds. N workers seeding the same accounts is
 	// N-1 write conflicts before the run has begun.
 	s.extraArgs = func(id uint64) []string {
@@ -254,57 +251,6 @@ func (c *Cluster) FinalBalances(t *testing.T, d time.Duration) (map[uint64]int64
 		return nil, 0, lastErr
 	}
 	return nil, 0, errNoSnapshot
-}
-
-// bootstrapPD publishes the storage topology so the directory can route.
-func bootstrapPD(t *testing.T, pdc *Supervisor, voters []uint64, parts int) {
-	t.Helper()
-	addrs := map[uint64]string{}
-	for _, id := range pdc.AllIDs() {
-		addrs[id] = pdc.specs[id].BindAddr
-	}
-	cli, err := pd.NewClient(addrs, pd.ClientOptions{Timeout: 10 * time.Second})
-	if err != nil {
-		t.Fatalf("pd client: %v", err)
-	}
-	defer func() { _ = cli.Close() }()
-
-	req := &rpc.BootstrapRequest{}
-	for _, id := range voters {
-		req.Stores = append(req.Stores, &rpc.StorePb{
-			Id: id, Addr: "node-" + strconv.FormatUint(id, 10),
-		})
-	}
-	for p := 0; p < parts; p++ {
-		r := shardBounds(p, parts)
-		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
-			Id: uint32(p + 1), Voters: append([]uint64(nil), voters...),
-			RangeLo: r.Lo, RangeHi: r.Hi,
-		})
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		if _, err := cli.Bootstrap(ctx, req); err == nil {
-			return
-		} else if time.Now().After(deadline) {
-			t.Fatalf("bootstrap PD: %v", err)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-}
-
-// shardBounds splits the keyspace into contiguous slices, matching what
-// test/cluster's harness does so the two agree on where a boundary is.
-func shardBounds(i, parts int) kv.VIDRange {
-	step := (^uint64(0)) / uint64(parts)
-	lo := step * uint64(i)
-	hi := lo + step
-	if i == parts-1 {
-		hi = ^uint64(0)
-	}
-	return kv.VIDRange{Lo: lo, Hi: hi}
 }
 
 // WaitQuiesced waits for the workload to stop and the cluster to settle.

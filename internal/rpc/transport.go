@@ -249,6 +249,8 @@ func (t *Transport) sent(peer uint64, items []*queued) {
 func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 	defer t.wg.Done()
 	var stream *peerStream
+	// held is a snapshot drained into the last batch's pass, for the next.
+	var held *queued
 	defer func() {
 		if stream != nil {
 			stream.close()
@@ -267,20 +269,29 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 			}
 			continue
 		}
-		var first *queued
-		select {
-		case <-t.stop:
-			return
-		case first = <-q:
+		first := held
+		held = nil
+		if first == nil {
+			select {
+			case <-t.stop:
+				return
+			case first = <-q:
+			}
 		}
 
 		items := []*queued{first}
 		// Drain whatever else is already waiting. Non-blocking: this is a
-		// coalescing pass, not a wait for more work.
+		// coalescing pass, not a wait for more work. A snapshot goes in a
+		// batch of its own: it may be nearly the frame cap by itself (see
+		// MaxSnapshotBytes), and one beside it would push the frame over.
 	drain:
-		for len(items) < t.opts.BatchMax {
+		for !first.snap && len(items) < t.opts.BatchMax {
 			select {
 			case m := <-q:
+				if m.snap {
+					held = m
+					break drain
+				}
 				items = append(items, m)
 			default:
 				break drain

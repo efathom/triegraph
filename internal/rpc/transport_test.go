@@ -496,3 +496,44 @@ func TestASnapshotTheReceiverRefusedIsReportedFailed(t *testing.T) {
 		t.Errorf("group 6's snapshot was delivered but reported failed: %v", orep.snapFailed)
 	}
 }
+
+// A snapshot as large as one may be reaches the peer when other messages
+// were queued beside it: it is sent in a frame of its own.
+func TestASnapshotAtTheLimitIsSentAlone(t *testing.T) {
+	router := &recordingRouter{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gsrv := grpc.NewServer(ServerOptions()...)
+	RegisterRaftTransportServer(gsrv, NewServer(router))
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(gsrv.Stop)
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: lis.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	tr := newTransport(reg, TransportOptions{}, true) // parked: all of it queues first
+	t.Cleanup(tr.Close)
+	g, rep := tr.ForGroup(1), &recordingReporter{}
+	g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+
+	big := func() *raftpb.Message {
+		m := msg(2)
+		m.Entries = []*raftpb.Entry{{Data: make([]byte, 1<<20)}}
+		return m
+	}
+	snap := snapMsg(2)
+	snap.Snapshot = &raftpb.Snapshot{Data: make([]byte, MaxSnapshotBytes)}
+	g.Send([]*raftpb.Message{big(), big(), snap, big(), big()})
+	tr.paused.Store(false)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for router.count() < 5 {
+		if time.Now().After(deadline) || rep.snapshotsFailed(2) > 0 {
+			t.Fatalf("delivered %d of 5; snapshot failures %d", router.count(), rep.snapshotsFailed(2))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

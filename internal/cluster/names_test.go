@@ -156,7 +156,7 @@ func TestAClusterMemberRefusesNewNamesBeforeLinkingToPD(t *testing.T) {
 	}{
 		{"PD configured", func(c *Config) { c.PD = map[uint64]string{1: "127.0.0.1:1"} }},
 		{"managed, two partitions", func(c *Config) {
-			c.ManagedStore = true
+			c.ManagedStore = StoreMode(true)
 			c.Partitions[2] = Partition{Voters: []uint64{1}}
 		}},
 	} {
@@ -244,7 +244,7 @@ func TestOnlyAGenuinelySingleNodeStoreAllocatesLocally(t *testing.T) {
 		t.Error("a lone node may allocate locally")
 	}
 	managed := lone()
-	managed.ManagedStore = true
+	managed.ManagedStore = StoreMode(true)
 	if needsPDNames(managed) {
 		t.Error("a lone managed node may allocate locally")
 	}

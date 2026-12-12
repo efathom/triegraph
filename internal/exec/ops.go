@@ -2,8 +2,6 @@ package exec
 
 import (
 	"sort"
-
-	"triegraph/internal/kv"
 )
 
 // M1-4 operator set (plan §4.9): Aggregate, HashJoin, Sort, Limit,
@@ -442,6 +440,11 @@ func (l *Limit) Next() bool {
 		if l.emitted >= l.take {
 			if !l.stopped {
 				l.stopped = true
+				if e, ok := l.child.(*Eager); ok && l.take == 0 {
+					// LIMIT 0 over a statement's writes: they still happen
+					// (the planner puts an Eager here for no other reason).
+					e.Next()
+				}
 				l.child.Close()
 			}
 			return false
@@ -538,94 +541,3 @@ func (o *Optional) Close() {
 		o.cur.Close()
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Merge (MERGE clause)
-
-// WriteSource is the write seam for the MERGE operator (spec §8.3
-// match-then-create): match by label set, allocate a fresh vid, or create
-// a vertex stub with its label-index entries. The kv-backed adapter wraps
-// a *kv.Txn inside a single Update.
-type WriteSource interface {
-	MatchVertex(pid uint32, labels []uint16) (uint64, bool, error)
-	NextVertexID(pid uint32) (uint64, error)
-	CreateVertex(pid uint32, vid uint64, labels []uint16) error
-}
-
-// kvWriteSource adapts kv.Txn to WriteSource.
-type kvWriteSource struct{ txn *kv.Txn }
-
-func NewKVWriteSource(txn *kv.Txn) WriteSource { return &kvWriteSource{txn: txn} }
-
-func (w *kvWriteSource) MatchVertex(pid uint32, labels []uint16) (uint64, bool, error) {
-	return w.txn.FirstLabelVertex(pid, labels)
-}
-func (w *kvWriteSource) NextVertexID(pid uint32) (uint64, error) {
-	return w.txn.NextVertexID(pid)
-}
-func (w *kvWriteSource) CreateVertex(pid uint32, vid uint64, labels []uint16) error {
-	return w.txn.CreateVertex(pid, vid, labels)
-}
-
-// MergeNode implements MERGE for a single vertex binding (spec §8.3):
-// if the bound variable is already set, it is left untouched (ON MATCH);
-// otherwise match an existing vertex with the label set — bind it — or
-// create a fresh vertex and bind it (ON CREATE). A write error stops the
-// operator and is surfaced through Err, which every parent operator
-// forwards.
-type MergeNode struct {
-	child  Operator
-	ws     WriteSource
-	pid    uint32
-	bind   string
-	labels []uint16
-	err    error
-	row    Row
-}
-
-func NewMergeNode(child Operator, ws WriteSource, pid uint32, bind string, labels []uint16) *MergeNode {
-	return &MergeNode{child: child, ws: ws, pid: pid, bind: bind, labels: labels}
-}
-
-func (m *MergeNode) Next() bool {
-	if m.err != nil {
-		return false
-	}
-	if !m.child.Next() {
-		return false
-	}
-	out := m.child.Row().clone()
-	if _, bound := out[m.bind]; !bound {
-		if vid, found, err := m.ws.MatchVertex(m.pid, m.labels); err != nil {
-			m.err = err
-			return false
-		} else if found {
-			out[m.bind] = VID(vid)
-		} else {
-			vid, err := m.ws.NextVertexID(m.pid)
-			if err != nil {
-				m.err = err
-				return false
-			}
-			if err := m.ws.CreateVertex(m.pid, vid, m.labels); err != nil {
-				m.err = err
-				return false
-			}
-			out[m.bind] = VID(vid)
-		}
-	}
-	m.row = out
-	return true
-}
-
-func (m *MergeNode) Row() Row { return m.row }
-
-// Err reports the write error that stopped the operator, or the child's.
-func (m *MergeNode) Err() error {
-	if m.err != nil {
-		return m.err
-	}
-	return m.child.Err()
-}
-
-func (m *MergeNode) Close() { m.child.Close() }

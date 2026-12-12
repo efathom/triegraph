@@ -46,6 +46,8 @@ func IsRejection(err error) bool {
 		ErrAlreadyRolledBack,
 		ErrAlreadyCommitted,
 		ErrStillPending,
+		ErrNoLock,
+		ErrTxnTooLarge,
 		ErrMalformedCommand,
 	} {
 		if errors.Is(err, sentinel) {

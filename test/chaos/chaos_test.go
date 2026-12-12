@@ -142,7 +142,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 	var unexplained []uint64
 	if err := CheckConservationOf(bal, int64(accounts)*StartingBalance, accounts); err != nil {
 		t.Errorf("BANK INVARIANT VIOLATED: %v", err)
-		unexplained = explainDrift(t, ops, bal, accounts, readTS)
+		unexplained = explainDrift(t, ops, bal, AccountIDs(accounts), readTS)
 		// Preserve the op log before t.TempDir takes it: it is the one
 		// artifact that distinguishes a lost update from a torn commit, and
 		// reproducing this run costs 30 minutes a guess.
@@ -330,10 +330,10 @@ func preserveOpLog(t *testing.T, c *Cluster, readTS uint64, bal map[uint64]int64
 // amount of an UNKNOWN transfer is explained: that transfer's fate was
 // genuinely undecided when its coordinator died. An account that differs by
 // anything else is the bug.
-func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int, readTS uint64) []uint64 {
+func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, ids []uint64, readTS uint64) []uint64 {
 	t.Helper()
 	expect := map[uint64]int64{}
-	for _, id := range AccountIDs(accounts) {
+	for _, id := range ids {
 		expect[id] = StartingBalance
 	}
 	// The log holds two records per attempt: an UNKNOWN written before, and
@@ -378,7 +378,7 @@ func explainDrift(t *testing.T, ops []Op, bal map[uint64]int64, accounts int, re
 	t.Logf("%d transfers left UNDECIDED by a killed coordinator", len(unknown))
 	var explained int
 	var unexplained []uint64
-	for _, id := range AccountIDs(accounts) {
+	for _, id := range ids {
 		got, want := bal[id], expect[id]
 		if got == want {
 			continue

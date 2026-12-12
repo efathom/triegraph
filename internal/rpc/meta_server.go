@@ -27,6 +27,11 @@ func (s *ExpansionService) FetchVertexMeta(ctx context.Context,
 			"rpc: metadata fetch of %d vertices exceeds the %d cap",
 			len(req.GetVids()), MaxVertexMetaFetch)
 	}
+	// Settled at the query's timestamp, then read there: whatever committed
+	// below it is here to be read, and nothing above it is.
+	if err := s.settle(ctx, req.GetPid(), req.GetReadTs()); err != nil {
+		return nil, err
+	}
 
 	out := &FetchVertexMetaResponse{
 		Vertices: make([]*VertexMetaPb, 0, len(req.GetVids())),
@@ -53,7 +58,7 @@ func (s *ExpansionService) FetchVertexMeta(ctx context.Context,
 
 func (s *ExpansionService) vertexMeta(req *FetchVertexMetaRequest, vid uint64) (*VertexMetaPb, error) {
 	pid := req.GetPid()
-	exists, err := s.local.VertexExists(pid, vid)
+	exists, err := s.local.VertexExists(req.GetReadTs(), pid, vid)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +71,7 @@ func (s *ExpansionService) vertexMeta(req *FetchVertexMetaRequest, vid uint64) (
 	}
 
 	for _, p := range req.GetProps() {
-		raw, ok, err := s.local.VertexProp(pid, vid, uint16(p))
+		raw, ok, err := s.local.VertexProp(req.GetReadTs(), pid, vid, uint16(p))
 		if err != nil {
 			return nil, err
 		}
@@ -83,7 +88,7 @@ func (s *ExpansionService) vertexMeta(req *FetchVertexMetaRequest, vid uint64) (
 
 	v.HasLabels = make([]bool, len(req.GetLabels()))
 	for i, l := range req.GetLabels() {
-		has, err := s.local.VertexHasLabel(pid, vid, uint16(l))
+		has, err := s.local.VertexHasLabel(req.GetReadTs(), pid, vid, uint16(l))
 		if err != nil {
 			return nil, err
 		}

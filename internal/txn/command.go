@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"errors"
 	"fmt"
 
 	"triegraph/internal/kv"
@@ -71,6 +72,68 @@ func ResolveCommand(pid uint32, key []byte, startTS uint64, st Status, commitTS 
 	}
 }
 
+// DirectPrewriteCommand stages a partition's mutations in direct mode,
+// validating reads and vertex reads without locking them and storing the
+// partition's counter deltas with its locks. A vertex read's PID is the
+// command's.
+func DirectPrewriteCommand(pid uint32, muts []Mutation, reads [][]byte, vertices []kv.VertexRead, counters []CounterDelta, carried []kv.Op, primary []byte, startTS, ttlMillis uint64) *rpc.TxnCommand {
+	c := PrewriteCommand(pid, muts, primary, startTS, ttlMillis)
+	c.Op = rpc.TxnOp_TXN_OP_DIRECT_PREWRITE
+	c.Reads = reads
+	for _, v := range vertices {
+		c.Vertices = append(c.Vertices, &rpc.VertexReadPb{Vid: v.VID, LabelsOnly: v.LabelsOnly})
+	}
+	for _, r := range carried {
+		c.Carried = append(c.Carried, &rpc.TxnMutation{Key: r.Key, Val: r.Val, Kind: uint32(KindPut)})
+	}
+	c.Counters = make([]*rpc.CounterDelta, 0, len(counters))
+	for _, d := range counters {
+		c.Counters = append(c.Counters, &rpc.CounterDelta{Key: d.Key, Delta: d.Delta})
+	}
+	return c
+}
+
+// DirectCommitCommand commits a partition's direct locks. primaryHere marks
+// the partition holding the primary key, whose commit decides the
+// transaction.
+func DirectCommitCommand(pid uint32, keys [][]byte, primaryHere bool, startTS, commitTS uint64) *rpc.TxnCommand {
+	return &rpc.TxnCommand{
+		Op: rpc.TxnOp_TXN_OP_DIRECT_COMMIT, Pid: pid,
+		Keys: keys, StartTs: startTS, CommitTs: commitTS, PrimaryHere: primaryHere,
+	}
+}
+
+// DirectRollbackCommand aborts a partition's direct locks.
+func DirectRollbackCommand(pid uint32, keys [][]byte, primaryHere bool, startTS uint64) *rpc.TxnCommand {
+	return &rpc.TxnCommand{
+		Op: rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK, Pid: pid,
+		Keys: keys, StartTs: startTS, PrimaryHere: primaryHere,
+	}
+}
+
+// ApplyDirectCommit executes a DIRECT_COMMIT and returns the rows it
+// commits, each at Version=commit_ts, for the caller to land in the same
+// batch as the lock removal. Same error contract as ApplyCommand.
+func ApplyDirectCommit(x *kv.Txn, pid uint32, c *rpc.TxnCommand) ([]kv.Op, error) {
+	if c.GetPid() != pid {
+		return nil, fmt.Errorf("%w: command for partition %d applied to partition %d",
+			ErrMalformedCommand, c.GetPid(), pid)
+	}
+	if c.GetOp() != rpc.TxnOp_TXN_OP_DIRECT_COMMIT {
+		return nil, fmt.Errorf("%w: %v is not a direct commit", ErrMalformedCommand, c.GetOp())
+	}
+	return DirectCommit(x, pid, c.GetKeys(), c.GetPrimaryHere(),
+		c.GetStartTs(), c.GetCommitTs())
+}
+
+// errDirectCommitNeedsRows refuses a DIRECT_COMMIT routed through
+// ApplyCommand, which has no way to return the rows. Applying it there
+// would delete the locks and record the decision while the rows themselves
+// were dropped -- a committed transaction with no data. Deliberately NOT a
+// rejection: it is a wiring bug in this build, and stopping the group is
+// the safe response.
+var errDirectCommitNeedsRows = errors.New("txn: a direct commit must be applied with ApplyDirectCommit")
+
 // ApplyCommand executes one replicated step against a partition.
 //
 // It runs on EVERY replica, from the same bytes and the same state, and must
@@ -114,6 +177,31 @@ func ApplyCommand(x *kv.Txn, pid uint32, c *rpc.TxnCommand) error {
 		// already in the state machine.
 		_, _, err := CheckPrimary(x, pid, c.GetPrimary(), c.GetStartTs(), c.GetNowMs())
 		return err
+	case rpc.TxnOp_TXN_OP_DIRECT_PREWRITE:
+		muts := make([]Mutation, 0, len(c.GetMuts()))
+		for _, m := range c.GetMuts() {
+			// Kind is range-checked by DirectPrewrite, which accepts only a
+			// put or a delete.
+			muts = append(muts, Mutation{Key: m.GetKey(), Value: m.GetVal(), Kind: Kind(m.GetKind())})
+		}
+		counters := make([]CounterDelta, 0, len(c.GetCounters()))
+		for _, d := range c.GetCounters() {
+			counters = append(counters, CounterDelta{Key: d.GetKey(), Delta: d.GetDelta()})
+		}
+		vertices := make([]kv.VertexRead, 0, len(c.GetVertices()))
+		for _, v := range c.GetVertices() {
+			vertices = append(vertices, kv.VertexRead{PID: pid, VID: v.GetVid(), LabelsOnly: v.GetLabelsOnly()})
+		}
+		carried := make([]kv.Op, 0, len(c.GetCarried()))
+		for _, r := range c.GetCarried() {
+			carried = append(carried, kv.Op{Key: r.GetKey(), Val: r.GetVal()})
+		}
+		return DirectPrewrite(x, pid, muts, c.GetReads(), vertices, counters, carried, c.GetPrimary(),
+			c.GetStartTs(), c.GetTtlMs())
+	case rpc.TxnOp_TXN_OP_DIRECT_COMMIT:
+		return errDirectCommitNeedsRows
+	case rpc.TxnOp_TXN_OP_DIRECT_ROLLBACK:
+		return DirectRollback(x, pid, c.GetKeys(), c.GetPrimaryHere(), c.GetStartTs())
 	case rpc.TxnOp_TXN_OP_RESOLVE:
 		if len(c.GetKeys()) != 1 {
 			return fmt.Errorf("%w: resolve names %d keys, want exactly 1",

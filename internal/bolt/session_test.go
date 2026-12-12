@@ -6,20 +6,123 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"triegraph/internal/cypher"
+	"triegraph/internal/exec"
+	"triegraph/internal/qerr"
+	"triegraph/internal/rpc"
 )
 
-// fakeExec returns one fixed row.
-type fakeExec struct{ err error }
+// fakeExec returns one fixed row per statement. Its transactions are
+// recorded in log (when set) so a test can check what the session did.
+type fakeExec struct {
+	err       error // every statement fails with it
+	commitErr error // every commit fails with it
+	log       *txLog
+	// commitStarted, when set, is closed as a commit begins, which then
+	// waits for commitGate.
+	commitStarted chan struct{}
+	commitGate    chan struct{}
+}
 
 func (f fakeExec) Run(context.Context, string, map[string]any) (Result, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &sliceResult{cols: []string{"n"}, rows: [][]any{{int64(1)}, {int64(2)}}}, nil
+	return newRows(), nil
+}
+
+func (f fakeExec) Begin(_ context.Context, readOnly bool) (Tx, error) {
+	tx := &fakeTx{ex: f, readOnly: readOnly}
+	if f.log != nil {
+		f.log.mu.Lock()
+		f.log.txs = append(f.log.txs, tx)
+		tx.id = len(f.log.txs)
+		f.log.mu.Unlock()
+	}
+	return tx, nil
+}
+
+func newRows() *sliceResult {
+	return &sliceResult{cols: []string{"n"}, rows: [][]any{{int64(1)}, {int64(2)}}}
+}
+
+// txLog records every transaction a fakeExec began, in order. Its mutex
+// is the test's view of the server goroutine's writes.
+type txLog struct {
+	mu  sync.Mutex
+	txs []*fakeTx
+}
+
+// snapshot copies each transaction's state under the log's lock.
+func (l *txLog) snapshot() []fakeTx {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]fakeTx, len(l.txs))
+	for i, tx := range l.txs {
+		out[i] = fakeTx{id: tx.id, readOnly: tx.readOnly, runs: append([]string(nil), tx.runs...),
+			committed: tx.committed, rolledBack: tx.rolledBack}
+	}
+	return out
+}
+
+type fakeTx struct {
+	ex         fakeExec
+	id         int
+	readOnly   bool
+	runs       []string
+	committed  bool
+	rolledBack bool
+}
+
+func (t *fakeTx) lock() func() {
+	if t.ex.log == nil {
+		return func() {}
+	}
+	t.ex.log.mu.Lock()
+	return t.ex.log.mu.Unlock
+}
+
+func (t *fakeTx) Run(_ context.Context, q string, _ map[string]any) (Result, error) {
+	defer t.lock()()
+	t.runs = append(t.runs, q)
+	if t.ex.err != nil {
+		return nil, t.ex.err
+	}
+	if q == "BAD" {
+		return nil, fmt.Errorf("syntax error at 1:1: bad query: %w", qerr.ErrSyntax)
+	}
+	return newRows(), nil
+}
+
+func (t *fakeTx) Commit(context.Context) (string, error) {
+	if t.ex.commitStarted != nil {
+		close(t.ex.commitStarted)
+		<-t.ex.commitGate
+	}
+	defer t.lock()()
+	if t.ex.commitErr != nil {
+		t.rolledBack = true
+		return "", t.ex.commitErr
+	}
+	t.committed = true
+	return fmt.Sprintf("bm-%d", t.id), nil
+}
+
+func (t *fakeTx) Rollback(context.Context) error {
+	defer t.lock()()
+	t.rolledBack = true
+	return nil
 }
 
 type sliceResult struct {
@@ -318,4 +421,465 @@ func TestDiscardConsumesWithoutRecords(t *testing.T) {
 	if sig, _ := readMsgStruct(t, c); sig != 0x70 {
 		t.Fatalf("DISCARD -> %#x, want SUCCESS with no records", sig)
 	}
+}
+
+// --- transactions ---------------------------------------------------------
+
+// hello opens a session ready for requests.
+func hello(t *testing.T, ex Executor) (*testConn, func()) {
+	t.Helper()
+	c, done := dial(t, ex)
+	handshake(t, c)
+	writeMsg(t, c, sigHELLO, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	return c, done
+}
+
+// meta reads one message, insists on its signature, and returns its
+// metadata map.
+func meta(t *testing.T, c *testConn, want byte) map[string]any {
+	t.Helper()
+	sig, fields := readMsgStruct(t, c)
+	if sig != want {
+		t.Fatalf("got %#x %v, want %#x", sig, fields, want)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	m, _ := fields[0].(map[string]any)
+	return m
+}
+
+// pullAll sends PULL n=-1 and reads the two fixed records and the
+// closing SUCCESS, returning its metadata.
+func pullAll(t *testing.T, c *testConn) map[string]any {
+	t.Helper()
+	writeMsg(t, c, sigPULL, map[string]any{"n": int64(-1)})
+	expectSig(t, c, sigRECORD)
+	expectSig(t, c, sigRECORD)
+	return meta(t, c, sigSUCCESS)
+}
+
+// Every statement between BEGIN and COMMIT runs in the one transaction
+// BEGIN opened, and COMMIT commits it and answers its bookmark.
+func TestBeginRunCommitUsesOneTx(t *testing.T) {
+	log := &txLog{}
+	c, done := hello(t, fakeExec{log: log})
+	defer done()
+
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	for _, q := range []string{"CREATE (:A)", "MATCH (a:A) RETURN a"} {
+		writeMsg(t, c, sigRUN, q, map[string]any{}, map[string]any{})
+		expectSig(t, c, sigSUCCESS)
+		pullAll(t, c)
+	}
+	// A statement nobody pulls is still the transaction's: the commit
+	// drains it.
+	writeMsg(t, c, sigRUN, "CREATE (:B)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	m := meta(t, c, sigSUCCESS)
+
+	txs := log.snapshot()
+	if len(txs) != 1 {
+		t.Fatalf("began %d transactions, want 1", len(txs))
+	}
+	tx := txs[0]
+	if len(tx.runs) != 3 || !tx.committed || tx.rolledBack || tx.readOnly {
+		t.Errorf("tx = %+v, want three statements, committed, read-write", tx)
+	}
+	if m["bookmark"] != "bm-1" {
+		t.Errorf("COMMIT metadata = %v, want bookmark bm-1", m)
+	}
+}
+
+// BEGIN with mode "r" opens a read-only transaction.
+func TestBeginModeReadIsReadOnly(t *testing.T) {
+	log := &txLog{}
+	c, done := hello(t, fakeExec{log: log})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{"mode": "r"})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigROLLBACK)
+	expectSig(t, c, sigSUCCESS)
+	if txs := log.snapshot(); len(txs) != 1 || !txs[0].readOnly || !txs[0].rolledBack {
+		t.Errorf("txs = %+v, want one read-only transaction, rolled back", txs)
+	}
+}
+
+// After a statement fails inside a transaction, everything but RESET and
+// ROLLBACK is IGNORED, as in Neo4j, and nothing commits.
+func TestAFailureMakesTheTransactionFailedUntilReset(t *testing.T) {
+	for _, end := range []byte{sigROLLBACK, sigRESET} {
+		t.Run(fmt.Sprintf("%#x", end), func(t *testing.T) {
+			log := &txLog{}
+			c, done := hello(t, fakeExec{log: log})
+			defer done()
+			writeMsg(t, c, sigBEGIN, map[string]any{})
+			expectSig(t, c, sigSUCCESS)
+			writeMsg(t, c, sigRUN, "BAD", map[string]any{}, map[string]any{})
+			if m := meta(t, c, sigFAILURE); m["code"] != "Neo.ClientError.Statement.SyntaxError" {
+				t.Errorf("FAILURE code = %v", m["code"])
+			}
+			writeMsg(t, c, sigRUN, "RETURN 1", map[string]any{}, map[string]any{})
+			expectSig(t, c, sigIGNORED)
+			writeMsg(t, c, sigCOMMIT)
+			expectSig(t, c, sigIGNORED)
+			writeMsg(t, c, end)
+			expectSig(t, c, sigSUCCESS)
+
+			txs := log.snapshot()
+			if len(txs) != 1 || txs[0].committed || !txs[0].rolledBack || len(txs[0].runs) != 1 {
+				t.Fatalf("txs = %+v, want one transaction, one statement, rolled back", txs)
+			}
+			// The session is usable again, outside any transaction.
+			writeMsg(t, c, sigRUN, "RETURN 1", map[string]any{}, map[string]any{})
+			expectSig(t, c, sigSUCCESS)
+			pullAll(t, c)
+		})
+	}
+}
+
+// A bare RUN is its own transaction, committed once its result is fully
+// consumed -- by PULL or by DISCARD -- and before the final SUCCESS, which
+// carries the bookmark.
+func TestAutoCommitCommitsWhenThePullDrains(t *testing.T) {
+	t.Run("pull", func(t *testing.T) {
+		log := &txLog{}
+		c, done := hello(t, fakeExec{log: log})
+		defer done()
+		writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+		expectSig(t, c, sigSUCCESS)
+		writeMsg(t, c, sigPULL, map[string]any{"n": int64(1)})
+		expectSig(t, c, sigRECORD)
+		if m := meta(t, c, sigSUCCESS); m["has_more"] != true || m["bookmark"] != nil {
+			t.Fatalf("first page = %v, want has_more and no bookmark", m)
+		}
+		if txs := log.snapshot(); len(txs) != 1 || txs[0].committed {
+			t.Fatalf("txs = %+v: committed before the result drained", txs)
+		}
+		writeMsg(t, c, sigPULL, map[string]any{"n": int64(1)})
+		expectSig(t, c, sigRECORD)
+		m := meta(t, c, sigSUCCESS)
+		if m["has_more"] != false || m["bookmark"] != "bm-1" {
+			t.Errorf("last page = %v, want has_more false and bookmark bm-1", m)
+		}
+		if txs := log.snapshot(); !txs[0].committed {
+			t.Errorf("txs = %+v: the drained auto-commit did not commit", txs)
+		}
+	})
+	t.Run("discard", func(t *testing.T) {
+		log := &txLog{}
+		c, done := hello(t, fakeExec{log: log})
+		defer done()
+		writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+		expectSig(t, c, sigSUCCESS)
+		writeMsg(t, c, sigDISCARD, map[string]any{"n": int64(-1)})
+		if m := meta(t, c, sigSUCCESS); m["bookmark"] != "bm-1" {
+			t.Errorf("DISCARD metadata = %v, want bookmark bm-1", m)
+		}
+		if txs := log.snapshot(); len(txs) != 1 || !txs[0].committed {
+			t.Errorf("txs = %+v, want one committed transaction", txs)
+		}
+	})
+	t.Run("a failed commit fails the PULL", func(t *testing.T) {
+		c, done := hello(t, fakeExec{commitErr: fmt.Errorf("x: %w", exec.ErrConflict)})
+		defer done()
+		writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+		expectSig(t, c, sigSUCCESS)
+		writeMsg(t, c, sigPULL, map[string]any{"n": int64(-1)})
+		expectSig(t, c, sigRECORD)
+		expectSig(t, c, sigRECORD)
+		if m := meta(t, c, sigFAILURE); m["code"] != "Neo.TransientError.Transaction.DeadlockDetected" {
+			t.Errorf("FAILURE = %v", m)
+		}
+	})
+}
+
+// A connection that goes away mid-transaction -- explicit, or an
+// auto-commit whose result was never drained -- rolls it back.
+func TestADroppedConnectionRollsBack(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("explicit=%v", explicit), func(t *testing.T) {
+			log := &txLog{}
+			c, done := hello(t, fakeExec{log: log})
+			defer done()
+			if explicit {
+				writeMsg(t, c, sigBEGIN, map[string]any{})
+				expectSig(t, c, sigSUCCESS)
+			}
+			writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+			expectSig(t, c, sigSUCCESS)
+			_ = c.Close()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				txs := log.snapshot()
+				if len(txs) == 1 && txs[0].rolledBack {
+					if txs[0].committed {
+						t.Fatal("a dropped transaction committed")
+					}
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("txs = %+v: not rolled back after the connection dropped", txs)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// A write conflict at COMMIT is a TransientError the drivers retry.
+func TestConflictMapsToATransientError(t *testing.T) {
+	c, done := hello(t, fakeExec{commitErr: fmt.Errorf("server: %w: kv", exec.ErrConflict)})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.TransientError.Transaction.DeadlockDetected" {
+		t.Errorf("COMMIT FAILURE = %v", m)
+	}
+	writeMsg(t, c, sigRESET)
+	expectSig(t, c, sigSUCCESS)
+}
+
+// DELETE of a node that still has relationships fails the statement as
+// Neo4j fails it: a ClientError (the client's mistake, never retried), not
+// the DatabaseError the M5-1 driver gate found it reported as.
+func TestDeletingAConnectedNodeIsAConstraintViolation(t *testing.T) {
+	c, done := hello(t, fakeExec{err: fmt.Errorf("server: statement: %w", exec.ErrVertexHasEdges)})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "MATCH (n) DELETE n", map[string]any{}, map[string]any{})
+	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.ClientError.Schema.ConstraintValidationFailed" {
+		t.Errorf("RUN FAILURE = %v", m)
+	}
+	writeMsg(t, c, sigRESET)
+	expectSig(t, c, sigSUCCESS)
+}
+
+// classify maps each transaction error to the code that tells a driver
+// whether to retry.
+func TestClassifyMapsTransactionErrors(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("server: something: %w", err) }
+	_, parseErr := cypher.Parse("MATCH (a RETURN a")
+	if !errors.Is(parseErr, qerr.ErrSyntax) {
+		t.Fatalf("a parse failure = %v, want qerr.ErrSyntax", parseErr)
+	}
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{wrap(parseErr), "Neo.ClientError.Statement.SyntaxError"},
+		{wrap(exec.ErrConflict), "Neo.TransientError.Transaction.DeadlockDetected"},
+		{wrap(exec.ErrTransient), "Neo.TransientError.Transaction.Outdated"},
+		{wrap(rpc.ErrReadGateTimeout), "Neo.TransientError.Transaction.LockAcquisitionTimeout"},
+		// A remote read gate's timeout, as it arrives: a gRPC status whose
+		// detail marks it, decoded on this side of the wire.
+		{fmt.Errorf("server: read partition 2 on node 2: %w", rpc.FromWire(readGateWire(t))),
+			"Neo.TransientError.Transaction.LockAcquisitionTimeout"},
+		// The same text without the detail is not one.
+		{fmt.Errorf("server: %w", status.Error(codes.DeadlineExceeded, rpc.ErrReadGateTimeout.Error())),
+			"Neo.DatabaseError.Statement.ExecutionFailed"},
+		{wrap(exec.ErrCommitUnknown), "Neo.DatabaseError.Transaction.TransactionCommitFailed"},
+		{wrap(exec.ErrTxnTooLarge), "Neo.ClientError.General.TransactionOutOfMemoryError"},
+		{wrap(exec.ErrWritesUnsupported), "Neo.ClientError.Statement.NotSupported"},
+		{wrap(exec.ErrReadOnly), "Neo.ClientError.Statement.AccessMode"},
+		{wrap(exec.ErrVertexHasEdges), "Neo.ClientError.Schema.ConstraintValidationFailed"},
+		// The parser's errors (cypher.Error) unwrap to qerr.ErrSyntax, and
+		// are matched by it, not by their text: the statement's fault, never
+		// a database error.
+		{fmt.Errorf("server: %w", qerr.ErrSyntax), "Neo.ClientError.Statement.SyntaxError"},
+		// A runtime error that merely QUOTES parser text is not one.
+		{errors.New("kv: key \"syntax error at 1:7\" not found"), "Neo.DatabaseError.Statement.ExecutionFailed"},
+		{errors.New("procs: unsupported feature at 3:1 in stored text"), "Neo.DatabaseError.Statement.ExecutionFailed"},
+		{errors.New("plan: unknown variable"), "Neo.ClientError.Statement.SemanticError"},
+		{errors.New("disk on fire"), "Neo.DatabaseError.Statement.ExecutionFailed"},
+	}
+	for _, tc := range cases {
+		if got := classify(tc.err); got != tc.want {
+			t.Errorf("classify(%v) = %s, want %s", tc.err, got, tc.want)
+		}
+	}
+}
+
+// readGateWire is a read-gate timeout as a serving node sends it.
+func readGateWire(t *testing.T) error {
+	t.Helper()
+	st, err := status.New(codes.DeadlineExceeded, "rpc: partition 2 at 9: read gate timed out").
+		WithDetails(&errdetails.ErrorInfo{Reason: rpc.ReadGateReason, Domain: "triegraph"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Err()
+}
+
+// BEGIN and COMMIT no longer carry the old not-atomic warning: the
+// transaction is real.
+func TestNoExplicitTxWarningIsSent(t *testing.T) {
+	c, done := hello(t, fakeExec{})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	if m := meta(t, c, sigSUCCESS); len(m) != 0 {
+		t.Errorf("BEGIN metadata = %v, want none", m)
+	}
+	writeMsg(t, c, sigCOMMIT)
+	if m := meta(t, c, sigSUCCESS); m["triegraph_explicit_tx"] != nil {
+		t.Errorf("COMMIT metadata = %v, still warns", m)
+	}
+}
+
+// waitFor polls the log until cond holds of its single transaction.
+func waitFor(t *testing.T, log *txLog, what string, cond func(fakeTx) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		txs := log.snapshot()
+		if len(txs) == 1 && cond(txs[0]) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("txs = %+v: %s", txs, what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A connection dropped while COMMIT is deciding does not interrupt it:
+// the commit runs to its decision, and nothing rolls it back afterwards.
+// Writes are buffered until COMMIT, so this -- not a drop between
+// statements -- is the window in which a transaction holds locks.
+func TestADropDuringCommitLetsItDecide(t *testing.T) {
+	log := &txLog{}
+	started, gate := make(chan struct{}), make(chan struct{})
+	c, done := hello(t, fakeExec{log: log, commitStarted: started, commitGate: gate})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	<-started
+	_ = c.Close()
+	close(gate)
+
+	waitFor(t, log, "the commit did not complete", func(tx fakeTx) bool { return tx.committed })
+	// Give the session time to notice the closed connection and end.
+	time.Sleep(100 * time.Millisecond)
+	if tx := log.snapshot()[0]; tx.rolledBack {
+		t.Errorf("tx = %+v: rolled back after its commit", tx)
+	}
+}
+
+// An auto-commit whose result was not drained never reached its commit
+// point: a new RUN, or RESET, rolls it back.
+func TestAnAbandonedAutoCommitRollsBack(t *testing.T) {
+	for _, next := range []byte{sigRUN, sigRESET} {
+		t.Run(fmt.Sprintf("%#x", next), func(t *testing.T) {
+			log := &txLog{}
+			c, done := hello(t, fakeExec{log: log})
+			defer done()
+			writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+			expectSig(t, c, sigSUCCESS)
+			writeMsg(t, c, sigPULL, map[string]any{"n": int64(1)})
+			expectSig(t, c, sigRECORD)
+			if m := meta(t, c, sigSUCCESS); m["has_more"] != true {
+				t.Fatalf("PULL 1 = %v, want has_more", m)
+			}
+			if next == sigRUN {
+				writeMsg(t, c, sigRUN, "RETURN 1", map[string]any{}, map[string]any{})
+			} else {
+				writeMsg(t, c, sigRESET)
+			}
+			expectSig(t, c, sigSUCCESS)
+			txs := log.snapshot()
+			if len(txs) == 0 || txs[0].committed || !txs[0].rolledBack {
+				t.Errorf("txs = %+v: the abandoned auto-commit was not rolled back", txs)
+			}
+		})
+	}
+}
+
+// GOODBYE mid-transaction rolls it back.
+func TestGoodbyeRollsBack(t *testing.T) {
+	log := &txLog{}
+	c, done := hello(t, fakeExec{log: log})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigGOODBYE)
+	waitFor(t, log, "GOODBYE did not roll back", func(tx fakeTx) bool { return tx.rolledBack && !tx.committed })
+}
+
+// In FAILED with no transaction open, ROLLBACK is IGNORED like anything
+// else but RESET.
+func TestRollbackOutsideATransactionIsIgnoredWhenFailed(t *testing.T) {
+	c, done := hello(t, fakeExec{})
+	defer done()
+	writeMsg(t, c, sigRUN, "BAD", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigFAILURE)
+	writeMsg(t, c, sigROLLBACK)
+	expectSig(t, c, sigIGNORED)
+	writeMsg(t, c, sigRESET)
+	expectSig(t, c, sigSUCCESS)
+}
+
+// A commit whose outcome is unknown is a DatabaseError, which no driver
+// retries: a retry could apply it twice.
+func TestAnUnknownCommitOutcomeIsNotRetryable(t *testing.T) {
+	c, done := hello(t, fakeExec{commitErr: fmt.Errorf("server: %w", exec.ErrCommitUnknown)})
+	defer done()
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigRUN, "CREATE (:A)", map[string]any{}, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	writeMsg(t, c, sigCOMMIT)
+	if m := meta(t, c, sigFAILURE); m["code"] != "Neo.DatabaseError.Transaction.TransactionCommitFailed" {
+		t.Errorf("COMMIT FAILURE = %v", m)
+	}
+}
+
+// In an explicit transaction a second RUN leaves the first's result open,
+// and PULL's qid says whose rows it wants (Bolt 4.x). The JavaScript driver
+// pages several results at once this way.
+func TestAPullNamesItsStatement(t *testing.T) {
+	c, done := hello(t, fakeExec{})
+	defer done()
+	run := func(want int64) {
+		t.Helper()
+		writeMsg(t, c, sigRUN, "MATCH (n) RETURN n", map[string]any{}, map[string]any{})
+		if m := meta(t, c, sigSUCCESS); m["qid"] != want {
+			t.Fatalf("RUN metadata = %v, want qid %d", m, want)
+		}
+	}
+	pull := func(n, qid int64, more bool, want ...int64) {
+		t.Helper()
+		writeMsg(t, c, sigPULL, map[string]any{"n": n, "qid": qid})
+		for _, w := range want {
+			sig, f := readMsgStruct(t, c)
+			if sig != sigRECORD || f[0].([]any)[0] != w {
+				t.Fatalf("PULL qid %d: %#x %v, want row %d", qid, sig, f, w)
+			}
+		}
+		if m := meta(t, c, sigSUCCESS); m["has_more"] != more {
+			t.Fatalf("PULL qid %d: %v, want has_more %v", qid, m, more)
+		}
+	}
+	writeMsg(t, c, sigBEGIN, map[string]any{})
+	expectSig(t, c, sigSUCCESS)
+	run(0)
+	pull(1, -1, true, 1)
+	run(1)
+	pull(1, -1, true, 1)
+	pull(-1, 0, false, 2)
+	pull(-1, 1, false, 2)
+	writeMsg(t, c, sigPULL, map[string]any{"n": int64(-1), "qid": int64(0)})
+	expectSig(t, c, sigFAILURE)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,7 +28,14 @@ type PieService struct {
 
 	cn   *cluster.Node
 	runs *Runs
+	// safe, once set, pins a run's timestamp against this node's discard
+	// point. See pinReads.
+	safe atomic.Pointer[SafePoint]
 }
+
+// pinReads makes every run hold back the discard point safe decides, as a
+// query does, for as long as its fragments read at their timestamp.
+func (s *PieService) pinReads(safe *SafePoint) { s.safe.Store(safe) }
 
 func NewPieService(cn *cluster.Node, runs *Runs) *PieService {
 	return &PieService{cn: cn, runs: runs}
@@ -88,6 +96,11 @@ func (s *PieService) StartRun(ctx context.Context, req *rpc.StartRunRequest) (*r
 			"pie: run %q: dialling coordinator node %d: %v", runID, req.GetCoordinatorNode(), err)
 	}
 
+	// Pinned before the first fragment opens; let go when the last is done.
+	release := func() {}
+	if safe := s.safe.Load(); safe != nil {
+		release = safe.Register(req.GetTsRead())
+	}
 	err = s.runs.Start(runID, participants, func(local *PieServer) (map[pie.PartitionID]Runner, error) {
 		runners := make(map[pie.PartitionID]Runner, len(mine))
 		var opened []func()
@@ -105,14 +118,9 @@ func (s *PieService) StartRun(ctx context.Context, req *rpc.StartRunRequest) (*r
 				}
 				return nil, fmt.Errorf("reading edge types of partition %d: %w", pid, err)
 			}
-			// Timestamp 0, not ts_read, and that is what every other reader
-			// in this codebase does (OpenSampler, and the cluster PIE test):
-			// a non-zero read timestamp needs Badger in managed mode, which
-			// these stores are not opened in. ts_read still does its job one
-			// layer up — OpenFragment's read barrier makes the partition
-			// apply up to it before the fragment opens, so the cursor's
-			// "latest committed" is at least that recent.
-			src := exec.NewKVCursorSource(s.cn.Store(), 0, uint32(pid), etypes)
+			// At the fragment's own timestamp: the adjacency a superstep
+			// walks and the vertices it starts from are one snapshot.
+			src := exec.NewKVCursorSource(s.cn.Store(), FragmentTS(s.cn, req.GetTsRead()), uint32(pid), etypes)
 			opened = append(opened, src.Close)
 			frag, err := OpenFragment(ctx, s.cn, src, pid, req.GetTsRead(), topo)
 			if err != nil {
@@ -137,8 +145,15 @@ func (s *PieService) StartRun(ctx context.Context, req *rpc.StartRunRequest) (*r
 		return runners, nil
 	})
 	if err != nil {
+		release()
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
+	go func() {
+		// Returns once every fragment has; at once if the run has already
+		// been ended, which waits for them itself.
+		_ = s.runs.Wait(context.Background(), runID)
+		release()
+	}()
 	return &rpc.StartRunResponse{}, nil
 }
 

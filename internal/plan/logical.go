@@ -53,9 +53,12 @@ type ExtIDSeek struct {
 type ExpandOp struct {
 	Input    Node
 	From, To string
-	Types    []uint16
-	Dir      cypher.Direction
-	Est      float64
+	// Rel, when set, binds the relationship too: one row per edge rather
+	// than per neighbour (see exec.ExpandEdges).
+	Rel   string
+	Types []uint16
+	Dir   cypher.Direction
+	Est   float64
 }
 
 // Intersect is the WCOJ operator: Bind is the intersection of the
@@ -78,6 +81,9 @@ type IntersectLeg struct {
 	Var   string // already-bound variable
 	Types []uint16
 	Dir   cypher.Direction // direction from Var toward the bound variable
+	// Rel is the pattern's relationship variable on this leg, if named.
+	// Only an Expand can bind it; see planMatch.
+	Rel string
 }
 
 // LabelFilter keeps rows whose Var carries every label in Labels.
@@ -104,6 +110,9 @@ type RelRef struct {
 	From, To string
 	Types    []uint16
 	Both     bool // undirected: the endpoint pair is unordered
+	// Var is the relationship variable, if named. When both relationships
+	// of a pair are bound, the check compares the edges themselves.
+	Var string
 }
 
 // ProductOp is the cross product of two subplans that share no variable —
@@ -223,10 +232,34 @@ type UnwindOp struct {
 	As    string
 }
 
+// MergeOp matches or creates a MERGE pattern once per input row; see
+// exec.Merge. Like CreateOp it keeps names, which Compile resolves (and
+// registers: a MERGE may create what it names).
 type MergeOp struct {
-	Input  Node
+	Input    Node // nil: one driving row
+	Nodes    []MergeNodeSpec
+	Rel      *MergeRelSpec // nil: a node MERGE
+	OnMatch  []cypher.SetItem
+	OnCreate []cypher.SetItem
+}
+
+// MergeNodeSpec is one node of a MERGE. Bound means the variable was
+// bound by an earlier clause, and the node is referenced, not matched.
+type MergeNodeSpec struct {
 	Var    string
-	Labels []uint16
+	Bound  bool
+	Labels []string
+	Props  map[string]cypher.Expr
+}
+
+// MergeRelSpec is the relationship of a MERGE between Nodes[0] and
+// Nodes[1], in the direction written. Loop: both ends are one variable.
+type MergeRelSpec struct {
+	Var   string
+	Type  string
+	Dir   cypher.Direction
+	Loop  bool
+	Props map[string]cypher.Expr
 }
 
 func (n *Scan) children() []Node        { return nil }
@@ -242,7 +275,7 @@ func (n *AggregateOp) children() []Node { return []Node{n.Input} }
 func (n *SortOp) children() []Node      { return []Node{n.Input} }
 func (n *LimitOp) children() []Node     { return []Node{n.Input} }
 func (n *UnwindOp) children() []Node    { return []Node{n.Input} }
-func (n *MergeOp) children() []Node     { return []Node{n.Input} }
+func (n *MergeOp) children() []Node     { return optional(n.Input) }
 
 func (n *Scan) String() string {
 	if n.Label == 0 {
@@ -254,6 +287,9 @@ func (n *ExtIDSeek) String() string {
 	return fmt.Sprintf("SeekByExtID(%s:%d)", n.Var, n.Label)
 }
 func (n *ExpandOp) String() string {
+	if n.Rel != "" {
+		return fmt.Sprintf("Expand(%s-[%s]->%s, dir=%d, types=%v)", n.From, n.Rel, n.To, n.Dir, n.Types)
+	}
 	return fmt.Sprintf("Expand(%s->%s, dir=%d, types=%v)", n.From, n.To, n.Dir, n.Types)
 }
 func (n *Intersect) String() string {
@@ -273,7 +309,12 @@ func (n *AggregateOp) String() string {
 func (n *SortOp) String() string   { return "Sort" }
 func (n *LimitOp) String() string  { return "Limit" }
 func (n *UnwindOp) String() string { return fmt.Sprintf("Unwind(%s)", n.As) }
-func (n *MergeOp) String() string  { return "Merge" }
+func (n *MergeOp) String() string {
+	if n.Rel != nil {
+		return fmt.Sprintf("Merge(%s-[:%s]-%s)", n.Nodes[0].Var, n.Rel.Type, n.Nodes[1].Var)
+	}
+	return fmt.Sprintf("Merge(%s)", n.Nodes[0].Var)
+}
 
 func (n *ProjectOp) String() string {
 	if n.Keep != nil {
@@ -448,7 +489,7 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 		}
 		return nil, fmt.Errorf("plan: %s is not supported yet", kind)
 	}
-	b := &builder{cat: cat, stats: s, bound: map[string]bool{}}
+	b := &builder{cat: cat, stats: s, bound: map[string]bool{}, rels: map[string]bool{}}
 	n, err := b.clauses(st.Clauses)
 	if err != nil {
 		return nil, err
@@ -466,10 +507,23 @@ func Build(st *cypher.Statement, cat catalog.Catalog, s Stats) (Node, error) {
 }
 
 type builder struct {
-	cat    catalog.Catalog
-	stats  Stats
-	bound  map[string]bool
+	cat   catalog.Catalog
+	stats Stats
+	bound map[string]bool
+	// rels are the bound variables known to be relationships, which SET
+	// and REMOVE refuse. A projection forgets them; the write operators
+	// refuse a relationship they meet at run time too.
+	rels   map[string]bool
 	serial int
+	// read is a reading clause with no Eager after it yet, which a later
+	// write needs (see beforeWrite); unread a write with none, which a
+	// later read needs (see beforeRead). wrote is any write so far.
+	read, wrote, unread bool
+	// Likewise for property and label values: valueRead is a clause that
+	// read some, changed one that may have changed some (SET, REMOVE,
+	// DELETE, and MERGE's SETs), deleted a DELETE, with no Eager after.
+	// See betweenClauses.
+	valueRead, changed, deleted bool
 }
 
 // col mints a synthetic column name. The space character keeps it out of
@@ -484,7 +538,19 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 	var cur Node
 	for _, c := range cs {
 		var err error
+		if isReadingClause(c) {
+			cur = b.beforeRead(cur)
+		}
+		cur = b.betweenClauses(cur, c)
 		switch t := c.(type) {
+		case *cypher.Create:
+			cur, err = b.create(cur, t)
+		case *cypher.Set:
+			cur, err = b.set(cur, t)
+		case *cypher.Remove:
+			cur, err = b.remove(cur, t)
+		case *cypher.Delete:
+			cur, err = b.delete(cur, t)
 		case *cypher.Match:
 			cur, err = b.planMatch(cur, t)
 		case *cypher.Unwind:
@@ -507,9 +573,21 @@ func (b *builder) clauses(cs []cypher.Clause) (Node, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isReadingClause(c) {
+			b.read = true
+		}
+		b.afterClause(c)
 	}
 	if cur == nil {
 		return nil, fmt.Errorf("plan: statement produced no plan")
+	}
+	if len(cs) > 0 && isWriteClause(cs[len(cs)-1]) {
+		// No RETURN: the statement's rows are pulled for their writes and
+		// none is returned.
+		if d, ok := cur.(*DeleteOp); ok {
+			d.Last = true
+		}
+		cur = &EmptyResultOp{Input: cur}
 	}
 	return cur, nil
 }
@@ -525,29 +603,68 @@ func flip(d cypher.Direction) cypher.Direction {
 }
 
 func (b *builder) merge(in Node, m *cypher.Merge) (Node, error) {
-	if len(m.Part.Nodes) != 1 || len(m.Part.Rels) != 0 {
-		return nil, fmt.Errorf("plan: MERGE supports a single node pattern in M1")
+	part := m.Part
+	switch {
+	case part.Variable != "":
+		return nil, fmt.Errorf("plan: a named path in MERGE (%q) is not supported yet", part.Variable)
+	case len(part.Rels) > 1:
+		return nil, fmt.Errorf("plan: MERGE of a pattern with more than one relationship is not supported yet")
 	}
-	// The SET that a MERGE action carries is parsed and then silently
-	// dropped by the executor — a write the user asked for would never
-	// happen. Refuse it loudly instead; full MERGE-SET is out of scope.
-	if len(m.OnMatch) > 0 {
-		return nil, fmt.Errorf("plan: MERGE ... ON MATCH SET is not supported yet")
-	}
-	if len(m.OnCreate) > 0 {
-		return nil, fmt.Errorf("plan: MERGE ... ON CREATE SET is not supported yet")
-	}
-	n := m.Part.Nodes[0]
-	labels := make([]uint16, 0, len(n.Labels))
-	for _, ln := range n.Labels {
-		id, ok := b.cat.LabelID(ln)
-		if !ok {
-			return nil, fmt.Errorf("plan: unknown label %q", ln)
+	op := &MergeOp{OnMatch: m.OnMatch, OnCreate: m.OnCreate}
+	for _, n := range part.Nodes {
+		spec := MergeNodeSpec{Var: n.Variable, Labels: n.Labels, Props: n.Props}
+		if n.Variable != "" && b.bound[n.Variable] {
+			if len(part.Rels) == 0 {
+				return nil, fmt.Errorf("plan: variable %q is already bound; MERGE (%s) would match or create it again",
+					n.Variable, n.Variable)
+			}
+			if len(n.Labels) > 0 || len(n.Props) > 0 {
+				return nil, fmt.Errorf(
+					"plan: variable %q is already bound; MERGE cannot add labels or properties to it", n.Variable)
+			}
+			spec.Bound = true
 		}
-		labels = append(labels, id)
+		op.Nodes = append(op.Nodes, spec)
 	}
-	b.bound[n.Variable] = true
-	return &MergeOp{Input: in, Var: n.Variable, Labels: labels}, nil
+	if len(part.Rels) == 1 {
+		r := part.Rels[0]
+		switch {
+		case r.Range != nil:
+			return nil, fmt.Errorf("plan: MERGE cannot create a variable-length relationship")
+		case len(r.Types) != 1:
+			return nil, fmt.Errorf("plan: a relationship in MERGE needs exactly one type, got %d", len(r.Types))
+		case r.Variable != "" && b.bound[r.Variable]:
+			return nil, fmt.Errorf("plan: variable %q is already bound; MERGE matches or creates a relationship", r.Variable)
+		}
+		a, z := part.Nodes[0], part.Nodes[1]
+		loop := a.Variable != "" && a.Variable == z.Variable
+		if loop {
+			if len(z.Labels) > 0 || len(z.Props) > 0 {
+				return nil, fmt.Errorf(
+					"plan: variable %q is already bound; MERGE cannot add labels or properties to it", z.Variable)
+			}
+			op.Nodes[1] = op.Nodes[0]
+			op.Nodes[1].Labels, op.Nodes[1].Props = nil, nil
+		}
+		op.Rel = &MergeRelSpec{Var: r.Variable, Type: r.Types[0], Dir: r.Dir, Loop: loop, Props: r.Props}
+	}
+	for _, n := range op.Nodes {
+		if n.Var != "" {
+			b.bound[n.Var] = true
+		}
+	}
+	if op.Rel != nil && op.Rel.Var != "" {
+		b.bound[op.Rel.Var] = true
+		b.rels[op.Rel.Var] = true
+	}
+	if err := b.checkSetItems("ON MATCH SET", m.OnMatch); err != nil {
+		return nil, err
+	}
+	if err := b.checkSetItems("ON CREATE SET", m.OnCreate); err != nil {
+		return nil, err
+	}
+	op.Input = b.beforeWrite(in)
+	return op, nil
 }
 
 // clauseName renders a clause as the Cypher keyword the user wrote, for
@@ -583,6 +700,8 @@ func Children(n Node) []Node { return n.children() }
 // Columns returns the output column names of the outermost projection.
 func Columns(n Node) []string {
 	switch t := n.(type) {
+	case nil, *EmptyResultOp:
+		return nil
 	case *ProjectOp:
 		if t.Keep != nil {
 			return append([]string(nil), t.Keep...)

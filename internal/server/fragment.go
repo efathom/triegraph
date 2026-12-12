@@ -15,40 +15,23 @@ import (
 
 // OpenFragment prepares one partition's storage-backed view for a PIE run.
 //
-// tsRead is an ordering token, not a snapshot pin. OpenFragment never opens
-// a ts-pinned view: Vertices and cursorGraph both read through
-// cluster.Node.Read, which is local-latest, the same as any other caller of
-// it. tsRead's entire job is to force the caller to obtain a timestamp from
-// PD BEFORE this call, not to change what gets read once the call is made.
-// That ordering — tsRead first, ReadBarrier second — is the whole
-// correctness argument, and it is the caller's responsibility, not this
-// function's: ReadBarrier blocks until THIS replica has applied everything
-// the group had committed AT THE MOMENT the barrier was issued. Because
-// tsRead predates the barrier, every commit at or below tsRead was made
-// before the barrier was issued, so the barrier's guarantee covers it —
-// reads taken after the barrier are then reads of local state that is at
-// least as fresh as tsRead was, not reads pinned to it.
+// On a managed store the view is the partition AS OF tsRead. The partition
+// is settled there first (cluster.Node.Settle), as a query's read gate
+// does, so no transaction that could still commit at or below tsRead is
+// half seen; and every read is at tsRead, so it stays the same view for
+// every superstep, and the same moment on every partition of the run.
 //
-// There is no way to compare tsRead (an HLC timestamp) against this
-// replica's applied Raft index directly — they are different domains. This
-// ordering is what removes the need to: it turns "has this replica caught
-// up to ts_read?" into "has it caught up to a barrier issued after
-// ts_read?", which raft can answer with ReadIndexWait plus a wait for the
-// local applied index (see cluster.Node.ReadBarrier).
-//
-// Get the order backwards — barrier first, ts_read taken after — and a
-// fragment can open against a replica that has not yet applied a commit
-// tsRead should have covered: a silently short answer, the same failure
-// class as a lost update.
-//
-// Pinning an actual snapshot at tsRead (Store.ViewAt with a non-zero ts)
-// requires a managed store, which this codebase never opens; that is a
-// storage-layer change outside this milestone, not something deferred by
-// oversight. Until it lands, see Vertices below for what "local-latest,
-// not pinned" means for an algorithm running across several supersteps.
+// On an unmanaged store there are no timestamps to read at, and tsRead is
+// an ordering token: it forces the caller to obtain a timestamp from PD
+// BEFORE this call. ReadBarrier then blocks until THIS replica has applied
+// everything the group had committed when the barrier was issued, which
+// covers every commit at or below tsRead. Reads after it are local-latest:
+// at least as fresh as tsRead, not pinned to it. Get the order backwards --
+// barrier first, tsRead taken after -- and a fragment can open against a
+// replica that has not yet applied a commit tsRead should have covered.
 //
 // src is an already-built exec.CursorSource that the caller constructs
-// before this call. OpenFragment has no way to verify it was opened
+// before this call, at FragmentTS(n, tsRead). OpenFragment has no way to verify it was opened
 // consistently with tsRead; that, too, is on the caller.
 //
 // own resolves the owner of a vertex this fragment does not hold, so a
@@ -63,7 +46,14 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 	if own == nil {
 		return nil, fmt.Errorf("pie: fragment for partition %d opened without an owner resolver", pid)
 	}
-	if err := n.ReadBarrier(ctx, uint32(pid)); err != nil {
+	ts := FragmentTS(n, tsRead)
+	var err error
+	if ts != 0 {
+		err = n.Settle(ctx, uint32(pid), ts)
+	} else {
+		err = n.ReadBarrier(ctx, uint32(pid))
+	}
+	if err != nil {
 		return nil, fmt.Errorf("pie: fragment for partition %d: %w", pid, err)
 	}
 	rng, err := n.Range(uint32(pid))
@@ -73,6 +63,7 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 	f := &storeFragment{
 		pid:  pid,
 		node: n,
+		ts:   ts,
 		rng:  rng,
 		own:  own,
 	}
@@ -82,6 +73,16 @@ func OpenFragment(ctx context.Context, n *cluster.Node, src exec.CursorSource,
 	// nowhere to go.
 	f.graph = cursorGraph{src: src, record: f.recordCursorErr}
 	return f, nil
+}
+
+// FragmentTS is the timestamp a run's fragments read at, given the run's
+// read timestamp: tsRead on a managed store, 0 (latest) on an unmanaged
+// one.
+func FragmentTS(n *cluster.Node, tsRead uint64) uint64 {
+	if !n.Store().Managed() {
+		return 0
+	}
+	return tsRead
 }
 
 // OwnerResolver names the partition holding a vertex this fragment does not
@@ -102,6 +103,7 @@ var _ pie.FragmentView = (*storeFragment)(nil)
 type storeFragment struct {
 	pid   pie.PartitionID
 	node  *cluster.Node
+	ts    uint64 // what to read at; 0 for latest
 	rng   kv.VIDRange
 	graph cursorGraph
 	own   OwnerResolver
@@ -166,13 +168,11 @@ func (f *storeFragment) OwnerOf(v uint64) (pie.PartitionID, bool) {
 // COULD live here; a partition's allocated ids are not contiguous from Lo,
 // so only a scan of what actually exists answers "which ones DO".
 //
-// It re-reads the store on every call rather than caching. That is the
-// right call for a live view of local-latest state, but it has a real
-// consequence for a run pinned at ts_read in name only (see OpenFragment's
-// doc comment: there is no actual snapshot pin): two Vertices() calls
-// within the same run can return different vertex sets if a vertex is
-// created in this partition between them. An algorithm driven by this
-// fragment must not assume a constant vertex count across supersteps.
+// It re-reads the store on every call rather than caching. On a managed
+// store every call reads at the run's timestamp and returns the same set.
+// On an unmanaged one it reads latest, and two calls within a run can
+// return different sets if a vertex is created between them: an algorithm
+// must not assume a constant vertex count across supersteps.
 //
 // The scan runs inside one Node.Read, so a caller that stops early (yield
 // returns false) is cheap: returning kv.ErrStopScan unwinds the underlying
@@ -190,7 +190,11 @@ func (f *storeFragment) Vertices(yield func(v uint64) bool) {
 	// "stop", which ScanPrefix returns unwrapped by design (see its doc).
 	// Anything else is a genuine ScanPrefix/Badger failure and is recorded
 	// on f.err below, surfacing through Err().
-	err := f.node.Read(uint32(f.pid), func(x *kv.Txn) error {
+	read := f.node.Read
+	if f.ts != 0 {
+		read = func(pid uint32, fn func(*kv.Txn) error) error { return f.node.ReadAt(f.ts, pid, fn) }
+	}
+	err := read(uint32(f.pid), func(x *kv.Txn) error {
 		prefix := kv.PartitionTagPrefix(uint32(f.pid), kv.TagVertexStub)
 		return x.ScanPrefix(prefix, func(k, _ []byte) error {
 			vid, ok := kv.OwnerVID(k)

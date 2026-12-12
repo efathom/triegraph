@@ -3,6 +3,7 @@ package pd
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -89,6 +90,8 @@ type Scheduler struct {
 	// RequestOperator, issued ahead of policy and regardless of size. See
 	// Request.
 	requested []request
+	// term is the leadership inflight belongs to. See Lead.
+	term uint64
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -115,6 +118,18 @@ type inflightOp struct {
 
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{}}
+}
+
+// Lead says which term this node plans in. Operators issued in an earlier
+// one are forgotten: another leader may have planned since, and a SPLIT
+// still waiting to be delivered may name an id the other gave away.
+func (s *Scheduler) Lead(term uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.term != term {
+		s.term = term
+		clear(s.inflight)
+	}
 }
 
 // request is one manual operator, waiting for its partition to be free.
@@ -447,6 +462,9 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 		p := d.Partitions[pid]
 		healthy := 0
 		for _, v := range p.Voters {
+			if slices.Contains(p.StoppedReplicas, v) {
+				continue // its store is up; the replica is not
+			}
 			if st, ok := d.Stores[v]; ok && actionable(st.StateAt(now, s.cfg.Timeouts)) == liveVoter {
 				healthy++
 			}
@@ -529,8 +547,11 @@ func (s *Scheduler) pickVictimLocked(d *Directory, p PartitionMeta, now time.Tim
 	bestScore := -1
 	for _, v := range p.Voters {
 		st, ok := d.Stores[v]
-		score := 3 // unknown store: drop it first
-		if ok {
+		score := 3 // unknown store: first to go after a stopped replica
+		switch {
+		case slices.Contains(p.StoppedReplicas, v):
+			score = 4 // a stopped replica goes before any store-level doubt
+		case ok:
 			switch st.StateAt(now, s.cfg.Timeouts) {
 			case StoreUp:
 				score = 0
