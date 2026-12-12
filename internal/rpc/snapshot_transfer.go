@@ -444,10 +444,10 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 	if abandoned, err := finishWithProgress(stream, st, late); err != nil {
 		if abandoned {
-			clearUse = false
 			// Finish is still running against the file, so closing the
-			// stage under it would race. The file is lost to a hung disk
-			// either way.
+			// stage under it would race; late closes it and releases the
+			// copy when Finish returns.
+			clearUse = false
 			closeStage = false
 		}
 		return refuse(stream, "the copy did not verify: %v", err)
@@ -462,8 +462,12 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 // telling the sender how many bytes it has verified. The sender treats only a
 // rising count as progress, so this gives up the same way when the count stops
 // rising for SnapshotStallTimeout: a hung disk must not hold a receive slot.
-// abandoned is true when it returned while Finish was still running; late
-// then runs when Finish does return, to release what it was using.
+//
+// Whoever returns second owns the stage. If Finish returns first, the caller
+// gets its result and closes the stage as usual. If this returns first, for
+// any reason (a stall, a reply that cannot be sent, the stream's end), it
+// reports abandoned, and late runs when Finish returns, to close the stage and
+// release the copy: nothing may close the stage while Finish still reads it.
 func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, late func()) (abandoned bool, err error) {
 	const running, finished, gaveUp = 0, 1, 2
 	var state atomic.Int32
@@ -476,6 +480,14 @@ func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, la
 		}
 		late()
 	}()
+	// leave hands the stage to the Finish goroutine, unless Finish has just
+	// returned, in which case its result stands and the caller keeps it.
+	leave := func(why error) (bool, error) {
+		if state.CompareAndSwap(running, gaveUp) {
+			return true, why
+		}
+		return false, <-res
+	}
 	tick := time.NewTicker(SnapshotStallTimeout / 3)
 	defer tick.Stop()
 	last, advanced := int64(0), time.Now()
@@ -483,19 +495,17 @@ func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, la
 		select {
 		case err := <-res:
 			return false, err
+		case <-stream.Context().Done():
+			return leave(stream.Context().Err())
 		case <-tick.C:
 			v := st.Verified()
 			if v > last {
 				last, advanced = v, time.Now()
 			} else if time.Since(advanced) >= SnapshotStallTimeout {
-				if !state.CompareAndSwap(running, gaveUp) {
-					// Finish returned in the instant before; take its result.
-					return false, <-res
-				}
-				return true, fmt.Errorf("no progress verifying for %v", SnapshotStallTimeout)
+				return leave(fmt.Errorf("no progress verifying for %v", SnapshotStallTimeout))
 			}
 			if err := stream.Send(&SnapshotReply{Offset: uint64(last)}); err != nil { //nolint:gosec // never negative
-				return false, err
+				return leave(err)
 			}
 		}
 	}

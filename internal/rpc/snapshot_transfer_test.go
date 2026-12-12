@@ -28,10 +28,17 @@ const wait = 60 * time.Second
 
 func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
+	return recvBefore(t, wait, ch, what)
+}
+
+// recvBefore is recvWithin with a shorter limit, for a step a regression
+// would otherwise only fail after the full wait.
+func recvBefore[T any](t *testing.T, limit time.Duration, ch <-chan T, what string) T {
+	t.Helper()
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(wait):
+	case <-time.After(limit):
 		t.Fatalf("timed out waiting for %s", what)
 		panic("unreachable")
 	}
@@ -78,6 +85,8 @@ type fakeFiles struct {
 	gate       chan struct{}
 	staged     chan struct{} // one value per Stage call
 	opens      atomic.Int64
+	closes     atomic.Int64 // Close calls, counting repeats
+	closedLive atomic.Int64 // Close calls made while that stage's Finish ran
 }
 
 func newFakeFiles() *fakeFiles {
@@ -148,7 +157,8 @@ type fakeStage struct {
 	idx    int
 	closed bool
 
-	verified atomic.Int64
+	verified  atomic.Int64
+	finishing atomic.Bool
 }
 
 func (s *fakeStage) Verified() int64 { return s.verified.Load() }
@@ -187,6 +197,8 @@ func (s *fakeStage) WriteAt(off int64, p []byte, crc uint32) error {
 func (s *fakeStage) Finish() error {
 	// Stands for reading a large file back: slowly, in steps, or until the
 	// disk hangs.
+	s.finishing.Store(true)
+	defer s.finishing.Store(false)
 	n := s.f.finishing.Add(1)
 	defer s.f.finishing.Add(-1)
 	for m := s.f.maxFinish.Load(); n > m && !s.f.maxFinish.CompareAndSwap(m, n); m = s.f.maxFinish.Load() {
@@ -214,6 +226,10 @@ func (s *fakeStage) Finish() error {
 }
 
 func (s *fakeStage) Close() {
+	s.f.closes.Add(1)
+	if s.finishing.Load() {
+		s.f.closedLive.Add(1)
+	}
 	if s.closed {
 		return
 	}
@@ -287,6 +303,29 @@ func (c *cutter) intercept(srv any, ss grpc.ServerStream, info *grpc.StreamServe
 		return h(srv, ss)
 	}
 	return h(srv, &cutStream{ServerStream: ss, c: c})
+}
+
+// sendCutter fails the receiver's replies once set, the way a sender that
+// timed out or a dropped link would.
+type sendCutter struct{ on atomic.Bool }
+
+type sendCutStream struct {
+	grpc.ServerStream
+	c *sendCutter
+}
+
+func (s *sendCutStream) SendMsg(m any) error {
+	if s.c.on.Load() {
+		return status.Error(codes.Unavailable, "the connection was cut")
+	}
+	return s.ServerStream.SendMsg(m)
+}
+
+func (c *sendCutter) intercept(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+	if info.FullMethod != SnapshotSendMethod {
+		return h(srv, ss)
+	}
+	return h(srv, &sendCutStream{ServerStream: ss, c: c})
 }
 
 type rig struct {
@@ -883,7 +922,7 @@ func TestARetryWaitsForAnAbandonedVerify(t *testing.T) {
 
 	// The verify is still running, so a retry is refused without staging.
 	g.Send([]*raftpb.Message{copyMsg(2, d)})
-	recvWithin(t, r.rep.failed, "the refusal of the retry")
+	recvBefore(t, 5*time.Second, r.rep.failed, "the refusal of the retry")
 	if stages, _, _ := r.rcv.counts(); stages != 1 {
 		t.Errorf("the copy was staged %d times while its verify ran, want 1", stages)
 	}
@@ -893,6 +932,62 @@ func TestARetryWaitsForAnAbandonedVerify(t *testing.T) {
 	g.Send([]*raftpb.Message{copyMsg(2, d)})
 	recvWithin(t, r.router.got, "the MsgSnap")
 	recvWithin(t, r.rep.finished, "the finish report")
+	if m := r.rcv.maxFinish.Load(); m != 1 {
+		t.Errorf("%d verifies of one copy ran at once", m)
+	}
+}
+
+// A progress reply that cannot be sent (the sender timed out, or the link
+// dropped) ends the receive while Finish still runs. The stage then belongs to
+// Finish: it must not be closed under it, and the copy stays in use until
+// Finish returns, so a retry cannot stage the same file meanwhile.
+func TestAFailedProgressReplyLeavesTheStageToFinish(t *testing.T) {
+	smallChunks(t)
+	// Long enough that the first progress reply, a third of it in, comes
+	// well before the receiver could take the verify for a stall.
+	old := SnapshotStallTimeout
+	SnapshotStallTimeout = 3 * time.Second
+	// Registered before the rig, so it runs after the rig's handlers end.
+	t.Cleanup(func() { SnapshotStallTimeout = old })
+	var c sendCutter
+	r := newRig(t, TransportOptions{}, 4, grpc.ChainStreamInterceptor(c.intercept))
+	hang := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hang) }) }
+	defer release()
+	r.rcv.finishHang = hang
+	d := descOf(1, 3*64<<10)
+	g := r.group(1)
+
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	untilWithin(t, 5*time.Second, "the verify to start", func() bool { return r.rcv.finishing.Load() == 1 })
+	c.on.Store(true)
+	recvBefore(t, 5*time.Second, r.rep.failed, "the failure of the cut transfer")
+	untilWithin(t, 5*time.Second, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	if n := r.rcv.closes.Load(); n != 0 {
+		t.Fatalf("the stage was closed %d times while Finish ran, want 0", n)
+	}
+	if !r.srv.busy(d.ID()) {
+		t.Fatal("the copy was released while Finish still ran")
+	}
+
+	// The link is back, but the verify still runs, so a retry is refused
+	// without staging.
+	c.on.Store(false)
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvBefore(t, 5*time.Second, r.rep.failed, "the refusal of the retry")
+	if stages, _, _ := r.rcv.counts(); stages != 1 {
+		t.Errorf("the copy was staged %d times while its verify ran, want 1", stages)
+	}
+
+	release()
+	untilWithin(t, 5*time.Second, "the copy to be released", func() bool { return !r.srv.busy(d.ID()) })
+	if n, live := r.rcv.closes.Load(), r.rcv.closedLive.Load(); n != 1 || live != 0 {
+		t.Errorf("the stage was closed %d times, %d of them under Finish; want once, after it", n, live)
+	}
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvBefore(t, 5*time.Second, r.router.got, "the MsgSnap")
+	recvBefore(t, 5*time.Second, r.rep.finished, "the finish report")
 	if m := r.rcv.maxFinish.Load(); m != 1 {
 		t.Errorf("%d verifies of one copy ran at once", m)
 	}
