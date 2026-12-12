@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -310,6 +311,10 @@ type Stage struct {
 	final  bool
 	size   int64
 	synced int64
+	// verified is how many bytes Finish has checked so far. It is read from
+	// another goroutine while Finish runs, so a caller can tell a slow disk
+	// from a hung one.
+	verified atomic.Int64
 }
 
 // Stage opens or resumes the receiving side of a copy. If the copy is
@@ -460,7 +465,7 @@ func (s *Stage) verify() error {
 		return fmt.Errorf("snapfile: staged %d bytes, descriptor says %d", s.size, s.desc.Size)
 	}
 	h := crc32.New(castagnoli)
-	if _, err := io.Copy(h, io.NewSectionReader(s.f, 0, s.size)); err != nil {
+	if _, err := io.Copy(io.MultiWriter(h, verifyCount{s}), io.NewSectionReader(s.f, 0, s.size)); err != nil {
 		return err
 	}
 	if h.Sum32() != s.desc.CRC {
@@ -468,6 +473,18 @@ func (s *Stage) verify() error {
 	}
 	return nil
 }
+
+// verifyCount counts the bytes verify has hashed.
+type verifyCount struct{ s *Stage }
+
+func (c verifyCount) Write(p []byte) (int, error) {
+	c.s.verified.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// Verified is how many bytes Finish has checked so far: it rises while the
+// file is read back, and stays put if the disk stops answering.
+func (s *Stage) Verified() int64 { return s.verified.Load() }
 
 // Close makes what was received durable and releases the file, so an orderly
 // stop resumes exactly where it ended.

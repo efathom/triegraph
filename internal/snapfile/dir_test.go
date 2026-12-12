@@ -546,3 +546,35 @@ func TestStagingAnotherCopyKeepsAnExistingStagedFile(t *testing.T) {
 		t.Fatalf("staging another copy deleted the staged one: %v", listing(t, path))
 	}
 }
+
+func TestVerifiedCountsTheBytesFinishChecked(t *testing.T) {
+	src, _ := newDir(t)
+	a := commit(t, src, Header{Partition: 1, Index: 3, Term: 1}, []byte("payload"))
+	f, release, err := src.Open(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	whole, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, _ := newDir(t)
+	st, err := dst.Stage(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.WriteAt(0, whole, ChunkCRC(whole)); err != nil {
+		t.Fatal(err)
+	}
+	if v := st.Verified(); v != 0 {
+		t.Errorf("verified %d before Finish", v)
+	}
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if v := st.Verified(); v != int64(len(whole)) {
+		t.Errorf("verified %d after Finish, want %d", v, len(whole))
+	}
+}

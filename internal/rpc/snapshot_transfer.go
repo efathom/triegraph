@@ -49,6 +49,9 @@ type SnapshotStage interface {
 	WriteAt(off int64, p []byte, crc uint32) error
 	// Finish verifies the whole file and makes it durable.
 	Finish() error
+	// Verified is how many bytes Finish has checked so far. It lets the
+	// receiver tell a slow disk from a hung one while Finish runs.
+	Verified() int64
 	Close()
 }
 
@@ -213,9 +216,11 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 	}
 	_ = s.CloseSend()
 	// The receiver now verifies the whole file, however long that takes, and
-	// says it is still working while it does. Any reply counts as progress.
+	// reports how much it has checked. Only a rising count is progress: a
+	// receiver whose disk hangs keeps replying but checks nothing more.
+	wd.Reset(stall)
+	var verified uint64
 	for {
-		wd.Reset(stall)
 		reply, err = s.Recv()
 		if err != nil {
 			return false, err
@@ -225,6 +230,10 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 		}
 		if reply.GetDone() {
 			return false, nil
+		}
+		if reply.GetOffset() > verified {
+			verified = reply.GetOffset()
+			wd.Reset(stall)
 		}
 	}
 }
@@ -309,7 +318,12 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	if err != nil {
 		return refuse(stream, "cannot stage the copy: %v", err)
 	}
-	defer st.Close()
+	closeStage := true
+	defer func() {
+		if closeStage {
+			st.Close()
+		}
+	}()
 
 	if err := stream.Send(&SnapshotReply{Offset: uint64(st.Offset())}); err != nil { //nolint:gosec // never negative
 		return err
@@ -377,7 +391,13 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 	// The group sees the MsgSnap only now, after Finish has checked the whole
 	// file: raft never holds a snapshot whose copy is incomplete.
-	if err := finishWithProgress(stream, st, d.Size); err != nil {
+	if abandoned, err := finishWithProgress(stream, st); err != nil {
+		if abandoned {
+			// Finish is still running against the file, so closing the
+			// stage under it would race. The file is lost to a hung disk
+			// either way.
+			closeStage = false
+		}
 		return refuse(stream, "the copy did not verify: %v", err)
 	}
 	if err := s.router.Deliver(begin.GetGroup(), &m); err != nil {
@@ -386,32 +406,33 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	return stream.Send(&SnapshotReply{Offset: d.Size, Done: true})
 }
 
-// finishWithProgress runs Finish, which reads the whole file and so may take
-// as long as the disk is slow, while telling the sender it is still working.
-// Without that the sender could not tell a slow disk from a dead receiver.
-func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, size uint64) error {
-	stop, stopped := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(stopped)
-		tick := time.NewTicker(SnapshotStallTimeout / 3)
-		defer tick.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-				if stream.Send(&SnapshotReply{Offset: size}) != nil {
-					return
-				}
+// finishWithProgress runs Finish, which reads the whole file back, while
+// telling the sender how many bytes it has verified. The sender treats only a
+// rising count as progress, so this gives up the same way when the count stops
+// rising for SnapshotStallTimeout: a hung disk must not hold a receive slot.
+// abandoned is true when it returned while Finish was still running.
+func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage) (abandoned bool, err error) {
+	res := make(chan error, 1)
+	go func() { res <- st.Finish() }()
+	tick := time.NewTicker(SnapshotStallTimeout / 3)
+	defer tick.Stop()
+	last, advanced := int64(0), time.Now()
+	for {
+		select {
+		case err := <-res:
+			return false, err
+		case <-tick.C:
+			v := st.Verified()
+			if v > last {
+				last, advanced = v, time.Now()
+			} else if time.Since(advanced) >= SnapshotStallTimeout {
+				return true, fmt.Errorf("no progress verifying for %v", SnapshotStallTimeout)
+			}
+			if err := stream.Send(&SnapshotReply{Offset: uint64(last)}); err != nil { //nolint:gosec // never negative
+				return false, err
 			}
 		}
-	}()
-	err := st.Finish()
-	close(stop)
-	// The final reply must not race this goroutine's: a stream is not safe
-	// for concurrent Sends.
-	<-stopped
-	return err
+	}
 }
 
 // upErr explains a failed Send. A stream that ends under a sender reports

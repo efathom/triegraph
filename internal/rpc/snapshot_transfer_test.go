@@ -71,6 +71,7 @@ type fakeFiles struct {
 	failWrite  int  // the nth WriteAt fails, 0 for never
 	failFinish bool // Finish reports the copy did not verify
 	finishTook time.Duration
+	finishHang chan struct{} // Finish verifies some bytes, then never returns
 	gate       chan struct{}
 	staged     chan struct{} // one value per Stage call
 	opens      atomic.Int64
@@ -143,7 +144,11 @@ type fakeStage struct {
 	off    int64
 	idx    int
 	closed bool
+
+	verified atomic.Int64
 }
+
+func (s *fakeStage) Verified() int64 { return s.verified.Load() }
 
 func (s *fakeStage) Offset() int64 { return s.off }
 
@@ -177,7 +182,18 @@ func (s *fakeStage) WriteAt(off int64, p []byte, crc uint32) error {
 }
 
 func (s *fakeStage) Finish() error {
-	time.Sleep(s.f.finishTook) // stands for reading a large file back from a slow disk
+	// Stands for reading a large file back: slowly, in steps, or until the
+	// disk hangs.
+	if s.f.finishHang != nil {
+		s.verified.Store(1)
+		<-s.f.finishHang
+		return errors.New("the disk never answered")
+	}
+	const steps = 5
+	for i := 1; i <= steps && s.f.finishTook > 0; i++ {
+		time.Sleep(s.f.finishTook / steps)
+		s.verified.Store(int64(i))
+	}
 	if s.f.failFinish {
 		return errors.New("the copy did not verify")
 	}
@@ -273,6 +289,7 @@ type rig struct {
 	rep       *chanReporter
 	addr      string
 	srv       *SnapshotServer
+	handlers  sync.WaitGroup // server handlers still running
 }
 
 // newRig wires node 1's transport to a live server for node 2.
@@ -285,12 +302,19 @@ func newRig(t *testing.T, opts TransportOptions, maxReceives int, srvOpts ...grp
 		t.Fatal(err)
 	}
 	r.addr = lis.Addr().String()
-	gsrv := grpc.NewServer(append(ServerOptions(), srvOpts...)...)
+	// Counting handlers lets cleanup wait for them: one still running when a
+	// test restores a package variable it reads would be a data race.
+	track := grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+		r.handlers.Add(1)
+		defer r.handlers.Done()
+		return h(srv, ss)
+	})
+	gsrv := grpc.NewServer(append(append(ServerOptions(), track), srvOpts...)...)
 	RegisterRaftTransportServer(gsrv, NewServer(r.router))
 	r.srv = NewSnapshotServer(r.router, r.rcv, maxReceives)
 	RegisterSnapshotTransferServer(gsrv, r.srv)
 	go func() { _ = gsrv.Serve(lis) }()
-	t.Cleanup(gsrv.Stop)
+	t.Cleanup(func() { gsrv.Stop(); r.handlers.Wait() })
 	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: r.addr}, DialOptions()...)
 	if err != nil {
 		t.Fatal(err)
@@ -620,7 +644,12 @@ func shortStall(t *testing.T) {
 // until polls cond until it holds, failing the test after wait.
 func until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(wait)
+	untilWithin(t, wait, what, cond)
+}
+
+func untilWithin(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -795,12 +824,34 @@ func TestTheClaimShrinksAsBytesLand(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	until(t, "half of the copy to be claimed back", func() bool {
+	untilWithin(t, 5*time.Second, "half of the copy to be claimed back", func() bool {
 		r.srv.spaceMu.Lock()
 		defer r.srv.spaceMu.Unlock()
 		return r.srv.reserved == 2*chunk
 	})
 	if _, reply := rawBegin(t, r, 2, descOf(2, size)); reply.GetError() != "" {
 		t.Errorf("a copy that fits once the first is half landed was refused: %s", reply.GetError())
+	}
+}
+
+// A receiver whose disk hangs mid-verify keeps answering but checks nothing
+// more; that is a stall, and must free both slots and report.
+func TestAHungVerifyIsAStall(t *testing.T) {
+	smallChunks(t)
+	shortStall(t)
+	r := newRig(t, TransportOptions{MaxSnapshotSends: 1}, 1)
+	hang := make(chan struct{})
+	defer close(hang)
+	r.rcv.finishHang = hang
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, descOf(1, 3*64<<10))})
+	if to := recvWithin(t, r.rep.failed, "the failure report"); to != 2 {
+		t.Fatalf("failure reported for %d, want 2", to)
+	}
+	until(t, "the send slot to free itself", func() bool { return len(r.tr.sendSlots) == 0 })
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	select {
+	case d := <-r.router.got:
+		t.Errorf("a copy whose verify hung was delivered: %v", d.m.GetType())
+	default:
 	}
 }
