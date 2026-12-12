@@ -1,6 +1,7 @@
 package clustertest
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -140,5 +141,29 @@ func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
 		}
 	}
 	writeMany(t, c, leader, 100)
-	Eventually(t, "the replicas to converge", func() bool { return converged(t, c, 1) })
+	Eventually(t, "the replicas to converge", func() bool { return convergedBetweenGCs(t, c, 1) })
+}
+
+// convergedBetweenGCs is converged, but blind to the two keys every MVCC
+// GC round moves: the applied index and the GC safe point. WithGCInterval
+// sets that round's interval too, and at 50 ms a round lands between the
+// replicas' dumps under -race, so the replicas never look identical though
+// none is behind on anything else.
+func convergedBetweenGCs(t *testing.T, c *Cluster, pid uint32) bool {
+	t.Helper()
+	moving := map[string]bool{string(kv.AppliedIndexKey(pid)): true, string(kv.TxnGCSafePointKey(pid)): true}
+	nodes := c.Nodes()
+	want := dump(t, nodes[0], pid)
+	for _, n := range nodes[1:] {
+		got := dump(t, n, pid)
+		if len(got) != len(want) {
+			return false
+		}
+		for k, wv := range want {
+			if !moving[k] && !bytes.Equal(got[k], wv) {
+				return false
+			}
+		}
+	}
+	return true
 }
