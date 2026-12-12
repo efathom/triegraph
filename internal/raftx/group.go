@@ -104,6 +104,11 @@ type GroupConfig struct {
 	// a peer; 0 means no limit. A larger one is neither recorded nor kept.
 	MaxSnapshotBytes int
 
+	// HoldLaggingFor applies to a group that cannot take a snapshot it can
+	// send, while it leads: its log is not truncated past what a follower
+	// heard from within this long still needs. 0 means 5 minutes.
+	HoldLaggingFor time.Duration
+
 	// ResendAfter is how long ProposeResend waits for a proposal to be
 	// applied before it presumes it lost; the wait doubles up to
 	// maxResendAfter from there. 0 means 2 seconds: longer than an election
@@ -188,6 +193,10 @@ type Group struct {
 	// was. Loop goroutine only.
 	snapWait uint64
 	tooLarge bool
+	// heard is when each follower was last seen active, and pin the log
+	// index last handed to Storage.PinLog. Loop goroutine only. See pinLog.
+	heard map[uint64]time.Time
+	pin   uint64
 
 	mu      sync.Mutex
 	lead    uint64
@@ -225,6 +234,9 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	if cfg.ResendAfter == 0 {
 		cfg.ResendAfter = 2 * time.Second
 	}
+	if cfg.HoldLaggingFor == 0 {
+		cfg.HoldLaggingFor = 5 * time.Minute
+	}
 	st := cfg.Storage
 	if st == nil {
 		st = NewMemStorage()
@@ -238,6 +250,8 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		pending: map[uint64]chan error{},
+		heard:   map[uint64]time.Time{},
+		pin:     NoPin,
 		readers: map[string]chan uint64{},
 		waiters: map[uint64][]chan struct{}{},
 	}
@@ -778,6 +792,7 @@ func (g *Group) loop() {
 			continue
 		case <-t.C:
 			g.rn.Tick()
+			g.pinLog()
 		case req := <-g.reqc:
 			req.reply <- req.fn(g.rn)
 		case <-g.reportc:
@@ -967,6 +982,7 @@ func (g *Group) drainReady() error {
 		g.mu.Lock()
 		g.lead = lead
 		g.mu.Unlock()
+		g.pinLog() // a new leader pins before its next tick
 	}
 	return nil
 }
@@ -1069,6 +1085,7 @@ func (g *Group) snapTooLarge() {
 			"without one, and a replica that falls behind the log cannot be caught up",
 			g.cfg.PartitionID, g.cfg.MaxSnapshotBytes)
 		g.tooLarge = true
+		g.pinLog() // before truncation may pass the snapshot
 		g.st.TruncateUncovered(true)
 	}
 	g.snapWait = min(2*g.snapWait, maxSnapBackoff*g.cfg.SnapshotEntries)
@@ -1081,6 +1098,48 @@ func (g *Group) snapFits() {
 		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
 		g.tooLarge = false
 		g.st.TruncateUncovered(false)
+	}
+}
+
+// NoPin is the Storage.PinLog value that pins nothing.
+const NoPin = ^uint64(0)
+
+// pinLog keeps the log of a group that cannot send a snapshot from being
+// truncated past what its active followers still need.
+//
+// Truncation without a snapshot strands a follower behind it for good, and
+// a follower that is merely slow -- a loaded disk, a slow network, a GC
+// pause -- falls more than the GC's window behind under ordinary load. So
+// while this node leads, the log is pinned at the lowest match of the
+// followers heard from within HoldLaggingFor. One heard from longer ago is
+// presumed gone and pins nothing: the log is bounded by time, not only by
+// the slowest replica. Followers pin nothing; only the leader knows who is
+// behind.
+func (g *Group) pinLog() {
+	pin := NoPin
+	if g.tooLarge && g.rn.BasicStatus().RaftState == raft.StateLeader {
+		now := time.Now()
+		g.rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+			if id == g.cfg.Self {
+				return
+			}
+			// raft sets RecentActive on any message from the follower and
+			// clears it every election timeout (CheckQuorum).
+			// A follower first seen now counts as heard: a new leader has
+			// heard from nobody yet, and must not truncate past anyone meanwhile.
+			if _, seen := g.heard[id]; pr.RecentActive || !seen {
+				g.heard[id] = now
+			}
+			if at, ok := g.heard[id]; ok && now.Sub(at) < g.cfg.HoldLaggingFor {
+				pin = min(pin, pr.Match)
+			}
+		})
+	} else {
+		clear(g.heard)
+	}
+	if pin != g.pin {
+		g.pin = pin
+		g.st.PinLog(pin)
 	}
 }
 

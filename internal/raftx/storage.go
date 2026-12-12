@@ -58,6 +58,10 @@ type Storage interface {
 	// TruncateUncovered says whether log truncation may pass the newest
 	// snapshot. It may when the group cannot take one that can be sent.
 	TruncateUncovered(bool)
+
+	// PinLog stops truncation past the snapshot (TruncateUncovered) from
+	// discarding any entry above index; NoPin lifts it.
+	PinLog(index uint64)
 }
 
 // memStorage adapts raft.MemoryStorage to Storage. The ConfState and applied
@@ -140,3 +144,6 @@ func (m *memStorage) SnapshotInfo() (uint64, int) {
 // TruncateUncovered does nothing: nothing truncates a memStorage but its
 // group.
 func (m *memStorage) TruncateUncovered(bool) {}
+
+// PinLog does nothing, as TruncateUncovered.
+func (m *memStorage) PinLog(uint64) {}

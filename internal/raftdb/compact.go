@@ -156,7 +156,10 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 		// can be caught up by nothing else. raftx takes one every
 		// GroupConfig.SnapshotEntries applied, which bounds the log --
 		// unless the group cannot take one that can be sent, and says so.
-		if !s.truncatesUncovered() {
+		// Then it stops at what the leader's active followers still need.
+		if pin, ok := s.uncoveredLimit(); ok {
+			target = min(target, pin)
+		} else {
 			target = min(target, s.SnapshotIndex())
 		}
 		first, _ := s.FirstIndex()

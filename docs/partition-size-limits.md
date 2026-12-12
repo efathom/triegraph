@@ -19,12 +19,22 @@ would be larger cannot be sent. Chunked snapshots are not implemented.
   that stays over the limit costs a scan of 32 MiB now and then, not one
   every 8192 entries.
 - Its Raft log is still truncated, to 1024 entries behind what the node
-  has applied. The log stays bounded.
+  has applied, with one exception: the **leader** does not truncate past
+  what a follower still needs if it has heard from that follower in the
+  last 5 minutes (`raftx.GroupConfig.HoldLaggingFor`). A follower that is
+  slow but alive (loaded disk, slow network, pause) is therefore not cut
+  off. One silent for longer is presumed gone and stops holding the log, so
+  a dead follower holds the log for 5 minutes of writes at most. A live
+  follower that stays slower than the write rate holds it for as long as
+  it lags: watch raft log size on such partitions. Followers truncate
+  their own logs freely.
 - A snapshot recorded before the partition grew is not sent once the log
   has been truncated past it.
 
-The cost: **a replica of such a partition that falls more than about 1024
-entries behind (down, partitioned, or new) cannot be caught up.** It stays
+The cost: **a replica of such a partition that is out of touch with the
+leader for more than 5 minutes and falls more than about 1024 entries
+behind cannot be caught up** -- nor can one that is behind when leadership
+moves to a node whose own log was already truncated past it. It stays
 behind, and the partition runs on its other replicas. The server logs
 
     raftx: partition N: snapshot over the M-byte limit; ... a replica that

@@ -59,7 +59,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	if s, ok := d.groups[group]; ok {
 		return s, nil
 	}
-	s := &Storage{db: d.db, group: group}
+	s := &Storage{db: d.db, group: group, pin: ^uint64(0)}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -86,8 +86,10 @@ type Storage struct {
 	// (see Snapshot), and snapSize is how big it is.
 	snap     *raftpb.Snapshot
 	snapSize int
-	// uncovered lets the GC loop truncate past snap. See TruncateUncovered.
+	// uncovered lets the GC loop truncate past snap, though never past
+	// pin. See TruncateUncovered and PinLog.
 	uncovered bool
+	pin       uint64
 }
 
 // indexState is the log's boundaries. truncIndex/truncTerm describe the last
@@ -262,10 +264,21 @@ func (s *Storage) TruncateUncovered(on bool) {
 	s.uncovered = on
 }
 
-func (s *Storage) truncatesUncovered() bool {
+// PinLog keeps truncation past the snapshot from discarding any entry
+// above index: the leader's slowest active follower needs them. ^uint64(0)
+// (raftx.NoPin) pins nothing.
+func (s *Storage) PinLog(index uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pin = index
+}
+
+// uncoveredLimit is how far truncation past the snapshot may go, and
+// whether it may at all.
+func (s *Storage) uncoveredLimit() (uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.uncovered
+	return s.pin, s.uncovered
 }
 
 // SnapshotIndex is the index of the newest snapshot, 0 when there is none.

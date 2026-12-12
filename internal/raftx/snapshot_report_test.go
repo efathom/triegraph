@@ -28,6 +28,7 @@ type memNet struct {
 	// (SnapshotFinish), as the rpc transport does.
 	reportSent bool
 	holdFrom   map[uint64]bool // hold MsgAppResp from these nodes
+	dropApp    map[uint64]bool // drop MsgApp to these nodes: slow, not gone
 	held       []*raftpb.Message
 	dropped    atomic.Int64
 	lost       atomic.Int64
@@ -62,6 +63,7 @@ func (e *memEnd) Send(msgs []*raftpb.Message) {
 				n.lostSnaps[to]--
 			}
 		}
+		cut = cut || m.GetType() == raftpb.MsgApp && n.dropApp[to]
 		hold := m.GetType() == raftpb.MsgAppResp && n.holdFrom[e.self] && !cut
 		if hold {
 			n.held = append(n.held, m)
