@@ -255,3 +255,20 @@ func TestTwoTicksAMomentApartAreNotAnIdleInterval(t *testing.T) {
 		t.Error("not idle an interval after its own close")
 	}
 }
+
+// An idle partition is closed every interval, however long a close takes
+// within one: here a fifth of it.
+func TestAnIdlePartitionIsClosedEveryIntervalWhenClosesAreSlow(t *testing.T) {
+	const every = 50 * time.Millisecond
+	n := newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.CloseInterval = every
+	})
+	n.closeDelay.Store(int64(every / 5))
+	time.Sleep(3 * every) // past the first close
+	closes := countCloses(n)
+	time.Sleep(40 * every)
+	if got := closes.Load(); got < 30 {
+		t.Errorf("%d closes in 40 intervals, want about 40", got)
+	}
+}

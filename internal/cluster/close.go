@@ -323,9 +323,9 @@ func (t *idleTracker) still(pid uint32, index uint64, now time.Time) bool {
 	return now.Sub(m.since) >= t.idle
 }
 
-// set records pid at index from now: its own close, applied.
-func (t *idleTracker) set(pid uint32, index uint64, now time.Time) {
-	t.at[pid] = idleMark{index: index, since: now}
+// set records pid at index since then: its own close, applied.
+func (t *idleTracker) set(pid uint32, index uint64, since time.Time) {
+	t.at[pid] = idleMark{index: index, since: since}
 }
 
 // keep forgets the partitions not in live.
@@ -341,10 +341,13 @@ func (t *idleTracker) keep(live map[uint32]bool) {
 // leads that applied nothing since the previous tick.
 //
 // "Applied nothing" is the applied index not having moved for one
-// interval, by the clock (see idleTracker). A close is itself an applied entry, so the index is re-read
-// after proposing and that is what the next tick compares against: an
-// idle partition gets a close every interval, a partition taking writes
-// gets none. The first tick for a partition only records its index.
+// interval, by the clock (see idleTracker). A close is itself an applied
+// entry, so the index is re-read after proposing and the next tick
+// compares against that -- dated from the tick that proposed the close
+// when nothing else applied meanwhile, so that an idle partition gets a
+// close every interval however long the close took, and a partition
+// taking writes gets none. The first tick for a partition only records
+// its index.
 //
 // Each proposal runs in its own goroutine, bounded by `every`, so a
 // leader that lost quorum on one partition cannot delay the others'
@@ -414,6 +417,9 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 			}
 			pids := n.Partitions()
 			live := make(map[uint32]bool, len(pids))
+			tick := time.Now()
+			// What each idle partition was at, for its close's bookkeeping.
+			at := map[uint32]uint64{}
 			var idle []uint32
 			for _, pid := range pids {
 				live[pid] = true
@@ -425,7 +431,7 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 					continue
 				}
 				mu.Lock()
-				still := seen.still(pid, idx, time.Now())
+				still := seen.still(pid, idx, tick)
 				busy := inflight[pid]
 				mu.Unlock()
 				if !still || busy || !n.IsLeader(pid) {
@@ -435,6 +441,7 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 					continue
 				}
 				idle = append(idle, pid)
+				at[pid] = idx
 			}
 			// One timestamp for every idle partition's close: a close
 			// needs only a time above that partition's L, and one PD
@@ -458,8 +465,9 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 				inflight[pid] = true
 				mu.Unlock()
 				n.loops.Add(1)
-				go func(pid uint32) {
+				go func(pid uint32, idx uint64) {
 					defer n.loops.Done()
+					time.Sleep(time.Duration(n.closeDelay.Load()))
 					ctx, cancel := context.WithTimeout(context.Background(), every)
 					err := n.proposeClose(ctx, pid, ts)
 					cancel()
@@ -473,11 +481,20 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 					after, aerr := n.AppliedIndex(pid)
 					mu.Lock()
 					if err == nil && aerr == nil {
-						seen.set(pid, after, time.Now())
+						// The partition was idle from this tick on if only
+						// the close applied since: dated from when the
+						// close finished, any close slower than the
+						// tracker's slack would skip the next tick, and
+						// an idle partition be closed every other interval.
+						since := time.Now()
+						if after == idx+1 {
+							since = tick
+						}
+						seen.set(pid, after, since)
 					}
 					delete(inflight, pid)
 					mu.Unlock()
-				}(pid)
+				}(pid, at[pid])
 			}
 			// Forget partitions this node no longer hosts.
 			mu.Lock()

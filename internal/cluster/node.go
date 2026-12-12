@@ -37,6 +37,10 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+
+	// closeDelay delays each of the closer's proposals, in nanoseconds: a
+	// test seam for a slow close.
+	closeDelay atomic.Int64
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
