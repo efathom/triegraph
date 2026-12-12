@@ -71,6 +71,10 @@ type GroupConfig struct {
 	// "unknown", and the Raft store's own record stands in for it.
 	Volatile bool
 
+	// NoProposalForwarding refuses a proposal on a node that does not lead
+	// with raft.ErrProposalDropped, instead of passing it to the leader.
+	NoProposalForwarding bool
+
 	// Storage is the group's durable log. Nil means NewMemStorage(): a
 	// volatile group, for tests and single-node runs.
 	Storage Storage
@@ -274,6 +278,8 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		MaxInflightMsgs: 256,
 		PreVote:         true, // avoid disruptive elections after netsplit
 		CheckQuorum:     true,
+
+		DisableProposalForwarding: cfg.NoProposalForwarding,
 	}
 	rn, err := raft.NewRawNode(rc)
 	if err != nil {

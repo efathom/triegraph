@@ -38,7 +38,11 @@ func (SystemClock) NowMilli() int64 { return time.Now().UnixMilli() }
 
 // ErrLeaseTooLarge means a caller asked for more timestamps than one
 // millisecond's logical space holds.
-var ErrLeaseTooLarge = errors.New("pd: lease exceeds one millisecond of logical space")
+var ErrLeaseTooLarge = fmt.Errorf("%w: it exceeds one millisecond of logical space", ErrBadLease)
+
+// ErrBadLease means a caller asked for a number of timestamps there is no
+// giving.
+var ErrBadLease = errors.New("pd: bad lease")
 
 // TSO issues strictly increasing hybrid timestamps.
 //
@@ -111,7 +115,7 @@ func (t *TSO) Lease(n uint32) (uint64, error) { return t.alloc(n) }
 
 func (t *TSO) alloc(n uint32) (uint64, error) {
 	if n == 0 {
-		return 0, errors.New("pd: a lease of zero timestamps is meaningless")
+		return 0, fmt.Errorf("%w: zero timestamps", ErrBadLease)
 	}
 	if uint64(n) > uint64(MaxLogical)+1 {
 		return 0, fmt.Errorf("%w: asked for %d, one millisecond holds %d",

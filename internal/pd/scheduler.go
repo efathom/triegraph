@@ -90,6 +90,8 @@ type Scheduler struct {
 	// RequestOperator, issued ahead of policy and regardless of size. See
 	// Request.
 	requested []request
+	// term is the leadership inflight belongs to. See Lead.
+	term uint64
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -116,6 +118,18 @@ type inflightOp struct {
 
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{}}
+}
+
+// Lead says which term this node plans in. Operators issued in an earlier
+// one are forgotten: another leader may have planned since, and a SPLIT
+// still waiting to be delivered may name an id the other gave away.
+func (s *Scheduler) Lead(term uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.term != term {
+		s.term = term
+		clear(s.inflight)
+	}
 }
 
 // request is one manual operator, waiting for its partition to be free.
