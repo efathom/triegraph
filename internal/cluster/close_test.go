@@ -42,14 +42,30 @@ func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 	waitFor(t, "newest ts to advance", func() bool { return newestTS(t, n, 1) > l0 })
 }
 
-// The interval dwarfs the write gap, so a scheduling stall on a loaded
-// runner cannot make the partition look idle for a whole interval.
+// The interval dwarfs the write gap. A stall on a loaded runner as long as
+// the interval does make the partition idle, and a close then is right; a
+// close any sooner is not.
 func TestABusyPartitionIsNotClosed(t *testing.T) {
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = 300 * time.Millisecond
 	})
-	closes := countCloses(n)
+	// Every close, with how long the partition had applied nothing before
+	// it. One after a whole interval of nothing is right: the writer
+	// stalled (a slow disk, a starved runner). One sooner is a close of a
+	// busy partition.
+	var mu sync.Mutex
+	var early []time.Duration
+	last := time.Now()
+	n.OnApply(func(e ApplyEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now()
+		if len(e.Ops) == 0 && e.Topology == nil && now.Sub(last) < 270*time.Millisecond {
+			early = append(early, now.Sub(last))
+		}
+		last = now
+	})
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for i := uint64(1); time.Now().Before(deadline); i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -62,8 +78,11 @@ func TestABusyPartitionIsNotClosed(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := closes.Load(); got != 0 {
-		t.Errorf("%d closes applied on a partition taking writes every 10ms, want 0", got)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(early) > 0 {
+		t.Errorf("closes applied %v after the write before them, on a partition taking writes "+
+			"every 10ms; a close waits for the 300ms interval less a tenth", early)
 	}
 }
 
@@ -202,5 +221,37 @@ func TestCloseJoinsTheCloserBeforeTheStore(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Close returned with the closer or sweeper still running")
+	}
+}
+
+// A tick handled late is followed at once by the next, which the ticker
+// kept: the two look at the applied index a moment apart, not an interval
+// apart. A partition taking writes is not idle for having applied nothing
+// in that moment.
+func TestTwoTicksAMomentApartAreNotAnIdleInterval(t *testing.T) {
+	const every = 300 * time.Millisecond
+	tr := newIdleTracker(every)
+	t0 := time.Unix(1000, 0)
+	if tr.still(1, 7, t0) {
+		t.Fatal("idle on the first look")
+	}
+	if tr.still(1, 7, t0.Add(10*time.Millisecond)) {
+		t.Error("idle after 10ms of an interval of 300ms")
+	}
+	if tr.still(1, 7, t0.Add(every*8/10)) {
+		t.Error("idle after 8/10 of an interval")
+	}
+	if !tr.still(1, 7, t0.Add(every)) {
+		t.Error("not idle after a whole interval at one index")
+	}
+	if tr.still(1, 8, t0.Add(every+time.Millisecond)) {
+		t.Error("idle at a new index")
+	}
+	tr.set(1, 9, t0.Add(2*every))
+	if tr.still(1, 9, t0.Add(2*every+time.Millisecond)) {
+		t.Error("idle a moment after its own close")
+	}
+	if !tr.still(1, 9, t0.Add(3*every)) {
+		t.Error("not idle an interval after its own close")
 	}
 }

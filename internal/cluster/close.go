@@ -288,11 +288,60 @@ func (n *Node) hasExpiredLocks(pid uint32) bool {
 	return slices.ContainsFunc(n.HeldLocks(pid), func(h HeldLock) bool { return h.Lock.Expired(now) })
 }
 
+// idleTracker remembers, per partition, the applied index the closer last
+// saw and when it first saw it. Not safe for concurrent use.
+//
+// Idle is judged by the clock, not by counting ticks. A tick handled late
+// is followed at once by the one the ticker kept meanwhile, and the two
+// look at the index a moment apart: a partition taking a write every 10ms
+// can show none in that moment, and was closed for it.
+type idleTracker struct {
+	// idle is how long an index must stand to count: the interval, less a
+	// tenth for the lateness with which ticks are handled, or an idle
+	// partition would be closed every other interval.
+	idle time.Duration
+	at   map[uint32]idleMark
+}
+
+type idleMark struct {
+	index uint64
+	since time.Time
+}
+
+func newIdleTracker(every time.Duration) *idleTracker {
+	return &idleTracker{idle: every - every/10, at: map[uint32]idleMark{}}
+}
+
+// still records that pid is at index at now, and reports whether it has
+// stood there, applying nothing, for an interval.
+func (t *idleTracker) still(pid uint32, index uint64, now time.Time) bool {
+	m, known := t.at[pid]
+	if !known || m.index != index {
+		t.at[pid] = idleMark{index: index, since: now}
+		return false
+	}
+	return now.Sub(m.since) >= t.idle
+}
+
+// set records pid at index from now: its own close, applied.
+func (t *idleTracker) set(pid uint32, index uint64, now time.Time) {
+	t.at[pid] = idleMark{index: index, since: now}
+}
+
+// keep forgets the partitions not in live.
+func (t *idleTracker) keep(live map[uint32]bool) {
+	for pid := range t.at {
+		if !live[pid] {
+			delete(t.at, pid)
+		}
+	}
+}
+
 // runCloser proposes a close, every `every`, for each partition this node
 // leads that applied nothing since the previous tick.
 //
-// "Applied nothing" is the applied index not having moved across one
-// interval. A close is itself an applied entry, so the index is re-read
+// "Applied nothing" is the applied index not having moved for one
+// interval, by the clock (see idleTracker). A close is itself an applied entry, so the index is re-read
 // after proposing and that is what the next tick compares against: an
 // idle partition gets a close every interval, a partition taking writes
 // gets none. The first tick for a partition only records its index.
@@ -349,7 +398,7 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 				mu.Unlock()
 			}()
 		}
-		seen := map[uint32]uint64{}
+		seen := newIdleTracker(every)
 		inflight := map[uint32]bool{}
 		for {
 			select {
@@ -376,11 +425,10 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 					continue
 				}
 				mu.Lock()
-				prev, known := seen[pid]
-				seen[pid] = idx
+				still := seen.still(pid, idx, time.Now())
 				busy := inflight[pid]
 				mu.Unlock()
-				if !known || idx != prev || busy || !n.IsLeader(pid) {
+				if !still || busy || !n.IsLeader(pid) {
 					continue
 				}
 				if _, sealed, err := n.sealIndex(pid); err != nil || sealed {
@@ -425,7 +473,7 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 					after, aerr := n.AppliedIndex(pid)
 					mu.Lock()
 					if err == nil && aerr == nil {
-						seen[pid] = after
+						seen.set(pid, after, time.Now())
 					}
 					delete(inflight, pid)
 					mu.Unlock()
@@ -433,11 +481,7 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 			}
 			// Forget partitions this node no longer hosts.
 			mu.Lock()
-			for pid := range seen {
-				if !live[pid] {
-					delete(seen, pid)
-				}
-			}
+			seen.keep(live)
 			mu.Unlock()
 		}
 	}()
