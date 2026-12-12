@@ -313,8 +313,9 @@ type Stage struct {
 }
 
 // Stage opens or resumes the receiving side of a copy. If the copy is
-// already staged, the returned Stage reports it complete. Staging files left
-// by a different copy of the same id are discarded.
+// already staged, the returned Stage reports it complete. A partial left
+// by a different copy of the same id is discarded; a staged file never is,
+// since a later install may still point at it.
 func (d *Dir) Stage(desc Descriptor) (*Stage, error) {
 	s := &Stage{dir: d, desc: desc}
 	if _, ok := d.Staged(desc); ok {
@@ -323,7 +324,7 @@ func (d *Dir) Stage(desc Descriptor) (*Stage, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, ext := range []string{extPart, extStaged, extPart + extOff} {
+	for _, ext := range []string{extPart, extPart + extOff} {
 		old, _ := filepath.Glob(filepath.Join(d.path, desc.ID()+".*"+ext))
 		for _, p := range old {
 			if p != d.stageFile(desc, ext) {

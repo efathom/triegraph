@@ -441,9 +441,13 @@ func TestAStalePartialStageIsSwept(t *testing.T) {
 		st.Close()
 	}
 	d.Sweep(time.Now(), func(x Descriptor) bool { return x.Index == live.Index })
-	l, _ := filepath.Glob(filepath.Join(path, "*.part*"))
-	if len(l) < 1 || !strings.HasPrefix(filepath.Base(l[0]), live.ID()+".") || len(listing(t, path)) != len(l) {
-		t.Fatalf("directory holds %v, want only the live partial", l)
+	for _, name := range listing(t, path) {
+		if strings.HasPrefix(name, stale.ID()+".") {
+			t.Fatalf("stale file %s survived the sweep", name)
+		}
+	}
+	if parts, _ := filepath.Glob(filepath.Join(path, live.ID()+".*.part")); len(parts) != 1 {
+		t.Fatalf("the live partial is gone: %v", listing(t, path))
 	}
 }
 
@@ -511,4 +515,29 @@ func (f *failAfter) Write(p []byte) (int, error) {
 	}
 	f.left -= len(p)
 	return f.w.Write(p)
+}
+
+func TestStagingAnotherCopyKeepsAnExistingStagedFile(t *testing.T) {
+	src, _ := newDir(t)
+	a := commit(t, src, Header{Partition: 1, Index: 3, Term: 1}, []byte("payload"))
+	f, release, _ := src.Open(a)
+	defer release()
+	whole, _ := io.ReadAll(f)
+	dst, path := newDir(t)
+	st, _ := dst.Stage(a)
+	_ = st.WriteAt(0, whole, ChunkCRC(whole))
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	b := a
+	b.CRC++
+	st2, err := dst.Stage(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if _, ok := dst.Staged(a); !ok {
+		t.Fatalf("staging another copy deleted the staged one: %v", listing(t, path))
+	}
 }
