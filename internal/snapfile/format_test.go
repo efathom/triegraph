@@ -156,3 +156,33 @@ func TestDescriptorRoundTripsAndIsRecognised(t *testing.T) {
 		t.Fatal("a short descriptor parsed")
 	}
 }
+
+// zeroReader returns (0, nil) on every other call, which io.Reader permits.
+type zeroReader struct {
+	r    io.Reader
+	flip bool
+}
+
+func (z *zeroReader) Read(p []byte) (int, error) {
+	z.flip = !z.flip
+	if z.flip {
+		return 0, nil
+	}
+	return z.r.Read(p)
+}
+
+func TestAnEmptyReadAfterTheTrailerIsNotData(t *testing.T) {
+	file, _, _ := writeCopy(t, Header{}, [][]byte{[]byte("a")})
+	r, _, err := NewReader(&zeroReader{r: bytes.NewReader(file)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := r.Next(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("ended with %v", err)
+			}
+			return
+		}
+	}
+}

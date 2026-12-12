@@ -257,7 +257,8 @@ func (r *Reader) finish(before uint64, sum uint32) error {
 		return errors.New("snapfile: trailer checksum mismatch")
 	}
 	var extra [1]byte
-	if n, err := r.r.Read(extra[:]); n > 0 || !errors.Is(err, io.EOF) {
+	// ReadFull, not Read: a (0, nil) result is legal and is not data.
+	if _, err := io.ReadFull(r.r, extra[:]); !errors.Is(err, io.EOF) {
 		return errors.New("snapfile: data after the trailer")
 	}
 	r.done = true

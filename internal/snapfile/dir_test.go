@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -227,11 +228,9 @@ func TestAFileHeldByAReaderSurvivesRemoveAndSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer release()
 	d.Remove(desc)
 	d.Sweep(time.Now().Add(24*time.Hour), func(Descriptor) bool { return false })
-	if len(listing(t, path)) != 1 {
-		t.Fatalf("the held file was deleted: %v", listing(t, path))
-	}
 	if _, _, err := readFile(f); !errors.Is(err, io.EOF) {
 		t.Fatalf("held file unreadable: %v", err)
 	}
@@ -240,10 +239,180 @@ func TestAFileHeldByAReaderSurvivesRemoveAndSweep(t *testing.T) {
 	}
 	release()
 	if l := listing(t, path); len(l) != 0 {
-		t.Fatalf("file remains after release: %v", l)
+		t.Fatalf("file remains: %v", l)
 	}
 }
 
+func TestTwoReadersEachKeepTheFileUntilTheyAreDone(t *testing.T) {
+	d, _ := newDir(t)
+	desc := commit(t, d, Header{Index: 1}, []byte("x"))
+	f1, rel1, _ := d.Open(desc)
+	f2, rel2, _ := d.Open(desc)
+	d.Remove(desc)
+	rel1()
+	if _, _, err := readFile(f2); !errors.Is(err, io.EOF) {
+		t.Fatalf("the second reader lost the file: %v", err)
+	}
+	rel2()
+	_ = f1
+}
+
+func TestARebuiltCopyIsNotBrokenByAnOldReader(t *testing.T) {
+	d, path := newDir(t)
+	h := Header{Partition: 1, Index: 7, Term: 2}
+	old := commit(t, d, h, []byte("old"))
+	_, relOld, err := d.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Remove(old)
+	fresh := commit(t, d, h, []byte("new"))
+	f, rel, err := d.Open(fresh)
+	if err != nil {
+		t.Fatalf("the rebuilt copy does not open: %v", err)
+	}
+	defer rel()
+	relOld()
+	if got, _, err := readFile(f); !errors.Is(err, io.EOF) || string(got[0]) != "new" {
+		t.Fatalf("rebuilt copy reads %q, %v", got, err)
+	}
+	if l := listing(t, path); len(l) != 1 {
+		t.Fatalf("the old reader's release removed the new copy: %v", l)
+	}
+	if _, rel2, err := d.Open(fresh); err != nil {
+		t.Fatal(err)
+	} else {
+		rel2()
+	}
+}
+
+func TestACopyReleasedLateIsNotSweptAtOnce(t *testing.T) {
+	d, _ := newDir(t)
+	t0 := time.Now().Add(time.Hour)
+	d.clock = func() time.Time { return t0 }
+	desc := commit(t, d, Header{Index: 1}, []byte("x"))
+	_, release, _ := d.Open(desc)
+	d.clock = func() time.Time { return t0.Add(30 * time.Minute) }
+	release()
+	d.Sweep(t0.Add(35*time.Minute), func(Descriptor) bool { return true })
+	if _, rel, err := d.Open(desc); err != nil {
+		t.Fatalf("a copy released five minutes ago was swept: %v", err)
+	} else {
+		rel()
+	}
+}
+
+func TestANilKeepSweepsEveryPartial(t *testing.T) {
+	d, path := newDir(t)
+	st, _ := d.Stage(Descriptor{Index: 1, Size: 10})
+	st.Close()
+	d.Sweep(time.Now(), nil)
+	if l := listing(t, path); len(l) != 0 {
+		t.Fatalf("files remain: %v", l)
+	}
+}
+
+func TestAPartForADifferentCopyOfTheSameIDStartsOver(t *testing.T) {
+	d, _ := newDir(t)
+	a := Descriptor{Partition: 1, Index: 3, Term: 1, Size: 100, CRC: 1}
+	b := Descriptor{Partition: 1, Index: 3, Term: 1, Size: 100, CRC: 2}
+	st, _ := d.Stage(a)
+	if err := st.WriteAt(0, []byte("abc"), ChunkCRC([]byte("abc"))); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	st, err := d.Stage(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if st.Offset() != 0 {
+		t.Fatalf("resumed a stale partial at %d", st.Offset())
+	}
+	if _, ok := d.Staged(a); ok {
+		t.Fatal("Staged matched on a partial")
+	}
+}
+
+func TestAStagedCopyWithADifferentCRCIsNotStaged(t *testing.T) {
+	src, _ := newDir(t)
+	desc := commit(t, src, Header{Index: 1}, []byte("payload"))
+	f, release, _ := src.Open(desc)
+	defer release()
+	whole, _ := io.ReadAll(f)
+	dst, _ := newDir(t)
+	st, _ := dst.Stage(desc)
+	defer st.Close()
+	_ = st.WriteAt(0, whole, ChunkCRC(whole))
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	other := desc
+	other.CRC++
+	if _, ok := dst.Staged(other); ok {
+		t.Fatal("Staged matched a different crc")
+	}
+}
+
+func TestATornTailIsCutBackToTheSyncedOffset(t *testing.T) {
+	src, _ := newDir(t)
+	desc := commit(t, src, Header{Index: 1}, make([]byte, 4000))
+	f, release, _ := src.Open(desc)
+	defer release()
+	whole, _ := io.ReadAll(f)
+	half := int64(len(whole) / 2)
+
+	dst, path := newDir(t)
+	st, _ := dst.Stage(desc)
+	if err := st.WriteAt(0, whole[:half], ChunkCRC(whole[:half])); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	parts, _ := filepath.Glob(filepath.Join(path, "*.part"))
+	if len(parts) != 1 {
+		t.Fatalf("parts: %v", parts)
+	}
+	pf, _ := os.OpenFile(parts[0], os.O_WRONLY|os.O_APPEND, 0)
+	_, _ = pf.Write([]byte("torn garbage"))
+	_ = pf.Close()
+
+	dst, _ = OpenDir(path)
+	st, err := dst.Stage(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if st.Offset() != half {
+		t.Fatalf("offset %d, want the synced %d", st.Offset(), half)
+	}
+	if err := st.WriteAt(half, whole[half:], ChunkCRC(whole[half:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(); err != nil {
+		t.Fatalf("Finish after a torn tail: %v", err)
+	}
+}
+
+func TestAStageSyncsItsOffsetAsItGoes(t *testing.T) {
+	defer func(old int64) { StageSyncBytes = old }(StageSyncBytes)
+	StageSyncBytes = 100
+	desc := Descriptor{Index: 1, Size: 1000}
+	d, path := newDir(t)
+	st, _ := d.Stage(desc)
+	chunk := make([]byte, 100)
+	for i := range 3 {
+		if err := st.WriteAt(int64(i*100), chunk, ChunkCRC(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No Close: a crash. The offset must have been persisted along the way.
+	d2, _ := OpenDir(path)
+	st2, _ := d2.Stage(desc)
+	defer st2.Close()
+	if st2.Offset() < 200 {
+		t.Fatalf("resumed at %d after a crash, want at least 200", st2.Offset())
+	}
+}
 func TestAnUnusedCopyIsSweptButARecentOneIsNot(t *testing.T) {
 	d, path := newDir(t)
 	commit(t, d, Header{Index: 1}, []byte("x"))
@@ -272,8 +441,8 @@ func TestAStalePartialStageIsSwept(t *testing.T) {
 		st.Close()
 	}
 	d.Sweep(time.Now(), func(x Descriptor) bool { return x.Index == live.Index })
-	l := listing(t, path)
-	if len(l) != 1 || l[0] != live.ID()+".part" {
+	l, _ := filepath.Glob(filepath.Join(path, "*.part*"))
+	if len(l) < 1 || !strings.HasPrefix(filepath.Base(l[0]), live.ID()+".") || len(listing(t, path)) != len(l) {
 		t.Fatalf("directory holds %v, want only the live partial", l)
 	}
 }

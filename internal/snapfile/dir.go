@@ -2,6 +2,7 @@ package snapfile
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -22,7 +23,14 @@ const (
 	extSnap   = ".snap"
 	extPart   = ".part"
 	extStaged = ".staged"
+	// extOff marks the sidecar that records how much of a .part is durable.
+	extOff = ".off"
 )
+
+// StageSyncBytes is how much a Stage writes between fsyncs of its .part file.
+// A power loss costs at most this much of an interrupted transfer. It is a
+// variable so that tests can shrink it.
+var StageSyncBytes int64 = 64 << 20
 
 // ChunkCRC is the checksum that travels with each chunk on the wire.
 func ChunkCRC(p []byte) uint32 { return crc32.Checksum(p, castagnoli) }
@@ -44,7 +52,6 @@ func Margin(size uint64) uint64 { return max(256<<20, size/10) }
 // entry tracks one copy file that readers may hold.
 type entry struct {
 	refs     int
-	removed  bool
 	lastOpen time.Time
 }
 
@@ -55,7 +62,8 @@ type Dir struct {
 	mu   sync.Mutex
 	ents map[string]*entry
 	// wrap lets a test interpose on the bytes headed for a new copy's file.
-	wrap func(io.Writer) io.Writer
+	wrap  func(io.Writer) io.Writer
+	clock func() time.Time
 }
 
 // OpenDir creates the directory if needed and deletes leftover .tmp files: a
@@ -74,10 +82,17 @@ func OpenDir(path string) (*Dir, error) {
 			return nil, err
 		}
 	}
-	return &Dir{path: path, ents: map[string]*entry{}}, nil
+	return &Dir{path: path, ents: map[string]*entry{}, clock: time.Now}, nil
 }
 
 func (d *Dir) file(id, ext string) string { return filepath.Join(d.path, id+ext) }
+
+// stageFile names the staging file of one specific copy. Size and CRC are in
+// the name so a partial built for different bytes under the same id (the
+// leader rebuilt the copy) is never resumed.
+func (d *Dir) stageFile(desc Descriptor, ext string) string {
+	return d.file(fmt.Sprintf("%s.%d.%08x", desc.ID(), desc.Size, desc.CRC), ext)
+}
 
 // syncDir makes renames and deletes in the directory durable.
 func (d *Dir) syncDir() error {
@@ -148,6 +163,9 @@ func (p *Pending) Commit() (Descriptor, error) {
 		return Descriptor{}, err
 	}
 	if err := p.dir.syncDir(); err != nil {
+		// Not knowing the rename is durable, the copy is not offered: leaving
+		// the file would orphan it, since Abort is a no-op after this point.
+		_ = os.Remove(p.dir.file(p.id, extSnap))
 		return Descriptor{}, err
 	}
 	h := p.w.header
@@ -165,26 +183,25 @@ func (p *Pending) Abort() {
 	_ = os.Remove(p.dir.file(p.id, extTmp))
 }
 
-// Open returns the copy for reading. The file is not deleted while release
-// has not been called, even if Remove or Sweep runs meanwhile.
+// Open returns the copy for reading. Remove and Sweep unlink the name at
+// once, but the open file stays readable until release is called, so a
+// transfer in flight is never cut short and a copy rebuilt under the same id
+// is never affected by the old reader.
 func (d *Dir) Open(desc Descriptor) (f *os.File, release func(), err error) {
 	id := desc.ID()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	e := d.ents[id]
-	if e != nil && e.removed {
-		return nil, nil, fmt.Errorf("snapfile: copy %s was removed", id)
-	}
 	f, err = os.Open(d.file(id, extSnap))
 	if err != nil {
 		return nil, nil, err
 	}
+	e := d.ents[id]
 	if e == nil {
 		e = &entry{}
 		d.ents[id] = e
 	}
 	e.refs++
-	e.lastOpen = time.Now()
+	e.lastOpen = d.clock()
 	var once sync.Once
 	return f, func() {
 		once.Do(func() {
@@ -192,39 +209,50 @@ func (d *Dir) Open(desc Descriptor) (f *os.File, release func(), err error) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			e.refs--
-			if e.refs == 0 && e.removed {
-				_ = os.Remove(d.file(id, extSnap))
-				delete(d.ents, id)
+			// The clock restarts at release: a long transfer must not leave
+			// the copy looking idle the moment it ends.
+			e.lastOpen = d.clock()
+			if e.refs == 0 && d.ents[id] == e {
+				if _, err := os.Stat(d.file(id, extSnap)); err != nil {
+					delete(d.ents, id)
+				}
 			}
 		})
 	}, nil
 }
 
-// removeCopyLocked deletes a finished copy now, or marks it for deletion by
-// its last reader.
+// removeCopyLocked unlinks a finished copy. Readers that already hold it keep
+// their open files.
 func (d *Dir) removeCopyLocked(id string) {
-	if e := d.ents[id]; e != nil && e.refs > 0 {
-		e.removed = true
-		return
+	if e := d.ents[id]; e != nil && e.refs == 0 {
+		delete(d.ents, id)
 	}
-	delete(d.ents, id)
 	_ = os.Remove(d.file(id, extSnap))
 }
 
-// Remove deletes everything held for the copy: the finished file, once no
-// reader holds it, and any staging files.
+// removeStageLocked deletes every staging file for the id, whatever bytes it
+// was built for.
+func (d *Dir) removeStageLocked(id string) {
+	for _, ext := range []string{extPart, extStaged, extPart + extOff} {
+		old, _ := filepath.Glob(filepath.Join(d.path, id+".*"+ext))
+		for _, p := range old {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// Remove deletes everything held for the copy: the finished file name and any
+// staging files.
 func (d *Dir) Remove(desc Descriptor) {
-	id := desc.ID()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.removeCopyLocked(id)
-	_ = os.Remove(d.file(id, extPart))
-	_ = os.Remove(d.file(id, extStaged))
+	d.removeCopyLocked(desc.ID())
+	d.removeStageLocked(desc.ID())
 }
 
 // Sweep deletes finished copies nobody has opened for UnusedAfter, skipping
 // any a reader holds, and staging files for ids keep rejects. Only the id
-// fields of the Descriptor passed to keep are set.
+// fields of the Descriptor passed to keep are set. A nil keep rejects every id.
 func (d *Dir) Sweep(now time.Time, keep func(Descriptor) bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -254,7 +282,14 @@ func (d *Dir) Sweep(now time.Time, keep func(Descriptor) bool) {
 			}
 		case extPart, extStaged:
 			var desc Descriptor
-			if _, err := fmt.Sscanf(id, "%d-%d-%d", &desc.Partition, &desc.Index, &desc.Term); err != nil || !keep(desc) {
+			if _, err := fmt.Sscanf(id, "%d-%d-%d", &desc.Partition, &desc.Index, &desc.Term); err != nil || keep == nil || !keep(desc) {
+				_ = os.Remove(filepath.Join(d.path, name))
+				if ext == extPart {
+					_ = os.Remove(filepath.Join(d.path, name+extOff))
+				}
+			}
+		case extOff:
+			if _, err := os.Stat(filepath.Join(d.path, strings.TrimSuffix(name, extOff))); err != nil {
 				_ = os.Remove(filepath.Join(d.path, name))
 			}
 		}
@@ -263,60 +298,134 @@ func (d *Dir) Sweep(now time.Time, keep func(Descriptor) bool) {
 
 // Stage is a copy being received. It holds a .part file that grows in order,
 // so an interrupted transfer resumes from Offset.
+//
+// Alongside the .part is a small .off file recording how much of it is known
+// durable. After a crash anything past that offset may be torn, so a resumed
+// Stage cuts the file back to it and the sender resends the rest.
 type Stage struct {
-	dir   *Dir
-	desc  Descriptor
-	f     *os.File
-	done  bool // already staged before this Stage was opened
-	final bool
+	dir    *Dir
+	desc   Descriptor
+	f      *os.File
+	done   bool // already staged before this Stage was opened
+	final  bool
+	size   int64
+	synced int64
 }
 
 // Stage opens or resumes the receiving side of a copy. If the copy is
-// already staged, the returned Stage reports it complete.
+// already staged, the returned Stage reports it complete. Staging files left
+// by a different copy of the same id are discarded.
 func (d *Dir) Stage(desc Descriptor) (*Stage, error) {
 	s := &Stage{dir: d, desc: desc}
 	if _, ok := d.Staged(desc); ok {
 		s.done = true
 		return s, nil
 	}
-	f, err := os.OpenFile(d.file(desc.ID(), extPart), os.O_CREATE|os.O_RDWR, 0o644)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, ext := range []string{extPart, extStaged, extPart + extOff} {
+		old, _ := filepath.Glob(filepath.Join(d.path, desc.ID()+".*"+ext))
+		for _, p := range old {
+			if p != d.stageFile(desc, ext) {
+				_ = os.Remove(p)
+			}
+		}
+	}
+	f, err := os.OpenFile(d.stageFile(desc, extPart), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	s.f = f
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	s.synced = min(s.readSynced(), st.Size())
+	if st.Size() != s.synced {
+		if err := f.Truncate(s.synced); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	s.size = s.synced
 	return s, nil
+}
+
+func (s *Stage) offFile() string { return s.dir.stageFile(s.desc, extPart+extOff) }
+
+// readSynced returns the recorded durable offset, or 0 if there is none or it
+// does not check out.
+func (s *Stage) readSynced() int64 {
+	b, err := os.ReadFile(s.offFile())
+	if err != nil || len(b) != 12 {
+		return 0
+	}
+	if crc32.Checksum(b[:8], castagnoli) != binary.LittleEndian.Uint32(b[8:]) {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(b)) //nolint:gosec // bounded by the file size by the caller
+}
+
+// persist makes everything written so far durable and records the offset.
+// The data is synced before the offset is written, so the record never claims
+// more than the disk holds.
+func (s *Stage) persist() error {
+	if err := s.f.Sync(); err != nil {
+		return err
+	}
+	b := binary.LittleEndian.AppendUint64(nil, uint64(s.size)) //nolint:gosec // size is never negative
+	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
+	f, err := os.OpenFile(s.offFile(), os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteAt(b, 0)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	s.synced = s.size
+	return nil
 }
 
 // Offset is how many bytes are already held; the sender resumes from there.
 func (s *Stage) Offset() int64 {
 	if s.done {
-		return int64(s.desc.Size)
+		return int64(s.desc.Size) //nolint:gosec // sizes fit in int64
 	}
-	st, err := s.f.Stat()
-	if err != nil {
-		return 0
-	}
-	return st.Size()
+	return s.size
 }
 
 // WriteAt stores one chunk after checking it against its checksum. Chunks
 // must arrive in order: off may not be past Offset, since a hole could never
 // be verified until Finish.
 func (s *Stage) WriteAt(off int64, p []byte, crc uint32) error {
-	if s.done {
+	if s.done || s.final {
 		return errors.New("snapfile: copy is already staged")
 	}
 	if ChunkCRC(p) != crc {
 		return errors.New("snapfile: chunk checksum mismatch")
 	}
-	if off < 0 || off > s.Offset() {
-		return fmt.Errorf("snapfile: chunk at %d leaves a gap after %d", off, s.Offset())
+	if off < 0 || off > s.size {
+		return fmt.Errorf("snapfile: chunk at %d leaves a gap after %d", off, s.size)
 	}
-	if uint64(off)+uint64(len(p)) > s.desc.Size {
+	if uint64(off)+uint64(len(p)) > s.desc.Size { //nolint:gosec // off is checked non-negative
 		return errors.New("snapfile: chunk runs past the copy's size")
 	}
-	_, err := s.f.WriteAt(p, off)
-	return err
+	if _, err := s.f.WriteAt(p, off); err != nil {
+		return err
+	}
+	s.size = max(s.size, off+int64(len(p)))
+	if s.size-s.synced >= StageSyncBytes {
+		return s.persist()
+	}
+	return nil
 }
 
 // Finish checks the whole file against the descriptor, fsyncs it and renames
@@ -329,30 +438,28 @@ func (s *Stage) Finish() error {
 	if err := s.verify(); err != nil {
 		_ = s.f.Close()
 		s.final = true
-		_ = os.Remove(s.dir.file(s.desc.ID(), extPart))
+		_ = os.Remove(s.dir.stageFile(s.desc, extPart))
+		_ = os.Remove(s.offFile())
 		return err
 	}
 	if err := s.f.Sync(); err != nil {
 		return err
 	}
-	id := s.desc.ID()
-	if err := os.Rename(s.dir.file(id, extPart), s.dir.file(id, extStaged)); err != nil {
+	if err := os.Rename(s.dir.stageFile(s.desc, extPart), s.dir.stageFile(s.desc, extStaged)); err != nil {
 		return err
 	}
+	_ = os.Remove(s.offFile())
 	s.final = true
+	_ = s.f.Close()
 	return s.dir.syncDir()
 }
 
 func (s *Stage) verify() error {
-	st, err := s.f.Stat()
-	if err != nil {
-		return err
-	}
-	if uint64(st.Size()) != s.desc.Size {
-		return fmt.Errorf("snapfile: staged %d bytes, descriptor says %d", st.Size(), s.desc.Size)
+	if uint64(s.size) != s.desc.Size { //nolint:gosec // size is never negative
+		return fmt.Errorf("snapfile: staged %d bytes, descriptor says %d", s.size, s.desc.Size)
 	}
 	h := crc32.New(castagnoli)
-	if _, err := io.Copy(h, io.NewSectionReader(s.f, 0, st.Size())); err != nil {
+	if _, err := io.Copy(h, io.NewSectionReader(s.f, 0, s.size)); err != nil {
 		return err
 	}
 	if h.Sum32() != s.desc.CRC {
@@ -361,18 +468,22 @@ func (s *Stage) verify() error {
 	return nil
 }
 
-// Close releases the file handle. Staged bytes stay for a later resume.
+// Close makes what was received durable and releases the file, so an orderly
+// stop resumes exactly where it ended.
 func (s *Stage) Close() {
-	if s.f != nil {
-		_ = s.f.Close()
+	if s.f == nil || s.final {
+		return
 	}
+	_ = s.persist()
+	_ = s.f.Close()
+	s.f = nil
 }
 
 // Staged returns the path of the verified, complete copy, if there is one.
 func (d *Dir) Staged(desc Descriptor) (path string, ok bool) {
-	p := d.file(desc.ID(), extStaged)
+	p := d.stageFile(desc, extStaged)
 	st, err := os.Stat(p)
-	if err != nil || uint64(st.Size()) != desc.Size {
+	if err != nil || uint64(st.Size()) != desc.Size { //nolint:gosec // size is never negative
 		return "", false
 	}
 	return p, true
