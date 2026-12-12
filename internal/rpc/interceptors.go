@@ -65,8 +65,9 @@ const (
 	SubscribeDeltasMethod = Sampling_SubscribeDeltas_FullMethodName
 
 	// SnapshotSendMethod carries one partition copy between two nodes. A
-	// copy of tens of gigabytes takes far longer than MaxDeadline, and its
-	// bound is the receiver's resume, not a timer.
+	// copy of tens of gigabytes takes far longer than MaxDeadline, so it is
+	// exempt. It is bounded instead by SnapshotStallTimeout, which ends it when
+	// either side stops making progress, and the receiver resumes it.
 	SnapshotSendMethod = SnapshotTransfer_Send_FullMethodName
 )
 

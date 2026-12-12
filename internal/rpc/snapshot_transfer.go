@@ -27,8 +27,9 @@ type SnapshotFiles interface {
 	// FreeBytes is the free space where copies are staged, so a receiver can
 	// refuse a copy that would fill the disk.
 	FreeBytes() (uint64, error)
-	// Held is how many bytes of the copy are already on this node: what a
-	// resumed Stage would start from, or d.Size for a copy already staged.
+	// Held is the byte count already on disk for this copy's partial file,
+	// after a torn tail has been cut: what a resumed Stage would start from,
+	// or d.Size for a copy already staged.
 	// It is read before staging so that the space check charges a resume
 	// only for what is still to come.
 	Held(group uint64, d snapfile.Descriptor) (int64, error)
@@ -40,13 +41,6 @@ type SnapshotFiles interface {
 // waiting on a snapshot that will never report. It is a variable so tests can
 // shorten it; production code never writes to it.
 var SnapshotStallTimeout = 30 * time.Second
-
-// finishAllowance is the extra time the sender gives the receiver to verify
-// a whole file after the last chunk, per byte: it assumes the receiver reads
-// at no less than 20 MiB/s.
-func finishAllowance(size uint64) time.Duration {
-	return time.Duration(size/(20<<20)+1) * time.Second
-}
 
 // SnapshotStage is the receiving side of one copy. *snapfile.Stage is one.
 type SnapshotStage interface {
@@ -218,19 +212,21 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 		wd.Reset(stall)
 	}
 	_ = s.CloseSend()
-	// The receiver now verifies the whole file before it answers.
-	wd.Reset(stall + finishAllowance(d.Size))
-	reply, err = s.Recv()
-	if err != nil {
-		return false, err
+	// The receiver now verifies the whole file, however long that takes, and
+	// says it is still working while it does. Any reply counts as progress.
+	for {
+		wd.Reset(stall)
+		reply, err = s.Recv()
+		if err != nil {
+			return false, err
+		}
+		if reply.GetError() != "" {
+			return false, errors.New(reply.GetError())
+		}
+		if reply.GetDone() {
+			return false, nil
+		}
 	}
-	if reply.GetError() != "" {
-		return false, errors.New(reply.GetError())
-	}
-	if !reply.GetDone() {
-		return false, errors.New("receiver ended the transfer without finishing it")
-	}
-	return false, nil
 }
 
 // SnapshotServer is the SnapshotTransfer service: the receiving end of copy
@@ -304,11 +300,11 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 		return refuse(stream, "cannot tell how much of the copy is held: %v", err)
 	}
 	remaining := d.Size - min(d.Size, uint64(max(held, 0))) //nolint:gosec // held is clamped non-negative
-	release, err := s.reserve(remaining, d.Size)
+	claim, err := s.reserve(remaining, d.Size)
 	if err != nil {
 		return refuse(stream, "%v", err)
 	}
-	defer release()
+	defer claim.release()
 	st, err := s.files.Stage(begin.GetGroup(), d)
 	if err != nil {
 		return refuse(stream, "cannot stage the copy: %v", err)
@@ -343,6 +339,7 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}()
 	stall := time.NewTimer(SnapshotStallTimeout)
 	defer stall.Stop()
+	written := st.Offset()
 	for uint64(st.Offset()) < d.Size { //nolint:gosec // never negative
 		var u upload
 		select {
@@ -366,6 +363,10 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 		if err := st.WriteAt(int64(c.GetOffset()), c.GetData(), c.GetCrc32C()); err != nil { //nolint:gosec // WriteAt rejects what does not fit
 			return refuse(stream, "%v", err)
 		}
+		// The bytes now on disk are no longer free, so the claim on them
+		// would count them twice.
+		claim.shrink(uint64(max(st.Offset()-written, 0))) //nolint:gosec // clamped
+		written = max(written, st.Offset())
 		if !stall.Stop() {
 			select {
 			case <-stall.C:
@@ -376,13 +377,41 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 	// The group sees the MsgSnap only now, after Finish has checked the whole
 	// file: raft never holds a snapshot whose copy is incomplete.
-	if err := st.Finish(); err != nil {
+	if err := finishWithProgress(stream, st, d.Size); err != nil {
 		return refuse(stream, "the copy did not verify: %v", err)
 	}
 	if err := s.router.Deliver(begin.GetGroup(), &m); err != nil {
 		return refuse(stream, "group %d: %v", begin.GetGroup(), err)
 	}
 	return stream.Send(&SnapshotReply{Offset: d.Size, Done: true})
+}
+
+// finishWithProgress runs Finish, which reads the whole file and so may take
+// as long as the disk is slow, while telling the sender it is still working.
+// Without that the sender could not tell a slow disk from a dead receiver.
+func finishWithProgress(stream SnapshotTransfer_SendServer, st SnapshotStage, size uint64) error {
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tick := time.NewTicker(SnapshotStallTimeout / 3)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				if stream.Send(&SnapshotReply{Offset: size}) != nil {
+					return
+				}
+			}
+		}
+	}()
+	err := st.Finish()
+	close(stop)
+	// The final reply must not race this goroutine's: a stream is not safe
+	// for concurrent Sends.
+	<-stopped
+	return err
 }
 
 // upErr explains a failed Send. A stream that ends under a sender reports
@@ -402,10 +431,31 @@ func upErr(s SnapshotTransfer_SendClient, err error) error {
 	return err
 }
 
+// claim is what one receive has reserved of the free space.
+type claim struct {
+	s         *SnapshotServer
+	remaining uint64
+}
+
+// shrink lowers the claim by n bytes that have been written, so they are
+// counted once, in the free space, rather than again in the claim.
+func (c *claim) shrink(n uint64) {
+	c.s.spaceMu.Lock()
+	defer c.s.spaceMu.Unlock()
+	n = min(n, c.remaining)
+	c.remaining -= n
+	c.s.reserved -= n
+}
+
+// release gives back whatever is still claimed. It must run on every exit.
+func (c *claim) release() {
+	c.shrink(c.remaining)
+}
+
 // reserve claims the space a receive still needs, refusing it when the free
 // space, less what other receives have claimed, cannot hold it with the
-// margin. The returned func gives the claim back, and must run on every exit.
-func (s *SnapshotServer) reserve(remaining, size uint64) (release func(), err error) {
+// margin.
+func (s *SnapshotServer) reserve(remaining, size uint64) (*claim, error) {
 	s.spaceMu.Lock()
 	defer s.spaceMu.Unlock()
 	free, err := s.files.FreeBytes()
@@ -418,9 +468,5 @@ func (s *SnapshotServer) reserve(remaining, size uint64) (release func(), err er
 			remaining, size, free, s.reserved, need)
 	}
 	s.reserved += remaining
-	return func() {
-		s.spaceMu.Lock()
-		s.reserved -= remaining
-		s.spaceMu.Unlock()
-	}, nil
+	return &claim{s: s, remaining: remaining}, nil
 }

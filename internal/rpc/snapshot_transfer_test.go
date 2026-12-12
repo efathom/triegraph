@@ -70,6 +70,7 @@ type fakeFiles struct {
 	free       uint64
 	failWrite  int  // the nth WriteAt fails, 0 for never
 	failFinish bool // Finish reports the copy did not verify
+	finishTook time.Duration
 	gate       chan struct{}
 	staged     chan struct{} // one value per Stage call
 	opens      atomic.Int64
@@ -166,11 +167,17 @@ func (s *fakeStage) WriteAt(off int64, p []byte, crc uint32) error {
 	if off > s.off {
 		return fmt.Errorf("chunk at %d leaves a gap after %d", off, s.off)
 	}
-	s.off = max(s.off, off+int64(len(p)))
+	grew := max(s.off, off+int64(len(p))) - s.off
+	s.off += grew
+	// The bytes written are no longer free.
+	s.f.mu.Lock()
+	s.f.free -= min(s.f.free, uint64(grew)) //nolint:gosec // grew is non-negative
+	s.f.mu.Unlock()
 	return nil
 }
 
 func (s *fakeStage) Finish() error {
+	time.Sleep(s.f.finishTook) // stands for reading a large file back from a slow disk
 	if s.f.failFinish {
 		return errors.New("the copy did not verify")
 	}
@@ -741,5 +748,59 @@ func TestClosingTheTransportFailsEveryTransfer(t *testing.T) {
 	r.tr.Close()
 	for i := 0; i < 2; i++ {
 		recvWithin(t, r.rep.failed, "a failure report")
+	}
+}
+
+// Verifying a big file takes as long as the disk takes; that is not a stall
+// as long as the receiver says it is still working.
+func TestASlowVerifyIsNotAStall(t *testing.T) {
+	smallChunks(t)
+	old := SnapshotStallTimeout
+	SnapshotStallTimeout = 600 * time.Millisecond
+	t.Cleanup(func() { SnapshotStallTimeout = old })
+	r := newRig(t, TransportOptions{}, 0)
+	r.rcv.finishTook = 3 * SnapshotStallTimeout
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, descOf(1, 3*64<<10))})
+	select {
+	case <-r.rep.failed:
+		t.Fatal("a slow verify was taken for a stall")
+	case <-r.rep.finished:
+	case <-time.After(wait):
+		t.Fatal("timed out")
+	}
+	recvWithin(t, r.router.got, "the MsgSnap")
+}
+
+// As a copy lands its bytes leave the free space, so the claim on them must
+// leave too, or a second copy that fits is refused.
+func TestTheClaimShrinksAsBytesLand(t *testing.T) {
+	smallChunks(t)
+	r := newRig(t, TransportOptions{}, 4)
+	const chunk = 64 << 10
+	size := uint64(4 * chunk)
+	// Room for A's whole claim and a margin, and then for B only once half
+	// of A has landed and A's claim has halved.
+	r.rcv.setFree(8*chunk + snapfile.Margin(size))
+	a := descOf(1, size)
+	s, reply := rawBegin(t, r, 1, a)
+	if reply.GetError() != "" {
+		t.Fatal(reply.GetError())
+	}
+	for i := 0; i < 2; i++ {
+		data := make([]byte, chunk)
+		err := s.Send(&SnapshotUpload{Body: &SnapshotUpload_Chunk{Chunk: &SnapshotChunk{
+			Offset: uint64(i * chunk), Data: data, Crc32C: snapfile.ChunkCRC(data),
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	until(t, "half of the copy to be claimed back", func() bool {
+		r.srv.spaceMu.Lock()
+		defer r.srv.spaceMu.Unlock()
+		return r.srv.reserved == 2*chunk
+	})
+	if _, reply := rawBegin(t, r, 2, descOf(2, size)); reply.GetError() != "" {
+		t.Errorf("a copy that fits once the first is half landed was refused: %s", reply.GetError())
 	}
 }
