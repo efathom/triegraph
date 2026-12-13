@@ -3,6 +3,7 @@ package raftx
 import (
 	"context"
 	"log"
+	"slices"
 	"time"
 
 	"go.etcd.io/raft/v3"
@@ -59,6 +60,14 @@ const (
 // -- its disk full, its receive stalling -- would otherwise hold the log
 // for ever, and one that fails once would lose the log between the failure
 // and the resend, and need a new copy.
+//
+// A follower whose copy's time runs out without an install is backed off:
+// for CopyPinFor, doubling on each further expiry up to copyBackoffMax
+// times that, it is sent nothing from the copy it failed and no build is
+// started for it. A failing follower would otherwise cost a whole build of
+// the partition every CopyPinFor. A copy built for another follower meanwhile
+// is shared with it. The backoff ends when it installs, leaves, or this node
+// stops leading.
 type copies struct {
 	// build is the build in progress, or one abandoned whose Write has not
 	// returned yet: no other starts until it has.
@@ -71,6 +80,8 @@ type copies struct {
 	// newest copy each was sent, kept after its time is up so that a resend
 	// of the same copy does not pin again.
 	attempts map[uint64]copyAttempt
+	// backoffs are the followers whose last copy expired uninstalled.
+	backoffs map[uint64]copyBackoff
 	// retryAt is when a build may start after a failed one, and backoff
 	// the wait after the next failure.
 	retryAt time.Time
@@ -111,6 +122,22 @@ type copyAttempt struct {
 	// began is when the follower first needed the copy: the start of the
 	// copy's build if it was built for this send, otherwise the first send.
 	began time.Time
+	// expired says its time ran out, uninstalled, and the follower was
+	// backed off for it.
+	expired bool
+}
+
+// pins says whether the attempt still holds the log.
+func (a copyAttempt) pins(now time.Time) bool {
+	return !a.expired && now.Sub(a.began) < CopyPinFor
+}
+
+// copyBackoffMax caps a follower's backoff, in multiples of CopyPinFor.
+const copyBackoffMax = 8
+
+type copyBackoff struct {
+	wait  time.Duration // the backoff just begun; the next doubles it
+	until time.Time
 }
 
 type builtCopy struct {
@@ -120,7 +147,10 @@ type builtCopy struct {
 }
 
 func newCopies() copies {
-	return copies{attempts: map[uint64]copyAttempt{}, builtc: make(chan builtCopy, 1)}
+	return copies{
+		attempts: map[uint64]copyAttempt{}, backoffs: map[uint64]copyBackoff{},
+		builtc: make(chan builtCopy, 1),
+	}
 }
 
 // copySnapshot is sendable.Snapshot for a group that builds copies: the
@@ -153,6 +183,9 @@ func (g *Group) maybeOpenCopy() {
 		return
 	}
 	c.want = false
+	if !g.copyNeeded(now) {
+		return // only backed-off followers asked
+	}
 	// The log is never truncated past applied, so its term is still there.
 	term, err := g.st.Term(index)
 	if err != nil {
@@ -180,6 +213,26 @@ func (g *Group) maybeOpenCopy() {
 	log.Printf("raftx: partition %d: building a copy at %d (term %d) for a follower behind the log",
 		g.cfg.PartitionID, index, term)
 	g.pinLog()
+}
+
+// copyNeeded says whether a follower the log no longer reaches is not
+// backed off: raft asks for a copy without saying for whom, and one for a
+// backed-off follower is not built.
+func (g *Group) copyNeeded(now time.Time) bool {
+	first, err := g.st.FirstIndex()
+	if err != nil {
+		return true
+	}
+	needed := false
+	g.rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+		if id == g.cfg.Self || pr.Next >= first {
+			return
+		}
+		if b, ok := g.copies.backoffs[id]; !ok || !now.Before(b.until) {
+			needed = true
+		}
+	})
+	return needed
 }
 
 // copyBuilt takes a build's result. Loop goroutine only.
@@ -227,31 +280,50 @@ func (g *Group) copyFailed(now time.Time, format string, args ...any) {
 }
 
 // copiesSent records each copy in msgs as an attempt on its follower,
-// before the messages leave. Loop goroutine only.
-func (g *Group) copiesSent(msgs []*raftpb.Message) {
-	if g.cfg.OpenSnapshot == nil {
-		return
+// before the messages leave, and returns msgs without the copies to
+// followers backed off from them. raft is told those failed, and asks
+// again. Loop goroutine only.
+func (g *Group) copiesSent(msgs []*raftpb.Message) []*raftpb.Message {
+	if g.cfg.OpenSnapshot == nil || !slices.ContainsFunc(msgs, func(m *raftpb.Message) bool {
+		return m.GetType() == raftpb.MsgSnap
+	}) {
+		return msgs // the common case, on every Ready, without a copy of msgs
 	}
+	c := &g.copies
 	now := time.Now()
+	out := msgs[:0:0]
 	for _, m := range msgs {
 		if m.GetType() != raftpb.MsgSnap {
+			out = append(out, m)
 			continue
 		}
-		index := m.GetSnapshot().GetMetadata().GetIndex()
-		if a, ok := g.copies.attempts[m.GetTo()]; ok && a.index == index {
-			continue // a resend: its time runs from the first
-		}
-		began := now
-		if r := g.copies.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
-			if !r.sent {
-				// The copy's first send is to a follower it was built
-				// for, which needed it from when the build began.
+		to, index := m.GetTo(), m.GetSnapshot().GetMetadata().GetIndex()
+		a, ok := c.attempts[to]
+		switch {
+		case ok && a.index == index && !a.expired:
+			// A resend: its time runs from the first.
+		case ok && a.index == index && now.Before(c.backoffs[to].until):
+			// The copy it failed, while backed off from it.
+			g.ReportSnapshotFailure(to)
+			continue
+		case ok && a.index == index:
+			// Backed off and tried again: the copy pins afresh.
+			c.attempts[to] = copyAttempt{index: index, began: now}
+		default:
+			began := now
+			if r := c.ready; r != nil && r.snap.GetMetadata().GetIndex() == index && !r.sent {
+				// The copy's first send is to a follower it was built for,
+				// which needed it from when the build began.
 				began = r.began
 			}
+			c.attempts[to] = copyAttempt{index: index, began: began}
+		}
+		if r := c.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
 			r.sent = true // the attempt pins it from here
 		}
-		g.copies.attempts[m.GetTo()] = copyAttempt{index: index, began: began}
+		out = append(out, m)
 	}
+	return out
 }
 
 // copyPin is the lowest index a copy in flight needs the log to keep, and
@@ -266,7 +338,7 @@ func (g *Group) copyPin(now time.Time) uint64 {
 	if r := c.ready; r != nil && !r.sent && now.Sub(r.began) < CopyPinFor {
 		pin = min(pin, r.snap.GetMetadata().GetIndex())
 	}
-	if len(c.attempts) == 0 {
+	if len(c.attempts) == 0 && len(c.backoffs) == 0 {
 		return pin
 	}
 	match := map[uint64]uint64{}
@@ -276,11 +348,31 @@ func (g *Group) copyPin(now time.Time) uint64 {
 	for id, a := range c.attempts {
 		m, ok := match[id]
 		if !ok || m >= a.index {
+			// Installed, or gone: its backoff ends too.
 			delete(c.attempts, id)
+			delete(c.backoffs, id)
 			continue
 		}
-		if now.Sub(a.began) < CopyPinFor {
+		if a.pins(now) {
 			pin = min(pin, a.index)
+			continue
+		}
+		if !a.expired {
+			a.expired = true
+			c.attempts[id] = a
+			wait := CopyPinFor
+			if b, ok := c.backoffs[id]; ok {
+				wait = min(2*b.wait, copyBackoffMax*CopyPinFor)
+			}
+			c.backoffs[id] = copyBackoff{wait: wait, until: now.Add(wait)}
+			log.Printf("raftx: partition %d: follower %d has not installed the copy at %d in %v; "+
+				"no copy is built for it for %v", g.cfg.PartitionID, id, a.index, CopyPinFor, wait)
+		}
+	}
+	// A follower that left with no attempt on record leaves its backoff.
+	for id := range c.backoffs {
+		if _, ok := match[id]; !ok {
+			delete(c.backoffs, id)
 		}
 	}
 	return pin
@@ -293,6 +385,7 @@ func (g *Group) copiesNotLeading() {
 	c := &g.copies
 	c.want = false
 	clear(c.attempts)
+	clear(c.backoffs)
 	if r := c.ready; r != nil {
 		r.sent = true
 	}

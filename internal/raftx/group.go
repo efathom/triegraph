@@ -978,8 +978,9 @@ func (g *Group) drainReady() error {
 		//    entry this node has not persisted is a promise it cannot keep
 		//    across a restart.
 		if len(rd.Messages) > 0 {
-			g.copiesSent(rd.Messages)
-			g.cfg.Transport.Send(rd.Messages)
+			if msgs := g.copiesSent(rd.Messages); len(msgs) > 0 {
+				g.cfg.Transport.Send(msgs)
+			}
 		}
 
 		// 3. Apply committed entries.
@@ -1234,7 +1235,7 @@ func (g *Group) pinLog() {
 			if _, seen := g.heard[id]; pr.RecentActive || !seen {
 				g.heard[id] = now
 			}
-			if _, sent := g.copies.attempts[id]; sent {
+			if a, sent := g.copies.attempts[id]; sent && a.pins(now) {
 				return
 			}
 			if at, ok := g.heard[id]; ok && now.Sub(at) < g.cfg.HoldLaggingFor {

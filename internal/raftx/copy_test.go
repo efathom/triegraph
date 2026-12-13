@@ -726,3 +726,52 @@ func TestAFollowerThatAlwaysFailsDoesNotPinTheLogForever(t *testing.T) {
 		t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
 	}
 }
+
+// A follower that fails every copy does not cost a build every
+// CopyPinFor: once its copy's time is up without an install, no build is
+// started for it for CopyPinFor, then twice that, and so on. Each copy it
+// is sent after a backoff still pins the log for CopyPinFor.
+func TestAnAlwaysFailingFollowerBacksOffItsBuilds(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = 300 * time.Millisecond
+	t.Cleanup(func() { CopyPinFor = old })
+	rig, net := newCopyRig(), newMemNet()
+	net.dropSnaps = map[uint64]int{}
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond})
+	leader := nodes[lead].g
+	propose(t, leader, 50)
+	lag := otherThan(nodes, lead)
+	net.set(func() { net.dropSnaps[lag] = 1 << 30 })
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	stopWriting := writer(leader)
+	defer func() { _ = stopWriting() }()
+	waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
+	start := rig.open(0).at
+	end := start.Add(6 * CopyPinFor)
+	for time.Now().Before(end) {
+		// Each copy pins while its time runs: sampled well inside it, the
+		// log has not moved past it.
+		first := firstIndex(nodes[lead].st)
+		now := time.Now()
+		for i := range rig.openCount() {
+			o := rig.open(i)
+			if now.Sub(o.at) < CopyPinFor*7/10 && first > o.index+1 {
+				t.Fatalf("the log starts at %d, past copy %d at %d, %v after it was opened",
+					first, i, o.index, now.Sub(o.at))
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	builds := 0
+	for i := range rig.openCount() {
+		if rig.open(i).at.Before(end) {
+			builds++
+		}
+	}
+	if builds > 3 {
+		t.Fatalf("%d copies built over 6×CopyPinFor for a follower that fails every one, want at most 3", builds)
+	}
+	if builds < 2 {
+		t.Fatalf("%d copies built over 6×CopyPinFor: the follower was never tried again", builds)
+	}
+}
