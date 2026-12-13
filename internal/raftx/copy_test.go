@@ -132,13 +132,13 @@ type gcMem struct {
 	pin atomic.Uint64
 }
 
-func newGCMem(t *testing.T, keep uint64) *gcMem {
+func newGCMem(t *testing.T, keep uint64, every time.Duration) *gcMem {
 	m := &gcMem{memStorage: NewMemStorage().(*memStorage)}
 	m.pin.Store(NoPin)
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		tk := time.NewTicker(2 * time.Millisecond)
+		tk := time.NewTicker(cmp.Or(every, 2*time.Millisecond))
 		defer tk.Stop()
 		for {
 			select {
@@ -174,6 +174,7 @@ type copyOpts struct {
 	keep    uint64        // entries the GC keeps below applied
 	hold    time.Duration // HoldLaggingFor
 	tickMS  int           // 10 if 0
+	gcEvery time.Duration // gcMem's interval; 2 ms if 0
 }
 
 // startNode starts node id of a copy-building group on net. peers is empty
@@ -189,7 +190,7 @@ func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, pe
 		t.Cleanup(func() { close(stop); _ = db.Close() })
 		st = dst
 	} else {
-		st = newGCMem(t, o.keep)
+		st = newGCMem(t, o.keep, o.gcEvery)
 	}
 	g, err := StartGroup(GroupConfig{
 		PartitionID: 1, Self: id, Peers: peers, TickMS: cmp.Or(o.tickMS, 10), Storage: st,
@@ -689,5 +690,39 @@ func TestDataBehindTheLogWithNoCopyStopsTheGroup(t *testing.T) {
 					hs0, hs, first0, last0, firstIndex(st), last)
 			}
 		})
+	}
+}
+
+// A follower every copy to which fails -- its disk is full, its receive
+// stalls -- holds the log at the copy's index for CopyPinFor from when it
+// first needed the copy, and no longer: each retry does not start the
+// time again. The GC runs seldom, as in production, so that it does not
+// slip through the moment between a failure and the next send.
+func TestAFollowerThatAlwaysFailsDoesNotPinTheLogForever(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = 300 * time.Millisecond
+	t.Cleanup(func() { CopyPinFor = old })
+	rig, net := newCopyRig(), newMemNet()
+	net.dropSnaps = map[uint64]int{}
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 50 * time.Millisecond})
+	leader := nodes[lead].g
+	propose(t, leader, 50)
+	lag := otherThan(nodes, lead)
+	net.set(func() { net.dropSnaps[lag] = 1 << 30 })
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	stopWriting := writer(leader)
+	defer func() { _ = stopWriting() }()
+	waitFor(t, "a copy to be sent and to fail", func() bool { return net.dropped.Load() > 0 })
+	n := rig.open(0).index
+	deadline := time.Now().Add(20 * time.Second)
+	for firstIndex(nodes[lead].st) <= n+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the log still starts at %d, held at the copy at %d by a follower that fails every send (%d sends failed)",
+				firstIndex(nodes[lead].st), n, net.dropped.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if held := time.Since(rig.open(0).at); held < CopyPinFor {
+		t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
 	}
 }

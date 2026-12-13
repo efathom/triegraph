@@ -52,8 +52,13 @@ const (
 // flight is no use for that: the transport reports the snapshot sent once
 // it is delivered, raft then forgets it, and the follower may take minutes
 // more to install it. So each send is recorded here as an attempt, and
-// pins until the follower acknowledges the copy's index, the send fails,
-// the follower leaves, this node stops leading, or CopyPinFor passes.
+// pins until the follower acknowledges the copy's index, the follower
+// leaves, this node stops leading, or CopyPinFor passes from when the
+// follower first needed the copy. A failed send does not end the attempt,
+// and a resend does not restart its time: a follower that fails every send
+// -- its disk full, its receive stalling -- would otherwise hold the log
+// for ever, and one that fails once would lose the log between the failure
+// and the resend, and need a new copy.
 type copies struct {
 	// build is the build in progress, or one abandoned whose Write has not
 	// returned yet: no other starts until it has.
@@ -62,7 +67,9 @@ type copies struct {
 	ready *readyCopy
 	// want says raft asked for a snapshot that no ready copy could answer.
 	want bool
-	// attempts are the copies sent to each follower, by follower.
+	// attempts are the copies sent to each follower, by follower: the
+	// newest copy each was sent, kept after its time is up so that a resend
+	// of the same copy does not pin again.
 	attempts map[uint64]copyAttempt
 	// retryAt is when a build may start after a failed one, and backoff
 	// the wait after the next failure.
@@ -101,6 +108,8 @@ type readyCopy struct {
 
 type copyAttempt struct {
 	index uint64
+	// began is when the follower first needed the copy: the start of the
+	// copy's build if it was built for this send, otherwise the first send.
 	began time.Time
 }
 
@@ -229,17 +238,20 @@ func (g *Group) copiesSent(msgs []*raftpb.Message) {
 			continue
 		}
 		index := m.GetSnapshot().GetMetadata().GetIndex()
-		g.copies.attempts[m.GetTo()] = copyAttempt{index: index, began: now}
+		if a, ok := g.copies.attempts[m.GetTo()]; ok && a.index == index {
+			continue // a resend: its time runs from the first
+		}
+		began := now
 		if r := g.copies.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
+			if !r.sent {
+				// The copy's first send is to a follower it was built
+				// for, which needed it from when the build began.
+				began = r.began
+			}
 			r.sent = true // the attempt pins it from here
 		}
+		g.copies.attempts[m.GetTo()] = copyAttempt{index: index, began: began}
 	}
-}
-
-// copySendFailed ends the attempt on a follower whose copy could not be
-// delivered: raft sends another, which pins afresh. Loop goroutine only.
-func (g *Group) copySendFailed(to uint64) {
-	delete(g.copies.attempts, to)
 }
 
 // copyPin is the lowest index a copy in flight needs the log to keep, and
@@ -263,11 +275,13 @@ func (g *Group) copyPin(now time.Time) uint64 {
 	})
 	for id, a := range c.attempts {
 		m, ok := match[id]
-		if !ok || m >= a.index || now.Sub(a.began) >= CopyPinFor {
+		if !ok || m >= a.index {
 			delete(c.attempts, id)
 			continue
 		}
-		pin = min(pin, a.index)
+		if now.Sub(a.began) < CopyPinFor {
+			pin = min(pin, a.index)
+		}
 	}
 	return pin
 }
