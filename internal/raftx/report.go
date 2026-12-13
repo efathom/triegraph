@@ -85,6 +85,7 @@ func (g *Group) applyReports() {
 		switch r.kind {
 		case reportSnapFailure:
 			g.rn.ReportSnapshot(r.to, raft.SnapshotFailure)
+			g.copySendFailed(r.to)
 		case reportSnapFinish:
 			g.rn.ReportSnapshot(r.to, raft.SnapshotFinish)
 		default:

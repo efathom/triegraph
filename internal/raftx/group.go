@@ -17,6 +17,8 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/snapfile"
 )
 
 // ApplyFunc applies one committed entry to the partition state machine
@@ -86,6 +88,22 @@ type GroupConfig struct {
 	// single-voter group that can never have one.
 	Snapshot SnapshotFunc
 	Install  InstallFunc
+
+	// OpenSnapshot, if set, makes this group build a copy of its state
+	// machine on demand, when a follower needs one, instead of dumping it
+	// every SnapshotEntries. It is called on the loop goroutine between
+	// applied entries, with the last applied index, that entry's term and
+	// the ConfState in force at it. It must return quickly, having fixed a
+	// consistent read as of index; the copy itself is written by the
+	// build's Write, on its own goroutine. With it set, Snapshot and
+	// MaxSnapshotBytes are not used, and Install and CheckSnapshot are given
+	// the copy's descriptor (or, from an old raftdb record, a legacy dump).
+	OpenSnapshot func(index, term uint64, cs *raftpb.ConfState) (SnapshotBuild, error)
+
+	// InstallLegacy, if set, installs an old-format snapshot record -- a
+	// whole in-memory dump -- found at startup with the state machine behind
+	// it. It runs once: the record is then rewritten as metadata only.
+	InstallLegacy InstallFunc
 
 	// CheckSnapshot, if set, refuses a received snapshot Install would
 	// refuse -- undecodable, for another partition, from a replica in the
@@ -198,6 +216,9 @@ type Group struct {
 	// index last handed to Storage.PinLog. Loop goroutine only. See pinLog.
 	heard map[uint64]time.Time
 	pin   uint64
+	// copies are the copies a group with OpenSnapshot builds on demand.
+	// Loop goroutine only. See copy.go.
+	copies copies
 
 	mu      sync.Mutex
 	lead    uint64
@@ -253,6 +274,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		pending: map[uint64]chan error{},
 		heard:   map[uint64]time.Time{},
 		pin:     NoPin,
+		copies:  newCopies(),
 		readers: map[string]chan uint64{},
 		waiters: map[uint64][]chan struct{}{},
 	}
@@ -292,6 +314,17 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	// state machine, and AppliedIndex is what read barriers poll.
 	g.applied.Store(applied)
 	g.snapWait = cfg.SnapshotEntries
+	if cfg.OpenSnapshot != nil {
+		// A follower behind the log is sent a copy built for it, not the
+		// stored snapshot, so truncation need not wait for one.
+		st.SetSnapshotBound(false)
+		g.copies.replayed = st.Applied()
+		// The membership persisted is that of the last conf change the
+		// store applied, which the replay above reaches before any copy.
+		if _, cs, err := st.InitialState(); err == nil {
+			g.copies.cs = cloneConfState(cs)
+		}
+	}
 	// One too large to send, recorded before there was a limit, is as good
 	// as none: the group takes another as soon as it can.
 	if idx, size := st.SnapshotInfo(); !g.oversize(size) {
@@ -380,6 +413,14 @@ func repairInterruptedBootstrap(cfg GroupConfig, st Storage, applied uint64) err
 // N. raft cannot replay what was truncated, and refuses to start applied
 // below its first index; the snapshot on disk is what the state machine is
 // missing.
+//
+// The record holds a copy's descriptor, or, written before copies were
+// built on demand, a whole dump. A dump is installed with InstallLegacy
+// when there is one, and the record is then emptied: it is never sent, and
+// never needed again. A record with nothing in it, or none, cannot catch
+// the state machine up, and the group does not start. Nothing is discarded
+// to make it start -- not the log, not the hard state -- since a replica
+// that forgets what it acknowledged can undo a commit.
 func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, error) {
 	first, err := st.FirstIndex()
 	if err != nil {
@@ -388,21 +429,46 @@ func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, err
 	if applied >= first-1 {
 		return applied, nil
 	}
+	gap := fmt.Sprintf("applied %d is below the log's first index %d, and the gap [%d, %d]",
+		applied, first, applied+1, first-1)
 	snap, err := st.Snapshot()
+	if errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable) {
+		snap, err = nil, nil // no record
+	}
 	if err != nil {
-		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
-			"and the snapshot is unreadable: %w", cfg.PartitionID, applied, first, err)
+		return 0, fmt.Errorf("raftx: partition %d: %s cannot be read from the snapshot: %w", cfg.PartitionID, gap, err)
 	}
 	idx := snap.GetMetadata().GetIndex()
 	if raft.IsEmptySnap(snap) || idx < first-1 {
-		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
-			"and no snapshot covers the gap", cfg.PartitionID, applied, first)
+		return 0, fmt.Errorf("raftx: partition %d: %s is covered by no snapshot", cfg.PartitionID, gap)
 	}
-	if cfg.Install != nil {
-		if err := cfg.Install(idx, snap.GetData()); err != nil {
+	data := snap.GetData()
+	switch {
+	case cfg.Install == nil && cfg.InstallLegacy == nil:
+		// A group that does not snapshot has no state machine to catch up.
+	case snapfile.IsDescriptor(data) || len(data) > 0 && cfg.InstallLegacy == nil:
+		if cfg.Install == nil {
+			return 0, fmt.Errorf("raftx: partition %d: %s needs the snapshot at %d, and nothing installs one",
+				cfg.PartitionID, gap, idx)
+		}
+		if err := cfg.Install(idx, data); err != nil {
 			return 0, fmt.Errorf("raftx: partition %d: re-install snapshot at %d: %w",
 				cfg.PartitionID, idx, err)
 		}
+	case len(data) > 0:
+		if err := cfg.InstallLegacy(idx, data); err != nil {
+			return 0, fmt.Errorf("raftx: partition %d: install the old-format snapshot at %d: %w",
+				cfg.PartitionID, idx, err)
+		}
+		// Not fatal: the state machine has it, and a record left whole is
+		// installed again only if the state machine falls behind it again.
+		if err := st.SetSnapshotData(nil); err != nil {
+			log.Printf("raftx: partition %d: empty the old-format snapshot at %d: %v",
+				cfg.PartitionID, idx, err)
+		}
+	default:
+		return 0, fmt.Errorf("raftx: partition %d: %s is covered by a snapshot at %d with no copy to install",
+			cfg.PartitionID, gap, idx)
 	}
 	return idx, nil
 }
@@ -782,6 +848,7 @@ func (g *Group) SetTickInterval(d time.Duration) {
 
 func (g *Group) loop() {
 	defer close(g.done)
+	defer g.stopCopies()
 	t := time.NewTicker(time.Duration(g.cfg.TickMS) * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -798,6 +865,8 @@ func (g *Group) loop() {
 			req.reply <- req.fn(g.rn)
 		case <-g.reportc:
 			g.applyReports()
+		case r := <-g.copies.builtc:
+			g.copyBuilt(r)
 		}
 		// Drain after every tick AND every request: waiting for the next
 		// tick to persist a proposal's entries puts a TickMS-sized floor
@@ -822,6 +891,9 @@ func (g *Group) loop() {
 			g.mu.Unlock()
 			return
 		}
+		// Between Readys every entry handed out is applied: the point a
+		// copy is opened at.
+		g.maybeOpenCopy()
 	}
 }
 
@@ -890,6 +962,7 @@ func (g *Group) drainReady() error {
 			}
 			g.installs.Add(1)
 			g.snapIndex = idx
+			g.copies.cs = cloneConfState(snap.GetMetadata().GetConfState())
 			g.snapFits()
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
@@ -905,6 +978,7 @@ func (g *Group) drainReady() error {
 		//    entry this node has not persisted is a promise it cannot keep
 		//    across a restart.
 		if len(rd.Messages) > 0 {
+			g.copiesSent(rd.Messages)
 			g.cfg.Transport.Send(rd.Messages)
 		}
 
@@ -1000,8 +1074,11 @@ func (g *Group) drainReady() error {
 // A log already truncated past its newest snapshot -- the GC loop used to
 // cut a slow group's without one -- gets a snapshot at once. Until it has
 // one, a follower behind the truncation is stuck.
+//
+// A group that builds copies on demand (OpenSnapshot) takes none: its log
+// is truncated as it applies, and a follower behind it is sent a copy.
 func (g *Group) maybeSnapshot() error {
-	if g.cfg.Snapshot == nil {
+	if g.cfg.Snapshot == nil || g.cfg.OpenSnapshot != nil {
 		return nil
 	}
 	first, err := g.st.FirstIndex()
@@ -1118,10 +1195,24 @@ const NoPin = ^uint64(0)
 // the slowest replica. One already behind the log's start pins nothing
 // either. Followers pin nothing; only the leader knows who is
 // behind.
+//
+// A group that builds copies on demand truncates without a snapshot too,
+// so it holds the same way, always while it leads, and also pins at every
+// copy in flight (copyPin). A follower a copy was sent to is pinned by that
+// copy, not by the hold: its Match is from before the copy until it
+// acknowledges it.
 func (g *Group) pinLog() {
 	pin := NoPin
-	if g.tooLarge && g.rn.BasicStatus().RaftState == raft.StateLeader {
-		now := time.Now()
+	leading := g.rn.BasicStatus().RaftState == raft.StateLeader
+	now := time.Now()
+	if g.cfg.OpenSnapshot != nil {
+		if leading {
+			pin = g.copyPin(now)
+		} else {
+			g.copiesNotLeading()
+		}
+	}
+	if leading && (g.tooLarge || g.cfg.OpenSnapshot != nil) {
 		first, err := g.st.FirstIndex()
 		if err != nil {
 			first = 0 // pin as though nobody were stranded
@@ -1142,6 +1233,9 @@ func (g *Group) pinLog() {
 			// heard from nobody yet, and must not truncate past anyone meanwhile.
 			if _, seen := g.heard[id]; pr.RecentActive || !seen {
 				g.heard[id] = now
+			}
+			if _, sent := g.copies.attempts[id]; sent {
+				return
 			}
 			if at, ok := g.heard[id]; ok && now.Sub(at) < g.cfg.HoldLaggingFor {
 				pin = min(pin, pr.Match)
@@ -1167,6 +1261,9 @@ type sendable struct {
 }
 
 func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
+	if s.g.cfg.OpenSnapshot != nil {
+		return s.g.copySnapshot()
+	}
 	idx, size := s.SnapshotInfo()
 	if first, err := s.FirstIndex(); err != nil || idx == 0 || idx+1 < first || s.g.oversize(size) {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
@@ -1214,6 +1311,7 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 		return fmt.Errorf("raftx: partition %d: persist conf state at index %d: %w",
 			g.cfg.PartitionID, e.GetIndex(), err)
 	}
+	g.copies.cs = cloneConfState(st)
 	g.mu.Lock()
 	g.state = st
 	g.confVer++

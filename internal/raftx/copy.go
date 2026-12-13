@@ -1,0 +1,314 @@
+package raftx
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
+	"google.golang.org/protobuf/proto"
+)
+
+// CopyPinFor bounds how long one copy holds the leader's log: a build, or
+// a send of a copy to one follower, pins the log at the copy's index for at
+// most this long after it began. It is a variable so tests can shorten it.
+var CopyPinFor = 30 * time.Minute
+
+// SnapshotBuild is one copy of a state machine being built, as
+// GroupConfig.OpenSnapshot opened it.
+type SnapshotBuild interface {
+	// Write writes the copy and returns its descriptor. It runs on its own
+	// goroutine, with a context whose deadline is CopyPinFor, and must
+	// return once the context ends. Whatever it returns, the build holds
+	// nothing afterwards.
+	Write(ctx context.Context) (desc []byte, err error)
+	// Abort abandons a build whose Write has not returned: the group
+	// stopped, or stopped leading. It may be called while Write runs, and
+	// must make it return promptly.
+	Abort()
+}
+
+// copyRetryMin and copyRetryMax bound the wait after a failed build before
+// the next: a build that fails at once, for want of disk space say, is not
+// retried on every heartbeat.
+const (
+	copyRetryMin = time.Second
+	copyRetryMax = time.Minute
+)
+
+// copies is a group's on-demand copies, while it leads. Loop goroutine
+// only, except builtc, which the build goroutine sends on.
+//
+// A copy is built only when raft asks for a snapshot to send and no copy
+// it holds is still usable, and only one is built at a time: two builds of
+// the same index would write the same file. A built copy is reused for
+// every follower that needs one while the log still reaches back to it.
+//
+// The log is pinned at a copy's index from the moment it is opened until
+// the follower it was sent to has installed it, so that the follower can
+// be caught up from the log afterwards. raft's own record of a snapshot in
+// flight is no use for that: the transport reports the snapshot sent once
+// it is delivered, raft then forgets it, and the follower may take minutes
+// more to install it. So each send is recorded here as an attempt, and
+// pins until the follower acknowledges the copy's index, the send fails,
+// the follower leaves, this node stops leading, or CopyPinFor passes.
+type copies struct {
+	// build is the build in progress, or one abandoned whose Write has not
+	// returned yet: no other starts until it has.
+	build *copyBuild
+	// ready is the newest built copy, pinned until it is first sent.
+	ready *readyCopy
+	// want says raft asked for a snapshot that no ready copy could answer.
+	want bool
+	// attempts are the copies sent to each follower, by follower.
+	attempts map[uint64]copyAttempt
+	// retryAt is when a build may start after a failed one, and backoff
+	// the wait after the next failure.
+	retryAt time.Time
+	backoff time.Duration
+	// builtc carries a build's result from its goroutine back to the loop.
+	// It is not reqc: the loop stops by waiting for the build goroutine,
+	// which must never be blocked handing its result to that same loop.
+	// One build at a time, so a buffer of one never blocks the send.
+	builtc chan builtCopy
+	// buildDone is closed when the build goroutine has returned; nil when
+	// none is running.
+	buildDone chan struct{}
+	// replayed is the applied index the store recorded at startup: until
+	// the state machine has replayed to it, the persisted ConfState may be
+	// ahead of what is applied, so no copy is opened.
+	replayed uint64
+	// cs is the ConfState in force at the last applied entry.
+	cs *raftpb.ConfState
+}
+
+type copyBuild struct {
+	index, term uint64
+	cs          *raftpb.ConfState
+	b           SnapshotBuild
+	began       time.Time
+	cancel      context.CancelFunc
+	abandoned   bool
+}
+
+type readyCopy struct {
+	snap  *raftpb.Snapshot
+	began time.Time // when its build began
+	sent  bool
+}
+
+type copyAttempt struct {
+	index uint64
+	began time.Time
+}
+
+type builtCopy struct {
+	build *copyBuild
+	desc  []byte
+	err   error
+}
+
+func newCopies() copies {
+	return copies{attempts: map[uint64]copyAttempt{}, builtc: make(chan builtCopy, 1)}
+}
+
+// copySnapshot is sendable.Snapshot for a group that builds copies: the
+// newest built copy, if the log still reaches back to it; otherwise none
+// yet, and a build is asked for. raft asks again on the follower's next
+// heartbeat response. Loop goroutine (raft calls it while stepping).
+func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
+	c := &g.copies
+	if r := c.ready; r != nil {
+		if first, err := g.st.FirstIndex(); err == nil && r.snap.GetMetadata().GetIndex()+1 >= first {
+			return proto.Clone(r.snap).(*raftpb.Snapshot), nil
+		}
+	}
+	c.want = true
+	return nil, raft.ErrSnapshotTemporarilyUnavailable
+}
+
+// maybeOpenCopy opens the copy raft asked for, if none is being built. It
+// runs between Readys, when every entry handed out has been applied, so the
+// last applied index is a point between entries. Loop goroutine only.
+func (g *Group) maybeOpenCopy() {
+	c := &g.copies
+	if !c.want || c.build != nil || g.cfg.OpenSnapshot == nil {
+		return
+	}
+	now := time.Now()
+	index := g.applied.Load()
+	if now.Before(c.retryAt) || index == 0 || index < c.replayed ||
+		g.rn.BasicStatus().RaftState != raft.StateLeader {
+		return
+	}
+	c.want = false
+	// The log is never truncated past applied, so its term is still there.
+	term, err := g.st.Term(index)
+	if err != nil {
+		g.copyFailed(now, "read the term at %d: %v", index, err)
+		return
+	}
+	cs := cloneConfState(c.cs)
+	b, err := g.cfg.OpenSnapshot(index, term, cs)
+	if err != nil {
+		g.copyFailed(now, "open a copy at %d: %v", index, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), CopyPinFor)
+	build := &copyBuild{index: index, term: term, cs: cs, b: b, began: now, cancel: cancel}
+	// A new build supersedes the ready copy, which the log no longer
+	// reaches or raft would have been sent it: its pin moves here.
+	c.build, c.ready = build, nil
+	c.buildDone = make(chan struct{})
+	go func(done chan struct{}) {
+		defer close(done)
+		desc, err := b.Write(ctx)
+		cancel()
+		c.builtc <- builtCopy{build: build, desc: desc, err: err}
+	}(c.buildDone)
+	log.Printf("raftx: partition %d: building a copy at %d (term %d) for a follower behind the log",
+		g.cfg.PartitionID, index, term)
+	g.pinLog()
+}
+
+// copyBuilt takes a build's result. Loop goroutine only.
+func (g *Group) copyBuilt(r builtCopy) {
+	c := &g.copies
+	if r.build != c.build {
+		return
+	}
+	<-c.buildDone
+	c.build, c.buildDone = nil, nil
+	now := time.Now()
+	switch {
+	case r.build.abandoned:
+		// Aborted when it was abandoned; the result is nobody's.
+	case r.err != nil:
+		g.copyFailed(now, "build the copy at %d: %v", r.build.index, r.err)
+	default:
+		// raft kept asking while the copy was built; the copy is the
+		// answer, and it gets it when it next asks.
+		c.want = false
+		c.backoff = 0
+		c.ready = &readyCopy{
+			snap: &raftpb.Snapshot{
+				Data: r.desc,
+				Metadata: &raftpb.SnapshotMetadata{
+					Index: proto.Uint64(r.build.index), Term: proto.Uint64(r.build.term),
+					ConfState: r.build.cs,
+				},
+			},
+			began: r.build.began,
+		}
+		log.Printf("raftx: partition %d: copy at %d built in %v", g.cfg.PartitionID,
+			r.build.index, now.Sub(r.build.began).Round(time.Millisecond))
+	}
+	g.pinLog()
+}
+
+// copyFailed logs a failed build and delays the next.
+func (g *Group) copyFailed(now time.Time, format string, args ...any) {
+	c := &g.copies
+	c.backoff = min(max(2*c.backoff, copyRetryMin), copyRetryMax)
+	c.retryAt = now.Add(c.backoff)
+	log.Printf("raftx: partition %d: "+format+"; the next copy waits %v",
+		append(append([]any{g.cfg.PartitionID}, args...), c.backoff)...)
+}
+
+// copiesSent records each copy in msgs as an attempt on its follower,
+// before the messages leave. Loop goroutine only.
+func (g *Group) copiesSent(msgs []*raftpb.Message) {
+	if g.cfg.OpenSnapshot == nil {
+		return
+	}
+	now := time.Now()
+	for _, m := range msgs {
+		if m.GetType() != raftpb.MsgSnap {
+			continue
+		}
+		index := m.GetSnapshot().GetMetadata().GetIndex()
+		g.copies.attempts[m.GetTo()] = copyAttempt{index: index, began: now}
+		if r := g.copies.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
+			r.sent = true // the attempt pins it from here
+		}
+	}
+}
+
+// copySendFailed ends the attempt on a follower whose copy could not be
+// delivered: raft sends another, which pins afresh. Loop goroutine only.
+func (g *Group) copySendFailed(to uint64) {
+	delete(g.copies.attempts, to)
+}
+
+// copyPin is the lowest index a copy in flight needs the log to keep, and
+// drops the attempts that no longer pin. Loop goroutine only, while
+// leading.
+func (g *Group) copyPin(now time.Time) uint64 {
+	c := &g.copies
+	pin := NoPin
+	if b := c.build; b != nil && !b.abandoned && now.Sub(b.began) < CopyPinFor {
+		pin = min(pin, b.index)
+	}
+	if r := c.ready; r != nil && !r.sent && now.Sub(r.began) < CopyPinFor {
+		pin = min(pin, r.snap.GetMetadata().GetIndex())
+	}
+	if len(c.attempts) == 0 {
+		return pin
+	}
+	match := map[uint64]uint64{}
+	g.rn.WithProgress(func(id uint64, _ raft.ProgressType, pr tracker.Progress) {
+		match[id] = pr.Match
+	})
+	for id, a := range c.attempts {
+		m, ok := match[id]
+		if !ok || m >= a.index || now.Sub(a.began) >= CopyPinFor {
+			delete(c.attempts, id)
+			continue
+		}
+		pin = min(pin, a.index)
+	}
+	return pin
+}
+
+// copiesNotLeading abandons what only a leader has: a build in progress is
+// aborted, and the attempts are forgotten. A built copy is kept, unpinned,
+// for this node's next term as leader. Loop goroutine only.
+func (g *Group) copiesNotLeading() {
+	c := &g.copies
+	c.want = false
+	clear(c.attempts)
+	if r := c.ready; r != nil {
+		r.sent = true
+	}
+	g.abandonBuild()
+}
+
+// abandonBuild aborts a build in progress. Its goroutine still reports
+// back, and no other build starts until it has.
+func (g *Group) abandonBuild() {
+	if b := g.copies.build; b != nil && !b.abandoned {
+		b.abandoned = true
+		b.cancel()
+		b.b.Abort()
+		log.Printf("raftx: partition %d: copy at %d abandoned", g.cfg.PartitionID, b.index)
+	}
+}
+
+// stopCopies runs as the loop exits: a build in progress is aborted, and
+// its goroutine waited for, so that none outlives the group.
+func (g *Group) stopCopies() {
+	g.abandonBuild()
+	if done := g.copies.buildDone; done != nil {
+		<-done
+	}
+}
+
+// cloneConfState copies cs, nil reading as empty.
+func cloneConfState(cs *raftpb.ConfState) *raftpb.ConfState {
+	if cs == nil {
+		return &raftpb.ConfState{}
+	}
+	return proto.Clone(cs).(*raftpb.ConfState)
+}

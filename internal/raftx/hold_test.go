@@ -61,12 +61,20 @@ func TestAnOversizeDumpBacksOff(t *testing.T) {
 	}
 }
 
-// oversizeTrio is three groups on net, none able to take a snapshot it
-// could send, each with a GC loop truncating its log to 16 entries behind
-// what it applied.
-func oversizeTrio(t *testing.T, net *memNet, hold time.Duration) (map[uint64]*Group, *Group) {
+// holdModes are the two kinds of group the slow-follower hold applies to:
+// one whose snapshots are too large to send (until Task 5 removes it), and
+// one that builds copies on demand.
+var holdModes = []string{"too large", "copies"}
+
+// holdTrio is three groups on net, each with a GC loop truncating its log
+// to 16 entries behind what it applied, none with a snapshot that bounds
+// the truncation. In mode "too large" none can take a snapshot it could
+// send; in mode "copies" each builds a copy when a follower needs one, and
+// rig counts them.
+func holdTrio(t *testing.T, net *memNet, hold time.Duration, mode string) (map[uint64]*Group, *Group, *copyRig) {
 	t.Helper()
 	net.groups = map[uint64]*Group{}
+	rig := newCopyRig()
 	peers := []raft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for id := uint64(1); id <= 3; id++ {
 		sm := &counterSM{}
@@ -74,13 +82,18 @@ func oversizeTrio(t *testing.T, net *memNet, hold time.Duration) (map[uint64]*Gr
 		stop := make(chan struct{})
 		go db.RunGC(stop, raftdb.GCConfig{Interval: 5 * time.Millisecond, KeepEntries: 16})
 		t.Cleanup(func() { close(stop); _ = db.Close() })
-		g, err := StartGroup(GroupConfig{
+		cfg := GroupConfig{
 			PartitionID: 1, Self: id, Peers: peers, TickMS: 1, Storage: st,
 			Apply: sm.apply, Install: sm.install, SnapshotEntries: 16, MaxSnapshotBytes: 1024,
 			Snapshot:       func() (uint64, []byte, error) { return 0, nil, ErrSnapshotTooLarge },
 			HoldLaggingFor: hold,
 			Transport:      &memEnd{net: net, self: id},
-		})
+		}
+		if mode == "copies" {
+			cfg.Snapshot, cfg.MaxSnapshotBytes = nil, 0
+			cfg.Install, cfg.OpenSnapshot = rig.installer(sm), rig.openSnapshot(sm)
+		}
+		g, err := StartGroup(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +109,7 @@ func oversizeTrio(t *testing.T, net *memNet, hold time.Duration) (map[uint64]*Gr
 		}
 		return false
 	})
-	return net.groups, leader
+	return net.groups, leader, rig
 }
 
 func follower(groups map[uint64]*Group, leader *Group) uint64 {
@@ -108,49 +121,70 @@ func follower(groups map[uint64]*Group, leader *Group) uint64 {
 	return 0
 }
 
-// A follower that is slow but answering is not truncated past by a
-// partition that cannot send it a snapshot: when it speeds up again, the
-// log still holds what it needs.
-func TestASlowFollowerIsNotStrandedWithoutASnapshot(t *testing.T) {
-	net := &memNet{isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{}, dropApp: map[uint64]bool{}}
-	groups, leader := oversizeTrio(t, net, time.Minute)
-	slow := follower(groups, leader)
-	propose(t, leader, 50)
-	net.set(func() { net.dropApp[slow] = true })
-	propose(t, leader, 400)
-	time.Sleep(100 * time.Millisecond) // several GC passes
-	net.set(func() { net.dropApp[slow] = false })
-	waitFor(t, "the slow follower to catch up", func() bool {
-		return groups[slow].AppliedIndex() >= leader.AppliedIndex()
-	})
+func holdNet() *memNet {
+	return &memNet{isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{}, dropApp: map[uint64]bool{}}
+}
+
+// A follower that is slow but answering is not truncated past by a group
+// with no snapshot it can send, nor by one that would have to build a copy
+// for it: when it speeds up again, the log still holds what it needs, and
+// no copy is built.
+func TestASlowFollowerStillHoldsTheLog(t *testing.T) {
+	for _, mode := range holdModes {
+		t.Run(mode, func(t *testing.T) {
+			net := holdNet()
+			groups, leader, rig := holdTrio(t, net, time.Minute, mode)
+			slow := follower(groups, leader)
+			propose(t, leader, 50)
+			net.set(func() { net.dropApp[slow] = true })
+			propose(t, leader, 400)
+			time.Sleep(100 * time.Millisecond) // several GC passes
+			net.set(func() { net.dropApp[slow] = false })
+			waitFor(t, "the slow follower to catch up", func() bool {
+				return groups[slow].AppliedIndex() >= leader.AppliedIndex()
+			})
+			if n := rig.openCount(); n != 0 {
+				t.Fatalf("%d copies built for a follower the log still held", n)
+			}
+		})
+	}
 }
 
 // One that stops answering pins the log only for HoldLaggingFor.
 func TestAGoneFollowerPinsTheLogForAWhileOnly(t *testing.T) {
-	net := &memNet{isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{}, dropApp: map[uint64]bool{}}
-	groups, leader := oversizeTrio(t, net, 300*time.Millisecond)
-	gone := follower(groups, leader)
-	propose(t, leader, 50)
-	net.set(func() { net.isolated[gone] = true })
-	propose(t, leader, 400)
-	waitFor(t, "the leader's log to be truncated", func() bool {
-		return leader.st.(interface{ LogSize() uint64 }).LogSize() < 100
-	})
+	for _, mode := range holdModes {
+		t.Run(mode, func(t *testing.T) {
+			net := holdNet()
+			groups, leader, _ := holdTrio(t, net, 300*time.Millisecond, mode)
+			gone := follower(groups, leader)
+			propose(t, leader, 50)
+			net.set(func() { net.isolated[gone] = true })
+			propose(t, leader, 400)
+			waitFor(t, "the leader's log to be truncated", func() bool {
+				return leader.st.(interface{ LogSize() uint64 }).LogSize() < 100
+			})
+		})
+	}
 }
 
-// A follower already behind the start of the log cannot be caught up, and
+// A follower already behind the start of the log is not held for, and
 // must not stop truncation for as long as it answers: here, one back after
-// HoldLaggingFor.
+// HoldLaggingFor. A group building copies catches it up with one, and then
+// truncates as before.
 func TestAStrandedFollowerDoesNotPinTheLog(t *testing.T) {
-	net := &memNet{isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{}, dropApp: map[uint64]bool{}}
-	groups, leader := oversizeTrio(t, net, 300*time.Millisecond)
-	gone := follower(groups, leader)
-	size := func() uint64 { return leader.st.(interface{ LogSize() uint64 }).LogSize() }
-	propose(t, leader, 50)
-	net.set(func() { net.isolated[gone] = true })
-	propose(t, leader, 400)
-	waitFor(t, "the leader's log to be truncated", func() bool { return size() < 100 })
-	net.set(func() { net.isolated[gone] = false })
-	propose(t, leader, 600)
-	waitFor(t, "the leader's log to be truncated with the stranded follower back", func() bool { return size() < 100 })
+	for _, mode := range holdModes {
+		t.Run(mode, func(t *testing.T) {
+			net := holdNet()
+			groups, leader, _ := holdTrio(t, net, 300*time.Millisecond, mode)
+			gone := follower(groups, leader)
+			size := func() uint64 { return leader.st.(interface{ LogSize() uint64 }).LogSize() }
+			propose(t, leader, 50)
+			net.set(func() { net.isolated[gone] = true })
+			propose(t, leader, 400)
+			waitFor(t, "the leader's log to be truncated", func() bool { return size() < 100 })
+			net.set(func() { net.isolated[gone] = false })
+			propose(t, leader, 600)
+			waitFor(t, "the leader's log to be truncated with the stranded follower back", func() bool { return size() < 100 })
+		})
+	}
 }

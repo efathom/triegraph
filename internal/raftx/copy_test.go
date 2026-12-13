@@ -1,0 +1,693 @@
+package raftx
+
+import (
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/raftdb"
+	"triegraph/internal/snapfile"
+)
+
+// copyArgs is one OpenSnapshot call.
+type copyArgs struct {
+	index, term uint64
+	cs          *raftpb.ConfState
+	at          time.Time
+}
+
+// copyRig stands in for a cluster's copy files: a build records the counter
+// value its read fixed under the descriptor's id, and an install reads it
+// back. Hooks let a test make a build or an install slow.
+type copyRig struct {
+	mu    sync.Mutex
+	files map[string]uint64
+	opens []copyArgs
+	// write, if set, runs at the start of each Write; abort is closed by
+	// Abort. Its error fails the build.
+	write func(ctx context.Context, abort <-chan struct{}) error
+	// install, if set, runs at the start of each descriptor Install.
+	install func(index uint64)
+	aborts  atomic.Int64
+}
+
+func newCopyRig() *copyRig { return &copyRig{files: map[string]uint64{}} }
+
+func (r *copyRig) openCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.opens)
+}
+
+func (r *copyRig) open(i int) copyArgs {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.opens[i]
+}
+
+// openSnapshot is node sm's GroupConfig.OpenSnapshot. It reads the counter
+// when called, on the loop goroutine, which is the consistent read.
+func (r *copyRig) openSnapshot(sm *counterSM) func(uint64, uint64, *raftpb.ConfState) (SnapshotBuild, error) {
+	return func(index, term uint64, cs *raftpb.ConfState) (SnapshotBuild, error) {
+		sm.mu.Lock()
+		n := sm.n
+		sm.mu.Unlock()
+		r.mu.Lock()
+		r.opens = append(r.opens, copyArgs{index: index, term: term, cs: proto.Clone(cs).(*raftpb.ConfState), at: time.Now()})
+		r.mu.Unlock()
+		return &fakeBuild{
+			rig: r, n: n, abort: make(chan struct{}),
+			desc: snapfile.Descriptor{Partition: 1, Index: index, Term: term, Size: 8},
+		}, nil
+	}
+}
+
+// installer is node sm's GroupConfig.Install: a descriptor is looked up in
+// the rig, and anything else is a legacy dump.
+func (r *copyRig) installer(sm *counterSM) InstallFunc {
+	return func(index uint64, data []byte) error {
+		if !snapfile.IsDescriptor(data) {
+			return sm.install(index, data)
+		}
+		d, err := snapfile.ParseDescriptor(data)
+		if err != nil {
+			return err
+		}
+		if r.install != nil {
+			r.install(index)
+		}
+		r.mu.Lock()
+		n, ok := r.files[d.ID()]
+		r.mu.Unlock()
+		if !ok {
+			return errors.New("no such copy " + d.ID())
+		}
+		return sm.install(index, binary.BigEndian.AppendUint64(nil, n))
+	}
+}
+
+type fakeBuild struct {
+	rig       *copyRig
+	desc      snapfile.Descriptor
+	n         uint64
+	abort     chan struct{}
+	abortOnce sync.Once
+}
+
+func (b *fakeBuild) Write(ctx context.Context) ([]byte, error) {
+	if b.rig.write != nil {
+		if err := b.rig.write(ctx, b.abort); err != nil {
+			return nil, err
+		}
+	}
+	b.rig.mu.Lock()
+	b.rig.files[b.desc.ID()] = b.n
+	b.rig.mu.Unlock()
+	return b.desc.Marshal(), nil
+}
+
+func (b *fakeBuild) Abort() {
+	b.abortOnce.Do(func() {
+		b.rig.aborts.Add(1)
+		close(b.abort)
+	})
+}
+
+// gcMem is a MemStorage with a GC like raftdb's with the snapshot bound
+// off: truncated to keep entries below applied, never past the pin. It is
+// for tests that write too much for a synced store to keep up.
+type gcMem struct {
+	*memStorage
+	pin atomic.Uint64
+}
+
+func newGCMem(t *testing.T, keep uint64) *gcMem {
+	m := &gcMem{memStorage: NewMemStorage().(*memStorage)}
+	m.pin.Store(NoPin)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tk := time.NewTicker(2 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tk.C:
+			}
+			applied := m.Applied()
+			if applied <= keep {
+				continue
+			}
+			target := min(applied-keep, m.pin.Load())
+			if first, _ := m.FirstIndex(); target >= first {
+				_ = m.Compact(target)
+			}
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+	return m
+}
+
+func (m *gcMem) PinLog(i uint64) { m.pin.Store(i) }
+
+type copyNode struct {
+	g  *Group
+	sm *counterSM
+	st Storage
+}
+
+// copyOpts shapes a copy cluster.
+type copyOpts struct {
+	durable bool          // raftdb with its GC loop, rather than gcMem
+	keep    uint64        // entries the GC keeps below applied
+	hold    time.Duration // HoldLaggingFor
+	tickMS  int           // 10 if 0
+}
+
+// startNode starts node id of a copy-building group on net. peers is empty
+// for a node joining an existing group.
+func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, peers []raft.Peer) *copyNode {
+	t.Helper()
+	sm := &counterSM{}
+	var st Storage
+	if o.durable {
+		db, dst := openGroupStorage(t, t.TempDir())
+		stop := make(chan struct{})
+		go db.RunGC(stop, raftdb.GCConfig{Interval: 2 * time.Millisecond, KeepEntries: o.keep})
+		t.Cleanup(func() { close(stop); _ = db.Close() })
+		st = dst
+	} else {
+		st = newGCMem(t, o.keep)
+	}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: id, Peers: peers, TickMS: cmp.Or(o.tickMS, 10), Storage: st,
+		Apply: sm.apply, Install: r.installer(sm), OpenSnapshot: r.openSnapshot(sm),
+		HoldLaggingFor: o.hold,
+		Transport:      &memEnd{net: net, self: id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	net.set(func() { net.groups[id] = g })
+	return &copyNode{g: g, sm: sm, st: st}
+}
+
+func newMemNet() *memNet {
+	return &memNet{
+		groups: map[uint64]*Group{}, isolated: map[uint64]bool{}, holdFrom: map[uint64]bool{},
+		dropApp: map[uint64]bool{}, reportSent: true,
+	}
+}
+
+// copyTrio starts three copy-building voters on net and returns them and
+// the leader's id. The transport reports a snapshot sent when it leaves,
+// as the rpc transport does on delivery: before the follower installs it.
+func (r *copyRig) copyTrio(t *testing.T, net *memNet, o copyOpts) (map[uint64]*copyNode, uint64) {
+	t.Helper()
+	nodes := map[uint64]*copyNode{}
+	for id := uint64(1); id <= 3; id++ {
+		nodes[id] = r.startNode(t, net, o, id, threePeers)
+	}
+	var lead uint64
+	waitFor(t, "a leader", func() bool {
+		l := nodes[1].g.LeaderID()
+		if l != 0 && nodes[l].g.LeaderID() == l {
+			lead = l
+			return true
+		}
+		return false
+	})
+	return nodes, lead
+}
+
+func otherThan(nodes map[uint64]*copyNode, lead uint64) uint64 {
+	for id := range nodes {
+		if id != lead {
+			return id
+		}
+	}
+	return 0
+}
+
+func firstIndex(st Storage) uint64 {
+	first, _ := st.FirstIndex()
+	return first
+}
+
+// cutOffPastTheLog isolates node id and writes until the leader's log no
+// longer holds what id needs next, then reconnects it.
+func cutOffPastTheLog(t *testing.T, net *memNet, nodes map[uint64]*copyNode, lead, id uint64) {
+	t.Helper()
+	net.set(func() { net.isolated[id] = true })
+	// Its own log, read each time: messages already on their way when it
+	// was cut off still land.
+	last := func() uint64 { l, _ := nodes[id].st.LastIndex(); return l }
+	deadline := time.Now().Add(20 * time.Second)
+	for firstIndex(nodes[lead].st) <= last()+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the leader's log still starts at %d with node %d's ending at %d", firstIndex(nodes[lead].st), id, last())
+		}
+		propose(t, nodes[lead].g, 50)
+	}
+	net.set(func() { net.isolated[id] = false })
+}
+
+// waitCaughtUp waits, bounded, for node id to apply what the leader has,
+// then for one more write to reach it: caught up and replicating.
+func waitCaughtUp(t *testing.T, nodes map[uint64]*copyNode, lead, id uint64) {
+	t.Helper()
+	for round := 0; round < 2; round++ {
+		deadline := time.Now().Add(20 * time.Second)
+		for nodes[id].g.AppliedIndex() < nodes[lead].g.AppliedIndex() {
+			if time.Now().After(deadline) {
+				_ = nodes[lead].g.do(func(rn *raft.RawNode) error {
+					t.Logf("leader %d (%v): progress of %d: %+v; first index %d", lead,
+						rn.BasicStatus().RaftState, id, rn.Status().Progress[id], firstIndex(nodes[lead].st))
+					return nil
+				})
+				t.Fatalf("node %d stuck at %d, leader at %d", id, nodes[id].g.AppliedIndex(), nodes[lead].g.AppliedIndex())
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if round == 0 {
+			propose(t, nodes[lead].g, 1)
+		}
+	}
+	if a, b := counter(nodes[id].sm), counter(nodes[lead].sm); a != b {
+		t.Fatalf("node %d counts %d entries and the leader %d", id, a, b)
+	}
+}
+
+func counter(sm *counterSM) uint64 {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.n
+}
+
+// No follower behind the log means no copy is ever built, however much is
+// written: copies are on demand. A follower cut off past the log gets
+// exactly one, and is caught up by it.
+func TestALeaderBuildsACopyOnlyWhenAFollowerNeedsOne(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 64, hold: time.Second})
+	propose(t, nodes[lead].g, 20000)
+	for id := range nodes {
+		waitFor(t, "every follower to apply the writes", func() bool {
+			return nodes[id].g.AppliedIndex() >= nodes[lead].g.AppliedIndex()
+		})
+	}
+	if n := rig.openCount(); n != 0 {
+		t.Fatalf("%d copies opened with no follower behind", n)
+	}
+	if first := firstIndex(nodes[lead].st); first < 10000 {
+		t.Fatalf("the leader's log starts at %d after 20000 entries: the GC never ran", first)
+	}
+
+	lag := otherThan(nodes, lead)
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	waitCaughtUp(t, nodes, lead, lag)
+	if n := rig.openCount(); n != 1 {
+		t.Fatalf("%d copies opened for one follower behind the log, want 1", n)
+	}
+}
+
+// A copy carries the term of its index and the membership in force at it,
+// including a conf change applied before it.
+func TestTheCopyCarriesTheTermAndConfStateOfItsIndex(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	o := copyOpts{keep: 8, hold: 200 * time.Millisecond}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	if a := leader.AppliedIndex(); a < 49 {
+		propose(t, leader, int(49-a))
+	}
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+	if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner in the leader's membership", func() bool {
+		return slices.Contains(leader.ConfState().GetLearners(), 4)
+	})
+	if a := leader.AppliedIndex(); a < 60 {
+		propose(t, leader, int(60-a))
+	}
+	waitFor(t, "the leader's log to be truncated", func() bool { return firstIndex(nodes[lead].st) > 30 })
+
+	nodes[4] = rig.startNode(t, net, o, 4, nil)
+	waitCaughtUp(t, nodes, lead, 4)
+	if rig.openCount() == 0 {
+		t.Fatal("the new learner was caught up without a copy")
+	}
+	got := rig.open(0)
+	if got.index < 60 {
+		t.Errorf("the copy is at %d, want the leader's applied index, at least 60", got.index)
+	}
+	term, err := nodes[lead].st.Term(got.index)
+	if err != nil {
+		term = 0 // compacted since; compare with the snapshot the learner holds
+	}
+	snap, err := nodes[4].st.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := snap.GetMetadata()
+	if md.GetIndex() != got.index || md.GetTerm() != got.term || (term != 0 && term != got.term) {
+		t.Errorf("the copy was opened at (%d, %d), the leader's log has term %d there, and the learner "+
+			"installed a snapshot at (%d, %d)", got.index, got.term, term, md.GetIndex(), md.GetTerm())
+	}
+	for what, cs := range map[string]*raftpb.ConfState{"opened": got.cs, "sent": md.GetConfState()} {
+		if !slices.Equal(sorted(cs.GetVoters()), []uint64{1, 2, 3}) || !slices.Equal(cs.GetLearners(), []uint64{4}) {
+			t.Errorf("the copy %s carries membership %v, want voters 1-3 and learner 4", what, cs)
+		}
+	}
+}
+
+func sorted(s []uint64) []uint64 {
+	s = slices.Clone(s)
+	slices.Sort(s)
+	return s
+}
+
+// writer proposes to g as fast as it applies until stopped.
+func writer(g *Group) (stop func() error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() {
+		for {
+			want := g.AppliedIndex() + 16
+			for i := 0; i < 16; i++ {
+				if err := g.Propose([]byte{byte(i)}); err != nil {
+					errc <- err
+					return
+				}
+			}
+			if err := g.WaitApplied(ctx, want); err != nil {
+				errc <- nil
+				return
+			}
+		}
+	}()
+	return func() error { cancel(); return <-errc }
+}
+
+// A copy being built, and then being installed, pins the leader's log at
+// its index, so the follower can be caught up from the log once it has
+// installed it. Without the pin the log moves past the copy under the
+// write load, and the follower would need another copy, forever. The
+// install outlasts what the kept tail would survive, and the transport
+// reports the copy sent before it begins: the pin does not depend on raft
+// still waiting on the snapshot.
+func TestABuildingCopyPinsTheLog(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	// A leader change would lose the pins, which a new leader does not
+	// have. With one follower installing, the leader's quorum rests on the
+	// other alone: the longer tick keeps it under this write load on a
+	// synced store, with the race detector on.
+	o := copyOpts{durable: true, keep: 16, hold: time.Second, tickMS: 50}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	propose(t, leader, 50)
+	lag := otherThan(nodes, lead)
+	rig.write = func(ctx context.Context, abort <-chan struct{}) error {
+		select {
+		case <-time.After(3 * time.Second):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-abort:
+			return errors.New("aborted")
+		}
+	}
+	var installEnd atomic.Uint64 // the leader's applied index when the install ended
+	rig.install = func(index uint64) {
+		// Long enough for the log to have moved well past the copy, and
+		// for the hold on a follower that answers nothing meanwhile to
+		// have lapsed: only the copy's own pin is left.
+		begun := time.Now()
+		deadline := begun.Add(20 * time.Second)
+		for (leader.AppliedIndex() < index+20*o.keep || time.Since(begun) < 2*o.hold) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		installEnd.Store(leader.AppliedIndex())
+	}
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+
+	stopWriting := writer(leader)
+	var passed atomic.Uint64 // a first index seen past the pinned copy
+	watchDone, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			select {
+			case <-watchDone:
+				return
+			case <-time.After(200 * time.Microsecond):
+			}
+			if rig.openCount() == 0 {
+				continue
+			}
+			n := rig.open(0).index
+			// First index, then the follower: if it has not installed the
+			// copy after the leader's log has moved past it, the log moved
+			// while the copy was still in flight.
+			first := firstIndex(nodes[lead].st)
+			if first > n+1 && nodes[lag].g.AppliedIndex() < n {
+				passed.Store(first)
+			}
+		}
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for installEnd.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := stopWriting(); err != nil {
+		t.Fatal(err)
+	}
+	waitCaughtUp(t, nodes, lead, lag)
+	close(watchDone)
+	<-watched
+
+	if rig.openCount() != 1 {
+		t.Fatalf("%d copies were built, want 1", rig.openCount())
+	}
+	n := rig.open(0).index
+	if p := passed.Load(); p != 0 {
+		t.Fatalf("the leader's log started at %d, past the copy at %d, before the follower installed it", p, n)
+	}
+	if end := installEnd.Load(); end < n+20*o.keep {
+		t.Fatalf("the leader was at %d when the install of %d ended: the write load did not outrun the kept tail", end, n)
+	}
+	waitFor(t, "the log to be truncated past the installed copy", func() bool {
+		propose(t, leader, 1)
+		return firstIndex(nodes[lead].st) > n+1
+	})
+}
+
+// A copy that never finishes holds the log for CopyPinFor and no longer.
+func TestTheCopyPinLiftsAfterCopyPinFor(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = 200 * time.Millisecond
+	t.Cleanup(func() { CopyPinFor = old })
+	rig, net := newCopyRig(), newMemNet()
+	rig.write = func(_ context.Context, abort <-chan struct{}) error {
+		<-abort // past its deadline too: it never finishes
+		return errors.New("aborted")
+	}
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond})
+	leader := nodes[lead].g
+	propose(t, leader, 50)
+	lag := otherThan(nodes, lead)
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
+	stopWriting := writer(leader)
+	opened := rig.open(0)
+	deadline := time.Now().Add(20 * time.Second)
+	for firstIndex(nodes[lead].st) <= opened.index+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the log still starts at %d, pinned by the copy at %d", firstIndex(nodes[lead].st), opened.index)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if held := time.Since(opened.at); held < CopyPinFor {
+		t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
+	}
+	if err := stopWriting(); err != nil {
+		t.Fatal(err)
+	}
+	leader.Stop()
+	if rig.aborts.Load() != 1 {
+		t.Fatalf("%d builds were aborted when the leader stopped, want 1", rig.aborts.Load())
+	}
+}
+
+// storedGroup is a raftdb store for group 1 holding a snapshot at index 10
+// with data, a hard state committing it, and nothing applied.
+func storedGroup(t *testing.T, data []byte) Storage {
+	t.Helper()
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	snap := &raftpb.Snapshot{
+		Data: data,
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(10), Term: proto.Uint64(5),
+			ConfState: &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+	hs := &raftpb.HardState{Term: proto.Uint64(5), Commit: proto.Uint64(10)}
+	if err := st.Save(snap, hs, nil); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// installs records the calls to an install function.
+type installs struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (r *installs) fn(kind string) InstallFunc {
+	return func(index uint64, data []byte) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.calls = append(r.calls, kind+":"+string(binary.BigEndian.AppendUint64(nil, index))+string(data))
+		return nil
+	}
+}
+
+func (r *installs) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.calls)
+}
+
+func call(kind string, index uint64, data []byte) string {
+	return kind + ":" + string(binary.BigEndian.AppendUint64(nil, index)) + string(data)
+}
+
+func startStored(t *testing.T, st Storage, applied uint64, rec *installs) *Group {
+	t.Helper()
+	sm := &counterSM{}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1, Storage: st, Applied: applied, TickMS: 1,
+		Apply: sm.apply, Install: rec.fn("install"), InstallLegacy: rec.fn("legacy"),
+		OpenSnapshot: newCopyRig().openSnapshot(sm),
+		Transport:    &recordingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	return g
+}
+
+// A state machine behind a stored copy's descriptor is caught up by
+// installing that copy, through Install.
+func TestADescriptorCatchUpCallsInstall(t *testing.T) {
+	desc := snapfile.Descriptor{Partition: 1, Index: 10, Term: 5, Size: 8}.Marshal()
+	st := storedGroup(t, desc)
+	rec := &installs{}
+	g := startStored(t, st, 0, rec)
+	if err := g.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rec.list(), []string{call("install", 10, desc)}; !slices.Equal(got, want) {
+		t.Fatalf("installs %q, want %q", got, want)
+	}
+	if g.AppliedIndex() != 10 {
+		t.Fatalf("applied %d after the install, want 10", g.AppliedIndex())
+	}
+}
+
+// An old-format record, a whole dump, is installed with InstallLegacy and
+// then rewritten as metadata only, so it is never installed again.
+func TestALegacyRecordIsInstalledOnceAndRewritten(t *testing.T) {
+	dump := binary.BigEndian.AppendUint64(nil, 7)
+	st := storedGroup(t, dump)
+	rec := &installs{}
+	g := startStored(t, st, 0, rec)
+	if err := g.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rec.list(), []string{call("legacy", 10, dump)}; !slices.Equal(got, want) {
+		t.Fatalf("installs %q, want %q", got, want)
+	}
+	snap, err := st.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.GetData()) != 0 || snap.GetMetadata().GetIndex() != 10 {
+		t.Fatalf("the record holds %d bytes at %d after the install, want none at 10",
+			len(snap.GetData()), snap.GetMetadata().GetIndex())
+	}
+	g.Stop()
+	g = startStored(t, st, 10, rec)
+	if err := g.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.list(); len(got) != 1 {
+		t.Fatalf("installs %q after a restart, want the one before it", got)
+	}
+}
+
+// A state machine behind the log with no copy to catch it up does not
+// start, and nothing is discarded to make it: not the log, not the hard
+// state.
+func TestDataBehindTheLogWithNoCopyStopsTheGroup(t *testing.T) {
+	for name, st := range map[string]func(t *testing.T) Storage{
+		"an emptied record": func(t *testing.T) Storage { return storedGroup(t, nil) },
+		"no record": func(t *testing.T) Storage {
+			db, st := openGroupStorage(t, t.TempDir())
+			t.Cleanup(func() { _ = db.Close() })
+			var es []*raftpb.Entry
+			for i := uint64(1); i <= 20; i++ {
+				es = append(es, &raftpb.Entry{Term: proto.Uint64(5), Index: proto.Uint64(i)})
+			}
+			hs := &raftpb.HardState{Term: proto.Uint64(5), Commit: proto.Uint64(20)}
+			if err := st.Save(nil, hs, es); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Compact(10); err != nil {
+				t.Fatal(err)
+			}
+			return st
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := st(t)
+			hs0, _, _ := st.InitialState()
+			first0, last0 := firstIndex(st), func() uint64 { l, _ := st.LastIndex(); return l }()
+			rec := &installs{}
+			g := startStored(t, st, 0, rec)
+			err := g.Err()
+			if err == nil || !strings.Contains(err.Error(), "gap") {
+				t.Fatalf("the group started with error %v, want one naming the gap", err)
+			}
+			if perr := g.Propose([]byte("x")); perr == nil || !strings.Contains(perr.Error(), "gap") {
+				t.Fatalf("Propose on the stopped group = %v, want the gap", perr)
+			}
+			if got := rec.list(); len(got) != 0 {
+				t.Fatalf("installs %q with nothing to install", got)
+			}
+			hs, _, _ := st.InitialState()
+			last, _ := st.LastIndex()
+			if !proto.Equal(hs, hs0) || firstIndex(st) != first0 || last != last0 {
+				t.Fatalf("the store changed: hard state %v -> %v, log [%d,%d] -> [%d,%d]",
+					hs0, hs, first0, last0, firstIndex(st), last)
+			}
+		})
+	}
+}
