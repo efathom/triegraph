@@ -132,8 +132,10 @@ func (a copyAttempt) pins(now time.Time) bool {
 	return !a.expired && now.Sub(a.began) < CopyPinFor
 }
 
-// copyBackoffMax caps a follower's backoff, in multiples of CopyPinFor.
-const copyBackoffMax = 8
+// copyBackoffMax caps a follower's backoff, in multiples of CopyPinFor:
+// CopyPinFor, then twice that from then on. A dead follower then costs a
+// build about once an hour, and one that has recovered waits no longer.
+const copyBackoffMax = 2
 
 type copyBackoff struct {
 	wait  time.Duration // the backoff just begun; the next doubles it

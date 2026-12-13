@@ -775,3 +775,41 @@ func TestAnAlwaysFailingFollowerBacksOffItsBuilds(t *testing.T) {
 		t.Fatalf("%d copies built over 6×CopyPinFor: the follower was never tried again", builds)
 	}
 }
+
+// A follower that fails its copies until one expires, and then recovers,
+// is caught up once its backoff is over: within a few CopyPinFor.
+func TestAFollowerThatRecoversAfterBackoffCatchesUp(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = 300 * time.Millisecond
+	t.Cleanup(func() { CopyPinFor = old })
+	rig, net := newCopyRig(), newMemNet()
+	net.dropSnaps = map[uint64]int{}
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond})
+	leader := nodes[lead].g
+	propose(t, leader, 50)
+	lag := otherThan(nodes, lead)
+	net.set(func() { net.dropSnaps[lag] = 1 << 30 })
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	stopWriting := writer(leader)
+	waitFor(t, "a copy to be sent and to fail", func() bool { return net.dropped.Load() > 0 })
+	// Past the copy's time, uninstalled: the follower is backed off.
+	expired := rig.open(0).at.Add(CopyPinFor + 50*time.Millisecond)
+	waitFor(t, "the copy's time to run out", func() bool { return time.Now().After(expired) })
+	net.set(func() { net.dropSnaps[lag] = 0 })
+	recovered := time.Now()
+	deadline := recovered.Add(20 * time.Second)
+	for nodes[lag].g.Installs() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the recovered follower installed nothing in 20s (%d copies built)", rig.openCount())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if took := time.Since(recovered); took > 3*CopyPinFor {
+		t.Fatalf("the recovered follower installed a copy %v after it recovered, want within 3×CopyPinFor (%v)",
+			took, 3*CopyPinFor)
+	}
+	if err := stopWriting(); err != nil {
+		t.Fatal(err)
+	}
+	waitCaughtUp(t, nodes, lead, lag)
+}
