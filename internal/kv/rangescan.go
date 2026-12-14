@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 
@@ -392,15 +393,49 @@ func (s *Store) ScanVersions(prefix []byte, fn func(op Op) error) error {
 	})
 }
 
-// ScanVersions is Store.ScanVersions inside this read transaction, so a
-// caller can fix the read in one place and walk it later from another
-// goroutine: a partition copy is opened on its group's apply loop, at
-// exactly the index it is labelled with, and written off it. On a managed
-// store the transaction must have been opened at latest (NewReadTxn(0)) for
-// every committed version to be seen.
-func (x *Txn) ScanVersions(prefix []byte, fn func(op Op) error) error {
-	return scanVersions(x.t, x.managed, prefix, fn)
+// VersionScan is Store.ScanVersions through an iterator opened when the
+// scan is opened and walked later, perhaps from another goroutine. A
+// partition copy needs exactly that: its read is fixed on the group's apply
+// loop, at the index the copy is labelled with, and written off it.
+//
+// The iterator is opened up front, not at the walk, because opening it is
+// what pins the store's tables: compaction may rewrite them afterwards, but
+// what the iterator reads stays as it was when it was opened. A read
+// transaction alone pins nothing on a managed store, so a discard
+// timestamp moved past the read between the open and the walk could let
+// compaction drop a version the read still needs.
+//
+// The scan sees what its transaction sees. On a managed store that is every
+// version at or below the transaction's read timestamp, including versions
+// written there after the scan was opened; the caller picks a timestamp no
+// later write lands at or below. On an unmanaged store it is the store as
+// of the transaction's start.
+type VersionScan struct {
+	it      *badger.Iterator
+	prefix  []byte
+	managed bool
 }
+
+// OpenVersionScan opens a scan of every version under prefix in this read
+// transaction. The caller must Close it before discarding the transaction.
+func (x *Txn) OpenVersionScan(prefix []byte) *VersionScan {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = x.managed
+	return &VersionScan{
+		it:      x.t.NewIterator(opts),
+		prefix:  append([]byte(nil), prefix...),
+		managed: x.managed,
+	}
+}
+
+// Each walks the scan once, as Store.ScanVersions does.
+func (s *VersionScan) Each(fn func(op Op) error) error {
+	return walkVersions(s.it, s.managed, s.prefix, fn)
+}
+
+// Close lets go of the iterator, and with it the tables it pinned.
+func (s *VersionScan) Close() { s.it.Close() }
 
 func scanVersions(txn *badger.Txn, managed bool, prefix []byte, fn func(op Op) error) error {
 	opts := badger.DefaultIteratorOptions
@@ -408,6 +443,10 @@ func scanVersions(txn *badger.Txn, managed bool, prefix []byte, fn func(op Op) e
 	opts.AllVersions = managed
 	it := txn.NewIterator(opts)
 	defer it.Close()
+	return walkVersions(it, managed, prefix, fn)
+}
+
+func walkVersions(it *badger.Iterator, managed bool, prefix []byte, fn func(op Op) error) error {
 	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 		item := it.Item()
 		op := Op{Key: item.KeyCopy(nil)}
@@ -428,4 +467,35 @@ func scanVersions(txn *badger.Txn, managed bool, prefix []byte, fn func(op Op) e
 		}
 	}
 	return nil
+}
+
+// VersionBytes is about how many bytes every version under prefix holds in
+// this read transaction, values in the value log included, found without
+// reading a value: each version's key and value size, and a few bytes for
+// its version and framing.
+//
+// It is the size a copy of the rows will have, which Store.PartitionSize
+// is not: that sums only the LSM tables, and a value above the store's
+// ValueThreshold (1 KiB by default) lives in the value log instead, so a
+// partition of large values would read as far smaller than its copy. It
+// walks the keys, a pass over the LSM tree, which is cheap beside writing
+// the copy it sizes.
+func (x *Txn) VersionBytes(ctx context.Context, prefix []byte) (uint64, error) {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = x.managed
+	opts.PrefetchValues = false
+	it := x.t.NewIterator(opts)
+	defer it.Close()
+	// perVersion covers a version's timestamp and its framing in a batch.
+	const perVersion = 16
+	var n uint64
+	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		item := it.Item()
+		n += uint64(item.KeySize()+item.ValueSize()) + perVersion //nolint:gosec // sizes are non-negative
+	}
+	return n, nil
 }

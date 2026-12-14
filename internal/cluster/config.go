@@ -111,17 +111,23 @@ type Config struct {
 	// is truncated by the GC loop (GCInterval). It is kept so that a
 	// configuration naming it still loads.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
+	// The three below tune when a lagging follower is sent a copy rather
+	// than the log. They exist for tests, which want copies in seconds, and
+	// are not operator settings: the defaults are the production policy,
+	// and a short HoldLaggingFor would turn every slow follower into a
+	// stream of whole-partition copies. Hence no JSON names.
+	//
 	// LogKeepEntries is how many applied entries a partition's log keeps
 	// below its applied index, so a follower a little behind catches up
 	// from the log rather than by a copy; 0 means raftdb's default (1024).
-	LogKeepEntries uint64 `json:"log_keep_entries,omitempty"`
+	LogKeepEntries uint64 `json:"-"`
 	// LogGCInterval is how often the Raft logs are truncated; 0 means
 	// GCInterval.
-	LogGCInterval time.Duration `json:"log_gc_interval,omitempty"`
+	LogGCInterval time.Duration `json:"-"`
 	// HoldLaggingFor is how long a leader keeps the log a follower it has
 	// heard from still needs, so that a slow follower is not sent a whole
 	// copy; 0 means raftx's default (5 minutes).
-	HoldLaggingFor time.Duration `json:"hold_lagging_for,omitempty"`
+	HoldLaggingFor time.Duration `json:"-"`
 	// SnapshotDir is where partition copies are written to be sent, and
 	// staged as they are received; empty means a snapshots directory in
 	// DataDir. A copy is refused when it would leave this directory's disk

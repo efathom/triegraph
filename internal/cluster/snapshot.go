@@ -42,11 +42,16 @@ type snapshotBuild struct {
 	n   *Node
 	pid uint32
 	h   snapfile.Header
+	// applied is the applied state the copy carries: the label's index and
+	// the partition's L at it, taken on the loop. See OpenSnapshot.
+	applied kv.Op
 
 	mu sync.Mutex
-	// x is the read the copy is taken from, nil once Write or Abort has
-	// taken it. Only the goroutine holding it may discard it.
-	x *kv.Txn
+	// x is the read the copy is taken from and scan the walk of it, both
+	// nil once Write or Abort has taken them. Only the goroutine holding
+	// them may close them.
+	x    *kv.Txn
+	scan *kv.VersionScan
 	// cancel stops a running Write; nil when none runs.
 	cancel context.CancelFunc
 }
@@ -55,23 +60,79 @@ type snapshotBuild struct {
 // index, term and cs, and returns the build that writes it.
 //
 // raftx calls it on the partition's apply loop between applied entries, so
-// the read holds exactly what was applied through index: every entry up to
-// it has landed and none after it can have. On a managed store the read is
-// at the highest timestamp, so every committed version is in it, whatever
-// its timestamp. Opening a Badger read is cheap; the rows are read by Write,
-// on its own goroutine, while the loop goes on applying.
+// what the store holds for pid now is exactly what was applied through
+// index. Write reads it later, off the loop, while the loop goes on
+// applying, so the read has to keep out what lands after index:
+//
+//   - On an unmanaged store the read transaction is a snapshot as of its
+//     start, which is now.
+//   - A managed store has no such snapshot: a read sees every version at
+//     or below its timestamp, whenever it was written. So the read is at L,
+//     the newest store timestamp the partition has applied. Every entry
+//     after index that lands rows at its own timestamp is above L
+//     (requireFresh refuses it otherwise), so none of its rows is seen,
+//     and every row applied through index is at or below L.
+//
+// A few writers land rows below their own timestamp, and a read at L can
+// see such rows from an entry after index: a merge's moved rows keep the
+// donor's versions, and a direct commit's rows go at its commit_ts. Raft
+// applies every entry after index again over the copy, and both of those
+// are idempotent over their own rows (the replay tests check each kind),
+// as they already had to be over a crash between their two commits.
+//
+// The copy's applied state is not scanned but taken here, on the loop:
+// index, and L as of index. A row scanned at L could not give it, since an
+// install writes its applied state at a version of its own, above L.
+//
+// A managed partition with no L yet (an applied state from before L, or
+// none) is read at the newest timestamp, as every copy once was: it has
+// applied no timestamped command, so there is no L to read at, and its
+// first such command gives it one.
+//
+// The read's iterator is opened here too, which pins the store's tables as
+// they are now (see kv.VersionScan): a discard timestamp moving past L
+// before Write starts cannot reclaim a version the read needs.
 func (n *Node) OpenSnapshot(pid uint32, index, term uint64, cs *raftpb.ConfState) (raftx.SnapshotBuild, error) {
+	// An undecodable applied state is corruption, refused here as the
+	// install would refuse it, rather than shipped to a follower that
+	// stops on it.
+	_, l, err := n.readAppliedState(pid)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: partition %d: read the copy's applied state: %w", pid, err)
+	}
+	if !n.data.Managed() {
+		l = 0
+	}
+	return n.openCopy(pid, index, term, cs, l, l)
+}
+
+// openCopy opens a copy of pid labelled index, read at readTS (zero: the
+// newest) and carrying l as its L. OpenSnapshot reads at l; a test can read
+// newer rows than the label to model the writers that land rows below
+// their own timestamp.
+func (n *Node) openCopy(pid uint32, index, term uint64, cs *raftpb.ConfState, readTS, l uint64) (*snapshotBuild, error) {
 	csb, err := proto.Marshal(cs)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: partition %d: encode the copy's conf state: %w", pid, err)
 	}
-	x, err := n.data.NewReadTxn(0)
+	x, err := n.data.NewReadTxn(readTS)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: partition %d: open the copy's read: %w", pid, err)
 	}
-	return &snapshotBuild{n: n, pid: pid, x: x, h: snapfile.Header{
-		Partition: pid, Index: index, Term: term, Managed: n.data.Managed(), ConfState: csb,
-	}}, nil
+	applied := appliedOp(pid, index, l)
+	if n.data.Managed() {
+		// Every row of a managed copy has a version; the install writes its
+		// own applied state and takes only L from this one.
+		applied.Version = max(l, 1)
+	}
+	return &snapshotBuild{n: n, pid: pid, x: x, scan: x.OpenVersionScan(kv.PartitionPrefix(pid)), applied: applied,
+		h: snapfile.Header{Partition: pid, Index: index, Term: term, Managed: n.data.Managed(), ConfState: csb}}, nil
+}
+
+// release closes the scan and discards the read.
+func release(x *kv.Txn, scan *kv.VersionScan) {
+	scan.Close()
+	x.Discard()
 }
 
 // Abort abandons the build. A running Write is cancelled and lets go of the
@@ -84,8 +145,8 @@ func (b *snapshotBuild) Abort() {
 		return
 	}
 	if b.x != nil {
-		b.x.Discard()
-		b.x = nil
+		release(b.x, b.scan)
+		b.x, b.scan = nil, nil
 	}
 }
 
@@ -93,12 +154,12 @@ func (b *snapshotBuild) Abort() {
 // lets go of the read and leaves no file behind but a finished copy.
 func (b *snapshotBuild) Write(ctx context.Context) ([]byte, error) {
 	b.mu.Lock()
-	x := b.x
+	x, scan := b.x, b.scan
 	if x == nil {
 		b.mu.Unlock()
 		return nil, fmt.Errorf("cluster: partition %d: the copy at %d was abandoned", b.pid, b.h.Index)
 	}
-	b.x = nil
+	b.x, b.scan = nil, nil
 	ctx, cancel := context.WithCancel(ctx)
 	b.cancel = cancel
 	b.mu.Unlock()
@@ -107,23 +168,29 @@ func (b *snapshotBuild) Write(ctx context.Context) ([]byte, error) {
 		b.cancel = nil
 		b.mu.Unlock()
 		cancel()
-		x.Discard()
+		release(x, scan)
 	}()
-	d, err := b.n.writeCopy(ctx, x, b.h)
+	d, err := b.n.writeCopy(ctx, x, scan, b.h, b.applied)
 	if err != nil {
 		return nil, err
 	}
 	return d.Marshal(), nil
 }
 
-// writeCopy streams the partition's rows from x into a new copy file.
-func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (snapfile.Descriptor, error) {
+// copyFlushed is called after each batch a copy writes. A variable so that
+// a test can land writes while a copy is being read.
+var copyFlushed = func() {}
+
+// writeCopy streams the partition's rows from scan, a walk of x, into a new
+// copy file, with applied as its applied state in place of the scanned one.
+func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, scan *kv.VersionScan, h snapfile.Header, applied kv.Op) (snapfile.Descriptor, error) {
 	pid := h.Partition
 	// Refused up front, never abandoned half way: a copy that fills the
-	// disk takes the data store down with it.
-	size, err := n.data.PartitionSize(pid)
+	// disk takes the data store down with it. Sized from the read itself,
+	// value log included (see kv.Txn.VersionBytes), not from the LSM tables.
+	size, err := x.VersionBytes(ctx, kv.PartitionPrefix(pid))
 	if err != nil {
-		return snapfile.Descriptor{}, err
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: size a copy: %w", pid, err)
 	}
 	free, err := freeBytes(n.snapDir)
 	if err != nil {
@@ -149,7 +216,6 @@ func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (sna
 		ops       []kv.Op
 		used      int
 		one       rpc.Op
-		checked   bool
 		appliedAt = kv.AppliedIndexKey(pid)
 	)
 	flush := func() error {
@@ -164,21 +230,10 @@ func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (sna
 			return err
 		}
 		ops, used = ops[:0], 0
+		copyFlushed()
 		return nil
 	}
-	err = x.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// An undecodable applied state is corruption, refused here as the
-		// install would refuse it, rather than shipped to a follower that
-		// stops on it.
-		if !checked && !op.Delete && bytes.Equal(op.Key, appliedAt) {
-			checked = true
-			if _, _, err := decodeAppliedState(pid, op.Val); err != nil {
-				return err
-			}
-		}
+	add := func(op kv.Op) error {
 		// What the op adds to the encoded batch, exactly.
 		one.Key, one.Val, one.Del, one.Version = op.Key, op.Val, op.Delete, op.Version
 		size := protowire.SizeBytes(proto.Size(&one)) + 1
@@ -196,7 +251,21 @@ func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (sna
 		ops = append(ops, op)
 		used += size
 		return nil
+	}
+	err = scan.Each(func(op kv.Op) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The scanned applied state is left out; the copy carries the one
+		// taken on the loop.
+		if bytes.Equal(op.Key, appliedAt) {
+			return nil
+		}
+		return add(op)
 	})
+	if err == nil {
+		err = add(applied)
+	}
 	if err == nil {
 		err = flush()
 	}

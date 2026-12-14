@@ -265,8 +265,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		if o.snapshotEntries != 0 {
 			// Copies as often as the old periodic snapshots: a log kept
 			// to an eighth of snapshotEntries, truncated every 50 ms, and
-			// a follower that stops answering not held for, so a test
-			// sees a follower caught up by a copy in seconds.
+			// a follower that stops answering held for one second, not
+			// five minutes, so a test sees it caught up by a copy in
+			// seconds.
 			cfg := c.cfgs[id]
 			cfg.LogKeepEntries = o.snapshotEntries / 8
 			if o.gcInterval == 0 {

@@ -270,12 +270,9 @@ func TestACorruptAppliedStateFailsACopyAndItsInstall(t *testing.T) {
 	if err := n.data.ApplyOpsAt(200, []kv.Op{{Key: kv.AppliedIndexKey(1), Val: corrupt}}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := n.OpenSnapshot(1, 7, 1, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Write(context.Background()); err == nil {
-		t.Error("a copy of a corrupt applied state was written")
+	if b, err := n.OpenSnapshot(1, 7, 1, nil); err == nil {
+		b.Abort()
+		t.Error("a copy of a corrupt applied state was opened")
 	}
 }
 
