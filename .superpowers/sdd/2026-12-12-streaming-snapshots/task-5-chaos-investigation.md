@@ -60,3 +60,30 @@ Logs: `/tmp/chaos-art/loop2-run5/TestNemesisCypherBankLosesNothing/`. Signature:
 - In raftdb, retry `badger.ErrBlockedWrites` the way kv does, bounded by the same `MaxBlockedWriteWait`.
 - Apply it to every write path, or at least to SetApplied, Append and the hard-state and conf-state writes.
 - Test at the raftdb layer: run DropGroup on one group while another group's SetApplied and Append run in a loop; assert neither returns ErrBlockedWrites.
+
+## Fix (bd7a2ca), by ruling: fixed on this branch
+- New package `internal/blockedwrite`, shared by kv and raftdb.
+  - `Retry(fn)` re-runs a write while it reports `badger.ErrBlockedWrites`, for up to `MaxWait` = 30 s. This is kv's old `retryWhileBlocked`; kv now calls it, and `kv.MaxBlockedWriteWait` = `blockedwrite.MaxWait`.
+- raftdb now routes every write through `Storage.write`:
+  - `put`, which covers SetApplied, SetConfState, CreateSnapshot, SetSnapshotData and truncate (the GC's Compact);
+  - Save/Append/SetHardState/ApplySnapshot, both the transaction and the WriteBatch fallback;
+  - deleteTailLocked;
+  - deleteEntries (the GC, ResetLog, and the sweep after a snapshot).
+  - `PinLog` writes nothing; it is in memory only.
+- `Storage.write` holds a shared read lock on a per-DB drop guard and retries while blocked. `DropGroup` takes the guard exclusively around `DropPrefix`. That mirrors `kv.Store.dropMu`, which guards against Badger stranding an in-flight commit when a drop stops the write goroutine.
+- `DropGroup` cannot wait on its own block. It does not retry at all, and while it holds the guard no write runs, so the block it sets is lifted before it returns.
+- In practice a write that arrives during a drop waits on the guard and never sees `ErrBlockedWrites`. The retry covers blocks the guard does not see, such as the store closing.
+
+### Raft impact of the wait
+- A write that waits stalls that group's loop for the length of the drop. In the new test, dropping a 20 000 × 4 KiB group took about 325 ms.
+- During the stall the group sends no heartbeats and processes no ticks. A drop longer than the election timeout can make followers of a group this node leads start an election. That is transient and safe for raft, and far better than a group stopped for good.
+- **Remaining risk:** a drop that blocks writes for more than 30 s still fails the write, and the group stops, as before. Badger's DropPrefix of one group's log is bounded by that log's size, so that would take a very large log.
+
+### Tests
+- `raftdb/TestAWriteToOneGroupWaitsOutTheDropOfAnother`: group 1 holds 20 000 entries of 4 KiB. While `DropGroup(1)` runs, group 2 keeps calling Append and SetApplied. Before the fix it FAILED (`Writes are blocked, possibly due to DropAll or Close`); after it, it passes with `-count=3`.
+- `go test -race ./internal/raftdb/ ./internal/raftx/ ./internal/kv/ ./internal/cluster/`: ok. `make lint`: 0 issues.
+
+### Chaos replays (seed 1797213310702416000, logs always kept)
+- 3 of 3 passed.
+- Node logs, runs 1/2/3: "Writes are blocked" 0/0/0, STOPPED 0/0/0, merged-away retirements 7/8/8. So the drops ran and no write failed.
+- No retry shows up in the logs, because the guard makes writes wait instead of erroring, and neither path logs.
