@@ -388,30 +388,44 @@ func (s *Store) PartitionSize(pid uint32) (uint64, error) {
 // at 40 finds the value a read at the source would not.
 func (s *Store) ScanVersions(prefix []byte, fn func(op Op) error) error {
 	return s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		opts.AllVersions = s.managed
-		it := txn.NewIterator(opts)
-		defer it.Close()
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			item := it.Item()
-			op := Op{Key: item.KeyCopy(nil)}
-			if s.managed {
-				op.Version = item.Version()
-			}
-			if item.IsDeletedOrExpired() {
-				op.Delete = true
-			} else {
-				v, err := item.ValueCopy(nil)
-				if err != nil {
-					return err
-				}
-				op.Val = v
-			}
-			if err := fn(op); err != nil {
+		return scanVersions(txn, s.managed, prefix, fn)
+	})
+}
+
+// ScanVersions is Store.ScanVersions inside this read transaction, so a
+// caller can fix the read in one place and walk it later from another
+// goroutine: a partition copy is opened on its group's apply loop, at
+// exactly the index it is labelled with, and written off it. On a managed
+// store the transaction must have been opened at latest (NewReadTxn(0)) for
+// every committed version to be seen.
+func (x *Txn) ScanVersions(prefix []byte, fn func(op Op) error) error {
+	return scanVersions(x.t, x.managed, prefix, fn)
+}
+
+func scanVersions(txn *badger.Txn, managed bool, prefix []byte, fn func(op Op) error) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = managed
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+		item := it.Item()
+		op := Op{Key: item.KeyCopy(nil)}
+		if managed {
+			op.Version = item.Version()
+		}
+		if item.IsDeletedOrExpired() {
+			op.Delete = true
+		} else {
+			v, err := item.ValueCopy(nil)
+			if err != nil {
 				return err
 			}
+			op.Val = v
 		}
-		return nil
-	})
+		if err := fn(op); err != nil {
+			return err
+		}
+	}
+	return nil
 }

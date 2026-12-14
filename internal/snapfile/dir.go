@@ -506,3 +506,22 @@ func (d *Dir) Staged(desc Descriptor) (path string, ok bool) {
 	}
 	return p, true
 }
+
+// Held is how many bytes of the copy are already on disk here: its size if
+// it is staged, else what a resumed Stage would start from -- the partial's
+// synced offset, the torn tail past it not counted -- and 0 for a copy
+// never staged. It opens nothing, so a receiver can charge a resume for
+// only the bytes still to come before it commits to staging.
+func (d *Dir) Held(desc Descriptor) (int64, error) {
+	if _, ok := d.Staged(desc); ok {
+		return int64(desc.Size), nil //nolint:gosec // sizes fit in int64
+	}
+	st, err := os.Stat(d.stageFile(desc, extPart))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return min((&Stage{dir: d, desc: desc}).readSynced(), st.Size()), nil
+}

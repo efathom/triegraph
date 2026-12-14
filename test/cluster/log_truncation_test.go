@@ -1,7 +1,6 @@
 package clustertest
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -115,86 +114,4 @@ func TestALogTruncatedWithoutASnapshotHeals(t *testing.T) {
 		c.Restart(t, id)
 	}
 	Eventually(t, "the replica to catch up", func() bool { return converged(t, c, 1) })
-}
-
-// A partition too big to snapshot is not dumped and kept in memory: it
-// records no snapshot, its log is still truncated, and it keeps serving.
-func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
-	c := Start(t, 3, 1, WithMaxSnapshotBytes(4096), WithGCInterval(50*time.Millisecond))
-	leader := c.LeaderID(1)
-	writeMany(t, c, leader, 3000)
-	// Not a race against the clock under -race: first every replica has
-	// what the leader applied, and only then is the log expected short.
-	caughtUp(t, c, leader)
-	eventuallyWithin(t, time.Minute, "every log to be truncated", func() bool {
-		for _, n := range c.Nodes() {
-			entries, _, _, err := n.RaftLogForTest(1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if entries > 1024+256 {
-				return false
-			}
-		}
-		return true
-	})
-	for _, n := range c.Nodes() {
-		if _, idx, size, err := n.RaftLogForTest(1); err != nil || size > 4096 {
-			t.Errorf("node %d recorded a snapshot at %d of %d bytes over a 4096-byte limit (%v)", n.ID(), idx, size, err)
-		}
-	}
-	writeMany(t, c, leader, 100)
-	caughtUp(t, c, leader)
-	Eventually(t, "the replicas to converge", func() bool { return convergedBetweenGCs(t, c, 1) })
-}
-
-// caughtUp waits for every replica of partition 1 to apply what the
-// leader had applied when it was called.
-func caughtUp(t *testing.T, c *Cluster, leader uint64) {
-	t.Helper()
-	want := c.AppliedIndex(t, leader, 1)
-	eventuallyWithin(t, time.Minute, "every replica to apply what the leader has", func() bool {
-		for _, n := range c.Nodes() {
-			if c.AppliedIndex(t, n.ID(), 1) < want {
-				return false
-			}
-		}
-		return true
-	})
-}
-
-// eventuallyWithin is Eventually with its own deadline.
-func eventuallyWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(d)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-// convergedBetweenGCs is converged, but blind to the two keys every MVCC
-// GC round moves: the applied index and the GC safe point. WithGCInterval
-// sets that round's interval too, and at 50 ms a round lands between the
-// replicas' dumps under -race, so the replicas never look identical though
-// none is behind on anything else.
-func convergedBetweenGCs(t *testing.T, c *Cluster, pid uint32) bool {
-	t.Helper()
-	moving := map[string]bool{string(kv.AppliedIndexKey(pid)): true, string(kv.TxnGCSafePointKey(pid)): true}
-	nodes := c.Nodes()
-	want := dump(t, nodes[0], pid)
-	for _, n := range nodes[1:] {
-		got := dump(t, n, pid)
-		if len(got) != len(want) {
-			return false
-		}
-		for k, wv := range want {
-			if !moving[k] && !bytes.Equal(got[k], wv) {
-				return false
-			}
-		}
-	}
-	return true
 }

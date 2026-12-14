@@ -228,9 +228,9 @@ func TestASplitChildStartsAtTheSplitTimestamp(t *testing.T) {
 }
 
 // A corrupt applied-state value is an error on both sides of a snapshot,
-// never a default: generating would otherwise report "nothing to dump",
-// and installing would land L=0 on a replica whose peers hold a real L.
-func TestACorruptAppliedStateFailsSnapshotGenerateAndInstall(t *testing.T) {
+// never a default: a copy of it would stop the follower it is sent to, and
+// installing would land L=0 on a replica whose peers hold a real L.
+func TestACorruptAppliedStateFailsACopyAndItsInstall(t *testing.T) {
 	n := openManagedNode(t)
 	if err := writeAt(n, 1, 100, 1); err != nil {
 		t.Fatal(err)
@@ -270,8 +270,12 @@ func TestACorruptAppliedStateFailsSnapshotGenerateAndInstall(t *testing.T) {
 	if err := n.data.ApplyOpsAt(200, []kv.Op{{Key: kv.AppliedIndexKey(1), Val: corrupt}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := n.GenerateSnapshot(1); err == nil {
-		t.Error("GenerateSnapshot over a corrupt applied state reported no error")
+	b, err := n.OpenSnapshot(1, 7, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Write(context.Background()); err == nil {
+		t.Error("a copy of a corrupt applied state was written")
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"triegraph/internal/raftdb"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
 // ErrNotHosted is returned for a partition this node is not a voter in.
@@ -37,6 +39,10 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+	// snaps holds the partition copies this node builds and receives, in
+	// snapDir.
+	snaps   *snapfile.Dir
+	snapDir string
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
@@ -184,7 +190,15 @@ func Open(cfg Config) (*Node, error) {
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		return fail(err)
 	}
-	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{})
+	n.snapDir = cfg.SnapshotDir
+	if n.snapDir == "" {
+		n.snapDir = filepath.Join(cfg.DataDir, "snapshots")
+	}
+	if n.snaps, err = snapfile.OpenDir(n.snapDir); err != nil {
+		return fail(fmt.Errorf("cluster: open the copy directory: %w", err))
+	}
+	files := nodeSnapshotFiles{n}
+	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{Snapshots: files})
 
 	// The listener comes up before the groups: a peer may Step a message at
 	// us the instant our first outbound heartbeat lands.
@@ -195,9 +209,7 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
-	// No copy files yet: a node refuses an incoming copy until it has
-	// somewhere to stage one.
-	rpc.RegisterSnapshotTransferServer(n.gsrv, rpc.NewSnapshotServer(n, nil, 0))
+	rpc.RegisterSnapshotTransferServer(n.gsrv, rpc.NewSnapshotServer(n, files, 0))
 	rpc.RegisterExpansionServer(n.gsrv, rpc.NewExpansionService(n))
 	rpc.RegisterTxnStepsServer(n.gsrv, &txnStepsServer{n: n})
 	// Extra services go on before Serve: grpc-go panics on a
@@ -283,9 +295,14 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
+	logEvery := cfg.LogGCInterval
+	if logEvery == 0 {
+		logEvery = cfg.GCInterval
+	}
 	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{
-		Interval:   cfg.GCInterval,
-		ValueLogGC: true,
+		Interval:    logEvery,
+		KeepEntries: cfg.LogKeepEntries,
+		ValueLogGC:  true,
 		// Truncation stops at what the DATA store has applied, not at
 		// raftdb's index: the two diverge after a crash, and recovery
 		// replays from the data store's. See GCConfig.AppliedFloor.
@@ -508,24 +525,24 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	}
 	n.setNewestTS(pid, newest)
 	g, err := raftx.StartGroup(raftx.GroupConfig{
-		PartitionID: uint64(pid),
-		Self:        n.cfg.NodeID,
-		Peers:       peers,
-		Storage:     st,
-		Applied:     applied,
-		Apply:       func(i uint64, b []byte) error { return n.apply(pid, i, b) },
-		Transport:   n.tr.ForGroup(uint64(pid)),
-		TickMS:      n.cfg.TickMS,
-		// Snapshotting is what makes the GC loop's truncation survivable:
-		// without it, a follower that falls behind the retained window can
-		// never be caught up.
-		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
-		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
-		CheckSnapshot:   func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
-		SnapshotEntries: n.cfg.SnapshotEntries,
-		// Not GenerateSnapshot's limit alone: a payload raft cannot send
-		// must not be recorded either.
-		MaxSnapshotBytes: n.snapshotLimit(),
+		PartitionID:    uint64(pid),
+		Self:           n.cfg.NodeID,
+		Peers:          peers,
+		Storage:        st,
+		Applied:        applied,
+		Apply:          func(i uint64, b []byte) error { return n.apply(pid, i, b) },
+		Transport:      n.tr.ForGroup(uint64(pid)),
+		TickMS:         n.cfg.TickMS,
+		HoldLaggingFor: n.cfg.HoldLaggingFor,
+		// A follower behind the log is sent a copy of the partition, built
+		// when it needs one; that is what makes the GC loop's truncation
+		// survivable.
+		OpenSnapshot: func(i, term uint64, cs *raftpb.ConfState) (raftx.SnapshotBuild, error) {
+			return n.OpenSnapshot(pid, i, term, cs)
+		},
+		Install:       func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
+		InstallLegacy: func(i uint64, b []byte) error { return n.installLegacy(pid, i, b) },
+		CheckSnapshot: func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
 		// gets no more entries, so what it keeps for subscribers -- its
 		// delta ring -- is dead weight. The group itself stays: it holds
@@ -992,14 +1009,6 @@ func (n *Node) AppliedThrough(ctx context.Context, pid uint32) (uint64, error) {
 // timestamp minted outside a transaction orders nothing.
 func (n *Node) CommitTSForTest(ctx context.Context, pid uint32) (uint64, error) {
 	return n.commitTS(ctx, pid)
-}
-
-// snapshotLimit is Config.MaxSnapshotBytes with its default.
-func (n *Node) snapshotLimit() int {
-	if n.cfg.MaxSnapshotBytes > 0 {
-		return n.cfg.MaxSnapshotBytes
-	}
-	return rpc.MaxSnapshotBytes
 }
 
 // RaftLogForTest reports how many entries partition pid's raft log holds and

@@ -578,3 +578,43 @@ func TestVerifiedCountsTheBytesFinishChecked(t *testing.T) {
 		t.Errorf("verified %d after Finish, want %d", v, len(whole))
 	}
 }
+
+// Held is what a resumed Stage would start from, read without opening one:
+// nothing for an unknown copy, the synced offset of a partial with a torn
+// tail, and the whole size of a staged copy.
+func TestHeldIsWhatAResumeWouldStartFrom(t *testing.T) {
+	src, _ := newDir(t)
+	desc := commit(t, src, Header{Index: 1}, make([]byte, 4000))
+	f, release, _ := src.Open(desc)
+	defer release()
+	whole, _ := io.ReadAll(f)
+	half := int64(len(whole) / 2)
+
+	dst, path := newDir(t)
+	if got, err := dst.Held(desc); err != nil || got != 0 {
+		t.Fatalf("Held of an unknown copy = %d, %v; want 0", got, err)
+	}
+	st, _ := dst.Stage(desc)
+	if err := st.WriteAt(0, whole[:half], ChunkCRC(whole[:half])); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	parts, _ := filepath.Glob(filepath.Join(path, "*.part"))
+	pf, _ := os.OpenFile(parts[0], os.O_WRONLY|os.O_APPEND, 0)
+	_, _ = pf.Write([]byte("torn garbage"))
+	_ = pf.Close()
+	if got, err := dst.Held(desc); err != nil || got != half {
+		t.Fatalf("Held of a torn partial = %d, %v; want the synced %d", got, err, half)
+	}
+
+	st, _ = dst.Stage(desc)
+	if err := st.WriteAt(half, whole[half:], ChunkCRC(whole[half:])); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := dst.Held(desc); err != nil || uint64(got) != desc.Size { //nolint:gosec // test sizes are small
+		t.Fatalf("Held of a staged copy = %d, %v; want %d", got, err, desc.Size)
+	}
+}

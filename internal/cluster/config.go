@@ -106,13 +106,27 @@ type Config struct {
 	// transaction's versions are ever reclaimed. 0 means the default, 10
 	// minutes; anything under a minute is clamped up. See Node.RunGC.
 	MVCCGCHorizon time.Duration `json:"mvcc_gc_horizon,omitempty"`
-	// SnapshotEntries is how many applied entries to accumulate before
-	// taking a snapshot; 0 means raftx's default.
+	// SnapshotEntries no longer changes anything: a partition is copied
+	// when a follower needs a copy, not every so many entries, and its log
+	// is truncated by the GC loop (GCInterval). It is kept so that a
+	// configuration naming it still loads.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
-	// MaxSnapshotBytes is the largest snapshot a partition takes: one
-	// larger cannot be sent in one message. 0 means rpc.MaxSnapshotBytes;
-	// tests set less. See docs/partition-size-limits.md.
-	MaxSnapshotBytes int `json:"-"`
+	// LogKeepEntries is how many applied entries a partition's log keeps
+	// below its applied index, so a follower a little behind catches up
+	// from the log rather than by a copy; 0 means raftdb's default (1024).
+	LogKeepEntries uint64 `json:"log_keep_entries,omitempty"`
+	// LogGCInterval is how often the Raft logs are truncated; 0 means
+	// GCInterval.
+	LogGCInterval time.Duration `json:"log_gc_interval,omitempty"`
+	// HoldLaggingFor is how long a leader keeps the log a follower it has
+	// heard from still needs, so that a slow follower is not sent a whole
+	// copy; 0 means raftx's default (5 minutes).
+	HoldLaggingFor time.Duration `json:"hold_lagging_for,omitempty"`
+	// SnapshotDir is where partition copies are written to be sent, and
+	// staged as they are received; empty means a snapshots directory in
+	// DataDir. A copy is refused when it would leave this directory's disk
+	// short of space.
+	SnapshotDir string `json:"snapshot_dir,omitempty"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the

@@ -36,11 +36,12 @@ func encodeCheckedBatch(pid uint32, ops []kv.Op, reads []kv.Read, commitTS uint6
 	return proto.Marshal(&rpc.ClusterCommand{Cmd: &rpc.ClusterCommand_Write{Write: wb}})
 }
 
-// encodeSnapshotBatch marshals ops as a bare WriteBatch.
+// encodeSnapshotBatch marshals ops as a bare WriteBatch: one batch of a
+// partition copy, or the whole of an old-format snapshot.
 //
-// A snapshot payload is NOT a log entry: it is installed by
-// InstallSnapshot, which never goes through the apply switch. Wrapping it in
-// a ClusterCommand would make it decode as a command with no partition id.
+// It is NOT a log entry: it is installed by InstallSnapshot, which never
+// goes through the apply switch. Wrapping it in a ClusterCommand would make
+// it decode as a command with no partition id.
 func encodeSnapshotBatch(pid uint32, ops []kv.Op) ([]byte, error) {
 	wb := &rpc.WriteBatch{Pid: pid, Ops: make([]*rpc.Op, 0, len(ops))}
 	for _, op := range ops {

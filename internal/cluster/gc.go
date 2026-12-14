@@ -101,6 +101,9 @@ func (n *Node) RunGC(stop <-chan struct{}, every, horizon time.Duration) {
 				return
 			case <-t.C:
 			}
+			// Copy files are swept on the same tick, leader or not: a
+			// follower's staged copies are what most often go stale.
+			n.sweepCopies(time.Now())
 			n.gcRound(hlc.Encode(time.Now().Add(-horizon).UnixMilli(), 0), every)
 		}
 	}()

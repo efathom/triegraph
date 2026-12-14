@@ -1,10 +1,18 @@
 package cluster
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
+	"sync"
+	"time"
 
+	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
@@ -12,156 +20,353 @@ import (
 	"triegraph/internal/kv"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
-// GenerateSnapshot dumps a partition's whole keyspace, returning the Raft
-// index the dump corresponds to.
+// A partition copy is a file: a header naming the partition, its store mode
+// and the Raft index it is labelled with, then the partition's rows in
+// batches, each a WriteBatch in the codec a write uses -- every version of
+// every key, tombstones included, at its own version. The leader builds one
+// when a follower needs it (OpenSnapshot), the transfer stream stages it on
+// the follower, and the follower installs it batch by batch
+// (InstallSnapshot). Nothing holds more than one batch in memory, so a
+// partition of any size can be copied.
+
+// batchOverhead is what a batch's WriteBatch adds beyond its ops: the
+// partition id's tag and varint.
+const batchOverhead = 16
+
+// snapshotBuild is one copy being built. Its read is fixed when it is
+// opened; Write walks it later, off the group's loop.
+type snapshotBuild struct {
+	n   *Node
+	pid uint32
+	h   snapfile.Header
+
+	mu sync.Mutex
+	// x is the read the copy is taken from, nil once Write or Abort has
+	// taken it. Only the goroutine holding it may discard it.
+	x *kv.Txn
+	// cancel stops a running Write; nil when none runs.
+	cancel context.CancelFunc
+}
+
+// OpenSnapshot fixes a consistent read of partition pid for a copy labelled
+// index, term and cs, and returns the build that writes it.
 //
-// The payload is a WriteBatch — the same codec a normal write uses — so
-// installing a snapshot and applying a write are the same operation with a
-// different scope. The applied-index key is inside the partition prefix, so
-// it rides along and the dump is self-describing.
-//
-// LIMIT: one message. A partition larger than the 32 MiB gRPC cap
-// (spec §11.4) cannot be transferred this way, and the dump stops with
-// raftx.ErrSnapshotTooLarge as soon as it passes Config.MaxSnapshotBytes,
-// holding no more than that. Chunked streaming is plan 2; see
-// docs/partition-size-limits.md.
-func (n *Node) GenerateSnapshot(pid uint32) (uint64, []byte, error) {
-	limit := n.snapshotLimit()
+// raftx calls it on the partition's apply loop between applied entries, so
+// the read holds exactly what was applied through index: every entry up to
+// it has landed and none after it can have. On a managed store the read is
+// at the highest timestamp, so every committed version is in it, whatever
+// its timestamp. Opening a Badger read is cheap; the rows are read by Write,
+// on its own goroutine, while the loop goes on applying.
+func (n *Node) OpenSnapshot(pid uint32, index, term uint64, cs *raftpb.ConfState) (raftx.SnapshotBuild, error) {
+	csb, err := proto.Marshal(cs)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: partition %d: encode the copy's conf state: %w", pid, err)
+	}
+	x, err := n.data.NewReadTxn(0)
+	if err != nil {
+		return nil, fmt.Errorf("cluster: partition %d: open the copy's read: %w", pid, err)
+	}
+	return &snapshotBuild{n: n, pid: pid, x: x, h: snapfile.Header{
+		Partition: pid, Index: index, Term: term, Managed: n.data.Managed(), ConfState: csb,
+	}}, nil
+}
+
+// Abort abandons the build. A running Write is cancelled and lets go of the
+// read itself; one not started yet never will start.
+func (b *snapshotBuild) Abort() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel != nil {
+		b.cancel()
+		return
+	}
+	if b.x != nil {
+		b.x.Discard()
+		b.x = nil
+	}
+}
+
+// Write writes the copy and returns its descriptor. Whatever it returns, it
+// lets go of the read and leaves no file behind but a finished copy.
+func (b *snapshotBuild) Write(ctx context.Context) ([]byte, error) {
+	b.mu.Lock()
+	x := b.x
+	if x == nil {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("cluster: partition %d: the copy at %d was abandoned", b.pid, b.h.Index)
+	}
+	b.x = nil
+	ctx, cancel := context.WithCancel(ctx)
+	b.cancel = cancel
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.cancel = nil
+		b.mu.Unlock()
+		cancel()
+		x.Discard()
+	}()
+	d, err := b.n.writeCopy(ctx, x, b.h)
+	if err != nil {
+		return nil, err
+	}
+	return d.Marshal(), nil
+}
+
+// writeCopy streams the partition's rows from x into a new copy file.
+func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (snapfile.Descriptor, error) {
+	pid := h.Partition
+	// Refused up front, never abandoned half way: a copy that fills the
+	// disk takes the data store down with it.
+	size, err := n.data.PartitionSize(pid)
+	if err != nil {
+		return snapfile.Descriptor{}, err
+	}
+	free, err := snapfile.FreeBytes(n.snapDir)
+	if err != nil {
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: read free space for a copy: %w", pid, err)
+	}
+	if need := size + snapfile.Margin(size); free < need {
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: no copy at %d: %d bytes free in %s, "+
+			"and a copy of about %d bytes needs %d", pid, h.Index, free, n.snapDir, size, need)
+	}
+	p, err := n.snaps.Create(h)
+	if err != nil {
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: create a copy: %w", pid, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			p.Abort()
+		}
+	}()
+
+	limit := snapfile.BatchBytes - batchOverhead
 	var (
-		ops   []kv.Op
-		index uint64
-		size  int
-		one   rpc.Op
+		ops       []kv.Op
+		used      int
+		one       rpc.Op
+		checked   bool
+		appliedAt = kv.AppliedIndexKey(pid)
 	)
-	// Every VERSION of every key, tombstones included. On a managed store
-	// a snapshot of latest values would install a replica that answers a
-	// read at an old timestamp differently from the peers it was copied
-	// from. On an unmanaged store this is the plain scan it always was.
-	err := n.data.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+	flush := func() error {
+		if len(ops) == 0 {
+			return nil
+		}
+		data, err := encodeSnapshotBatch(pid, ops)
+		if err != nil {
+			return err
+		}
+		if err := p.Writer().WriteBatch(data); err != nil {
+			return err
+		}
+		ops, used = ops[:0], 0
+		return nil
+	}
+	err = x.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// An undecodable applied state is corruption, refused here as the
+		// install would refuse it, rather than shipped to a follower that
+		// stops on it.
+		if !checked && !op.Delete && bytes.Equal(op.Key, appliedAt) {
+			checked = true
+			if _, _, err := decodeAppliedState(pid, op.Val); err != nil {
+				return err
+			}
+		}
 		// What the op adds to the encoded batch, exactly.
 		one.Key, one.Val, one.Del, one.Version = op.Key, op.Val, op.Delete, op.Version
-		size += protowire.SizeBytes(proto.Size(&one)) + 1
+		size := protowire.SizeBytes(proto.Size(&one)) + 1
 		if size > limit {
-			return fmt.Errorf("%w: partition %d is over %d bytes", raftx.ErrSnapshotTooLarge, pid, limit)
+			return fmt.Errorf("cluster: partition %d: row %x is %d bytes, over a copy batch's %d",
+				pid, op.Key, size, limit)
+		}
+		if used+size > limit {
+			if err := flush(); err != nil {
+				return err
+			}
 		}
 		ops = append(ops, op)
+		used += size
 		return nil
 	})
+	if err == nil {
+		err = flush()
+	}
 	if err != nil {
-		return 0, nil, err
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: write the copy at %d: %w", pid, h.Index, err)
 	}
-	// Read the index from the dump itself rather than separately: a
-	// concurrently advancing applied index would otherwise label the payload
-	// with a position it does not hold.
-	// Newest version first per key, so the first live hit is current.
-	want := kv.AppliedIndexKey(pid)
-	for _, op := range ops {
-		if bytes.Equal(op.Key, want) && !op.Delete {
-			// An undecodable value is corruption, not "nothing to dump":
-			// answering no-snapshot-needed would hide it until a follower
-			// that needs this snapshot never gets one.
-			i, _, err := decodeAppliedState(pid, op.Val)
-			if err != nil {
-				return 0, nil, err
-			}
-			index = i
-			break
-		}
-	}
-	if index == 0 {
-		// No-snapshot-needed, NOT an error. A healthy partition that has
-		// applied nothing data-bearing (empty, or only raft-internal
-		// entries) has no state to dump; reporting this as an error wedges
-		// its group, because raftx treats a SnapshotFunc error as fatal
-		// and stops the Ready pump. The caller (maybeSnapshot) treats a
-		// zero index with no payload as "nothing to do".
-		return 0, nil, nil
-	}
-	data, err := encodeSnapshotBatch(pid, ops)
+	d, err := p.Commit()
 	if err != nil {
-		return 0, nil, err
+		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: finish the copy at %d: %w", pid, h.Index, err)
 	}
-	if len(data) > limit {
-		return 0, nil, fmt.Errorf("%w: partition %d is %d bytes, over %d", raftx.ErrSnapshotTooLarge, pid, len(data), limit)
-	}
-	return index, data, nil
+	committed = true
+	return d, nil
 }
 
 // CheckSnapshot reports whether InstallSnapshot would accept data for pid,
-// without changing anything: it decodes the payload and checks its
-// partition and store mode. raftx calls it before persisting a received
+// without changing anything. raftx calls it before persisting a received
 // snapshot (GroupConfig.CheckSnapshot), so one this replica can never
 // install stops only its group instead of failing every restart.
+//
+// For a copy that is its descriptor, the staged file it names and that
+// file's header: partition, store mode and index. The rows are checked as
+// they are installed; the file's checksum was verified when it was staged.
+// Old-format bytes, a whole dump, are decoded and checked in full as they
+// always were.
 func (n *Node) CheckSnapshot(pid uint32, data []byte) error {
-	_, _, _, err := n.checkSnapshot(pid, data)
-	return err
+	if !snapfile.IsDescriptor(data) {
+		_, _, _, err := n.checkSnapshot(pid, data)
+		return err
+	}
+	d, err := n.checkDescriptor(pid, data)
+	if err != nil {
+		return err
+	}
+	f, _, err := n.openStaged(pid, d)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
-// checkSnapshot decodes and checks a snapshot payload: the rows to install,
-// the sender's L and, on a managed store, the newest version it carries.
+// checkDescriptor decodes a copy's descriptor and checks it names pid and
+// this replica's store mode.
+func (n *Node) checkDescriptor(pid uint32, data []byte) (snapfile.Descriptor, error) {
+	d, err := snapfile.ParseDescriptor(data)
+	if err != nil {
+		return d, fmt.Errorf("cluster: partition %d: %w", pid, err)
+	}
+	if d.Partition != pid {
+		return d, fmt.Errorf("cluster: copy of partition %d installed into partition %d", d.Partition, pid)
+	}
+	return d, n.checkCopyMode(pid, d.Managed)
+}
+
+// checkCopyMode refuses a copy from a replica in the other store mode.
+func (n *Node) checkCopyMode(pid uint32, managed bool) error {
+	if managed == n.data.Managed() {
+		return nil
+	}
+	return fmt.Errorf("%w: partition %d: this replica is %s and the copy is from a %s replica",
+		ErrModeMismatch, pid, storeModeName(n.data.Managed()), storeModeName(managed))
+}
+
+func storeModeName(managed bool) string {
+	if managed {
+		return "managed"
+	}
+	return "unmanaged"
+}
+
+// openStaged opens the staged file of copy d and checks its header against
+// the descriptor. The caller closes the file.
+func (n *Node) openStaged(pid uint32, d snapfile.Descriptor) (*os.File, *snapfile.Reader, error) {
+	path, ok := n.snaps.Staged(d)
+	if !ok {
+		return nil, nil, fmt.Errorf("cluster: partition %d: copy %s is not staged here", pid, d.ID())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster: partition %d: open copy %s: %w", pid, d.ID(), err)
+	}
+	r, h, err := snapfile.NewReader(bufio.NewReaderSize(f, 1<<20))
+	if err == nil && (h.Partition != d.Partition || h.Index != d.Index || h.Term != d.Term) {
+		err = fmt.Errorf("its header is for partition %d at %d (term %d)", h.Partition, h.Index, h.Term)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("cluster: partition %d: copy %s: %w", pid, d.ID(), err)
+	}
+	if err := n.checkCopyMode(pid, h.Managed); err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, r, nil
+}
+
+// checkSnapshot decodes and checks an old-format snapshot payload, one
+// whole dump: the rows to install, the sender's L and, on a managed store,
+// the newest version it carries.
 func (n *Node) checkSnapshot(pid uint32, data []byte) (ops []kv.Op, newest, top uint64, err error) {
 	var wb rpc.WriteBatch
 	if err := proto.Unmarshal(data, &wb); err != nil {
 		return nil, 0, 0, fmt.Errorf("cluster: partition %d: undecodable snapshot: %w", pid, err)
 	}
+	ops, newest, top, _, err = n.checkRows(pid, &wb, false)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	// On a managed store a dump with no versions at all is an unmanaged
+	// sender's. (A copy file says its mode in its header instead.)
+	if n.data.Managed() && top == 0 {
+		return nil, 0, 0, fmt.Errorf("%w: partition %d: this replica is managed and the snapshot carries "+
+			"no versions (an unmanaged sender)", ErrModeMismatch, pid)
+	}
+	return ops, newest, top, nil
+}
+
+// checkRows checks one batch of a copy or a whole old-format dump: its
+// partition, and that every row has a version on a managed store and none
+// on an unmanaged one. It returns the rows, the sender's L when the batch
+// carries its applied state (haveL), and the newest version among the rows.
+// haveApplied says an earlier batch already carried the applied state.
+func (n *Node) checkRows(pid uint32, wb *rpc.WriteBatch, haveApplied bool) (ops []kv.Op, newest, top uint64, haveL bool, err error) {
 	if wb.GetPid() != pid {
-		return nil, 0, 0, fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
+		return nil, 0, 0, false, fmt.Errorf("cluster: snapshot for partition %d installed into partition %d",
 			wb.GetPid(), pid)
 	}
-	ops = make([]kv.Op, 0, len(wb.GetOps())+1)
+	managed := n.data.Managed()
+	ops = make([]kv.Op, 0, len(wb.GetOps()))
 	// The sender's L rides in its applied state, newest version first.
 	// Installing it is what keeps the ordering rule a replicated fact: a
 	// replica caught up by snapshot must refuse exactly the commands its
 	// peers refuse, so it must hold the L they hold. A legacy 8-byte value
 	// carries none, and reads as zero on every replica alike.
-	haveApplied := false
 	want := kv.AppliedIndexKey(pid)
 	for _, op := range wb.GetOps() {
-		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: op.GetVersion()})
-		if !haveApplied && !op.GetDel() && bytes.Equal(op.GetKey(), want) {
-			haveApplied = true
+		v := op.GetVersion()
+		switch {
+		case managed && v == 0:
+			return nil, 0, 0, false, fmt.Errorf("%w: partition %d: this replica is managed and the snapshot "+
+				"carries a row with no version (an unmanaged sender)", ErrModeMismatch, pid)
+		case !managed && v != 0:
+			return nil, 0, 0, false, fmt.Errorf("%w: partition %d: this replica is unmanaged and the snapshot carries "+
+				"versioned rows (a managed sender)", ErrModeMismatch, pid)
+		}
+		ops = append(ops, kv.Op{Key: op.GetKey(), Val: op.GetVal(), Delete: op.GetDel(), Version: v})
+		top = max(top, v)
+		if !haveApplied && !haveL && !op.GetDel() && bytes.Equal(op.GetKey(), want) {
 			// Refused, not defaulted to zero: a replica installing L=0
 			// would accept commands its peers reject, and diverge.
 			_, l, err := decodeAppliedState(pid, op.GetVal())
 			if err != nil {
-				return nil, 0, 0, fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
+				return nil, 0, 0, false, fmt.Errorf("cluster: partition %d: snapshot: %w", pid, err)
 			}
-			newest = l
+			newest, haveL = l, true
 		}
 	}
-	// On a managed store the explicit index goes at the newest version any
-	// row in the dump carries: above everything installed, so a read at
-	// latest finds it, and no newer than the sender's own state.
-	if n.data.Managed() {
-		for _, op := range ops {
-			if op.Version > top {
-				top = op.Version
-			}
-		}
-		if top == 0 {
-			return nil, 0, 0, fmt.Errorf("%w: partition %d: this replica is managed and the snapshot carries "+
-				"no versions (an unmanaged sender)", ErrModeMismatch, pid)
-		}
-	} else if hasVersioned(ops) {
-		return nil, 0, 0, fmt.Errorf("%w: partition %d: this replica is unmanaged and the snapshot carries "+
-			"versioned rows (a managed sender)", ErrModeMismatch, pid)
-	}
-	return ops, newest, top, nil
+	return ops, newest, top, haveL, nil
 }
 
-// installRows writes a snapshot's rows. A variable so that a test can kill
-// an install part way.
+// installRows writes a batch of a snapshot's rows. A variable so that a
+// test can kill an install part way.
 var installRows = (*kv.Store).ApplyVersionedOps
 
-// InstallSnapshot replaces a partition's data with a snapshot's.
+// InstallSnapshot replaces a partition's data with a copy's: data is the
+// copy's descriptor, and the copy is the file staged for it here. Old-format
+// bytes, a whole dump, go to installLegacy.
 //
 // The rows are more than one Badger commit can hold, so a kill can land in
 // the middle of them, and what makes that harmless is that a torn install
 // never looks finished:
 //
-//   - The applied state is written LAST, in a commit of its own. The dump
+//   - The applied state is written LAST, in a commit of its own. The copy
 //     carries the sender's, as a row like any other, and it is left out
 //     here: landing among the first rows it would say "applied through
 //     N" over a fraction of N's rows, for good -- nothing would ever be
@@ -171,48 +376,115 @@ var installRows = (*kv.Store).ApplyVersionedOps
 //     partition born of a split is found at the next start, and its seal,
 //     by which a merged-away one is found and dropped: a torn copy of
 //     either is wrong. See recoverInstalls.
+//   - The staged file is removed only once the marker is cleared and the
+//     data store is synced, so a torn install is redone from it at the
+//     next start: raftx persisted the snapshot before installing it, and
+//     installs it again when the partition's data is behind it.
 //
 // It DROPS the prefix first. Merging would leave behind whatever this node
-// holds that the snapshot does not — state from a history it is abandoning,
-// which is precisely what a snapshot install exists to discard.
+// holds that the copy does not -- state from a history it is abandoning,
+// which is precisely what a snapshot install exists to discard. Before the
+// drop the descriptor and the file's header are checked: partition, store
+// mode and index. Each batch is then decoded, checked and written in its
+// own store write, so memory holds one batch, whatever the partition's
+// size.
 func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
-	ops, newest, top, err := n.checkSnapshot(pid, data)
+	if !snapfile.IsDescriptor(data) {
+		return n.installLegacy(pid, index, data)
+	}
+	d, err := n.checkDescriptor(pid, data)
 	if err != nil {
 		return err
 	}
-	// Dropped only once the payload has been read and checked in full, so
-	// every refusal above leaves this replica's state as it was.
+	if d.Index != index {
+		return fmt.Errorf("cluster: partition %d: copy %s installed at index %d", pid, d.ID(), index)
+	}
+	f, r, err := n.openStaged(pid, d)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
 	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
 		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
 	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
 	}
+	var (
+		newest, top uint64
+		haveApplied bool
+		applied     = kv.AppliedIndexKey(pid)
+	)
+	for {
+		b, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("cluster: partition %d: read copy %s: %w", pid, d.ID(), err)
+		}
+		var wb rpc.WriteBatch
+		if err := proto.Unmarshal(b, &wb); err != nil {
+			return fmt.Errorf("cluster: partition %d: undecodable batch in copy %s: %w", pid, d.ID(), err)
+		}
+		ops, l, t, haveL, err := n.checkRows(pid, &wb, haveApplied)
+		if err != nil {
+			return err
+		}
+		if haveL {
+			newest, haveApplied = l, true
+		}
+		top = max(top, t)
+		// The rows, each at the version it had on the sender, so this
+		// replica's history matches its peers' -- without the sender's
+		// applied state.
+		rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
+		if err := installRows(n.data, rows); err != nil {
+			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
+		}
+	}
+	if err := n.finishInstall(pid, index, newest, top); err != nil {
+		return err
+	}
+	// Only now: until the marker was cleared and the store synced, a
+	// crash left an install to redo from this file.
+	n.snaps.Remove(d)
+	return nil
+}
+
+// finishInstall completes an install whose rows have all landed: the lock
+// index, the applied state, the marker, a sync, and L.
+func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 	managed := n.data.Managed()
 	if !managed {
 		newest, top = 0, index // listeners hear of an unmanaged install by its index
-	}
-	// The rows, each at the version it had on the sender, so this replica's
-	// history matches its peers' -- without the sender's applied state.
-	applied := kv.AppliedIndexKey(pid)
-	rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
-	if err := installRows(n.data, rows); err != nil {
-		return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 	}
 	// The installed locks hold L back, so they are indexed before L is set.
 	if err := n.rebuildLocks(pid); err != nil {
 		return err
 	}
-	// Now it is complete, and says so.
+	// Now it is complete, and says so. On a managed store the applied
+	// state goes at the newest version any row carries: above everything
+	// installed, so a read at latest finds it, and no newer than the
+	// sender's own state. A copy of a partition with no rows yet has no
+	// version to take, and the applied state, which must have one, takes
+	// the lowest.
 	idx := appliedOp(pid, index, newest)
 	if managed {
-		idx.Version = top
+		idx.Version = max(top, 1)
 	}
 	if err := n.data.ApplyVersionedOps([]kv.Op{idx}); err != nil {
 		return fmt.Errorf("cluster: partition %d: install: record applied: %w", pid, err)
 	}
 	if err := n.data.SetAuto(kv.InstallingKey(pid), nil); err != nil {
 		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
+	}
+	// Durable before the caller lets go of what it installed from: the
+	// data store runs without fsync, and the staged file, or an old raftdb
+	// record's dump, is the only other copy.
+	if err := n.data.Sync(); err != nil {
+		return fmt.Errorf("cluster: partition %d: install: sync: %w", pid, err)
 	}
 	if managed {
 		// Set, not merely forgotten, once the rows are in: the install runs
@@ -225,11 +497,38 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	return n.installed(pid, top)
 }
 
+// installLegacy installs an old-format snapshot, a whole dump held in
+// memory, as every snapshot was installed before copies were files. raftx
+// uses it once, at startup, for a raftdb record written by an older
+// release, which is at most 32 MiB; it then empties the record. So the
+// install is synced before it returns: the record is the only other copy.
+func (n *Node) installLegacy(pid uint32, index uint64, data []byte) error {
+	ops, newest, top, err := n.checkSnapshot(pid, data)
+	if err != nil {
+		return err
+	}
+	// Dropped only once the payload has been read and checked in full, so
+	// every refusal above leaves this replica's state as it was.
+	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
+		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	}
+	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
+		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
+	}
+	applied := kv.AppliedIndexKey(pid)
+	rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
+	if err := installRows(n.data, rows); err != nil {
+		return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
+	}
+	return n.finishInstall(pid, index, newest, top)
+}
+
 // recoverInstalls finds the partitions whose snapshot install a kill cut
 // off, drops what was installed of each, and returns them: they are hosted
 // here, whatever their rows say. raftx persists a snapshot before
 // installing it, so starting such a partition's group with nothing applied
-// installs it again. Run at open, before anything reads the rows.
+// installs it again, from the staged file, which is kept until the install
+// finishes. Run at open, before anything reads the rows.
 func (n *Node) recoverInstalls() ([]uint32, error) {
 	var torn []uint32
 	if err := n.data.ViewAt(0, func(x *kv.Txn) error {
@@ -250,6 +549,17 @@ func (n *Node) recoverInstalls() ([]uint32, error) {
 	return torn, nil
 }
 
+// installing reports whether an install of pid is under way or was cut off.
+func (n *Node) installing(pid uint32) bool {
+	var set bool
+	_ = n.data.ViewAt(0, func(x *kv.Txn) error {
+		v, err := x.Get(kv.InstallingKey(pid))
+		set = err == nil && len(v) > 0
+		return nil
+	})
+	return set
+}
+
 // installed finishes an install: the partition's catalog rows were replaced
 // under the shared handle, which must re-read them, and listeners are told.
 func (n *Node) installed(pid uint32, ts uint64) error {
@@ -258,4 +568,80 @@ func (n *Node) installed(pid uint32, ts uint64) error {
 	}
 	n.notifyInstalled(pid, ts)
 	return nil
+}
+
+// keepCopy is the sweep's verdict on a staged or partly received copy: it
+// stays while it can still be installed here -- its partition is hosted, or
+// has an install under way, and the copy is not behind the partition's log.
+// A copy behind the log is superseded, by a newer one or by the log itself,
+// and would never be installed.
+func (n *Node) keepCopy(d snapfile.Descriptor) bool {
+	n.mu.RLock()
+	_, hosted := n.groups[d.Partition]
+	n.mu.RUnlock()
+	if !hosted && !n.installing(d.Partition) {
+		return false
+	}
+	st, err := n.raft.Storage(uint64(d.Partition))
+	if err != nil {
+		return true // kept when it cannot be judged
+	}
+	first, err := st.FirstIndex()
+	if err != nil {
+		return true
+	}
+	return d.Index+1 >= first
+}
+
+// sweepCopies deletes the copy files that are no longer of use: finished
+// copies nobody has opened for a while, and staged ones keepCopy rejects.
+func (n *Node) sweepCopies(now time.Time) {
+	n.snaps.Sweep(now, n.keepCopy)
+}
+
+// nodeSnapshotFiles is the transfer stream's view of the node's copy
+// directory: the finished copies it sends and the copies it receives.
+type nodeSnapshotFiles struct{ n *Node }
+
+var _ rpc.SnapshotFiles = nodeSnapshotFiles{}
+
+// checkGroup refuses a copy that does not belong to the group it is sent
+// for, or comes from a replica in the other store mode: refused before a
+// byte of it is sent, rather than after it has filled the disk.
+func (f nodeSnapshotFiles) checkGroup(group uint64, d snapfile.Descriptor) error {
+	if uint64(d.Partition) != group {
+		return fmt.Errorf("cluster: copy %s is not group %d's", d.ID(), group)
+	}
+	return f.n.checkCopyMode(d.Partition, d.Managed)
+}
+
+func (f nodeSnapshotFiles) Open(group uint64, d snapfile.Descriptor) (io.ReaderAt, func(), error) {
+	if uint64(d.Partition) != group {
+		return nil, nil, fmt.Errorf("cluster: copy %s is not group %d's", d.ID(), group)
+	}
+	r, release, err := f.n.snaps.Open(d)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, release, nil
+}
+
+func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.SnapshotStage, error) {
+	if err := f.checkGroup(group, d); err != nil {
+		return nil, err
+	}
+	st, err := f.n.snaps.Stage(d)
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func (f nodeSnapshotFiles) FreeBytes() (uint64, error) { return snapfile.FreeBytes(f.n.snapDir) }
+
+func (f nodeSnapshotFiles) Held(group uint64, d snapfile.Descriptor) (int64, error) {
+	if err := f.checkGroup(group, d); err != nil {
+		return 0, err
+	}
+	return f.n.snaps.Held(d)
 }

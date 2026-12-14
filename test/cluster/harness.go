@@ -61,7 +61,6 @@ type startOptions struct {
 	// snapshotEntries and gcInterval: see WithProductionSnapshots and
 	// WithGCInterval.
 	snapshotEntries uint64
-	maxSnapshot     int
 	gcInterval      time.Duration
 	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
 	ringBytes map[uint64]int
@@ -137,16 +136,13 @@ func WithDonorRetention(d time.Duration) Option {
 	return func(o *startOptions) { o.donorRetention = d }
 }
 
-// WithProductionSnapshots takes raft snapshots as often as production does,
-// instead of every 64 entries: a test of what the log keeps must not have
-// a snapshot covering it at every turn.
+// WithProductionSnapshots keeps and truncates the raft log as production
+// does -- 1024 entries kept, a lagging follower held for 5 minutes --
+// instead of keeping 8 entries and holding for none, which sends a
+// follower a copy as soon as it falls a little behind: a test of what the
+// log keeps must not have a copy covering it at every turn.
 func WithProductionSnapshots() Option {
 	return func(o *startOptions) { o.snapshotEntries = 0 }
-}
-
-// WithMaxSnapshotBytes caps snapshots (cluster.Config.MaxSnapshotBytes).
-func WithMaxSnapshotBytes(n int) Option {
-	return func(o *startOptions) { o.maxSnapshot = n }
 }
 
 // WithGCInterval sets how often the Raft log is truncated
@@ -262,11 +258,22 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// leader resign, and the resulting election churn can stop
 			// progress entirely. That is what failed PR #5's CI — a test
 			// that kills a FOLLOWER saw the leader step down anyway.
-			TickMS:           100,
-			SnapshotEntries:  o.snapshotEntries,
-			MaxSnapshotBytes: o.maxSnapshot,
-			GCInterval:       o.gcInterval,
-			ManagedStore:     cluster.StoreMode(o.managed),
+			TickMS:       100,
+			GCInterval:   o.gcInterval,
+			ManagedStore: cluster.StoreMode(o.managed),
+		}
+		if o.snapshotEntries != 0 {
+			// Copies as often as the old periodic snapshots: a log kept
+			// to an eighth of snapshotEntries, truncated every 50 ms, and
+			// a follower that stops answering not held for, so a test
+			// sees a follower caught up by a copy in seconds.
+			cfg := c.cfgs[id]
+			cfg.LogKeepEntries = o.snapshotEntries / 8
+			if o.gcInterval == 0 {
+				cfg.LogGCInterval = 50 * time.Millisecond
+			}
+			cfg.HoldLaggingFor = time.Second
+			c.cfgs[id] = cfg
 		}
 		if o.services != nil {
 			cfg := c.cfgs[id]
