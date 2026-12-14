@@ -235,6 +235,19 @@ func (n *Node) writeCopy(ctx context.Context, scan *kv.VersionScan, h snapfile.H
 		if err != nil {
 			return err
 		}
+		// Checked again at every batch: the estimate can be far short of
+		// the copy, and the disk is the data store's too, which fails
+		// every write on the node if it fills. The build gives up while
+		// the margin is still free; the deferred Abort removes the file.
+		free, err := freeBytes(n.snapDir)
+		if err != nil {
+			return fmt.Errorf("read free space: %w", err)
+		}
+		if margin := snapfile.Margin(size); free < margin+uint64(len(data)) {
+			return fmt.Errorf("%d bytes free in %s, and the next batch of %d would leave less than "+
+				"the %d to keep free: the copy is larger than its estimate of %d", free, n.snapDir,
+				len(data), margin, size)
+		}
 		if err := p.Writer().WriteBatch(data); err != nil {
 			return err
 		}

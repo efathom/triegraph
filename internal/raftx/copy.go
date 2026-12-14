@@ -45,6 +45,10 @@ var ErrCopyNotYet = errors.New("raftx: the state machine cannot be copied yet")
 // again.
 const copyNotYetWait = 100 * time.Millisecond
 
+// copyNotYetLogEvery is how often a group logs that its copy is not ready
+// yet, while it is not.
+const copyNotYetLogEvery = time.Minute
+
 // copyRetryMin and copyRetryMax bound the wait after a failed build before
 // the next: a build that fails at once, for want of disk space say, is not
 // retried on every heartbeat.
@@ -90,6 +94,8 @@ type copies struct {
 	ready *readyCopy
 	// want says raft asked for a snapshot that no ready copy could answer.
 	want bool
+	// notYetLogged is when an ErrCopyNotYet refusal was last logged.
+	notYetLogged time.Time
 	// attempts are the copies sent to each follower, by follower: the
 	// newest copy each was sent, kept after its time is up so that a resend
 	// of the same copy does not pin again.
@@ -227,6 +233,14 @@ func (g *Group) maybeOpenCopy() {
 		// again whether or not raft asks in the meantime.
 		c.want = true
 		c.retryAt = now.Add(copyNotYetWait)
+		// Logged, but at most once a minute: it is retried ten times a
+		// second, and a copy waiting on it must be visible without the
+		// log filling with it.
+		if now.Sub(c.notYetLogged) >= copyNotYetLogEvery {
+			c.notYetLogged = now
+			log.Printf("raftx: partition %d: a follower needs a copy at %d, and none can be built yet: %v; "+
+				"asking again every %v", g.cfg.PartitionID, index, err, copyNotYetWait)
+		}
 		return
 	}
 	if err != nil {

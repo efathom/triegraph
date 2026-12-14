@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -615,6 +616,42 @@ func TestACopyIsRefusedUpFrontWhenTheDiskIsShort(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Errorf("a refused copy left %v", left)
+	}
+}
+
+// The estimate the up-front check uses can be far short of the copy, and
+// the copy shares its disk with the data store, which fails every write on
+// the node if the disk fills. So the build checks again at every batch,
+// and gives up while the margin is still there, leaving nothing behind.
+func TestACopyIsAbandonedWhenTheDiskRunsShortPartWay(t *testing.T) {
+	n := singleNode(t)
+	writeHistory(t, n)
+	smallBatches(t, 64) // a batch or two per row
+	real := freeBytes
+	t.Cleanup(func() { freeBytes = real })
+	var calls atomic.Int64
+	freeBytes = func(string) (uint64, error) {
+		if calls.Add(1) <= 2 {
+			return 1 << 40, nil // the up-front check and the first batch
+		}
+		return 1 << 20, nil // under any margin
+	}
+	b, err := n.OpenSnapshot(1, n.appliedIndex(1), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desc, err := b.Write(context.Background()); err == nil || !strings.Contains(err.Error(), "free") {
+		t.Errorf("Write with the disk running short = %d bytes, %v; want a refusal naming free space", len(desc), err)
+	}
+	if calls.Load() < 3 {
+		t.Errorf("free space was read %d times; the build never checked it after the first batch", calls.Load())
+	}
+	left, err := filepath.Glob(filepath.Join(n.snapDir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("an abandoned copy left %v", left)
 	}
 }
 
