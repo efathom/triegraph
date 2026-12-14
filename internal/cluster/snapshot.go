@@ -125,7 +125,7 @@ func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (sna
 	if err != nil {
 		return snapfile.Descriptor{}, err
 	}
-	free, err := snapfile.FreeBytes(n.snapDir)
+	free, err := freeBytes(n.snapDir)
 	if err != nil {
 		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: read free space for a copy: %w", pid, err)
 	}
@@ -182,11 +182,13 @@ func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, h snapfile.Header) (sna
 		// What the op adds to the encoded batch, exactly.
 		one.Key, one.Val, one.Del, one.Version = op.Key, op.Val, op.Delete, op.Version
 		size := protowire.SizeBytes(proto.Size(&one)) + 1
-		if size > limit {
+		// A row larger than a batch's target goes in a batch of its own;
+		// one larger than any batch cannot have come through a raft entry.
+		if size > snapfile.MaxBatchBytes-batchOverhead {
 			return fmt.Errorf("cluster: partition %d: row %x is %d bytes, over a copy batch's %d",
-				pid, op.Key, size, limit)
+				pid, op.Key, size, snapfile.MaxBatchBytes-batchOverhead)
 		}
-		if used+size > limit {
+		if len(ops) > 0 && used+size > limit {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -353,6 +355,10 @@ func (n *Node) checkRows(pid uint32, wb *rpc.WriteBatch, haveApplied bool) (ops 
 	}
 	return ops, newest, top, haveL, nil
 }
+
+// freeBytes reports the space left where copies are written. A variable
+// so that a test can make the disk look full.
+var freeBytes = snapfile.FreeBytes
 
 // installRows writes a batch of a snapshot's rows. A variable so that a
 // test can kill an install part way.
@@ -637,7 +643,7 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 	return st, nil
 }
 
-func (f nodeSnapshotFiles) FreeBytes() (uint64, error) { return snapfile.FreeBytes(f.n.snapDir) }
+func (f nodeSnapshotFiles) FreeBytes() (uint64, error) { return freeBytes(f.n.snapDir) }
 
 func (f nodeSnapshotFiles) Held(group uint64, d snapfile.Descriptor) (int64, error) {
 	if err := f.checkGroup(group, d); err != nil {

@@ -1,8 +1,11 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -264,7 +267,8 @@ func replayNode(t *testing.T) *Node {
 }
 
 // logEntries returns pid's committed entries in (from, to] that carry a
-// command, as the apply loop is handed them.
+// command, holding the command as the apply loop is handed it: without
+// raftx's proposal header.
 func logEntries(t *testing.T, n *Node, pid uint32, from, to uint64) []*raftpb.Entry {
 	t.Helper()
 	st, err := n.raft.Storage(uint64(pid))
@@ -277,9 +281,14 @@ func logEntries(t *testing.T, n *Node, pid uint32, from, to uint64) []*raftpb.En
 	}
 	var out []*raftpb.Entry
 	for _, e := range es {
-		if e.GetType() == raftpb.EntryNormal && len(e.GetData()) > 0 {
-			out = append(out, e)
+		if e.GetType() != raftpb.EntryNormal || len(e.GetData()) == 0 {
+			continue
 		}
+		cmd, err := raftx.EntryPayload(e.GetData())
+		if err != nil {
+			t.Fatalf("entry %d: %v", e.GetIndex(), err)
+		}
+		out = append(out, &raftpb.Entry{Index: e.Index, Term: e.Term, Data: cmd})
 	}
 	return out
 }
@@ -291,11 +300,9 @@ func logEntries(t *testing.T, n *Node, pid uint32, from, to uint64) []*raftpb.En
 // since raft applies those entries again after installing it.
 func checkReplay(t *testing.T, src *Node, from uint64) {
 	t.Helper()
-	g, err := src.group(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := g.AppliedIndex()
+	// The state machine's own index: the group's may not have caught up
+	// with the last entry the state machine landed.
+	m := src.appliedIndex(1)
 	entries := logEntries(t, src, 1, from, m)
 	if len(entries) == 0 {
 		t.Fatalf("no commands in (%d, %d] to replay", from, m)
@@ -311,7 +318,58 @@ func checkReplay(t *testing.T, src *Node, from uint64) {
 			t.Fatalf("replaying entry %d: %v", e.GetIndex(), err)
 		}
 	}
+	// A replayed entry is stale over the copy (its timestamp is at or below
+	// the copy's L), and a stale entry records nothing, not even its index
+	// (requireFresh): the applied index may stay at the label. Everything
+	// else is the source's.
+	sameStateButAppliedIndex(t, dst, src, 1)
+	if got := dst.appliedIndex(1); got < from {
+		t.Errorf("applied index after the replay = %d, below the copy's label %d", got, from)
+	}
+
+	// The next fresh command records its index as on the source, and then
+	// the two are alike in full.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := src.Write(ctx, 1, func(x *kv.Txn) error {
+		return x.Set(kv.DataKey(1, []byte("after the replay"), 1), []byte("fresh"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := logEntries(t, src, 1, m, src.appliedIndex(1))
+	if len(next) == 0 {
+		t.Fatal("the fresh write is not in the log")
+	}
+	for _, e := range next {
+		if err := dst.apply(1, e.GetIndex(), e.GetData()); err != nil && !raftx.IsRejection(err) {
+			t.Fatalf("applying entry %d: %v", e.GetIndex(), err)
+		}
+	}
+	if got, want := dst.appliedIndex(1), next[len(next)-1].GetIndex(); got != want {
+		t.Errorf("applied index after the fresh write = %d, want %d", got, want)
+	}
 	sameState(t, dst, src, 1)
+}
+
+// sameStateButAppliedIndex is sameState with the applied state's index
+// left out: its L, and every other row and version, must match.
+func sameStateButAppliedIndex(t *testing.T, got, want *Node, pid uint32) {
+	t.Helper()
+	applied := string(kv.AppliedIndexKey(pid))
+	g, w := dumpPartition(t, got, pid), dumpPartition(t, want, pid)
+	_, gl, gerr := decodeAppliedState(pid, g[applied])
+	_, wl, werr := decodeAppliedState(pid, w[applied])
+	if gerr != nil || werr != nil || gl != wl {
+		t.Errorf("L = %d (%v), want %d (%v)", gl, gerr, wl, werr)
+	}
+	delete(g, applied)
+	delete(w, applied)
+	if !maps.EqualFunc(g, w, bytes.Equal) {
+		t.Errorf("partition %d rows differ: %d keys, want %d", pid, len(g), len(w))
+	}
+	if gv, wv := dumpVersions(t, got, pid), dumpVersions(t, want, pid); !slices.Equal(gv, wv) {
+		t.Errorf("partition %d versions differ:\n got %d: %v\nwant %d: %v", pid, len(gv), gv, len(wv), wv)
+	}
 }
 
 // Every command kind, replayed over a copy newer than its label, leaves

@@ -80,13 +80,37 @@ func TestARoundTripKeepsEveryBatch(t *testing.T) {
 	}
 }
 
-func TestAWriterRefusesAnOversizeBatch(t *testing.T) {
+// BatchBytes is what a writer aims for, not a cap: a batch holding one row
+// larger than it is written and read back whole, up to MaxBatchBytes.
+func TestABatchOverBatchBytesRoundTripsUpToTheCap(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte{7}, BatchBytes+1)
+	if err := w.WriteBatch(big); err != nil {
+		t.Fatalf("a batch of %d bytes, under the %d cap: %v", len(big), MaxBatchBytes, err)
+	}
+	if _, _, err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, _, err := NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Next(); err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("read back %d bytes, %v; want the %d written", len(got), err, len(big))
+	}
+}
+
+func TestAWriterRefusesABatchOverTheCap(t *testing.T) {
 	w, err := NewWriter(io.Discard, Header{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.WriteBatch(make([]byte, BatchBytes+1)); err == nil {
-		t.Fatal("an oversize batch was accepted")
+	if err := w.WriteBatch(make([]byte, MaxBatchBytes+1)); err == nil {
+		t.Fatal("a batch over MaxBatchBytes was accepted")
 	}
 }
 

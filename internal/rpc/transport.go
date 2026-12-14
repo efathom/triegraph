@@ -227,6 +227,8 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 			t.startTransfer(from, to, b, d)
 			continue
 		}
+		// Anything else, a MsgSnap with its data in line among them, goes
+		// on the raft stream. Only PD's group sends such a MsgSnap.
 		item.gm = &GroupMessage{Group: from.group, Msg: b}
 		select {
 		case q <- item:
@@ -313,9 +315,10 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 		items := []*queued{first}
 		// Drain whatever else is already waiting. Non-blocking: this is a
 		// coalescing pass, not a wait for more work. A snapshot carried in
-		// line -- PD's, a dump of its whole state; a partition's goes on its
-		// own stream -- goes in a batch of its own: it may be large, and
-		// one beside it could push the frame over the cap.
+		// line goes in a batch of its own: it may be large, and one beside
+		// it could push the frame over the cap. Only PD's group sends one,
+		// a dump of its whole in-memory state; this path is live for PD,
+		// while a partition's copy goes on its own stream (startTransfer).
 	drain:
 		for !first.snap && len(items) < t.opts.BatchMax {
 			select {

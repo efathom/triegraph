@@ -36,6 +36,11 @@ type ApplyFunc func(index uint64, data []byte) error
 
 // SnapshotFunc asks the state machine for a dump of itself.
 //
+// PD's group is what uses it: its state machine lives in memory and is
+// small, so it is dumped whole, recorded in the log store and sent in line
+// (GroupConfig.Snapshot). Partitions build copies on demand instead
+// (GroupConfig.OpenSnapshot). This path is live for PD, not left over.
+//
 // It returns the index the dump corresponds to rather than taking one,
 // because only the state machine knows how far it has actually persisted —
 // the Raft store's applied index can be ahead of the data (see
@@ -84,8 +89,8 @@ type GroupConfig struct {
 
 	// Snapshot and Install are the state machine's half of snapshotting,
 	// for a state machine small enough to dump whole in memory every
-	// SnapshotEntries (PD's). A partition copies itself on demand instead;
-	// see OpenSnapshot. Neither set disables snapshots, and the log then
+	// SnapshotEntries. PD's group depends on it: keep it while PD does. A
+	// partition copies itself on demand instead; see OpenSnapshot. Neither set disables snapshots, and the log then
 	// grows without bound once a follower falls behind — which is a
 	// legitimate choice for a single-voter group that can never have one.
 	Snapshot SnapshotFunc
@@ -1054,8 +1059,9 @@ func (g *Group) drainReady() error {
 // cut a slow group's without one -- gets a snapshot at once. Until it has
 // one, a follower behind the truncation is stuck.
 //
-// A group that builds copies on demand (OpenSnapshot) takes none: its log
-// is truncated as it applies, and a follower behind it is sent a copy.
+// It is PD's path (GroupConfig.Snapshot). A group that builds copies on
+// demand (OpenSnapshot) takes none: its log is truncated as it applies,
+// and a follower behind it is sent a copy.
 func (g *Group) maybeSnapshot() error {
 	if g.cfg.Snapshot == nil || g.cfg.OpenSnapshot != nil {
 		return nil

@@ -106,8 +106,8 @@ func (w *Writer) WriteBatch(b []byte) error {
 	if w.closed {
 		return errors.New("snapfile: write after close")
 	}
-	if len(b) > BatchBytes {
-		return fmt.Errorf("snapfile: batch is %d bytes, over %d", len(b), BatchBytes)
+	if len(b) > MaxBatchBytes {
+		return fmt.Errorf("snapfile: batch is %d bytes, over %d", len(b), MaxBatchBytes)
 	}
 	var frame [8]byte
 	binary.LittleEndian.PutUint32(frame[:], uint32(len(b)))
@@ -221,7 +221,7 @@ func (r *Reader) Next() ([]byte, error) {
 	if n == trailerSentinel {
 		return nil, r.finish(before, sum)
 	}
-	if int64(n) > int64(BatchBytes) {
+	if n > MaxBatchBytes {
 		return nil, fmt.Errorf("snapfile: batch length %d is implausible", n)
 	}
 	var crcb [4]byte

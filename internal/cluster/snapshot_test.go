@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -561,5 +562,49 @@ func TestAnAbandonedCopyLeavesNoFile(t *testing.T) {
 	b.Abort() // after Write has returned: harmless
 	if left := files(); len(left) != 0 {
 		t.Errorf("an abandoned copy left %v", left)
+	}
+}
+
+// A row larger than a batch's target size is copied in a batch of its own:
+// a partition holding one would otherwise never be copied.
+func TestARowLargerThanABatchIsCopied(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	seedVertices(t, src, 1, 1)
+	big := bytes.Repeat([]byte{0xCD}, 6<<20)
+	if err := src.data.ApplyOps([]kv.Op{
+		{Key: kv.DataKey(1, []byte("small-before"), 1), Val: []byte("a")},
+		{Key: kv.DataKey(1, []byte("the-big-one"), 1), Val: big},
+		{Key: kv.DataKey(1, []byte("ubiquitous-after"), 1), Val: []byte("b")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idx, desc := copyInto(t, src, dst, 1)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatal(err)
+	}
+	sameState(t, dst, src, 1)
+}
+
+// A copy that would leave the disk short is refused before any file is
+// created: none is left behind, finished or half written.
+func TestACopyIsRefusedUpFrontWhenTheDiskIsShort(t *testing.T) {
+	n := singleNode(t)
+	writeHistory(t, n)
+	real := freeBytes
+	t.Cleanup(func() { freeBytes = real })
+	freeBytes = func(string) (uint64, error) { return 1 << 20, nil } // under any margin
+	b, err := n.OpenSnapshot(1, n.appliedIndex(1), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desc, err := b.Write(context.Background()); err == nil || !strings.Contains(err.Error(), "free") {
+		t.Errorf("Write with the disk short = %d bytes, %v; want a refusal naming free space", len(desc), err)
+	}
+	left, err := filepath.Glob(filepath.Join(n.snapDir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("a refused copy left %v", left)
 	}
 }

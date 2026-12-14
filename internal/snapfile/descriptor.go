@@ -11,10 +11,19 @@ import (
 // so that tests can shrink it; production code never writes to it.
 var ChunkBytes = 1 << 20
 
-// BatchBytes is the largest single batch a Writer accepts. It bounds the
-// memory a Reader needs for one Next call. It is a variable for the same
-// reason as ChunkBytes.
+// BatchBytes is the size a copy's writer aims each batch at, which bounds
+// the memory a copy takes on either side to about one batch. A batch holding
+// a single row larger than this is let through, up to MaxBatchBytes. It is
+// a variable for the same reason as ChunkBytes.
 var BatchBytes = 4 << 20
+
+// MaxBatchBytes is the largest single batch a Writer accepts and a Reader
+// reads, which bounds what a corrupt length can make a Reader allocate. It
+// matches rpc.MaxMessageBytes, the gRPC frame cap (spec 11.4), without
+// importing rpc: every row arrived through a raft entry inside one such
+// frame, so any row fits a batch of its own. Batches are cut into
+// ChunkBytes pieces on the wire, so a large one costs the transfer nothing.
+const MaxBatchBytes = 32 << 20
 
 // UnusedAfter is how long a copy may sit unopened before Sweep deletes it.
 // It is a variable for the same reason as ChunkBytes.
