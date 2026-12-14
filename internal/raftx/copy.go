@@ -2,6 +2,7 @@ package raftx
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"time"
@@ -32,6 +33,17 @@ type SnapshotBuild interface {
 	// must make it return promptly.
 	Abort()
 }
+
+// ErrCopyNotYet is OpenSnapshot's answer when the state machine cannot be
+// copied yet but soon will be. The group asks again after copyNotYetWait.
+// That is not a failed build, so it does not back the builds off; raft is
+// told the snapshot is temporarily unavailable meanwhile, as for any copy
+// still to come.
+var ErrCopyNotYet = errors.New("raftx: the state machine cannot be copied yet")
+
+// copyNotYetWait is how soon a copy refused with ErrCopyNotYet is opened
+// again.
+const copyNotYetWait = 100 * time.Millisecond
 
 // copyRetryMin and copyRetryMax bound the wait after a failed build before
 // the next: a build that fails at once, for want of disk space say, is not
@@ -208,6 +220,15 @@ func (g *Group) maybeOpenCopy() {
 	}
 	cs := cloneConfState(c.cs)
 	b, err := g.cfg.OpenSnapshot(index, term, cs)
+	if errors.Is(err, ErrCopyNotYet) {
+		// Asked again soon, and not a failure: the backoff is for builds
+		// that fail, and counting this as one would push the real build
+		// out by up to copyRetryMax. Still wanted, so that it is opened
+		// again whether or not raft asks in the meantime.
+		c.want = true
+		c.retryAt = now.Add(copyNotYetWait)
+		return
+	}
 	if err != nil {
 		g.copyFailed(now, "open a copy at %d: %v", index, err)
 		return

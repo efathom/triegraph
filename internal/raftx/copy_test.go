@@ -40,6 +40,10 @@ type copyRig struct {
 	// install, if set, runs at the start of each descriptor Install.
 	install func(index uint64)
 	aborts  atomic.Int64
+	// notYet is how many OpenSnapshot calls still refuse with ErrCopyNotYet.
+	notYet atomic.Int64
+	// refused records when each refusal happened.
+	refused []time.Time
 }
 
 func newCopyRig() *copyRig { return &copyRig{files: map[string]uint64{}} }
@@ -60,6 +64,12 @@ func (r *copyRig) open(i int) copyArgs {
 // when called, on the loop goroutine, which is the consistent read.
 func (r *copyRig) openSnapshot(sm *counterSM) func(uint64, uint64, *raftpb.ConfState) (SnapshotBuild, error) {
 	return func(index, term uint64, cs *raftpb.ConfState) (SnapshotBuild, error) {
+		if r.notYet.Add(-1) >= 0 {
+			r.mu.Lock()
+			r.refused = append(r.refused, time.Now())
+			r.mu.Unlock()
+			return nil, ErrCopyNotYet
+		}
 		sm.mu.Lock()
 		n := sm.n
 		sm.mu.Unlock()
@@ -860,5 +870,33 @@ func TestAnUnusedReadyCopyIsForgottenBeforeItsFileIsSwept(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A state machine not ready to be copied yet (ErrCopyNotYet) is asked again
+// shortly, and the refusals are not failures: they do not back the builds
+// off, so the copy is built as soon as it is ready rather than up to a
+// minute later.
+func TestACopyNotReadyYetIsAskedForAgainWithoutBackingOff(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	const refusals = 5
+	rig.notYet.Store(refusals)
+	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 64, hold: time.Second})
+	lag := otherThan(nodes, lead)
+	cutOffPastTheLog(t, net, nodes, lead, lag)
+	waitCaughtUp(t, nodes, lead, lag)
+	rig.mu.Lock()
+	refused := slices.Clone(rig.refused)
+	rig.mu.Unlock()
+	if len(refused) != refusals {
+		t.Fatalf("%d refusals seen, want %d", len(refused), refusals)
+	}
+	if n := rig.openCount(); n != 1 {
+		t.Fatalf("%d copies opened after the refusals, want 1", n)
+	}
+	// Backed off as failures, the fifth refusal would come 1+2+4+8 seconds
+	// after the first.
+	if took := rig.open(0).at.Sub(refused[0]); took > 3*copyRetryMin {
+		t.Fatalf("the copy was opened %v after the first refusal: the refusals backed the builds off", took)
 	}
 }

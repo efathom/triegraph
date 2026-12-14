@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/snapfile"
 )
 
@@ -238,7 +240,14 @@ func TestACopyOfAnEmptyPartitionInstalls(t *testing.T) {
 		t.Run(modeName(managed), func(t *testing.T) {
 			mode := func(c *Config) { c.ManagedStore = StoreMode(managed) }
 			src, dst := newNode(t, mode), newNode(t, mode)
-			idx, desc := buildCopy(t, src, 1, 2)
+			if managed {
+				// A managed partition is copied once it has an L, which an
+				// idle one gets from its first close.
+				if err := src.proposeClose(directCtx(t), 1, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			idx, desc := buildCopy(t, src, 1, 0)
 			stageCopy(t, src.snaps, dst.snaps, desc)
 			if err := dst.InstallSnapshot(1, idx, desc); err != nil {
 				t.Fatal(err)
@@ -606,5 +615,47 @@ func TestACopyIsRefusedUpFrontWhenTheDiskIsShort(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Errorf("a refused copy left %v", left)
+	}
+}
+
+// A managed partition with no L -- an applied state from before L, here
+// over a row -- has no timestamp to read a copy at that would keep out
+// the writes landing under it. It is not copied, but not as a failure:
+// raftx asks again soon. Its first close gives it an L, and then it is.
+func TestAPartitionWithNoLIsCopiedOnceItHasOne(t *testing.T) {
+	src := newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.CloseInterval = -1
+	})
+	legacy := binary.BigEndian.AppendUint64(nil, src.appliedIndex(1))
+	if err := src.data.ApplyOpsAt(1, []kv.Op{
+		{Key: kv.VertexStubKey(1, 9), Val: []byte("v")},
+		{Key: kv.AppliedIndexKey(1), Val: legacy},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cs := &raftpb.ConfState{Voters: []uint64{1}}
+	b, err := src.OpenSnapshot(1, src.appliedIndex(1), 1, cs)
+	if !errors.Is(err, raftx.ErrCopyNotYet) {
+		if b != nil {
+			b.Abort()
+		}
+		t.Fatalf("OpenSnapshot with no L = %v, want raftx.ErrCopyNotYet", err)
+	}
+
+	if err := src.proposeClose(directCtx(t), 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	dst := newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.CloseInterval = -1
+	})
+	idx, desc := copyInto(t, src, dst, 1)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatal(err)
+	}
+	sameState(t, dst, src, 1)
+	if l := rawNewestTS(t, dst, 1); l == 0 || l != rawNewestTS(t, src, 1) {
+		t.Errorf("L after install = %d, want the source's %d", l, rawNewestTS(t, src, 1))
 	}
 }

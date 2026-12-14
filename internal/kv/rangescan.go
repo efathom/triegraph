@@ -2,7 +2,6 @@ package kv
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"fmt"
 
@@ -469,33 +468,28 @@ func walkVersions(it *badger.Iterator, managed bool, prefix []byte, fn func(op O
 	return nil
 }
 
-// VersionBytes is about how many bytes every version under prefix holds in
-// this read transaction, values in the value log included, found without
-// reading a value: each version's key and value size, and a few bytes for
-// its version and framing.
+// PartitionCopySize estimates the bytes a copy of partition pid will hold:
+// its LSM tables (PartitionSize) plus its share of the value log.
 //
-// It is the size a copy of the rows will have, which Store.PartitionSize
-// is not: that sums only the LSM tables, and a value above the store's
-// ValueThreshold (1 KiB by default) lives in the value log instead, so a
-// partition of large values would read as far smaller than its copy. It
-// walks the keys, a pass over the LSM tree, which is cheap beside writing
-// the copy it sizes.
-func (x *Txn) VersionBytes(ctx context.Context, prefix []byte) (uint64, error) {
-	opts := badger.DefaultIteratorOptions
-	opts.Prefix = prefix
-	opts.AllVersions = x.managed
-	opts.PrefetchValues = false
-	it := x.t.NewIterator(opts)
-	defer it.Close()
-	// perVersion covers a version's timestamp and its framing in a batch.
-	const perVersion = 16
-	var n uint64
-	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		item := it.Item()
-		n += uint64(item.KeySize()+item.ValueSize()) + perVersion //nolint:gosec // sizes are non-negative
+// A value above the store's ValueThreshold (1 KiB by default) lives in the
+// value log, not the LSM tree, and the value log is not kept by prefix, so
+// a partition's part of it cannot be summed. It is taken in proportion to
+// the partition's part of the LSM tree: the store's value log times
+// PartitionSize over the store's LSM size. That is an estimate, and so is
+// PartitionSize, but it costs only table metadata, where summing the
+// partition exactly would be a pass over every key of it before the copy
+// makes its own. Badger refreshes its store sizes about once a minute, and
+// reports none when its metrics are off; the estimate is then the LSM part
+// alone.
+func (s *Store) PartitionCopySize(pid uint32) (uint64, error) {
+	part, err := s.PartitionSize(pid)
+	if err != nil || part == 0 {
+		return part, err
 	}
-	return n, nil
+	lsm, vlog := s.db.Size()
+	if lsm <= 0 || vlog <= 0 {
+		return part, nil
+	}
+	share := float64(vlog) * float64(part) / float64(lsm)
+	return part + uint64(share), nil
 }

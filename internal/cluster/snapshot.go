@@ -85,9 +85,13 @@ type snapshotBuild struct {
 // install writes its applied state at a version of its own, above L.
 //
 // A managed partition with no L yet (an applied state from before L, or
-// none) is read at the newest timestamp, as every copy once was: it has
-// applied no timestamped command, so there is no L to read at, and its
-// first such command gives it one.
+// none) is not copied: there is no timestamp to read it at that keeps out
+// the commands landing under the read. The refusal is raftx.ErrCopyNotYet,
+// which raftx asks again after shortly and does not count as a failed
+// build. The partition's first timestamped command gives it an L; on an
+// idle one that is a close, which the closer proposes within its interval
+// (Config.CloseInterval, one second by default). With the closer off, such
+// a partition is copied only after its next write.
 //
 // The read's iterator is opened here too, which pins the store's tables as
 // they are now (see kv.VersionScan): a discard timestamp moving past L
@@ -100,8 +104,12 @@ func (n *Node) OpenSnapshot(pid uint32, index, term uint64, cs *raftpb.ConfState
 	if err != nil {
 		return nil, fmt.Errorf("cluster: partition %d: read the copy's applied state: %w", pid, err)
 	}
-	if !n.data.Managed() {
+	switch {
+	case !n.data.Managed():
 		l = 0
+	case l == 0:
+		return nil, fmt.Errorf("cluster: partition %d: no copy at %d before the partition has a newest "+
+			"timestamp: %w", pid, index, raftx.ErrCopyNotYet)
 	}
 	return n.openCopy(pid, index, term, cs, l, l)
 }
@@ -170,7 +178,7 @@ func (b *snapshotBuild) Write(ctx context.Context) ([]byte, error) {
 		cancel()
 		release(x, scan)
 	}()
-	d, err := b.n.writeCopy(ctx, x, scan, b.h, b.applied)
+	d, err := b.n.writeCopy(ctx, scan, b.h, b.applied)
 	if err != nil {
 		return nil, err
 	}
@@ -181,14 +189,15 @@ func (b *snapshotBuild) Write(ctx context.Context) ([]byte, error) {
 // a test can land writes while a copy is being read.
 var copyFlushed = func() {}
 
-// writeCopy streams the partition's rows from scan, a walk of x, into a new
-// copy file, with applied as its applied state in place of the scanned one.
-func (n *Node) writeCopy(ctx context.Context, x *kv.Txn, scan *kv.VersionScan, h snapfile.Header, applied kv.Op) (snapfile.Descriptor, error) {
+// writeCopy streams the partition's rows from scan into a new copy file,
+// with applied as its applied state in place of the scanned one.
+func (n *Node) writeCopy(ctx context.Context, scan *kv.VersionScan, h snapfile.Header, applied kv.Op) (snapfile.Descriptor, error) {
 	pid := h.Partition
 	// Refused up front, never abandoned half way: a copy that fills the
-	// disk takes the data store down with it. Sized from the read itself,
-	// value log included (see kv.Txn.VersionBytes), not from the LSM tables.
-	size, err := x.VersionBytes(ctx, kv.PartitionPrefix(pid))
+	// disk takes the data store down with it. The size is an estimate from
+	// table metadata, value log included (kv.Store.PartitionCopySize): an
+	// exact one would be a second pass over the partition.
+	size, err := n.data.PartitionCopySize(pid)
 	if err != nil {
 		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: size a copy: %w", pid, err)
 	}
