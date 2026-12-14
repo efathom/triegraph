@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3/raftpb"
+
 	"triegraph/internal/kv"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
@@ -248,5 +250,163 @@ func TestASealFencesEveryMutatingStep(t *testing.T) {
 	}
 	if err := n.WriteTxn(ctx, 2, txn.ResolveCommand(2, key, startTS, txn.StatusRolledBack, 0)); !errors.Is(err, ErrSealed) {
 		t.Fatalf("resolve after seal = %v, want ErrSealed", err)
+	}
+}
+
+// replayNode is a managed one-partition node with nothing proposing on its
+// own: the closer would add entries while a test compares two states.
+func replayNode(t *testing.T) *Node {
+	t.Helper()
+	return newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.CloseInterval = -1
+	})
+}
+
+// logEntries returns pid's committed entries in (from, to] that carry a
+// command, as the apply loop is handed them.
+func logEntries(t *testing.T, n *Node, pid uint32, from, to uint64) []*raftpb.Entry {
+	t.Helper()
+	st, err := n.raft.Storage(uint64(pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	es, err := st.Entries(from+1, to+1, ^uint64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []*raftpb.Entry
+	for _, e := range es {
+		if e.GetType() == raftpb.EntryNormal && len(e.GetData()) > 0 {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// checkReplay takes a copy of src's partition 1 now, at M, labels it as of
+// from, installs it on a fresh node and applies the entries (from, M] over
+// it through the real apply: the result must be src's state at M. That is
+// what a copy whose read caught rows from after its label must survive,
+// since raft applies those entries again after installing it.
+func checkReplay(t *testing.T, src *Node, from uint64) {
+	t.Helper()
+	g, err := src.group(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := g.AppliedIndex()
+	entries := logEntries(t, src, 1, from, m)
+	if len(entries) == 0 {
+		t.Fatalf("no commands in (%d, %d] to replay", from, m)
+	}
+	_, desc := buildCopy(t, src, 1, from)
+	dst := replayNode(t)
+	stageCopy(t, src.snaps, dst.snaps, desc)
+	if err := dst.InstallSnapshot(1, from, desc); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := dst.apply(1, e.GetIndex(), e.GetData()); err != nil && !raftx.IsRejection(err) {
+			t.Fatalf("replaying entry %d: %v", e.GetIndex(), err)
+		}
+	}
+	sameState(t, dst, src, 1)
+}
+
+// Every command kind, replayed over a copy newer than its label, leaves
+// the state the copy's source has.
+func TestReplayingEntriesOverANewerCopyGivesTheSameState(t *testing.T) {
+	cases := map[string]func(t *testing.T, n *Node){
+		"plain write": func(t *testing.T, n *Node) {
+			writeHistory(t, n)
+		},
+		"prewrite, commit, rollback": func(t *testing.T, n *Node) {
+			ctx, r := directCtx(t), &TxnRouter{Node: n}
+			k1, k2 := kv.VertexStubKey(1, 10), kv.VertexStubKey(1, 11)
+			start := mint(t, n, 1)
+			if err := r.Prewrite(ctx, 1, putMut(k1, "committed"), k1, start, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Commit(ctx, 1, [][]byte{k1}, start, mint(t, n, 1)); err != nil {
+				t.Fatal(err)
+			}
+			start = mint(t, n, 1)
+			if err := r.Prewrite(ctx, 1, putMut(k2, "rolled back"), k2, start, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Rollback(ctx, 1, [][]byte{k2}, start); err != nil {
+				t.Fatal(err)
+			}
+			k3 := kv.VertexStubKey(1, 12)
+			start = mint(t, n, 1)
+			if err := r.DirectPrewrite(ctx, 1, putMut(k3, "direct"), nil, nil, nil, nil, k3, start, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.DirectCommit(ctx, 1, [][]byte{k3}, true, start, mint(t, n, 1)); err != nil {
+				t.Fatal(err)
+			}
+			start = mint(t, n, 1)
+			if err := r.DirectPrewrite(ctx, 1, putMut(k1, "direct rolled back"), nil, nil, nil, nil, k1, start, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.DirectRollback(ctx, 1, [][]byte{k1}, true, start); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"lock resolution": func(t *testing.T, n *Node) {
+			ctx, r := directCtx(t), &TxnRouter{Node: n}
+			primary, secondary := kv.VertexStubKey(1, 10), kv.VertexStubKey(1, 11)
+			start := mint(t, n, 1)
+			muts := append(putMut(primary, "p"), putMut(secondary, "s")...)
+			if err := r.Prewrite(ctx, 1, muts, primary, start, 1); err != nil {
+				t.Fatal(err)
+			}
+			l := txn.Lock{Primary: primary, StartTS: start, TTLMillis: 1}
+			later := uint64(time.Now().Add(time.Hour).UnixMilli())
+			if st, err := r.Resolve(ctx, secondary, l, later); err != nil || st != txn.StatusRolledBack {
+				t.Fatalf("Resolve = %v, %v; want rolled back", st, err)
+			}
+		},
+		"close": func(t *testing.T, n *Node) {
+			for i := 0; i < 3; i++ {
+				if err := n.proposeClose(directCtx(t), 1, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+		"gc": func(t *testing.T, n *Node) {
+			writeHistory(t, n)
+			if err := n.ProposeGC(directCtx(t), 1, mint(t, n, 1)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"split and merge": func(t *testing.T, n *Node) {
+			ctx := directCtx(t)
+			// Two partitions need a timestamp source that orders across
+			// them, and there is no PD here.
+			f := counterFrom(rawNewestTS(t, n, 1))
+			n.tsFn.Store(&f)
+			if err := n.Split(ctx, 1, 2, 50); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the new partition to lead", func() bool { return n.LeaderID(2) != 0 })
+			if err := n.Merge(ctx, 1, 2); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, drive := range cases {
+		t.Run(name, func(t *testing.T) {
+			src := replayNode(t)
+			seedVertices(t, src, 1, 10, 20, 60, 70)
+			g, err := src.group(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			from := g.AppliedIndex()
+			drive(t, src)
+			checkReplay(t, src, from)
+		})
 	}
 }
