@@ -211,6 +211,7 @@ func Start(t *testing.T, n int) *Supervisor {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return s
 }
 
@@ -735,6 +736,7 @@ func StartPDFor(t *testing.T, n, stores int) *Supervisor {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return s
 }
 
@@ -906,4 +908,46 @@ func (s *Supervisor) DumpGoroutines(t *testing.T) {
 		}
 		t.Logf("node %d: goroutine dump (%d bytes):\n%s", id, len(b), b)
 	}
+}
+
+// keepLogsOnFailure copies every node's log out of t.TempDir, which is
+// deleted when the test ends, if the test failed and CHAOS_ARTIFACTS names
+// a directory: $CHAOS_ARTIFACTS/<test>/<role>-<id>.log. A failed chaos run
+// is otherwise diagnosed from the test output alone, and the daemons' own
+// logs are where the cause is. CHAOS_KEEP_LOGS=always keeps them from a
+// passing run too, to compare against a failing one.
+func (s *Supervisor) keepLogsOnFailure(t *testing.T) {
+	root := os.Getenv("CHAOS_ARTIFACTS")
+	if root == "" {
+		return
+	}
+	// Registered after StopAll, so it runs before it: the copies are taken
+	// while the processes may still be writing, which loses at most a few
+	// final lines and keeps a hung shutdown from losing them all.
+	t.Cleanup(func() {
+		if !t.Failed() && os.Getenv("CHAOS_KEEP_LOGS") != "always" {
+			return
+		}
+		dir := filepath.Join(root, strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Logf("chaos: keep logs: %v", err)
+			return
+		}
+		role := "node"
+		if s.role == "pd" {
+			role = "pd"
+		}
+		for _, id := range s.ids {
+			b, err := os.ReadFile(s.logPath(id))
+			if err != nil {
+				t.Logf("chaos: keep the log of %s %d: %v", role, id, err)
+				continue
+			}
+			out := filepath.Join(dir, fmt.Sprintf("%s-%d.log", role, id))
+			if err := os.WriteFile(out, b, 0o644); err != nil {
+				t.Logf("chaos: keep the log of %s %d: %v", role, id, err)
+			}
+		}
+		t.Logf("chaos: %s logs kept in %s", role, dir)
+	})
 }

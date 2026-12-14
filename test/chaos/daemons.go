@@ -97,6 +97,7 @@ func StartDaemons(t *testing.T, o DaemonOptions) *Daemons {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return &Daemons{Supervisor: s, PD: pdc}
 }
 
