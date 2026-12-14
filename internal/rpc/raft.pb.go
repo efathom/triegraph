@@ -479,10 +479,10 @@ const file_proto_raft_proto_rawDesc = "" +
 	"\x04msgs\x18\x02 \x03(\v2\x1e.triegraph.rpc.v1.GroupMessageR\x04msgs\"6\n" +
 	"\fGroupMessage\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\x04R\x05group\x12\x10\n" +
-	"\x03msg\x18\x02 \x01(\fR\x03msg\"T\n" +
+	"\x03msg\x18\x02 \x01(\fR\x03msg\"A\n" +
 	"\aRaftAck\x12\x1a\n" +
 	"\baccepted\x18\x01 \x01(\x04R\baccepted\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05errorJ\x04\b\x03\x10\x04R\x11refused_snapshots\"\x8a\x01\n" +
+	"\x05error\x18\x02 \x01(\tR\x05errorJ\x04\b\x03\x10\x04\"\x8a\x01\n" +
 	"\x0eSnapshotUpload\x127\n" +
 	"\x05begin\x18\x01 \x01(\v2\x1f.triegraph.rpc.v1.SnapshotBeginH\x00R\x05begin\x127\n" +
 	"\x05chunk\x18\x02 \x01(\v2\x1f.triegraph.rpc.v1.SnapshotChunkH\x00R\x05chunkB\x06\n" +

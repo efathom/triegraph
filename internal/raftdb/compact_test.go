@@ -70,38 +70,6 @@ func mustSnapshot(t *testing.T, s *Storage, index uint64) {
 	}
 }
 
-// Truncation past the newest snapshot leaves a follower behind it with
-// nothing to catch up from, so GC stops there; without one it truncates
-// nothing.
-func TestGCNeverTruncatesPastTheSnapshot(t *testing.T) {
-	db := openTestDB(t)
-	s, err := db.Storage(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var e []*raftpb.Entry
-	for i := uint64(1); i <= 200; i++ {
-		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)}})
-	}
-	if err := s.Append(e); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetApplied(200); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ snap, first uint64 }{{0, 1}, {100, 101}, {190, 181}} {
-		if c.snap > 0 {
-			mustSnapshot(t, s, c.snap)
-		}
-		if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
-			t.Fatal(err)
-		}
-		if first, _ := s.FirstIndex(); first != c.first {
-			t.Errorf("with a snapshot at %d, FirstIndex after GC = %d, want %d", c.snap, first, c.first)
-		}
-	}
-}
-
 // The GC loop is what keeps the log bounded in a running node.
 func TestRunGCTruncatesToTheAppliedIndex(t *testing.T) {
 	db := openTestDB(t)
@@ -293,7 +261,6 @@ func TestGCSyncsDataAfterReadingTheFloorAndBeforeTruncating(t *testing.T) {
 			return 1000
 		},
 	}
-	s.SetSnapshotBound(false)
 	if err := db.gcOnce(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +272,6 @@ func TestGCSyncsDataAfterReadingTheFloorAndBeforeTruncating(t *testing.T) {
 	}
 
 	s2 := seedGroup(t, db, 2, 200)
-	s2.SetSnapshotBound(false)
 	order = nil
 	cfg.SyncData = func() error { order = append(order, "sync"); return errors.New("disk") }
 	if err := db.gcOnce(cfg); err == nil {
@@ -316,31 +282,9 @@ func TestGCSyncsDataAfterReadingTheFloorAndBeforeTruncating(t *testing.T) {
 	}
 }
 
-func TestTruncationIgnoresTheSnapshotWhenTheBoundIsOff(t *testing.T) {
-	db := openTestDB(t)
-	s := seedGroup(t, db, 1, 5000)
-	s.SetSnapshotBound(false)
-	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
-		t.Fatal(err)
-	}
-	if first, _ := s.FirstIndex(); first != 5000-1024+1 {
-		t.Errorf("FirstIndex with the bound off = %d, want %d", first, 5000-1024+1)
-	}
-
-	s2 := seedGroup(t, db, 2, 5000)
-	mustSnapshot(t, s2, 100)
-	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
-		t.Fatal(err)
-	}
-	if first, _ := s2.FirstIndex(); first != 101 {
-		t.Errorf("FirstIndex with the bound on = %d, want 101", first)
-	}
-}
-
 func TestAPinHoldsTruncationWithoutTruncateUncovered(t *testing.T) {
 	db := openTestDB(t)
 	s := seedGroup(t, db, 1, 5000)
-	s.SetSnapshotBound(false)
 	s.PinLog(100)
 	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
 		t.Fatal(err)
@@ -349,7 +293,7 @@ func TestAPinHoldsTruncationWithoutTruncateUncovered(t *testing.T) {
 		t.Errorf("FirstIndex pinned at 100 = %d, want 101", first)
 	}
 
-	// The pin applies with the bound on as well.
+	// The pin holds with a snapshot above it too.
 	s2 := seedGroup(t, db, 2, 5000)
 	mustSnapshot(t, s2, 4000)
 	s2.PinLog(100)
@@ -366,7 +310,6 @@ func TestAPinHoldsTruncationWithoutTruncateUncovered(t *testing.T) {
 func TestTheTermBeforeTheFirstIndexSurvivesTruncation(t *testing.T) {
 	db := openTestDB(t)
 	s := seedGroup(t, db, 1, 3000)
-	s.SetSnapshotBound(false)
 	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
 		t.Fatal(err)
 	}

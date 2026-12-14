@@ -20,10 +20,6 @@ const (
 	// cap an unpatched client ignores.
 	MaxMessageBytes = 32 << 20
 
-	// MaxSnapshotBytes is the largest raft snapshot payload sent: one
-	// message, with room left for its envelope.
-	MaxSnapshotBytes = MaxMessageBytes - 64<<10
-
 	// MaxDeadline bounds how long any single RPC may run. A caller asking
 	// for longer is capped rather than refused — the request is legitimate,
 	// the open-ended resource hold is not.

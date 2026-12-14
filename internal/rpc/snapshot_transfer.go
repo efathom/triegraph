@@ -57,7 +57,7 @@ type SnapshotStage interface {
 }
 
 // copyDescriptor returns the descriptor of a MsgSnap that names a copy file.
-// Any other message, including a legacy MsgSnap with the data in line, is not
+// Any other message, including a MsgSnap with the data in line (PD's), is not
 // a copy.
 func copyDescriptor(m *raftpb.Message) (snapfile.Descriptor, bool) {
 	if m.GetType() != raftpb.MsgSnap || !snapfile.IsDescriptor(m.GetSnapshot().GetData()) {

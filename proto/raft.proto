@@ -51,7 +51,6 @@ message RaftAck {
   // answers for itself, or legacy data whose loss the sender recovers from by
   // probing, so nothing is reported here any more.
   reserved 3;
-  reserved "refused_snapshots";
 }
 
 // SnapshotTransfer carries a partition copy file between two nodes, beside

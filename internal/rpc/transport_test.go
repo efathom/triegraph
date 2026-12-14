@@ -453,8 +453,9 @@ func TestASentSnapshotIsReportedSent(t *testing.T) {
 	}
 }
 
-// A snapshot as large as one may be reaches the peer when other messages
-// were queued beside it: it is sent in a frame of its own.
+// A snapshot carried in line, nearly as large as a frame, reaches the peer
+// when other messages were queued beside it: it is sent in a frame of its
+// own.
 func TestASnapshotAtTheLimitIsSentAlone(t *testing.T) {
 	router := &recordingRouter{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -481,7 +482,8 @@ func TestASnapshotAtTheLimitIsSentAlone(t *testing.T) {
 		return m
 	}
 	snap := snapMsg(2)
-	snap.Snapshot = &raftpb.Snapshot{Data: make([]byte, MaxSnapshotBytes)}
+	// Nearly the frame cap, with room for the message's envelope.
+	snap.Snapshot = &raftpb.Snapshot{Data: make([]byte, MaxMessageBytes-64<<10)}
 	g.Send([]*raftpb.Message{big(), big(), snap, big(), big()})
 	tr.paused.Store(false)
 

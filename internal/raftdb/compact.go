@@ -114,8 +114,8 @@ func (c GCConfig) withDefaults() GCConfig {
 }
 
 // RunGC truncates every group's log on a timer -- to KeepEntries below its
-// applied index, and never past its pin or, while a group's
-// snapshot bound is on, its newest snapshot -- until stop closes. Run one per node.
+// applied index, and never past its pin -- until stop closes. Run one per
+// node.
 func (d *DB) RunGC(stop <-chan struct{}, cfg GCConfig) {
 	cfg = cfg.withDefaults()
 	t := time.NewTicker(cfg.Interval)
@@ -180,13 +180,10 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 	var firstErr error
 	for _, w := range work {
 		s, target := w.s, w.target
-		// Nor past what the leader's slowest active follower still needs,
-		// and, while the group's snapshot bound is on, not past the newest
-		// snapshot: a follower behind the truncation can be caught up by
-		// nothing else. A group that builds copies on demand turns the
-		// bound off and is truncated as it applies.
-		pin, snap := s.truncationLimits()
-		target = min(target, pin, snap)
+		// Nor past what the leader's slowest active follower, or a copy in
+		// flight, still needs. Not held at the newest snapshot: a follower
+		// behind the truncation is sent a copy built for it.
+		target = min(target, s.pinned())
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue

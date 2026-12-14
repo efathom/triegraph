@@ -55,11 +55,6 @@ type Storage interface {
 	// size, without reading the payload: (0, 0) when there is none.
 	SnapshotInfo() (index uint64, size int)
 
-	// SetSnapshotBound says whether log truncation must stop at the newest
-	// snapshot. It is on by default; a group that does not depend on a
-	// stored snapshot to catch a follower up turns it off.
-	SetSnapshotBound(on bool)
-
 	// SetSnapshotData rewrites the newest snapshot's payload, keeping its
 	// metadata. It does nothing when there is no snapshot.
 	SetSnapshotData(data []byte) error
@@ -146,13 +141,9 @@ func (m *memStorage) SnapshotInfo() (uint64, int) {
 	return snap.GetMetadata().GetIndex(), len(snap.GetData())
 }
 
-// SetSnapshotBound does nothing: nothing truncates a memStorage but its
-// group.
-func (m *memStorage) SetSnapshotBound(bool) {}
-
 // SetSnapshotData does nothing: a memStorage keeps its snapshot as raft
 // gave it.
 func (m *memStorage) SetSnapshotData([]byte) error { return nil }
 
-// PinLog does nothing, as SetSnapshotBound.
+// PinLog does nothing: nothing truncates a memStorage but its group.
 func (m *memStorage) PinLog(uint64) {}

@@ -59,7 +59,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	if s, ok := d.groups[group]; ok {
 		return s, nil
 	}
-	s := &Storage{db: d.db, group: group, pin: ^uint64(0), snapBound: true}
+	s := &Storage{db: d.db, group: group, pin: ^uint64(0)}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -86,11 +86,9 @@ type Storage struct {
 	// (see Snapshot), and snapSize is how big it is.
 	snap     *raftpb.Snapshot
 	snapSize int
-	// snapBound makes the GC loop stop at snap. pin is the lowest index a
-	// follower still needs, and always holds. See SetSnapshotBound and
-	// PinLog.
-	snapBound bool
-	pin       uint64
+	// pin is the lowest index a follower still needs; the GC loop never
+	// truncates past it. See PinLog.
+	pin uint64
 }
 
 // indexState is the log's boundaries. truncIndex/truncTerm describe the last
@@ -255,18 +253,6 @@ func (s *Storage) SnapshotInfo() (uint64, int) {
 	return s.snap.GetMetadata().GetIndex(), s.snapSize
 }
 
-// SetSnapshotBound says whether the GC loop must stop at the newest
-// snapshot. It is on by default, because a follower behind the truncation
-// can be caught up by nothing else. A group that builds a copy on demand
-// does not need a stored snapshot to catch a follower up, so it turns the
-// bound off and its log is truncated as it applies. Not persisted: the
-// group says so again after a restart.
-func (s *Storage) SetSnapshotBound(on bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapBound = on
-}
-
 // PinLog keeps truncation from discarding any entry above index: the
 // leader's slowest active follower needs them. ^uint64(0) (raftx.NoPin)
 // pins nothing.
@@ -276,16 +262,11 @@ func (s *Storage) PinLog(index uint64) {
 	s.pin = index
 }
 
-// truncationLimits is the pin, and the snapshot index when the snapshot
-// bound is on (^uint64(0) when it is off).
-func (s *Storage) truncationLimits() (pin, snap uint64) {
+// pinned is the index truncation may not pass.
+func (s *Storage) pinned() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	snap = ^uint64(0)
-	if s.snapBound {
-		snap = s.snap.GetMetadata().GetIndex()
-	}
-	return s.pin, snap
+	return s.pin
 }
 
 // SnapshotIndex is the index of the newest snapshot, 0 when there is none.

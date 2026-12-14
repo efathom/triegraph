@@ -312,9 +312,10 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 
 		items := []*queued{first}
 		// Drain whatever else is already waiting. Non-blocking: this is a
-		// coalescing pass, not a wait for more work. A snapshot goes in a
-		// batch of its own: it may be nearly the frame cap by itself (see
-		// MaxSnapshotBytes), and one beside it would push the frame over.
+		// coalescing pass, not a wait for more work. A snapshot carried in
+		// line -- PD's, a dump of its whole state; a partition's goes on its
+		// own stream -- goes in a batch of its own: it may be large, and
+		// one beside it could push the frame over the cap.
 	drain:
 		for !first.snap && len(items) < t.opts.BatchMax {
 			select {
