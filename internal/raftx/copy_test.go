@@ -813,3 +813,52 @@ func TestAFollowerThatRecoversAfterBackoffCatchesUp(t *testing.T) {
 	}
 	waitCaughtUp(t, nodes, lead, lag)
 }
+
+// A ready copy nobody has been sent for a while is forgotten before the
+// copy directory can sweep its file, so raft is never offered a copy whose
+// file is gone: on an idle partition the log would otherwise reach back to
+// it for ever, and every send of it would fail. One used recently is
+// offered as before.
+func TestAnUnusedReadyCopyIsForgottenBeforeItsFileIsSwept(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	ready := func(used time.Time) *readyCopy {
+		return &readyCopy{used: used, sent: true, snap: &raftpb.Snapshot{
+			Data:     snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1)},
+		}}
+	}
+	check := func(used time.Time, offered bool) {
+		t.Helper()
+		if err := g.do(func(*raft.RawNode) error {
+			g.copies.ready = ready(used)
+			snap, err := g.copySnapshot()
+			if got := err == nil && snap != nil; got != offered {
+				t.Errorf("a copy last used %v ago: offered %v (%v), want %v",
+					time.Since(used).Round(time.Second), got, err, offered)
+			}
+			if !offered && g.copies.ready != nil {
+				t.Error("the stale ready copy was kept")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(time.Now(), true)
+	check(time.Now().Add(-snapfile.UnusedAfter), false)
+
+	// A transfer that held the file open until it ended restarts the clock
+	// when it is reported, failed or not: a long send that fails is resent
+	// from the same copy.
+	if err := g.do(func(*raft.RawNode) error {
+		g.copies.ready = ready(time.Now().Add(-snapfile.UnusedAfter))
+		g.copies.attempts[2] = copyAttempt{index: 1, began: time.Now().Add(-snapfile.UnusedAfter)}
+		g.copyReported(2)
+		if snap, err := g.copySnapshot(); err != nil || snap == nil {
+			t.Errorf("a copy whose long transfer just ended was not offered: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

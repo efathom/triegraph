@@ -84,8 +84,10 @@ func (g *Group) applyReports() {
 	for _, r := range rs {
 		switch r.kind {
 		case reportSnapFailure:
+			g.copyReported(r.to)
 			g.rn.ReportSnapshot(r.to, raft.SnapshotFailure)
 		case reportSnapFinish:
+			g.copyReported(r.to)
 			g.rn.ReportSnapshot(r.to, raft.SnapshotFinish)
 		default:
 			g.rn.ReportUnreachable(r.to)

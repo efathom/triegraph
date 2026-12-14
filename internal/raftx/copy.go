@@ -10,6 +10,8 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/snapfile"
 )
 
 // CopyPinFor bounds how long one copy holds the leader's log: a build, or
@@ -114,7 +116,9 @@ type copyBuild struct {
 type readyCopy struct {
 	snap  *raftpb.Snapshot
 	began time.Time // when its build began
-	sent  bool
+	// used is when it was built or last sent: see copySnapshot.
+	used time.Time
+	sent bool
 }
 
 type copyAttempt struct {
@@ -161,6 +165,14 @@ func newCopies() copies {
 // heartbeat response. Loop goroutine (raft calls it while stepping).
 func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
 	c := &g.copies
+	if r := c.ready; r != nil && time.Since(r.used) >= snapfile.UnusedAfter/2 {
+		// Its file may be gone: the copy directory deletes a copy nobody
+		// has opened for UnusedAfter, and a send is what opens it. On an
+		// idle partition the log would reach back to it for ever, and
+		// every send of it fail. Forgotten well before then, it is built
+		// afresh when next needed.
+		c.ready = nil
+	}
 	if r := c.ready; r != nil {
 		if first, err := g.st.FirstIndex(); err == nil && r.snap.GetMetadata().GetIndex()+1 >= first {
 			return proto.Clone(r.snap).(*raftpb.Snapshot), nil
@@ -265,6 +277,7 @@ func (g *Group) copyBuilt(r builtCopy) {
 				},
 			},
 			began: r.build.began,
+			used:  now,
 		}
 		log.Printf("raftx: partition %d: copy at %d built in %v", g.cfg.PartitionID,
 			r.build.index, now.Sub(r.build.began).Round(time.Millisecond))
@@ -322,10 +335,24 @@ func (g *Group) copiesSent(msgs []*raftpb.Message) []*raftpb.Message {
 		}
 		if r := c.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
 			r.sent = true // the attempt pins it from here
+			r.used = now
 		}
 		out = append(out, m)
 	}
 	return out
+}
+
+// copyReported notes that a send of the ready copy to follower to has
+// ended, delivered or not: the transfer held the copy's file open until
+// now, so the file's idle time starts here, and so does the ready copy's
+// (see copySnapshot). A long transfer that fails is then resent from the
+// same copy, resuming where it stopped, rather than rebuilt. Loop
+// goroutine only.
+func (g *Group) copyReported(to uint64) {
+	c := &g.copies
+	if a, ok := c.attempts[to]; ok && c.ready != nil && c.ready.snap.GetMetadata().GetIndex() == a.index {
+		c.ready.used = time.Now()
+	}
 }
 
 // copyPin is the lowest index a copy in flight needs the log to keep, and
