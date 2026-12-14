@@ -1,13 +1,13 @@
 package kv
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"slices"
-	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
+
+	"triegraph/internal/blockedwrite"
 )
 
 // MaxBlockedWriteWait bounds how long a write waits out a DropPrefix.
@@ -27,25 +27,12 @@ import (
 // stop a group on an unmarked error it became the other extreme: partition 2
 // STOPPED and will not recover, mid-run, because an unrelated partition was
 // being merged.
-const MaxBlockedWriteWait = 30 * time.Second
+const MaxBlockedWriteWait = blockedwrite.MaxWait
 
-// retryWhileBlocked runs fn until it stops reporting blocked writes.
-//
-// fn is re-invoked whole rather than retried in place: a Badger WriteBatch is
-// consumed by Flush, so a retry needs a fresh one.
+// retryWhileBlocked runs fn until it stops reporting blocked writes; see
+// blockedwrite.Retry, which the Raft log store shares.
 func retryWhileBlocked(fn func() error) error {
-	const step = 5 * time.Millisecond
-	deadline := time.Now().Add(MaxBlockedWriteWait)
-	for {
-		err := fn()
-		if !errors.Is(err, badger.ErrBlockedWrites) {
-			return err
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("kv: writes stayed blocked for %s: %w", MaxBlockedWriteWait, err)
-		}
-		time.Sleep(step)
-	}
+	return blockedwrite.Retry(fn)
 }
 
 // Op is one replicated key/value effect.

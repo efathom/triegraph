@@ -14,6 +14,8 @@ import (
 // DB is the node's Raft log store: one Badger instance shared by every group.
 type DB struct {
 	db *badger.DB
+	// drop orders DropGroup against every write; see Storage.write.
+	drop *sync.RWMutex
 
 	mu     sync.Mutex
 	groups map[uint64]*Storage
@@ -45,7 +47,7 @@ func openWith(dir string, tweak func(badger.Options) badger.Options) (*DB, error
 	if err != nil {
 		return nil, fmt.Errorf("raftdb: open %s: %w", dir, err)
 	}
-	return &DB{db: db, groups: map[uint64]*Storage{}}, nil
+	return &DB{db: db, drop: &sync.RWMutex{}, groups: map[uint64]*Storage{}}, nil
 }
 
 func (d *DB) Close() error { return d.db.Close() }
@@ -59,7 +61,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	if s, ok := d.groups[group]; ok {
 		return s, nil
 	}
-	s := &Storage{db: d.db, group: group, pin: ^uint64(0)}
+	s := &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -73,6 +75,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 // from `st` rather than from Badger; only Entries and Snapshot read the store.
 type Storage struct {
 	db    *badger.DB
+	drop  *sync.RWMutex
 	group uint64
 
 	mu sync.RWMutex

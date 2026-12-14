@@ -9,6 +9,8 @@ import (
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/blockedwrite"
 )
 
 // Append writes entries to the log, discarding any conflicting suffix first.
@@ -181,7 +183,9 @@ func (s *Storage) saveLocked(snap *raftpb.Snapshot, hs *raftpb.HardState, entrie
 		}
 		return nil
 	}
-	err := s.db.Update(func(txn *badger.Txn) error { return stage(txn.Set, txn.Delete) })
+	err := s.write(func() error {
+		return s.db.Update(func(txn *badger.Txn) error { return stage(txn.Set, txn.Delete) })
+	})
 	if errors.Is(err, badger.ErrTxnTooBig) {
 		if snap != nil {
 			n := snap.GetMetadata().GetIndex()
@@ -201,11 +205,14 @@ func (s *Storage) saveLocked(snap *raftpb.Snapshot, hs *raftpb.HardState, entrie
 			return fmt.Errorf("%w: group %d, snapshot at %d with %d entries",
 				ErrReadyTooBig, s.group, n, len(entries))
 		}
-		wb := s.db.NewWriteBatch()
-		defer wb.Cancel()
-		if err = stage(wb.Set, wb.Delete); err == nil {
-			err = wb.Flush()
-		}
+		err = s.write(func() error {
+			wb := s.db.NewWriteBatch()
+			defer wb.Cancel()
+			if err := stage(wb.Set, wb.Delete); err != nil {
+				return err
+			}
+			return wb.Flush()
+		})
 	}
 	if err != nil {
 		return err
@@ -349,14 +356,16 @@ func (s *Storage) SetSnapshotData(data []byte) error {
 // deleteTailLocked removes the entries above n, from the top down, in as
 // many commits as they take, and moves lastIndex down with them.
 func (s *Storage) deleteTailLocked(n uint64) error {
-	wb := s.db.NewWriteBatch()
-	defer wb.Cancel()
-	for i := s.st.lastIndex; i > n; i-- {
-		if err := wb.Delete(EntryKey(s.group, i)); err != nil {
-			return err
+	if err := s.write(func() error {
+		wb := s.db.NewWriteBatch()
+		defer wb.Cancel()
+		for i := s.st.lastIndex; i > n; i-- {
+			if err := wb.Delete(EntryKey(s.group, i)); err != nil {
+				return err
+			}
 		}
-	}
-	if err := wb.Flush(); err != nil {
+		return wb.Flush()
+	}); err != nil {
 		return err
 	}
 	s.st.lastIndex = n
@@ -365,6 +374,10 @@ func (s *Storage) deleteTailLocked(n uint64) error {
 
 // deleteEntries removes entry keys in [lo, hi].
 func (s *Storage) deleteEntries(lo, hi uint64) error {
+	return s.write(func() error { return s.deleteEntriesOnce(lo, hi) })
+}
+
+func (s *Storage) deleteEntriesOnce(lo, hi uint64) error {
 	wb := s.db.NewWriteBatch()
 	defer wb.Cancel()
 	return s.db.View(func(txn *badger.Txn) error {
@@ -387,7 +400,33 @@ func (s *Storage) deleteEntries(lo, hi uint64) error {
 }
 
 func (s *Storage) put(key, val []byte) error {
-	return s.db.Update(func(txn *badger.Txn) error { return txn.Set(key, val) })
+	return s.write(func() error {
+		return s.db.Update(func(txn *badger.Txn) error { return txn.Set(key, val) })
+	})
+}
+
+// write runs one of the store's writes. Every write goes through here.
+//
+// This store holds every group's log on the node, and Badger blocks writes
+// to the whole store while DropGroup's DropPrefix runs: a write to another
+// group meanwhile fails with badger.ErrBlockedWrites, and raftx stops a
+// group whose log write fails, for good. So a write waits the drop out
+// (blockedwrite.Retry), as the data store's do.
+//
+// And it holds the drop guard while it runs, which DropGroup takes
+// exclusively: Badger's DropPrefix stops the write goroutine before it
+// waits for the commits in flight, and a commit stranded that way never
+// finishes, which hangs the drop and every later read and write (see
+// kv.Store's dropMu, where it was seen). With the guard, no commit is in
+// flight when a drop starts; a write that comes during one waits on the
+// guard, not on Badger. The retry still covers a block the guard does not
+// see, such as the store closing.
+func (s *Storage) write(fn func() error) error {
+	return blockedwrite.Retry(func() error {
+		s.drop.RLock()
+		defer s.drop.RUnlock()
+		return fn()
+	})
 }
 
 // DropGroup removes every key belonging to a group — used when a partition
@@ -396,7 +435,13 @@ func (d *DB) DropGroup(group uint64) error {
 	d.mu.Lock()
 	delete(d.groups, group)
 	d.mu.Unlock()
-	if err := d.db.DropPrefix(GroupPrefix(group)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+	// Exclusive against every write (see Storage.write), so it never
+	// meets a write of its own making: no other drop or write is in
+	// flight, and the block it sets is lifted before it returns.
+	d.drop.Lock()
+	err := d.db.DropPrefix(GroupPrefix(group))
+	d.drop.Unlock()
+	if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
 		return err
 	}
 	return nil
