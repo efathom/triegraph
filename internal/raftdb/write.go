@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
 	"go.etcd.io/raft/v3"
@@ -419,11 +420,21 @@ func (s *Storage) put(key, val []byte) error {
 // finishes, which hangs the drop and every later read and write (see
 // kv.Store's dropMu, where it was seen). With the guard, no commit is in
 // flight when a drop starts; a write that comes during one waits on the
-// guard, not on Badger. The retry still covers a block the guard does not
-// see, such as the store closing.
+// guard, not on Badger, and gives up with blocked writes once
+// maxBlockedWait has passed. The retry also covers a block the guard does
+// not see, such as the store closing.
+// maxBlockedWait bounds a write's wait for a drop. A variable for tests.
+var maxBlockedWait = blockedwrite.MaxWait
+
 func (s *Storage) write(fn func() error) error {
-	return blockedwrite.Retry(func() error {
-		s.drop.RLock()
+	// One deadline for the whole wait: for the drop guard, and for Badger's
+	// block. The guard is tried, not waited on, so that a drop that hangs
+	// fails the write after the bound rather than stalling it, and every
+	// other write on the node, for good.
+	return blockedwrite.RetryUntil(time.Now().Add(maxBlockedWait), func() error {
+		if !s.drop.TryRLock() {
+			return fmt.Errorf("raftdb: group %d: a log drop is running: %w", s.group, badger.ErrBlockedWrites)
+		}
 		defer s.drop.RUnlock()
 		return fn()
 	})

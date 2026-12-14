@@ -24,17 +24,23 @@ const MaxWait = 30 * time.Second
 // Retry runs fn until it stops reporting blocked writes, or MaxWait has
 // passed. fn is re-invoked whole, so it must build its write afresh: a
 // Badger WriteBatch is consumed by Flush.
-func Retry(fn func() error) error {
+func Retry(fn func() error) error { return RetryUntil(time.Now().Add(MaxWait), fn) }
+
+// RetryUntil is Retry with its own deadline, for a caller whose wait has
+// more than one part and must be bounded as a whole: fn may itself report
+// blocked writes for a wait of its own, and the one deadline covers both.
+// On a timeout the error wraps badger.ErrBlockedWrites.
+func RetryUntil(deadline time.Time, fn func() error) error {
 	const step = 5 * time.Millisecond
-	deadline := time.Now().Add(MaxWait)
+	start := time.Now()
 	for {
 		err := fn()
 		if !errors.Is(err, badger.ErrBlockedWrites) {
 			return err
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("writes stayed blocked for %s: %w", MaxWait, err)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("writes stayed blocked for %s: %w", time.Since(start).Round(time.Millisecond), err)
 		}
-		time.Sleep(step)
+		time.Sleep(min(step, time.Until(deadline)))
 	}
 }

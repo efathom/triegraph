@@ -1,6 +1,9 @@
 package raftdb
 
 import (
+	"errors"
+
+	badger "github.com/dgraph-io/badger/v4"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,4 +96,35 @@ func snapshotErrs(mu *sync.Mutex, errs *[]error) []error {
 	mu.Lock()
 	defer mu.Unlock()
 	return append([]error(nil), *errs...)
+}
+
+// A drop that never ends must not stall the store's writes forever: the
+// bound on waiting out a drop covers the wait for the drop guard too, and
+// a write past it fails, as it did before writes waited at all.
+func TestAWriteBehindAHungDropFailsAfterTheBound(t *testing.T) {
+	db := openTestDB(t)
+	s, err := db.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := maxBlockedWait
+	maxBlockedWait = 100 * time.Millisecond
+	t.Cleanup(func() { maxBlockedWait = old })
+	db.drop.Lock() // a drop that hangs
+	defer db.drop.Unlock()
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- s.SetApplied(7) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, badger.ErrBlockedWrites) {
+			t.Fatalf("SetApplied behind a hung drop = %v, want a blocked-writes error", err)
+		}
+		if took := time.Since(start); took < maxBlockedWait {
+			t.Fatalf("SetApplied gave up after %v, before the bound of %v", took, maxBlockedWait)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetApplied behind a hung drop never returned")
+	}
 }
