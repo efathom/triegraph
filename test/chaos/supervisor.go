@@ -119,6 +119,15 @@ type Supervisor struct {
 	env func(id uint64) []string
 }
 
+// storageKnobs are environment variables every spawned node is given, and
+// storageTags build tags every daemon is built with. A chaos build sets
+// both (copies_chaos.go), so that its nodes send partition copies under
+// faults; a build for the Bolt gate leaves them empty.
+var (
+	storageKnobs []string
+	storageTags  []string
+)
+
 // Exit is a process that ended without the harness killing it.
 type Exit struct {
 	ID  uint64
@@ -311,8 +320,11 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	}
 	cmd := exec.Command(s.bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if s.env != nil {
-		cmd.Env = append(os.Environ(), s.env(id)...)
+	if s.env != nil || len(storageKnobs) > 0 {
+		cmd.Env = append(os.Environ(), storageKnobs...)
+		if s.env != nil {
+			cmd.Env = append(cmd.Env, s.env(id)...)
+		}
 	}
 	// Its own process group, so a kill reaches this node and nothing else.
 	//

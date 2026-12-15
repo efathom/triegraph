@@ -61,7 +61,7 @@ func StartDaemons(t *testing.T, o DaemonOptions) *Daemons {
 	pdc.WaitReady(t)
 
 	s := &Supervisor{
-		bin:       BuildDaemonTags(t, o.Tags...),
+		bin:       BuildDaemonTags(t, append(append([]string(nil), o.Tags...), storageTags...)...),
 		specs:     map[uint64]NodeSpec{},
 		procs:     map[uint64]*exec.Cmd{},
 		expected:  map[*exec.Cmd]bool{},
