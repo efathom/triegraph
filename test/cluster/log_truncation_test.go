@@ -115,3 +115,46 @@ func TestALogTruncatedWithoutASnapshotHeals(t *testing.T) {
 	}
 	Eventually(t, "the replica to catch up", func() bool { return converged(t, c, 1) })
 }
+
+// A partition far larger than the old 32 MiB snapshot limit keeps every
+// replica's log short while a follower is down and while it is caught up
+// by a copy, and no raftdb snapshot record holds its rows. This replaces
+// TestAPartitionTooBigToSnapshotKeepsItsLogBounded, which proved the same
+// for a partition too big to snapshot at all; there is no such partition
+// now.
+func TestALargePartitionKeepsItsLogBoundedWhileAFollowerCatchesUp(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithGCInterval(50*time.Millisecond))
+	// The harness keeps 8 entries; the bound leaves room for what applies
+	// between two truncation passes under -race.
+	const bound = 256
+	logsShort := func(what string) {
+		t.Helper()
+		waitFor(t, time.Minute, what, func() bool {
+			for _, n := range c.Nodes() {
+				entries, _, size, err := n.RaftLogForTest(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if size > 1024 {
+					t.Fatalf("node %d's raftdb snapshot record is %d bytes: it holds rows", n.ID(), size)
+				}
+				if entries > bound {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	victim := behindTheLog(t, c)
+	writeMany(t, c, c.LeaderID(1), 3000)
+	logsShort("the live replicas' logs to be truncated with a follower down")
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the follower caught up without a copy")
+	}
+	logsShort("every log to be truncated after the catch-up")
+	writeMany(t, c, c.LeaderID(1), 100)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+}

@@ -1,0 +1,882 @@
+package clustertest
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/cluster"
+	"triegraph/internal/kv"
+	"triegraph/internal/raftdb"
+	"triegraph/internal/rpc"
+)
+
+// The tests in this file copy a partition of at least copyMiB between
+// replicas, cut into 64 KiB chunks on the wire and 256 KiB batches in the
+// file, so that every copy spans hundreds of each and a test can stop it
+// part way.
+const (
+	copyMiB     = 40
+	copyChunk   = 64 << 10
+	copyBatch   = 256 << 10
+	rowBytes    = 64 << 10
+	rowsPerMiB  = (1 << 20) / rowBytes
+	rowsAtATime = 8
+	// throttle makes a 40 MiB transfer last about ten seconds, long
+	// enough for a test to act at its midpoint.
+	throttle = 4 << 20
+)
+
+// copyWait bounds a wait for a copy to be built, sent and installed, and
+// the replica to converge. A 40 MiB copy under -race takes tens of seconds
+// at most; minutes means it is not coming.
+const copyWait = 3 * time.Minute
+
+// rowVID is the vertex id of the i-th row a fill writes. The ids are spread
+// across the low part of the keyspace so that splitting at rowVID(n/2)
+// moves half of them.
+func rowVID(i int) uint64 { return uint64(i+1) << 40 }
+
+// fillPartition writes about mib MiB of incompressible vertex properties
+// into partition pid through its leader, rowsAtATime rows to an entry. It
+// returns how many rows it wrote.
+func fillPartition(t *testing.T, c *Cluster, pid uint32, mib int) int {
+	t.Helper()
+	rows := mib * rowsPerMiB
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	for i := 0; i < rows; i += rowsAtATime {
+		vals := make([][]byte, 0, rowsAtATime)
+		for j := i; j < min(i+rowsAtATime, rows); j++ {
+			v := make([]byte, rowBytes)
+			_, _ = rand.Read(v)
+			vals = append(vals, v)
+		}
+		err := retryOnLeader(ctx, c, pid, func(x *kv.Txn) error {
+			for k, v := range vals {
+				vid := rowVID(i + k)
+				if err := x.CreateVertex(pid, vid, []uint16{7}); err != nil {
+					return err
+				}
+				if err := x.Set(kv.VertexPropKey(pid, vid, 1), v); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("fill partition %d, rows %d..: %v", pid, i, err)
+		}
+	}
+	return rows
+}
+
+// retryOnLeader runs a write on whichever node leads pid, trying again on
+// the next leader while ctx lasts: a test that moves leadership must not
+// fail on a write that met the move.
+func retryOnLeader(ctx context.Context, c *Cluster, pid uint32, fn func(*kv.Txn) error) error {
+	for {
+		l := c.Leader(pid)
+		var err error
+		if l == nil {
+			err = errors.New("no leader")
+		} else {
+			wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err = l.Write(wctx, pid, fn)
+			cancel()
+			if err == nil {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last: %v)", ctx.Err(), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// load writes small rows to pid at about perSec a second until stopped, and
+// counts the writes that landed. Writes that fail (a leader moving, a node
+// killed) are dropped, not retried: the load is there to keep the log
+// moving, not to be checked.
+type load struct {
+	stop    chan struct{}
+	done    sync.WaitGroup
+	landed  atomic.Int64
+	stopped sync.Once
+}
+
+// The load writes through the nodes running when it starts, never the
+// harness: a test kills and restarts nodes while it runs, and the harness's
+// node map is not safe to read meanwhile. A node killed under it fails its
+// writes, which the load drops; the others carry on.
+func startLoad(t *testing.T, c *Cluster, pid uint32, perSec int) *load {
+	t.Helper()
+	l := &load{stop: make(chan struct{})}
+	nodes := c.Nodes()
+	sem := make(chan struct{}, 32)
+	l.done.Add(1)
+	go func() {
+		defer l.done.Done()
+		tick := time.NewTicker(time.Second / time.Duration(perSec))
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-l.stop:
+				return
+			case <-tick.C:
+			}
+			var leader *cluster.Node
+			for _, n := range nodes {
+				if n.IsLeader(pid) {
+					leader = n
+				}
+			}
+			if leader == nil {
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			default:
+				continue // the cluster is behind; skip a beat rather than pile up
+			}
+			l.done.Add(1)
+			go func(i int) {
+				defer l.done.Done()
+				defer func() { <-sem }()
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				key := kv.DataKey(pid, fmt.Appendf(nil, "load-%d", i), 1)
+				if leader.Write(ctx, pid, func(x *kv.Txn) error { return x.Set(key, []byte("v")) }) == nil {
+					l.landed.Add(1)
+				}
+			}(i)
+		}
+	}()
+	t.Cleanup(l.Stop)
+	return l
+}
+
+// Stop ends the load and waits for every write in flight.
+func (l *load) Stop() {
+	l.stopped.Do(func() { close(l.stop) })
+	l.done.Wait()
+}
+
+// digest hashes a node's latest view of a partition, key by key, leaving
+// out the two keys that move on every replica without any write: the
+// applied state, which every close and GC round rewrites, and the GC safe
+// point. A node that cannot read the partition yet is an error, not a
+// failure.
+func digest(n *cluster.Node, pid uint32) (string, int, error) {
+	moving := map[string]bool{string(kv.AppliedIndexKey(pid)): true, string(kv.TxnGCSafePointKey(pid)): true}
+	h := sha256.New()
+	rows := 0
+	err := n.Read(pid, func(x *kv.Txn) error {
+		return x.ScanPrefix(kv.PartitionPrefix(pid), func(k, v []byte) error {
+			if moving[string(k)] {
+				return nil
+			}
+			var l [8]byte
+			binary.BigEndian.PutUint64(l[:], uint64(len(k)))
+			h.Write(l[:])
+			h.Write(k)
+			binary.BigEndian.PutUint64(l[:], uint64(len(v)))
+			h.Write(l[:])
+			h.Write(v)
+			rows++
+			return nil
+		})
+	})
+	return hex.EncodeToString(h.Sum(nil)), rows, err
+}
+
+// waitConverged waits until every listed node holds the same bytes for pid,
+// row for row, and has applied at least what the leader had applied when
+// the wait began.
+func waitConverged(t *testing.T, c *Cluster, pid uint32, ids []uint64) {
+	t.Helper()
+	lead := c.LeaderID(pid)
+	if lead == 0 {
+		c.WaitForLeader(t, pid)
+		lead = c.LeaderID(pid)
+	}
+	want := c.AppliedIndex(t, lead, pid)
+	deadline := time.Now().Add(copyWait)
+	var last string
+	for {
+		sums := map[string]bool{}
+		ok := true
+		var rows int
+		for _, id := range ids {
+			n := c.Node(id)
+			if n == nil {
+				ok, last = false, fmt.Sprintf("node %d is not running", id)
+				break
+			}
+			if at, err := n.AppliedIndex(pid); err != nil || at < want {
+				ok, last = false, fmt.Sprintf("node %d has applied %d of %d (%v)", id, at, want, err)
+				break
+			}
+			sum, r, err := digest(n, pid)
+			if err != nil {
+				ok, last = false, fmt.Sprintf("node %d: %v", id, err)
+				break
+			}
+			sums[sum], rows = true, r
+		}
+		if ok && len(sums) == 1 {
+			t.Logf("partition %d: nodes %v converged on %d rows", pid, ids, rows)
+			return
+		}
+		if ok {
+			last = fmt.Sprintf("%d different digests", len(sums))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("partition %d: nodes %v did not converge within %v: %s", pid, ids, copyWait, last)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// waitFor polls cond every 50 ms until it holds, failing the test after d.
+func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %s", d, what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// follower returns a voter of pid other than its leader and skip.
+func follower(t *testing.T, c *Cluster, pid uint32, skip uint64) uint64 {
+	t.Helper()
+	lead := c.LeaderID(pid)
+	for _, n := range c.Nodes() {
+		if id := n.ID(); id != lead && id != skip && n.Hosts(pid) && !n.IsLearner(pid) {
+			if vs, err := n.Voters(pid); err == nil && slices.Contains(vs, id) {
+				return id
+			}
+		}
+	}
+	t.Fatalf("partition %d has no follower but %d and %d", pid, lead, skip)
+	return 0
+}
+
+// copies sums the copy counts of the listed nodes, running or not: a node
+// that is down counts nothing.
+func copies(c *Cluster, ids ...uint64) cluster.CopyStats {
+	var s cluster.CopyStats
+	for _, id := range ids {
+		if n := c.Node(id); n != nil {
+			cs := n.CopyStats()
+			s.Built += cs.Built
+			s.Sent += cs.Sent
+			s.Resumed += cs.Resumed
+			s.Installed += cs.Installed
+		}
+	}
+	return s
+}
+
+// behindTheLog kills a follower of partition 1, fills the partition with
+// copyMiB while it is down, and waits for the leader's log to be truncated
+// past where the follower stopped, so that it can only be caught up by a
+// copy. It returns the follower.
+func behindTheLog(t *testing.T, c *Cluster) uint64 {
+	t.Helper()
+	victim := follower(t, c, 1, 0)
+	c.Kill(victim)
+	// Past what the leader had applied when the follower stopped, with room
+	// for entries the follower may have been sent but not yet applied.
+	stoppedAt := c.AppliedIndex(t, c.LeaderID(1), 1) + 64
+	fillPartition(t, c, 1, copyMiB)
+	waitFor(t, time.Minute, "the leader's log to be truncated past the stopped follower", func() bool {
+		lead := c.LeaderID(1)
+		return lead != 0 && c.FirstIndex(t, lead, 1) > stoppedAt+1
+	})
+	lead := c.LeaderID(1)
+	t.Logf("node %d stopped before %d; leader %d keeps its log from %d, applied %d", victim, stoppedAt,
+		lead, c.FirstIndex(t, lead, 1), c.AppliedIndex(t, lead, 1))
+	return victim
+}
+
+// halfCopied waits until node id has received at least half of a copy of
+// a copyMiB partition.
+func halfCopied(t *testing.T, c *Cluster, id uint64) {
+	t.Helper()
+	waitFor(t, copyWait, fmt.Sprintf("node %d to receive half a copy", id), func() bool {
+		return c.CopyBytesHeld(t, id) >= copyMiB<<20/2
+	})
+	t.Logf("node %d holds %d bytes of the copy", id, c.CopyBytesHeld(t, id))
+}
+
+// A follower that missed a whole partition's worth of writes, behind
+// everything the leader's log still holds, is caught up by one copy of the
+// partition, and ends with the leader's bytes.
+func TestAFollowerFarBehindCatchesUpByCopy(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch))
+	victim := behindTheLog(t, c)
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the follower caught up without installing a copy; the test proves nothing")
+	}
+	if got := copies(c, 1, 2, 3); got.Sent == 0 {
+		t.Errorf("no copy was sent: %+v", got)
+	}
+}
+
+// PD moves a replica of a large partition onto a store that held none of
+// it. The store is caught up by a copy, and the partition ends on the new
+// set of voters, every one with the same bytes.
+//
+// The new store is a spare (WithSpareNode), not a store that hosts nothing
+// (WithNonHostingNode): a node starts a partition's group only for a
+// partition its own configuration lists, so a replica moved onto a store
+// that hosts nothing is never started there. That is a gap in moving
+// replicas, not in copies; see the Task 6 report.
+func TestPDAddsAReplicaToALargePartition(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch), WithSpareNode())
+	const spare = 4
+	fillPartition(t, c, 1, copyMiB)
+	lead := c.Leader(1)
+	source := follower(t, c, 1, 0)
+	confVer, err := lead.ConfVer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), copyWait)
+	defer cancel()
+	// The operator PD's scheduler issues to replace a replica.
+	if err := lead.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_MOVE_REPLICA, PartitionId: 1, Source: source, Target: spare, ConfVer: confVer,
+	}); err != nil {
+		t.Fatalf("move partition 1 from %d to %d: %v", source, spare, err)
+	}
+	voters := []uint64{}
+	for _, id := range []uint64{1, 2, 3, spare} {
+		if id != source {
+			voters = append(voters, id)
+		}
+	}
+	waitConverged(t, c, 1, voters)
+	got, err := c.Leader(1).Voters(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, voters) {
+		t.Errorf("voters after the move = %v, want %v", got, voters)
+	}
+	if n := c.Node(spare).CopyStats().Installed; n == 0 {
+		t.Error("the new replica was caught up without a copy; the test proves nothing")
+	}
+}
+
+// A copy sent while the partition takes a steady write load lands: the
+// transfer is throttled to last about ten seconds, during which far more
+// entries apply than the log keeps, and the log is held at the copy's
+// index until it is installed, so the follower goes on from the log. One
+// copy is built for it, not a stream of them.
+func TestACopyLandsUnderASteadyWriteLoad(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithSnapshotBytesPerSec(throttle))
+	before := copies(c, 1, 2, 3)
+	victim := behindTheLog(t, c)
+	w := startLoad(t, c, 1, 200)
+
+	lead := c.LeaderID(1)
+	from := c.AppliedIndex(t, lead, 1)
+	began := time.Now()
+	c.Restart(t, victim)
+	waitFor(t, copyWait, "the copy to be installed", func() bool {
+		return c.Node(victim).CopyStats().Installed > 0
+	})
+	took := time.Since(began)
+	applied := c.AppliedIndex(t, c.LeaderID(1), 1) - from
+	t.Logf("the copy landed %v after the restart; %d entries applied meanwhile", took.Round(time.Millisecond), applied)
+	// The kept tail is 8 entries in the harness's fast mode. Far more must
+	// have applied, or the log never had to be held for the copy.
+	if applied < 256 {
+		t.Errorf("only %d entries applied while the copy was sent; the load did not outrun the kept tail", applied)
+	}
+	waitFor(t, copyWait, "the follower to catch up under load", func() bool {
+		at, err := c.Node(victim).AppliedIndex(1)
+		return err == nil && at+50 >= c.AppliedIndex(t, c.LeaderID(1), 1)
+	})
+	w.Stop()
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if w.landed.Load() == 0 {
+		t.Error("no write of the load landed")
+	}
+	after := copies(c, 1, 2, 3)
+	if built := after.Built - before.Built; built != 1 {
+		t.Errorf("%d copies were built, want exactly 1", built)
+	}
+}
+
+// The leader is killed while it sends a copy. The follower is caught up by
+// the next leader's copy, and the old leader, back, converges too.
+//
+// The second attempt does not resume the first: the new leader builds a
+// copy of its own, at its own index and term, so the follower's partial
+// file is of a different copy, and is swept rather than resumed.
+func TestTheSenderIsKilledMidTransfer(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithSnapshotBytesPerSec(throttle))
+	victim := behindTheLog(t, c)
+	c.Restart(t, victim)
+	halfCopied(t, c, victim)
+	sender := c.LeaderID(1)
+	c.Kill(sender)
+	waitFor(t, time.Minute, "a new leader", func() bool {
+		id := c.LeaderID(1)
+		return id != 0 && id != sender
+	})
+	others := []uint64{}
+	for _, id := range []uint64{1, 2, 3} {
+		if id != sender {
+			others = append(others, id)
+		}
+	}
+	waitConverged(t, c, 1, others)
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the follower caught up without a copy")
+	}
+	if got := c.Node(c.LeaderID(1)).CopyStats().Sent; got == 0 {
+		t.Error("the new leader sent no copy")
+	}
+	c.Restart(t, sender)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+}
+
+// The follower is killed while it receives a copy. Back, it resumes the
+// same copy from what it held, not from the first byte, and converges.
+func TestTheReceiverIsKilledMidTransfer(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithSnapshotBytesPerSec(throttle))
+	victim := behindTheLog(t, c)
+	c.Restart(t, victim)
+	halfCopied(t, c, victim)
+	sender := c.LeaderID(1)
+	c.Kill(victim)
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if got := c.Node(sender).CopyStats(); got.Resumed == 0 {
+		t.Errorf("the second attempt started from the first byte: %+v", got)
+	}
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the follower caught up without a copy")
+	}
+}
+
+// errKilled stands for the process dying at the hooked install batch.
+var errKilled = errors.New("killed by the test")
+
+// The follower is killed while it installs a copy, half its batches in.
+// Back, it redoes the install from the staged file it kept, and is caught
+// up from the log after it: the leader neither builds nor sends again.
+func TestTheReceiverIsKilledMidInstall(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch))
+	victim := behindTheLog(t, c)
+	// A 40 MiB copy in 256 KiB batches has about 160 of them.
+	const killAt = 80
+	reached := make(chan struct{})
+	var once sync.Once
+	c.Configure(victim, func(cfg *cluster.Config) {
+		cfg.InstallBatchHook = func(_ uint32, batch int) error {
+			if batch < killAt {
+				return nil
+			}
+			once.Do(func() { close(reached) })
+			return errKilled
+		}
+	})
+	c.Restart(t, victim)
+	select {
+	case <-reached:
+	case <-time.After(copyWait):
+		t.Fatalf("the install never reached batch %d", killAt)
+	}
+	c.Kill(victim)
+	sent := copies(c, 1, 2, 3)
+	c.Configure(victim, func(cfg *cluster.Config) { cfg.InstallBatchHook = nil })
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the restarted follower did not install the staged copy")
+	}
+	after := copies(c, 1, 2, 3)
+	if after.Built != sent.Built || after.Sent != sent.Sent {
+		t.Errorf("the leader built or sent again after the restart: %+v before, %+v after", sent, after)
+	}
+}
+
+// Leadership moves while the leader sends a copy (Review Focus 1). The old
+// leader's transfer may still finish and be delivered, but the follower
+// must never install a copy from the old term after one from the new: its
+// installs are in term order, and it converges.
+func TestALeaderChangeDuringATransfer(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithSnapshotBytesPerSec(throttle))
+	victim := behindTheLog(t, c)
+	c.Restart(t, victim)
+	halfCopied(t, c, victim)
+	old := c.Leader(1)
+	target := follower(t, c, 1, victim)
+	confVer, err := old.ConfVer(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := old.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_TRANSFER_LEADER, PartitionId: 1, Target: target, ConfVer: confVer,
+	}); err != nil {
+		t.Fatalf("transfer leadership to %d: %v", target, err)
+	}
+	waitFor(t, time.Minute, "leadership to move", func() bool { return c.LeaderID(1) == target })
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	installs := c.Node(victim).InstalledCopiesForTest()
+	if len(installs) == 0 {
+		t.Fatal("the follower caught up without a copy")
+	}
+	for i := 1; i < len(installs); i++ {
+		if installs[i].Term < installs[i-1].Term {
+			t.Errorf("install %d is from term %d, after one from term %d: %v",
+				i, installs[i].Term, installs[i-1].Term, installs)
+		}
+	}
+	t.Logf("installs: %v", installs)
+}
+
+// The partition splits while a copy of it is sent (Review Focus 4). The
+// copy was read before the split; the follower installs it and replays the
+// split from the log, so every replica ends with the same two ranges and
+// the same rows in each.
+func TestASplitDuringACopy(t *testing.T) {
+	// Unmanaged: a managed store with two partitions needs PD for its
+	// timestamps, and this test is about the copy, not the clock.
+	c := Start(t, 3, 1, WithSnapshotSizes(copyChunk, copyBatch), WithSnapshotBytesPerSec(throttle))
+	victim := behindTheLog(t, c)
+	c.Restart(t, victim)
+	halfCopied(t, c, victim)
+	at := rowVID(copyMiB * rowsPerMiB / 2)
+	ctx, cancel := context.WithTimeout(context.Background(), copyWait)
+	defer cancel()
+	if err := retrySplit(ctx, c, 1, 2, at); err != nil {
+		t.Fatalf("split partition 1 at %d: %v", at, err)
+	}
+	waitFor(t, copyWait, "every replica to host the split's child", func() bool {
+		for _, id := range []uint64{1, 2, 3} {
+			n := c.Node(id)
+			if n == nil {
+				return false
+			}
+			if r, err := n.Range(2); err != nil || r.Lo != at {
+				return false
+			}
+		}
+		return true
+	})
+	for _, pid := range []uint32{1, 2} {
+		waitConverged(t, c, pid, []uint64{1, 2, 3})
+		var want kv.VIDRange
+		for i, id := range []uint64{1, 2, 3} {
+			r, err := c.Node(id).Range(pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				want = r
+			} else if r != want {
+				t.Errorf("node %d has partition %d at %v, node 1 at %v", id, pid, r, want)
+			}
+		}
+	}
+	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+		t.Error("the follower caught up without a copy")
+	}
+}
+
+// retrySplit splits pid on its leader, trying again while ctx lasts if
+// leadership is moving.
+func retrySplit(ctx context.Context, c *Cluster, pid, newPID uint32, at uint64) error {
+	for {
+		l := c.Leader(pid)
+		var err error
+		if l == nil {
+			err = errors.New("no leader")
+		} else if err = l.Split(ctx, pid, newPID, at); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w (last: %v)", ctx.Err(), err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// A follower killed under load just after a truncation pass, and whose
+// data store comes back without the writes it had not synced, recovers
+// from the log, without a copy. The truncation pass syncs the data store
+// before it truncates, so the store can lose no more than what came after
+// the log's first index, and the log still holds that.
+//
+// The loss is simulated: the harness's Kill closes the stores, which
+// flushes everything, so the test rewrites the follower's data store as it
+// would be after losing every write the truncation had not covered. That
+// is the worst case the sync promises to survive, at the log's first
+// index: the store is put back to the first applied state at or past it.
+func TestARestartAfterLosingUnsyncedWritesRecoversFromTheLog(t *testing.T) {
+	// The production log policy, keeping 1024 entries and holding a
+	// silent follower five minutes, so a copy is not the easy way out;
+	// truncation passes every 50 ms, so one has just run.
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithProductionSnapshots(), WithGCInterval(50*time.Millisecond))
+	fillPartition(t, c, 1, copyMiB)
+	w := startLoad(t, c, 1, 200)
+	victim := follower(t, c, 1, 0)
+	// First a log long enough that truncation drops entries, then the
+	// moment just after a pass: the follower's first index moves.
+	waitFor(t, 2*time.Minute, "the follower's log to be truncated", func() bool {
+		return c.FirstIndex(t, victim, 1) > 256
+	})
+	first := c.FirstIndex(t, victim, 1)
+	waitFor(t, time.Minute, "a truncation pass on the follower", func() bool {
+		return c.FirstIndex(t, victim, 1) > first
+	})
+	before := copies(c, 1, 2, 3)
+	c.Kill(victim)
+
+	raftDir, dataDir := c.cfgs[victim].RaftDir, c.cfgs[victim].DataDir
+	first = raftFirstIndex(t, raftDir, 1)
+	kept := loseUnsyncedWrites(t, dataDir, 1, first-1)
+	t.Logf("the follower's log starts at %d; its data store now ends at %d", first, kept)
+
+	c.Restart(t, victim)
+	waitFor(t, copyWait, "the follower to catch up under load", func() bool {
+		at, err := c.Node(victim).AppliedIndex(1)
+		return err == nil && at+50 >= c.AppliedIndex(t, c.LeaderID(1), 1)
+	})
+	w.Stop()
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	after := copies(c, 1, 2, 3)
+	if after.Built != before.Built || after.Sent != before.Sent {
+		t.Errorf("a copy was built or sent: %+v before the kill, %+v after", before, after)
+	}
+	if got := c.Node(victim).CopyStats().Installed; got != 0 {
+		t.Errorf("the follower installed %d copies; it should have needed only the log", got)
+	}
+}
+
+// raftFirstIndex reads a stopped node's first retained log index.
+func raftFirstIndex(t *testing.T, dir string, group uint64) uint64 {
+	t.Helper()
+	db, err := raftdb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	st, err := db.Storage(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.FirstIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return first
+}
+
+// loseUnsyncedWrites rewrites a stopped node's managed data store as it
+// would be had it lost every write after the first applied state at or past
+// index floor: every version of partition pid newer than that state's own
+// is dropped, and everything else is kept. It returns the applied index the
+// store is left at.
+//
+// Badger cannot delete one version of a key, so the store is rebuilt: every
+// version kept is copied into a new store at its own version, and the new
+// store replaces the old.
+func loseUnsyncedWrites(t *testing.T, dir string, pid uint32, floor uint64) uint64 {
+	t.Helper()
+	src, err := kv.Open(kv.Options{Dir: dir, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The applied state is written by every entry that applies, at the
+	// entry's store timestamp: the first one at or past floor is where the
+	// store is put back to, and its version is the cut.
+	appliedKey := kv.AppliedIndexKey(pid)
+	var cut, kept uint64
+	if err := src.ScanVersions(appliedKey, func(op kv.Op) error {
+		if string(op.Key) != string(appliedKey) || op.Delete || len(op.Val) < 8 {
+			return nil
+		}
+		idx := binary.BigEndian.Uint64(op.Val)
+		if idx >= floor && (cut == 0 || op.Version < cut) {
+			cut, kept = op.Version, idx
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cut == 0 {
+		t.Fatalf("no applied state at or past %d to put the store back to", floor)
+	}
+	prefix := kv.PartitionPrefix(pid)
+	var ops []kv.Op
+	if err := src.ScanVersions(nil, func(op kv.Op) error {
+		if len(op.Key) >= len(prefix) && string(op.Key[:len(prefix)]) == string(prefix) && op.Version > cut {
+			return nil
+		}
+		op.Key = slices.Clone(op.Key)
+		op.Val = slices.Clone(op.Val)
+		ops = append(ops, op)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rebuilt := dir + ".rebuilt"
+	dst, err := kv.Open(kv.Options{Dir: rebuilt, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(ops) > 0 {
+		n := min(len(ops), 64)
+		if err := dst.ApplyVersionedOps(ops[:n]); err != nil {
+			t.Fatal(err)
+		}
+		ops = ops[n:]
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.MarkMode(rebuilt, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(rebuilt, dir); err != nil {
+		t.Fatal(err)
+	}
+	return kept
+}
+
+// A data directory written by the release before copies were files starts
+// on this build: its raftdb holds a snapshot record in the old format, a
+// whole dump of the partition, and its data store is behind it, as a crash
+// that lost unsynced writes left it. The dump is installed once, the
+// record is rewritten to carry no data, and the replica converges and goes
+// on taking writes.
+//
+// The old-format record is written here, through raftdb, the way the old
+// release wrote it (CreateSnapshot, then Compact), rather than read from a
+// committed fixture: the format is a raft snapshot whose data is one
+// WriteBatch of every version of every row of the partition.
+//
+// The data store is put back a few entries, not emptied: a store with no
+// applied state at all reads as "applied unknown", and raftx then takes
+// raftdb's own applied index for it (GroupConfig.Applied), which this
+// build inherited unchanged; see the Task 6 report.
+func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
+	// The production log policy, so the log still holds what the record
+	// is cut from. The old release capped a dump at 32 MiB, so this
+	// partition is smaller than the others in this file.
+	c := Start(t, 3, 1, WithManagedStore(), WithProductionSnapshots())
+	fillPartition(t, c, 1, 8)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	victim := follower(t, c, 1, 0)
+	at := c.AppliedIndex(t, victim, 1)
+	c.Kill(victim)
+
+	cfg := c.cfgs[victim]
+	dump := legacyDump(t, cfg.DataDir, 1)
+	writeLegacyRecord(t, cfg.RaftDir, 1, at, dump)
+	behind := loseUnsyncedWrites(t, cfg.DataDir, 1, at-8)
+	if behind >= at {
+		t.Fatalf("the data store is at %d, not behind the record at %d", behind, at)
+	}
+	t.Logf("old-format record at %d, %d bytes; the data store is at %d", at, len(dump), behind)
+
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	_, idx, size, err := c.Node(victim).RaftLogForTest(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx != at || size != 0 {
+		t.Errorf("raftdb's snapshot record after the upgrade: index %d with %d bytes; want %d with none", idx, size, at)
+	}
+	fillPartition(t, c, 1, 1)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+}
+
+// legacyDump reads every version of every row of partition pid from a
+// stopped node's managed data store into one WriteBatch, as the old
+// release's snapshot did.
+func legacyDump(t *testing.T, dir string, pid uint32) []byte {
+	t.Helper()
+	st, err := kv.Open(kv.Options{Dir: dir, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	wb := &rpc.WriteBatch{Pid: pid}
+	if err := st.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+		wb.Ops = append(wb.Ops, &rpc.Op{Key: slices.Clone(op.Key), Val: slices.Clone(op.Val), Del: op.Delete, Version: op.Version})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := proto.Marshal(wb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// writeLegacyRecord records a whole dump as group's raftdb snapshot at
+// index and truncates the log to it, as the old release's periodic
+// snapshot did.
+func writeLegacyRecord(t *testing.T, dir string, group, index uint64, dump []byte) {
+	t.Helper()
+	db, err := raftdb.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	st, err := db.Storage(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSnapshot(index, nil, dump); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Compact(index); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
 	"triegraph/internal/server"
+	"triegraph/internal/snapfile"
 	"triegraph/internal/txn"
 )
 
@@ -64,6 +67,43 @@ type startOptions struct {
 	gcInterval      time.Duration
 	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
 	ringBytes map[uint64]int
+	// chunkBytes and batchBytes override snapfile's copy sizes, and
+	// snapshotBytesPerSec caps every node's copy bandwidth. See
+	// WithSnapshotSizes and WithSnapshotBytesPerSec.
+	chunkBytes, batchBytes int
+	snapshotBytesPerSec    int64
+	// spare is how many extra stores to bring up holding an empty replica
+	// of every partition that no configuration names. See WithSpareNode.
+	spare int
+}
+
+// WithSnapshotSizes makes partition copies small-grained: chunk is the size
+// of one piece on the wire (snapfile.ChunkBytes) and batch the size a copy's
+// batches aim at (snapfile.BatchBytes). A partition of a few tens of MiB then
+// spans hundreds of chunks and batches, so a test can stop a transfer or an
+// install part way. The sizes are package variables, so they hold for every
+// node in the process, and are restored when the test ends.
+func WithSnapshotSizes(chunk, batch int) Option {
+	return func(o *startOptions) { o.chunkBytes, o.batchBytes = chunk, batch }
+}
+
+// WithSnapshotBytesPerSec caps each node's copy bandwidth
+// (cluster.Config.SnapshotBytesPerSec), so a transfer lasts long enough for
+// a test to act on it part way.
+func WithSnapshotBytesPerSec(n int64) Option {
+	return func(o *startOptions) { o.snapshotBytesPerSec = n }
+}
+
+// WithSpareNode adds one store that hosts an empty replica of every
+// partition and is in no partition's configuration: the shape a store
+// takes when an operator moves a replica onto it. A node starts a group
+// only for a partition its configuration lists, so a store hosting nothing
+// (WithNonHostingNode) cannot take a replica; this one is listed as a
+// learner in its own configuration, which starts the group with no peers,
+// and the harness never adds it, so raft knows nothing of it until a
+// configuration change names it.
+func WithSpareNode() Option {
+	return func(o *startOptions) { o.spare = 1 }
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -183,6 +223,16 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	if o.ranges != nil && len(o.ranges) != parts {
 		t.Fatalf("Start(%d, %d): %d ranges given", nodes, parts, len(o.ranges))
 	}
+	if o.chunkBytes != 0 || o.batchBytes != 0 {
+		chunk, batch := snapfile.ChunkBytes, snapfile.BatchBytes
+		t.Cleanup(func() { snapfile.ChunkBytes, snapfile.BatchBytes = chunk, batch })
+		if o.chunkBytes != 0 {
+			snapfile.ChunkBytes = o.chunkBytes
+		}
+		if o.batchBytes != 0 {
+			snapfile.BatchBytes = o.batchBytes
+		}
+	}
 
 	// Every node's Peers map must be complete before ANY node starts, so
 	// the addresses are reserved up front — and the sockets are held open
@@ -208,6 +258,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		observerIDs = append(observerIDs, id)
 		peers[id], lis[id] = reservePort(t)
 	}
+	spareIDs := make([]uint64, 0, o.spare)
+	for i := nodes + o.learners + o.nonHosting + 1; i <= nodes+o.learners+o.nonHosting+o.spare; i++ {
+		id := uint64(i)
+		spareIDs = append(spareIDs, id)
+		peers[id], lis[id] = reservePort(t)
+	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
@@ -224,7 +280,8 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		nodes: map[uint64]*cluster.Node{},
 		parts: pids,
 	}
-	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
+	all := append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...)
+	for _, id := range append(all, spareIDs...) {
 		partitions := pmap
 		if o.placement != nil {
 			partitions = map[uint32]cluster.Partition{}
@@ -237,6 +294,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		for _, obs := range observerIDs {
 			if id == obs {
 				partitions = map[uint32]cluster.Partition{}
+			}
+		}
+		if slices.Contains(spareIDs, id) {
+			partitions = map[uint32]cluster.Partition{}
+			for pid, part := range pmap {
+				partitions[pid] = cluster.Partition{Voters: part.Voters, Learners: []uint64{id}}
 			}
 		}
 		c.cfgs[id] = cluster.Config{
@@ -258,9 +321,10 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// leader resign, and the resulting election churn can stop
 			// progress entirely. That is what failed PR #5's CI — a test
 			// that kills a FOLLOWER saw the leader step down anyway.
-			TickMS:       100,
-			GCInterval:   o.gcInterval,
-			ManagedStore: cluster.StoreMode(o.managed),
+			TickMS:              100,
+			GCInterval:          o.gcInterval,
+			ManagedStore:        cluster.StoreMode(o.managed),
+			SnapshotBytesPerSec: o.snapshotBytesPerSec,
 		}
 		if o.snapshotEntries != 0 {
 			// Copies as often as the old periodic snapshots: a log kept
@@ -340,11 +404,44 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 
 	// Coordinator-only nodes last: they host nothing, so the range
-	// replication above must not wait on them.
-	for _, id := range observerIDs {
+	// replication above must not wait on them. Spare nodes too: their
+	// replicas are in no configuration until a test moves one there.
+	for _, id := range append(observerIDs, spareIDs...) {
 		c.open(t, id)
 	}
 	return c
+}
+
+// Configure changes a node's configuration from its next start on: a test
+// kills the node, configures it and restarts it.
+func (c *Cluster) Configure(id uint64, fn func(*cluster.Config)) {
+	cfg := c.cfgs[id]
+	fn(&cfg)
+	c.cfgs[id] = cfg
+}
+
+// CopyBytesHeld is how many bytes of partition copies node id holds in its
+// copy directory as a receiver: partly received copies and staged ones. A
+// test reads it to act when a transfer is part way.
+func (c *Cluster) CopyBytesHeld(t *testing.T, id uint64) int64 {
+	t.Helper()
+	dir := c.cfgs[id].SnapshotDir
+	if dir == "" {
+		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
+	}
+	var held int64
+	for _, ext := range []string{".part", ".staged"} {
+		m, err := filepath.Glob(filepath.Join(dir, "*"+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range m {
+			if st, err := os.Stat(p); err == nil {
+				held += st.Size()
+			}
+		}
+	}
+	return held
 }
 
 // ShardBounds splits the keyspace into `parts` contiguous slices.
