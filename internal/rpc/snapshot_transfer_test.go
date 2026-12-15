@@ -1046,3 +1046,55 @@ func TestWaitReturnsOnlyAfterEveryReceiveClosedItsStage(t *testing.T) {
 		t.Fatalf("Wait returned with %d stages closed, want 1", n)
 	}
 }
+
+// abandonedVerify starts a copy whose verify hangs on hang, and waits until
+// the receive has given up on it (a stall) and returned, leaving Finish
+// running with the stage.
+func abandonedVerify(t *testing.T, hang chan struct{}) *rig {
+	t.Helper()
+	smallChunks(t)
+	shortStall(t)
+	r := newRig(t, TransportOptions{MaxSnapshotSends: 1}, 1)
+	r.rcv.finishHang = hang
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, descOf(1, 3*64<<10))})
+	recvWithin(t, r.rep.failed, "the failure report")
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	if n := r.rcv.closes.Load(); n != 0 {
+		t.Fatalf("the stage was closed %d times while Finish ran, want 0", n)
+	}
+	return r
+}
+
+// A verify the receive gave up on still holds the stage: Wait returns only
+// once it has finished and closed it, so a node reopened on the same
+// directory cannot race it.
+func TestWaitCoversAnAbandonedVerify(t *testing.T) {
+	hang := make(chan struct{})
+	r := abandonedVerify(t, hang)
+	r.gsrv.Stop()
+	time.AfterFunc(300*time.Millisecond, func() { close(hang) })
+	r.srv.Wait()
+	if n := r.rcv.closes.Load(); n != 1 {
+		t.Fatalf("Wait returned with %d stages closed, want 1: the abandoned verify still held one", n)
+	}
+}
+
+// A verify hung for good cannot hold a node's Close for ever: Wait gives up
+// at its bound.
+func TestWaitGivesUpOnAHungVerifyAtItsBound(t *testing.T) {
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	r := abandonedVerify(t, hang)
+	old := SnapshotWaitBound
+	SnapshotWaitBound = 200 * time.Millisecond
+	t.Cleanup(func() { SnapshotWaitBound = old })
+	r.gsrv.Stop()
+	began := time.Now()
+	r.srv.Wait()
+	if took := time.Since(began); took < SnapshotWaitBound || took > 5*time.Second {
+		t.Fatalf("Wait returned after %v, want about %v", took, SnapshotWaitBound)
+	}
+	if n := r.rcv.closes.Load(); n != 0 {
+		t.Fatalf("%d stages closed while the verify hung, want 0", n)
+	}
+}

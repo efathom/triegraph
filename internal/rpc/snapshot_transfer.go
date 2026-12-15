@@ -43,6 +43,11 @@ type SnapshotFiles interface {
 // shorten it; production code never writes to it.
 var SnapshotStallTimeout = 30 * time.Second
 
+// SnapshotWaitBound is how long SnapshotServer.Wait waits for receives and
+// the verifies they left running, so that a disk hung for good cannot hold
+// a node's Close for ever. A variable so tests can shorten it.
+var SnapshotWaitBound = SnapshotStallTimeout
+
 // SnapshotStage is the receiving side of one copy. *snapfile.Stage is one.
 type SnapshotStage interface {
 	// Offset is how many bytes are already held; the sender resumes there.
@@ -258,7 +263,8 @@ type SnapshotServer struct {
 	files  SnapshotFiles
 	slots  chan struct{}
 
-	// calls is the receives still running; see Wait.
+	// calls is the receives still running, and the verifies a receive gave
+	// up on but that still hold their stage; see Wait.
 	calls sync.WaitGroup
 
 	// reserved is the bytes the receives in flight still expect to write.
@@ -312,12 +318,27 @@ func NewSnapshotServer(r Router, files SnapshotFiles, maxReceives int) *Snapshot
 	return &SnapshotServer{router: r, files: files, slots: make(chan struct{}, maxReceives)}
 }
 
-// Wait blocks until every receive has returned, and so has closed its
-// stage. Call it after the gRPC server has stopped, which ends the calls
-// but does not wait for them, and before the copy files are opened again:
-// a node reopened on the same directory would otherwise resume a .part
-// file the old receive is still writing and syncing.
-func (s *SnapshotServer) Wait() { s.calls.Wait() }
+// Wait blocks until every receive has returned and every stage it opened
+// is closed, including one a verify the receive gave up on still holds.
+// Call it after the gRPC server has stopped, which ends the calls but does
+// not wait for them, and before the copy files are opened again: a node
+// reopened on the same directory would otherwise resume a .part file the
+// old receive is still writing, syncing or reading back.
+//
+// It gives up after SnapshotWaitBound, logging, so that a verify hung on a
+// dead disk cannot hold the node's Close for ever.
+func (s *SnapshotServer) Wait() {
+	done := make(chan struct{})
+	go func() {
+		s.calls.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(SnapshotWaitBound):
+		log.Printf("rpc: copy receives still hold their files after %v; not waiting for them any longer", SnapshotWaitBound)
+	}
+}
 
 func refuse(s SnapshotTransfer_SendServer, format string, args ...any) error {
 	return s.Send(&SnapshotReply{Error: fmt.Sprintf(format, args...)})
@@ -461,11 +482,19 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 	}
 	// The group sees the MsgSnap only now, after Finish has checked the whole
 	// file: raft never holds a snapshot whose copy is incomplete.
+	// The verify is counted in calls on its own, since it can outlive the
+	// receive: late, run when an abandoned Finish returns, is what ends it.
+	s.calls.Add(1)
 	late := func() {
 		st.Close()
 		s.clearUse(d.ID())
+		s.calls.Done()
 	}
-	if abandoned, err := finishWithProgress(stream, st, late); err != nil {
+	abandoned, err := finishWithProgress(stream, st, late)
+	if !abandoned {
+		s.calls.Done()
+	}
+	if err != nil {
 		if abandoned {
 			// Finish is still running against the file, so closing the
 			// stage under it would race; late closes it and releases the
