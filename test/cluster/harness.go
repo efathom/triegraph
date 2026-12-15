@@ -72,9 +72,6 @@ type startOptions struct {
 	// WithSnapshotSizes and WithSnapshotBytesPerSec.
 	chunkBytes, batchBytes int
 	snapshotBytesPerSec    int64
-	// spare is how many extra stores to bring up holding an empty replica
-	// of every partition that no configuration names. See WithSpareNode.
-	spare int
 }
 
 // WithSnapshotSizes makes partition copies small-grained: chunk is the size
@@ -92,18 +89,6 @@ func WithSnapshotSizes(chunk, batch int) Option {
 // a test to act on it part way.
 func WithSnapshotBytesPerSec(n int64) Option {
 	return func(o *startOptions) { o.snapshotBytesPerSec = n }
-}
-
-// WithSpareNode adds one store that hosts an empty replica of every
-// partition and is in no partition's configuration: the shape a store
-// takes when an operator moves a replica onto it. A node starts a group
-// only for a partition its configuration lists, so a store hosting nothing
-// (WithNonHostingNode) cannot take a replica; this one is listed as a
-// learner in its own configuration, which starts the group with no peers,
-// and the harness never adds it, so raft knows nothing of it until a
-// configuration change names it.
-func WithSpareNode() Option {
-	return func(o *startOptions) { o.spare = 1 }
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -258,12 +243,6 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		observerIDs = append(observerIDs, id)
 		peers[id], lis[id] = reservePort(t)
 	}
-	spareIDs := make([]uint64, 0, o.spare)
-	for i := nodes + o.learners + o.nonHosting + 1; i <= nodes+o.learners+o.nonHosting+o.spare; i++ {
-		id := uint64(i)
-		spareIDs = append(spareIDs, id)
-		peers[id], lis[id] = reservePort(t)
-	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
@@ -280,8 +259,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		nodes: map[uint64]*cluster.Node{},
 		parts: pids,
 	}
-	all := append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...)
-	for _, id := range append(all, spareIDs...) {
+	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
 		partitions := pmap
 		if o.placement != nil {
 			partitions = map[uint32]cluster.Partition{}
@@ -294,12 +272,6 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		for _, obs := range observerIDs {
 			if id == obs {
 				partitions = map[uint32]cluster.Partition{}
-			}
-		}
-		if slices.Contains(spareIDs, id) {
-			partitions = map[uint32]cluster.Partition{}
-			for pid, part := range pmap {
-				partitions[pid] = cluster.Partition{Voters: part.Voters, Learners: []uint64{id}}
 			}
 		}
 		c.cfgs[id] = cluster.Config{
@@ -404,9 +376,8 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 
 	// Coordinator-only nodes last: they host nothing, so the range
-	// replication above must not wait on them. Spare nodes too: their
-	// replicas are in no configuration until a test moves one there.
-	for _, id := range append(observerIDs, spareIDs...) {
+	// replication above must not wait on them.
+	for _, id := range observerIDs {
 		c.open(t, id)
 	}
 	return c
