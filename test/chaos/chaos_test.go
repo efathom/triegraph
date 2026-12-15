@@ -180,6 +180,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 	}
 	if err := CompareReplicasByPartition(all); err != nil {
 		t.Errorf("%v", err)
+		ExplainDivergence(t, dataDirs(c.Supervisor), all)
 		dumpEvents(t, events)
 		c.DumpLogs(t, 20)
 	}

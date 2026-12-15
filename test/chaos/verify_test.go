@@ -5,6 +5,7 @@ package chaos
 import (
 	"encoding/binary"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -166,5 +167,21 @@ func TestDumpKeyReportsWhatAKeyHolds(t *testing.T) {
 		t.Fatal(err)
 	} else if other.Locked || len(other.Versions) != 0 {
 		t.Errorf("partition 2 reported state for a partition 1 key: %s", other)
+	}
+}
+
+// A divergence is explained key by key: the one key only B holds is listed,
+// and the keys both hold alike are not.
+func TestDiffReplicasListsTheKeyThatDiffers(t *testing.T) {
+	base := t.TempDir()
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	writeStore(t, a, map[string]string{"\x00\x00\x00\x01\x04a": "1"}, 10)
+	writeStore(t, b, map[string]string{"\x00\x00\x00\x01\x04a": "1", "\x00\x00\x00\x01\x04b": "2"}, 10)
+	lines, err := DiffReplicas(a, b, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "000000010462") {
+		t.Fatalf("diff = %q, want the one key only B holds", lines)
 	}
 }

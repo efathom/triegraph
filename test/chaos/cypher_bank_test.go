@@ -246,6 +246,7 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	}
 	if err := CompareReplicasByPartition(all); err != nil {
 		t.Errorf("%v", err)
+		ExplainDivergence(t, dataDirs(d.Supervisor), all)
 		dumpEvents(t, events)
 	}
 }
