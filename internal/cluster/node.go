@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"math/rand/v2"
 	"net"
 	"path/filepath"
@@ -140,12 +139,6 @@ type Node struct {
 	// published is each partition's highest ClosedTS answered so far,
 	// which ClosedTS never goes below; see closedTS. Guarded by mu.
 	published map[uint32]uint64
-
-	// adoptMu serialises adopt with itself and with Close, which sets
-	// closing under it: a group adopt starts is in n.groups before Close
-	// collects them, or is never started.
-	adoptMu sync.Mutex
-	closing bool
 
 	closeOnce sync.Once
 }
@@ -1044,68 +1037,12 @@ func (n *Node) RaftLogForTest(pid uint32) (entries, snapIndex uint64, snapSize i
 }
 
 // Deliver routes an inbound raft message to its group (rpc.Router).
-//
-// A message for a group this node does not run starts it when it comes
-// from the partition's leader to this node: that is how a store learns
-// that PD added a replica to it (ADD_REPLICA, MOVE_REPLICA). Its
-// configuration need not list the partition -- a store joining a cluster
-// lists none -- and nothing else would ever start the group, so the
-// leader's appends and copies would go nowhere and the new voter would
-// never catch up.
 func (n *Node) Deliver(group uint64, m *raftpb.Message) error {
 	g, err := n.group(uint32(group))
-	if errors.Is(err, ErrNotHosted) && n.addsThisStore(m) {
-		g, err = n.adopt(uint32(group))
-	}
 	if err != nil {
 		return err
 	}
 	return g.Step(m)
-}
-
-// addsThisStore reports whether m is one only a leader sends, to this
-// node, at a real term. A vote request or a message for another node says
-// nothing about this store's membership, and a group started on one would
-// be an empty replica nobody added.
-func (n *Node) addsThisStore(m *raftpb.Message) bool {
-	switch m.GetType() {
-	case raftpb.MessageType_MsgApp, raftpb.MessageType_MsgHeartbeat, raftpb.MessageType_MsgSnap:
-	default:
-		return false
-	}
-	return m.GetTo() == n.cfg.NodeID && m.GetFrom() != 0 && m.GetTerm() > 0
-}
-
-// adopt starts pid's group with no peers, as a learner's is started: its
-// membership is whatever the leader replicates or copies to it, never a
-// bootstrap of its own, which would seed a second configuration. A
-// partition this node merged away is not restarted, for the reason Open
-// does not restart one; see retireDonor.
-func (n *Node) adopt(pid uint32) (*raftx.Group, error) {
-	n.adoptMu.Lock()
-	defer n.adoptMu.Unlock()
-	if g, err := n.group(pid); err == nil {
-		return g, nil // another message adopted it first
-	}
-	if n.closing {
-		return nil, fmt.Errorf("%w: %d: the node is closing", ErrNotHosted, pid)
-	}
-	n.mu.RLock()
-	_, retiring := n.retiring[pid]
-	n.mu.RUnlock()
-	if retiring {
-		return nil, fmt.Errorf("%w: %d: merged away", ErrNotHosted, pid)
-	}
-	if retired, err := n.isRetired(pid); err != nil {
-		return nil, err
-	} else if retired {
-		return nil, fmt.Errorf("%w: %d: merged away", ErrNotHosted, pid)
-	}
-	if err := n.startGroup(pid, Partition{}); err != nil {
-		return nil, err
-	}
-	log.Printf("cluster: partition %d: started on this node, which its leader added as a replica", pid)
-	return n.group(pid)
 }
 
 // Campaign asks a partition to elect this node. Single-voter groups need it
@@ -1155,9 +1092,6 @@ func (n *Node) AppliedIndex(pid uint32) (uint64, error) {
 func (n *Node) Close() error {
 	var first error
 	n.closeOnce.Do(func() {
-		n.adoptMu.Lock()
-		n.closing = true
-		n.adoptMu.Unlock()
 		close(n.gcOff)
 		if n.gsrv != nil {
 			// Stop, NOT GracefulStop. GracefulStop blocks until every open
