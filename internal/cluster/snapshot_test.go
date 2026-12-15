@@ -696,3 +696,58 @@ func TestAPartitionWithNoLIsCopiedOnceItHasOne(t *testing.T) {
 		t.Errorf("L after install = %d, want the source's %d", l, rawNewestTS(t, src, 1))
 	}
 }
+
+// A node counts the copies it builds and installs, and records which it
+// installed. The install hook stops an install at a batch as a crash there
+// would: the marker stays set, the staging file stays, and nothing is
+// counted until an install finishes.
+func TestCopiesAreCountedAndAnInstallStopsAtTheHookedBatch(t *testing.T) {
+	smallBatches(t, 1<<10)
+	src := openManagedNode(t)
+	writeHistory(t, src)
+	for vid := uint64(100); vid < 130; vid += 10 {
+		seedVertices(t, src, 1, vid, vid+1, vid+2, vid+3, vid+4, vid+5, vid+6, vid+7, vid+8, vid+9)
+	}
+	stop := errors.New("killed here")
+	var hooked atomic.Bool
+	hooked.Store(true)
+	dst := newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.InstallBatchHook = func(_ uint32, batch int) error {
+			if hooked.Load() && batch == 2 {
+				return stop
+			}
+			return nil
+		}
+	})
+	idx, desc := copyInto(t, src, dst, 1)
+	if got := src.CopyStats(); got.Built != 1 || got.Installed != 0 {
+		t.Errorf("source after one build: %+v, want one built and none installed", got)
+	}
+
+	err := dst.InstallSnapshot(1, idx, desc)
+	if !errors.Is(err, stop) {
+		t.Fatalf("install with the hook at batch 2: %v, want the hook's error", err)
+	}
+	if !dst.installing(1) {
+		t.Error("an install stopped part way left no install marker")
+	}
+	if !staged(t, dst, desc) {
+		t.Error("an install stopped part way lost its staging file")
+	}
+	if got := dst.CopyStats().Installed; got != 0 {
+		t.Errorf("an unfinished install was counted: %d", got)
+	}
+
+	hooked.Store(false)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatal(err)
+	}
+	sameState(t, dst, src, 1)
+	if got := dst.CopyStats().Installed; got != 1 {
+		t.Errorf("installs counted: %d, want 1", got)
+	}
+	if got, want := dst.InstalledCopiesForTest(), []InstalledCopy{{Partition: 1, Index: idx, Term: 1}}; !slices.Equal(got, want) {
+		t.Errorf("installed copies = %v, want %v", got, want)
+	}
+}

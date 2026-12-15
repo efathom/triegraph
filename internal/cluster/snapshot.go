@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"slices"
 	"sync"
@@ -299,6 +300,7 @@ func (n *Node) writeCopy(ctx context.Context, scan *kv.VersionScan, h snapfile.H
 		return snapfile.Descriptor{}, fmt.Errorf("cluster: partition %d: finish the copy at %d: %w", pid, h.Index, err)
 	}
 	committed = true
+	n.copiesBuilt.Add(1)
 	return d, nil
 }
 
@@ -501,6 +503,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	began := time.Now()
 
 	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
 		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
@@ -512,6 +515,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		newest, top uint64
 		haveApplied bool
 		applied     = kv.AppliedIndexKey(pid)
+		batches     int
 	)
 	for {
 		b, err := r.Next()
@@ -520,6 +524,12 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		}
 		if err != nil {
 			return fmt.Errorf("cluster: partition %d: read copy %s: %w", pid, d.ID(), err)
+		}
+		batches++
+		if hook := n.cfg.InstallBatchHook; hook != nil {
+			if err := hook(pid, batches); err != nil {
+				return fmt.Errorf("cluster: partition %d: install copy %s at batch %d: %w", pid, d.ID(), batches, err)
+			}
 		}
 		var wb rpc.WriteBatch
 		if err := proto.Unmarshal(b, &wb); err != nil {
@@ -547,8 +557,62 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	// Only now: until the marker was cleared and the store synced, a
 	// crash left an install to redo from this file.
 	n.snaps.Remove(d)
+	n.copyInstalled(InstalledCopy{Partition: pid, Index: d.Index, Term: d.Term})
+	log.Printf("cluster: partition %d: installed copy %s, %d bytes in %d batches, in %v",
+		pid, d.ID(), d.Size, batches, time.Since(began).Round(time.Millisecond))
 	return nil
 }
+
+// InstalledCopy names a copy a replica installed.
+type InstalledCopy struct {
+	Partition   uint32
+	Index, Term uint64
+}
+
+// maxInstalledCopies bounds the record InstalledCopiesForTest reads, so a
+// long-running node does not grow it for ever.
+const maxInstalledCopies = 256
+
+// copyInstalled counts an install and records it.
+func (n *Node) copyInstalled(c InstalledCopy) {
+	n.copiesInstalled.Add(1)
+	n.installedMu.Lock()
+	defer n.installedMu.Unlock()
+	if len(n.installedCopies) == maxInstalledCopies {
+		n.installedCopies = slices.Delete(n.installedCopies, 0, 1)
+	}
+	n.installedCopies = append(n.installedCopies, c)
+}
+
+// InstalledCopiesForTest returns the copies this node has installed since
+// it started, oldest first (the newest maxInstalledCopies of them). A test
+// reads it to check the order installs happened in, which no count shows.
+func (n *Node) InstalledCopiesForTest() []InstalledCopy {
+	n.installedMu.Lock()
+	defer n.installedMu.Unlock()
+	return slices.Clone(n.installedCopies)
+}
+
+// CopyStats is what a node has done with partition copies since it
+// started: copies built for followers, copies sent and how many of those
+// transfers resumed a broken one, and copies installed from a leader.
+type CopyStats struct {
+	Built, Sent, Resumed, Installed uint64
+}
+
+// CopyStats reports the node's copies. An operator reads the same events
+// in the log; tests read them here.
+func (n *Node) CopyStats() CopyStats {
+	tr := n.tr.CopyStats()
+	return CopyStats{
+		Built: n.copiesBuilt.Load(), Sent: tr.Sent, Resumed: tr.Resumed,
+		Installed: n.copiesInstalled.Load(),
+	}
+}
+
+// SnapshotsSent is how many partition copies this node has delivered to
+// followers since it started.
+func (n *Node) SnapshotsSent() uint64 { return n.tr.CopyStats().Sent }
 
 // finishInstall completes an install whose rows have all landed: the lock
 // index, the applied state, the marker, a sync, and L.

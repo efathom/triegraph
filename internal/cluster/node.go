@@ -43,6 +43,13 @@ type Node struct {
 	// snapDir.
 	snaps   *snapfile.Dir
 	snapDir string
+	// copiesBuilt and copiesInstalled count the copies this node has
+	// written for a follower and installed from a leader; see CopyStats.
+	copiesBuilt, copiesInstalled atomic.Uint64
+	// installedCopies is the copies installed here, oldest first, kept
+	// for tests: InstalledCopiesForTest.
+	installedMu     sync.Mutex
+	installedCopies []InstalledCopy
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
@@ -145,6 +152,7 @@ func Open(cfg Config) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	applyTestKnobs(&cfg)
 	n := &Node{
 		cfg:       cfg,
 		groups:    map[uint32]*raftx.Group{},
@@ -198,7 +206,10 @@ func Open(cfg Config) (*Node, error) {
 		return fail(fmt.Errorf("cluster: open the copy directory: %w", err))
 	}
 	files := nodeSnapshotFiles{n}
-	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{Snapshots: files})
+	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{
+		Snapshots:           files,
+		SnapshotBytesPerSec: cfg.SnapshotBytesPerSec,
+	})
 
 	// The listener comes up before the groups: a peer may Step a message at
 	// us the instant our first outbound heartbeat lands.

@@ -77,6 +77,26 @@ type Transport struct {
 	// tests, which cannot otherwise tell a transfer that is waiting from one
 	// that has not started yet.
 	waitingSends atomic.Int64
+	// copiesSent counts the copies delivered whole, and copiesResumed the transfers
+	// that started past the first byte because the receiver already held
+	// part of the copy. See CopyStats.
+	copiesSent, copiesResumed atomic.Uint64
+}
+
+// CopyStats is what a node's transport has done with copies since it
+// started.
+type CopyStats struct {
+	// Sent is how many copies reached a receiver whole and were handed to
+	// its group.
+	Sent uint64
+	// Resumed is how many transfers began part way through their copy,
+	// from bytes the receiver kept from an earlier, broken transfer.
+	Resumed uint64
+}
+
+// CopyStats reports the copy transfers this transport has made.
+func (t *Transport) CopyStats() CopyStats {
+	return CopyStats{Sent: t.copiesSent.Load(), Resumed: t.copiesResumed.Load()}
 }
 
 // NewTransport starts one sender goroutine per peer.

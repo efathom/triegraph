@@ -133,6 +133,16 @@ type Config struct {
 	// DataDir. A copy is refused when it would leave this directory's disk
 	// short of space.
 	SnapshotDir string `json:"snapshot_dir,omitempty"`
+	// SnapshotBytesPerSec caps the bandwidth of every copy this node sends,
+	// all transfers together, so that catching up a replica does not crowd
+	// out client traffic on a shared link. 0 means no cap.
+	SnapshotBytesPerSec int64 `json:"snapshot_bytes_per_sec,omitempty"`
+	// InstallBatchHook, when set, is called before each batch of a copy is
+	// installed, counting from 1. An error stops the install at that batch,
+	// as a crash there would, leaving the install marker set. It exists for
+	// tests that kill a replica part way through an install; production
+	// never sets it.
+	InstallBatchHook func(pid uint32, batch int) error `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the

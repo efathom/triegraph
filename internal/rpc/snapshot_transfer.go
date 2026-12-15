@@ -119,7 +119,8 @@ func (t *Transport) startTransfer(from *groupTransport, peer uint64, msg []byte,
 	t.xferMu.Unlock()
 	go func() {
 		defer t.xfers.Done()
-		unreachable, err := t.transfer(from.group, peer, msg, d)
+		began := time.Now()
+		from0, unreachable, err := t.transfer(from.group, peer, msg, d)
 		if err != nil {
 			if t.ctx.Err() == nil {
 				log.Printf("rpc: copy %s to node %d failed: %v", d.ID(), peer, err)
@@ -127,6 +128,11 @@ func (t *Transport) startTransfer(from *groupTransport, peer uint64, msg []byte,
 			t.failed(peer, []*queued{item}, unreachable)
 			return
 		}
+		// Logged on success too: an operator watching a replica catch up
+		// wants to see the copy arrive, and how much of it a resume saved.
+		t.copiesSent.Add(1)
+		log.Printf("rpc: copy %s sent to node %d: %d bytes, from offset %d, in %v",
+			d.ID(), peer, d.Size, from0, time.Since(began).Round(time.Millisecond))
 		if r := from.reporter(); r != nil {
 			r.ReportSnapshotFinish(peer)
 		}
@@ -134,8 +140,9 @@ func (t *Transport) startTransfer(from *groupTransport, peer uint64, msg []byte,
 }
 
 // transfer sends one copy and returns once the receiver has delivered it.
-// unreachable is true when the peer could not be reached at all.
-func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descriptor) (unreachable bool, err error) {
+// from is the offset the receiver asked it to start at, past what it held
+// already; unreachable is true when the peer could not be reached at all.
+func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descriptor) (from int64, unreachable bool, err error) {
 	t.waitingSends.Add(1)
 	select {
 	case t.sendSlots <- struct{}{}:
@@ -143,19 +150,19 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 		defer func() { <-t.sendSlots }()
 	case <-t.ctx.Done():
 		t.waitingSends.Add(-1)
-		return false, t.ctx.Err()
+		return from, false, t.ctx.Err()
 	}
 
 	files := t.opts.Snapshots
 	r, release, err := files.Open(group, d)
 	if err != nil {
-		return false, fmt.Errorf("open copy: %w", err)
+		return from, false, fmt.Errorf("open copy: %w", err)
 	}
 	defer release()
 
 	p, err := t.reg.Peer(peer)
 	if err != nil {
-		return true, err
+		return from, true, err
 	}
 	// The stream is exempt from the deadline rule; Close and this function's
 	// return end it through the context.
@@ -169,38 +176,42 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 	defer wd.Stop()
 	s, err := p.Snapshots().Send(ctx)
 	if err != nil {
-		return true, err
+		return from, true, err
 	}
 	begin := &SnapshotUpload{Body: &SnapshotUpload_Begin{Begin: &SnapshotBegin{
 		From: t.reg.Self(), Group: group, Msg: msg,
 	}}}
 	if err := s.Send(begin); err != nil {
-		return true, upErr(s, err)
+		return from, true, upErr(s, err)
 	}
 	reply, err := s.Recv()
 	if err != nil {
-		return true, err
+		return from, true, err
 	}
 	wd.Reset(stall)
 	if reply.GetError() != "" {
-		return false, errors.New(reply.GetError())
+		return from, false, errors.New(reply.GetError())
 	}
 
 	off := int64(reply.GetOffset()) //nolint:gosec // bounded by the size check below
 	if off < 0 || uint64(off) > d.Size {
-		return false, fmt.Errorf("receiver resumes at %d of a %d byte copy", off, d.Size)
+		return from, false, fmt.Errorf("receiver resumes at %d of a %d byte copy", off, d.Size)
+	}
+	from = off
+	if off > 0 {
+		t.copiesResumed.Add(1)
 	}
 	buf := make([]byte, snapfile.ChunkBytes)
 	for uint64(off) < d.Size {
 		n := min(int64(len(buf)), int64(d.Size)-off) //nolint:gosec // size fits int64
 		if _, err := r.ReadAt(buf[:n], off); err != nil {
-			return false, fmt.Errorf("read copy at %d: %w", off, err)
+			return from, false, fmt.Errorf("read copy at %d: %w", off, err)
 		}
 		// Waiting for the bandwidth cap is this side's own doing, not a
 		// stall by the peer.
 		wd.Stop()
 		if err := t.pace.wait(ctx, int(n)); err != nil {
-			return false, err
+			return from, false, err
 		}
 		wd.Reset(stall)
 		chunk := &SnapshotUpload{Body: &SnapshotUpload_Chunk{Chunk: &SnapshotChunk{
@@ -210,7 +221,7 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 		}}}
 		if err := s.Send(chunk); err != nil {
 			// The receiver ended the stream; its reply says why.
-			return false, upErr(s, err)
+			return from, false, upErr(s, err)
 		}
 		off += n
 		wd.Reset(stall)
@@ -224,13 +235,13 @@ func (t *Transport) transfer(group, peer uint64, msg []byte, d snapfile.Descript
 	for {
 		reply, err = s.Recv()
 		if err != nil {
-			return false, err
+			return from, false, err
 		}
 		if reply.GetError() != "" {
-			return false, errors.New(reply.GetError())
+			return from, false, errors.New(reply.GetError())
 		}
 		if reply.GetDone() {
-			return false, nil
+			return from, false, nil
 		}
 		if reply.GetOffset() > verified {
 			verified = reply.GetOffset()

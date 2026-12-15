@@ -461,6 +461,37 @@ func TestATransferResumesAfterTheStreamBreaks(t *testing.T) {
 	}
 }
 
+// The transport counts the copies it delivers, and the transfers that
+// resumed from bytes the receiver already held: a cluster test can only
+// tell a resumed transfer from a restarted one by asking the sender.
+func TestCopyStatsCountDeliveriesAndResumes(t *testing.T) {
+	smallChunks(t)
+	var c cutter
+	r := newRig(t, TransportOptions{}, 0, grpc.ChainStreamInterceptor(c.intercept))
+	d := descOf(7, 10*64<<10)
+	g := r.group(7)
+
+	c.allow.Store(5)
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.rep.failed, "the failure report")
+	if got := r.tr.CopyStats(); got != (CopyStats{}) {
+		t.Errorf("after a cut transfer: %+v, want nothing counted", got)
+	}
+
+	g.Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.rep.finished, "the finish report")
+	if got := r.tr.CopyStats(); got != (CopyStats{Sent: 1, Resumed: 1}) {
+		t.Errorf("after the resumed transfer: %+v, want one sent, one resumed", got)
+	}
+
+	d2 := snapfile.Descriptor{Partition: 7, Index: 6, Term: 1, Size: 64 << 10}
+	g.Send([]*raftpb.Message{copyMsg(2, d2)})
+	recvWithin(t, r.rep.finished, "the second finish report")
+	if got := r.tr.CopyStats(); got != (CopyStats{Sent: 2, Resumed: 1}) {
+		t.Errorf("after a whole transfer: %+v, want two sent, one resumed", got)
+	}
+}
+
 func TestABadChunkFailsTheTransferAndReportsIt(t *testing.T) {
 	smallChunks(t)
 	for _, tc := range []struct {
