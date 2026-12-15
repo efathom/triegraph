@@ -79,6 +79,15 @@ type GroupConfig struct {
 	// "unknown", and the Raft store's own record stands in for it.
 	Volatile bool
 
+	// AppliedKnown says Applied is the state machine's own durable record,
+	// read back on this start, so that 0 is "nothing applied" just as it is
+	// for a Volatile state machine. internal/cluster keeps its applied index
+	// in kvdb beside the rows, and a kvdb with none has no rows to stand
+	// behind any index: it is empty, or was emptied. The Raft store's own
+	// record, which survives that, would skip the log or the old-format
+	// record the state machine still needs, and leave it empty for good.
+	AppliedKnown bool
+
 	// NoProposalForwarding refuses a proposal on a node that does not lead
 	// with raft.ErrProposalDropped, instead of passing it to the leader.
 	NoProposalForwarding bool
@@ -281,7 +290,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	fresh := raft.IsEmptyHardState(hs) && len(cs.GetVoters()) == 0
 
 	applied := cfg.Applied
-	if applied == 0 && !cfg.Volatile {
+	if applied == 0 && !cfg.Volatile && !cfg.AppliedKnown {
 		applied = st.Applied()
 	}
 	if fresh && len(cfg.Peers) > 0 {

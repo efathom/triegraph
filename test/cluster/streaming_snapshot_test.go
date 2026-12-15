@@ -788,8 +788,9 @@ func loseUnsyncedWrites(t *testing.T, dir string, pid uint32, floor uint64) uint
 
 // A data directory written by the release before copies were files starts
 // on this build: its raftdb holds a snapshot record in the old format, a
-// whole dump of the partition, and its data store is behind it, as a crash
-// that lost unsynced writes left it. The dump is installed once, the
+// whole dump of the partition, and its data store is empty, as one
+// restored without its data directory, or lost to a disk, would be. The
+// dump is installed once, the
 // record is rewritten to carry no data, and the replica converges and goes
 // on taking writes.
 //
@@ -797,17 +798,13 @@ func loseUnsyncedWrites(t *testing.T, dir string, pid uint32, floor uint64) uint
 // release wrote it (CreateSnapshot, then Compact), rather than read from a
 // committed fixture: the format is a raft snapshot whose data is one
 // WriteBatch of every version of every row of the partition.
-//
-// The data store is put back a few entries, not emptied: a store with no
-// applied state at all reads as "applied unknown", and raftx then takes
-// raftdb's own applied index for it (GroupConfig.Applied), which this
-// build inherited unchanged; see the Task 6 report.
 func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
-	// The production log policy, so the log still holds what the record
-	// is cut from. The old release capped a dump at 32 MiB, so this
-	// partition is smaller than the others in this file.
+	// The old release sent a dump as one message capped at 32 MiB, so no
+	// partition it snapshotted was larger: this one is as large as that
+	// allowed, not the 40 MiB of the other tests in this file.
+	const oldCap = 32 << 20
 	c := Start(t, 3, 1, WithManagedStore(), WithProductionSnapshots())
-	fillPartition(t, c, 1, 8)
+	fillPartition(t, c, 1, 28)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
 	victim := follower(t, c, 1, 0)
 	at := c.AppliedIndex(t, victim, 1)
@@ -815,12 +812,20 @@ func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
 
 	cfg := c.cfgs[victim]
 	dump := legacyDump(t, cfg.DataDir, 1)
-	writeLegacyRecord(t, cfg.RaftDir, 1, at, dump)
-	behind := loseUnsyncedWrites(t, cfg.DataDir, 1, at-8)
-	if behind >= at {
-		t.Fatalf("the data store is at %d, not behind the record at %d", behind, at)
+	if len(dump) > oldCap {
+		t.Fatalf("the dump is %d bytes, more than the old release could have written", len(dump))
 	}
-	t.Logf("old-format record at %d, %d bytes; the data store is at %d", at, len(dump), behind)
+	writeLegacyRecord(t, cfg.RaftDir, 1, at, dump)
+	// The data store is gone: everything the partition holds on this node
+	// must come out of the old-format record, and nothing else could
+	// supply it, since the log is cut at the record.
+	if err := os.RemoveAll(cfg.DataDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("old-format record at %d, %d bytes; the data store is empty", at, len(dump))
 
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
@@ -830,6 +835,9 @@ func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
 	}
 	if idx != at || size != 0 {
 		t.Errorf("raftdb's snapshot record after the upgrade: index %d with %d bytes; want %d with none", idx, size, at)
+	}
+	if st := c.Node(victim).CopyStats(); st.Installed != 0 {
+		t.Errorf("%d copies installed: the record, not a copy from the leader, should have caught the node up", st.Installed)
 	}
 	fillPartition(t, c, 1, 1)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})

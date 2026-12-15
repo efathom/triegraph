@@ -536,11 +536,14 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	}
 	n.setNewestTS(pid, newest)
 	g, err := raftx.StartGroup(raftx.GroupConfig{
-		PartitionID:    uint64(pid),
-		Self:           n.cfg.NodeID,
-		Peers:          peers,
-		Storage:        st,
-		Applied:        applied,
+		PartitionID: uint64(pid),
+		Self:        n.cfg.NodeID,
+		Peers:       peers,
+		Storage:     st,
+		Applied:     applied,
+		// kvdb's record is the only one that moves with the rows, so an
+		// absent one means no rows, not an index to look up elsewhere.
+		AppliedKnown:   true,
 		Apply:          func(i uint64, b []byte) error { return n.apply(pid, i, b) },
 		Transport:      n.tr.ForGroup(uint64(pid)),
 		TickMS:         n.cfg.TickMS,

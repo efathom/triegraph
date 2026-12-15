@@ -654,6 +654,37 @@ func TestALegacyRecordIsInstalledOnceAndRewritten(t *testing.T) {
 	}
 }
 
+// A state machine that keeps its own applied index, and has none, has
+// applied nothing, whatever the Raft store recorded. That is a data store
+// emptied, or never written, under a log from the last release: its
+// whole-dump record is what catches it up, and taking the Raft store's
+// applied index instead would leave the partition with no rows at all.
+func TestAnEmptyStateMachineThatKnowsItsAppliedIndexInstallsTheLegacyRecord(t *testing.T) {
+	dump := binary.BigEndian.AppendUint64(nil, 7)
+	st := storedGroup(t, dump)
+	if err := st.SetApplied(10); err != nil {
+		t.Fatal(err)
+	}
+	rec := &installs{}
+	sm := &counterSM{}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1, Storage: st, Applied: 0, AppliedKnown: true, TickMS: 1,
+		Apply: sm.apply, Install: rec.fn("install"), InstallLegacy: rec.fn("legacy"),
+		OpenSnapshot: newCopyRig().openSnapshot(sm),
+		Transport:    &recordingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	if err := g.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rec.list(), []string{call("legacy", 10, dump)}; !slices.Equal(got, want) {
+		t.Fatalf("installs %q, want %q", got, want)
+	}
+}
+
 // A state machine behind the log with no copy to catch it up does not
 // start, and nothing is discarded to make it: not the log, not the hard
 // state.
