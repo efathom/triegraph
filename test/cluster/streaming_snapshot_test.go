@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -280,7 +282,11 @@ func follower(t *testing.T, c *Cluster, pid uint32, skip uint64) uint64 {
 }
 
 // copies sums the copy counts of the listed nodes, running or not: a node
-// that is down counts nothing.
+// that is down counts nothing. The counts are each node's in memory, and a
+// restart sets them back to zero, so a before-and-after comparison holds
+// only when every node restarted in between neither built nor sent a copy,
+// as with a restarted follower: compare a restarted node's own counts
+// from its restart on instead.
 func copies(c *Cluster, ids ...uint64) cluster.CopyStats {
 	var s cluster.CopyStats
 	for _, id := range ids {
@@ -435,9 +441,11 @@ func TestACopyLandsUnderASteadyWriteLoad(t *testing.T) {
 // The leader is killed while it sends a copy. The follower is caught up by
 // the next leader's copy, and the old leader, back, converges too.
 //
-// The second attempt does not resume the first: the new leader builds a
-// copy of its own, at its own index and term, so the follower's partial
-// file is of a different copy, and is swept rather than resumed.
+// So the test asserts recovery, not a resume: the new leader builds a copy
+// of its own, at its own index and term, and the follower's partial file
+// is of a different copy, swept rather than resumed. A resume is the
+// receiver-killed test's to show, where the same sender comes back to the
+// same copy.
 func TestTheSenderIsKilledMidTransfer(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
 		WithSnapshotBytesPerSec(throttle))
@@ -496,7 +504,7 @@ var errKilled = errors.New("killed by the test")
 func TestTheReceiverIsKilledMidInstall(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch))
 	victim := behindTheLog(t, c)
-	// A 40 MiB copy in 256 KiB batches has about 160 of them.
+	// A 40 MiB copy in 256 KiB batches has about 210 of them (214 measured).
 	const killAt = 80
 	reached := make(chan struct{})
 	var once sync.Once
@@ -529,17 +537,27 @@ func TestTheReceiverIsKilledMidInstall(t *testing.T) {
 	}
 }
 
-// Leadership moves while the leader sends a copy (Review Focus 1). The old
-// leader's transfer may still finish and be delivered, but the follower
-// must never install a copy from the old term after one from the new: its
-// installs are in term order, and it converges.
+// Leadership moves while the leader sends a copy (Review Focus 1).
+//
+// The scenario is forced, not hoped for: the old leader's copy is half
+// received when leadership moves, and the old leader's transfer, throttled
+// but alive, is waited for until it has delivered the whole copy. By then
+// the follower has heard the new leader's term, so the old copy is from a
+// superseded term and must not be installed; the new leader, which has
+// the follower behind its log too, builds and sends its own. One install,
+// of the new leader's copy, is the correct outcome. Every install the
+// follower makes is in (term, index) order, and the last is above the old
+// copy.
 func TestALeaderChangeDuringATransfer(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
 		WithSnapshotBytesPerSec(throttle))
 	victim := behindTheLog(t, c)
 	c.Restart(t, victim)
 	halfCopied(t, c, victim)
+	stale := copyInFlight(t, c, victim)
 	old := c.Leader(1)
+	oldID := c.LeaderID(1)
+	sentBefore := old.CopyStats().Sent
 	target := follower(t, c, 1, victim)
 	confVer, err := old.ConfVer(1)
 	if err != nil {
@@ -553,18 +571,56 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 		t.Fatalf("transfer leadership to %d: %v", target, err)
 	}
 	waitFor(t, time.Minute, "leadership to move", func() bool { return c.LeaderID(1) == target })
+	waitFor(t, copyWait, fmt.Sprintf("node %d, no longer leading, to finish sending its copy", oldID), func() bool {
+		return c.Node(oldID).CopyStats().Sent > sentBefore
+	})
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
 	installs := c.Node(victim).InstalledCopiesForTest()
+	t.Logf("the old leader's copy: %+v; installs: %+v", stale, installs)
 	if len(installs) == 0 {
 		t.Fatal("the follower caught up without a copy")
 	}
-	for i := 1; i < len(installs); i++ {
-		if installs[i].Term < installs[i-1].Term {
-			t.Errorf("install %d is from term %d, after one from term %d: %v",
-				i, installs[i].Term, installs[i-1].Term, installs)
+	for i, in := range installs {
+		if in.Index == stale.Index && in.Term == stale.Term {
+			t.Errorf("install %d is the old leader's copy %+v, delivered after its term was superseded", i, in)
+		}
+		if i > 0 && !copyAfter(in, installs[i-1]) {
+			t.Errorf("install %d (%+v) is not after install %d (%+v): installs went backwards",
+				i, in, i-1, installs[i-1])
 		}
 	}
-	t.Logf("installs: %v", installs)
+	if last := installs[len(installs)-1]; !copyAfter(last, stale) {
+		t.Errorf("the last install %+v is not after the old leader's copy %+v", last, stale)
+	}
+}
+
+// copyAfter reports whether copy a is strictly after copy b in (term,
+// index) order: a later term, or the same term and a higher index.
+func copyAfter(a, b cluster.InstalledCopy) bool {
+	return a.Term > b.Term || a.Term == b.Term && a.Index > b.Index
+}
+
+// copyInFlight names the one copy node id is receiving, from its partial
+// file's name, which is the copy's id (partition-index-term).
+func copyInFlight(t *testing.T, c *Cluster, id uint64) cluster.InstalledCopy {
+	t.Helper()
+	dir := c.cfgs[id].SnapshotDir
+	if dir == "" {
+		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
+	}
+	parts, err := filepath.Glob(filepath.Join(dir, "*.part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 {
+		t.Fatalf("node %d is receiving %d copies, want 1: %v", id, len(parts), parts)
+	}
+	var cp cluster.InstalledCopy
+	name := strings.TrimSuffix(filepath.Base(parts[0]), ".part")
+	if _, err := fmt.Sscanf(name, "%d-%d-%d", &cp.Partition, &cp.Index, &cp.Term); err != nil {
+		t.Fatalf("copy file %s: %v", parts[0], err)
+	}
+	return cp
 }
 
 // The partition splits while a copy of it is sent (Review Focus 4). The
@@ -665,12 +721,18 @@ func TestARestartAfterLosingUnsyncedWritesRecoversFromTheLog(t *testing.T) {
 		return c.FirstIndex(t, victim, 1) > first
 	})
 	before := copies(c, 1, 2, 3)
+	// A lower bound on what the store held at the kill: the load goes on
+	// applying until the close.
+	atKill := c.AppliedIndex(t, victim, 1)
 	c.Kill(victim)
 
 	raftDir, dataDir := c.cfgs[victim].RaftDir, c.cfgs[victim].DataDir
 	first = raftFirstIndex(t, raftDir, 1)
 	kept := loseUnsyncedWrites(t, dataDir, 1, first-1)
-	t.Logf("the follower's log starts at %d; its data store now ends at %d", first, kept)
+	t.Logf("the follower's log starts at %d; its data store went from at least %d to %d", first, atKill, kept)
+	if kept >= atKill {
+		t.Fatalf("the data store kept %d, not below the %d it had applied at the kill: no write was lost, and the test proves nothing", kept, atKill)
+	}
 
 	c.Restart(t, victim)
 	waitFor(t, copyWait, "the follower to catch up under load", func() bool {

@@ -140,6 +140,9 @@ type Node struct {
 	// which ClosedTS never goes below; see closedTS. Guarded by mu.
 	published map[uint32]uint64
 
+	// snapSrv receives copies; Close waits for its receives to end.
+	snapSrv *rpc.SnapshotServer
+
 	closeOnce sync.Once
 }
 
@@ -220,7 +223,8 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
-	rpc.RegisterSnapshotTransferServer(n.gsrv, rpc.NewSnapshotServer(n, files, 0))
+	n.snapSrv = rpc.NewSnapshotServer(n, files, 0)
+	rpc.RegisterSnapshotTransferServer(n.gsrv, n.snapSrv)
 	rpc.RegisterExpansionServer(n.gsrv, rpc.NewExpansionService(n))
 	rpc.RegisterTxnStepsServer(n.gsrv, &txnStepsServer{n: n})
 	// Extra services go on before Serve: grpc-go panics on a
@@ -1099,6 +1103,12 @@ func (n *Node) Close() error {
 			// ends when the PEER closes it, which a shutting-down node
 			// cannot make happen. GracefulStop here deadlocks forever.
 			n.gsrv.Stop() // also closes n.lis
+		}
+		if n.snapSrv != nil {
+			// Stop ends a receive but does not wait for it. One still
+			// closing its stage when the node is reopened on the same
+			// directory would race the resume of its .part file.
+			n.snapSrv.Wait()
 		}
 		n.mu.Lock()
 		groups := make([]*raftx.Group, 0, len(n.groups))

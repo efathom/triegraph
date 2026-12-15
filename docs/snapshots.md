@@ -207,8 +207,9 @@ copies: upgrade the whole cluster together.
 
 - `test/cluster` copies partitions of 40 MiB in 64 KiB chunks and 256 KiB
   batches (`WithSnapshotSizes`), throttled where a test must act part way
-  through a transfer (`WithSnapshotBytesPerSec`). See
-  `streaming_snapshot_test.go`.
+  through a transfer (`WithSnapshotBytesPerSec`). The upgrade test uses a
+  28 MiB partition instead: its old-format record is one dump, and the old
+  release capped a dump at 32 MiB. See `streaming_snapshot_test.go`.
 - `make chaos` runs its nodes with a 256-entry log tail, truncation every
   half second, a 1-second hold and 64 KiB chunks, and pads the bank's partitions
   to about 10 MiB each, so copies are sent while faults are injected. Each

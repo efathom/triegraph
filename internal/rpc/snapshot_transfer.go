@@ -258,6 +258,9 @@ type SnapshotServer struct {
 	files  SnapshotFiles
 	slots  chan struct{}
 
+	// calls is the receives still running; see Wait.
+	calls sync.WaitGroup
+
 	// reserved is the bytes the receives in flight still expect to write.
 	// Each space check subtracts it from the free space, or two copies that
 	// each fit alone would both be accepted onto a disk that holds one.
@@ -309,6 +312,13 @@ func NewSnapshotServer(r Router, files SnapshotFiles, maxReceives int) *Snapshot
 	return &SnapshotServer{router: r, files: files, slots: make(chan struct{}, maxReceives)}
 }
 
+// Wait blocks until every receive has returned, and so has closed its
+// stage. Call it after the gRPC server has stopped, which ends the calls
+// but does not wait for them, and before the copy files are opened again:
+// a node reopened on the same directory would otherwise resume a .part
+// file the old receive is still writing and syncing.
+func (s *SnapshotServer) Wait() { s.calls.Wait() }
+
 func refuse(s SnapshotTransfer_SendServer, format string, args ...any) error {
 	return s.Send(&SnapshotReply{Error: fmt.Sprintf(format, args...)})
 }
@@ -316,6 +326,8 @@ func refuse(s SnapshotTransfer_SendServer, format string, args ...any) error {
 // Send receives one copy. Any failure is told to the sender as a reply and
 // ends the call cleanly, since the stream itself is not at fault.
 func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
+	s.calls.Add(1)
+	defer s.calls.Done()
 	first, err := stream.Recv()
 	if err != nil {
 		return err

@@ -189,6 +189,7 @@ func TestConfigValidation(t *testing.T) {
 		"voter not in topology":    func(c *Config) { c.Partitions[1] = Partition{Voters: []uint64{1, 5}} },
 		"partition with no voters": func(c *Config) { c.Partitions[1] = Partition{} },
 		"same dir for both stores": func(c *Config) { c.DataDir = c.RaftDir },
+		"negative copy bandwidth":  func(c *Config) { c.SnapshotBytesPerSec = -1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := base()

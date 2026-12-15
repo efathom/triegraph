@@ -252,6 +252,11 @@ func (c Config) Validate() error {
 					"they are separate Badger instances with opposite SyncWrites settings")
 		}
 	}
+	if c.SnapshotBytesPerSec < 0 {
+		// The pacer would read it as no cap at all: a typo'd sign would
+		// lift the very limit the operator meant to set.
+		return fmt.Errorf("cluster: SnapshotBytesPerSec is %d; use 0 for no cap", c.SnapshotBytesPerSec)
+	}
 	for id, a := range c.PD {
 		if id == 0 || a == "" {
 			return fmt.Errorf("cluster: PD entry %d has an empty id or address", id)

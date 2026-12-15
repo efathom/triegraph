@@ -85,8 +85,9 @@ type fakeFiles struct {
 	gate       chan struct{}
 	staged     chan struct{} // one value per Stage call
 	opens      atomic.Int64
-	closes     atomic.Int64 // Close calls, counting repeats
-	closedLive atomic.Int64 // Close calls made while that stage's Finish ran
+	closes     atomic.Int64  // Close calls, counting repeats
+	closedLive atomic.Int64  // Close calls made while that stage's Finish ran
+	closeTook  time.Duration // how long each Close takes, as a sync of the .part file does
 }
 
 func newFakeFiles() *fakeFiles {
@@ -226,6 +227,7 @@ func (s *fakeStage) Finish() error {
 }
 
 func (s *fakeStage) Close() {
+	time.Sleep(s.f.closeTook)
 	s.f.closes.Add(1)
 	if s.finishing.Load() {
 		s.f.closedLive.Add(1)
@@ -335,6 +337,7 @@ type rig struct {
 	rep       *chanReporter
 	addr      string
 	srv       *SnapshotServer
+	gsrv      *grpc.Server
 	handlers  sync.WaitGroup // server handlers still running
 }
 
@@ -359,6 +362,7 @@ func newRig(t *testing.T, opts TransportOptions, maxReceives int, srvOpts ...grp
 	RegisterRaftTransportServer(gsrv, NewServer(r.router))
 	r.srv = NewSnapshotServer(r.router, r.rcv, maxReceives)
 	RegisterSnapshotTransferServer(gsrv, r.srv)
+	r.gsrv = gsrv
 	go func() { _ = gsrv.Serve(lis) }()
 	t.Cleanup(func() { gsrv.Stop(); r.handlers.Wait() })
 	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: r.addr}, DialOptions()...)
@@ -1021,5 +1025,24 @@ func TestAFailedProgressReplyLeavesTheStageToFinish(t *testing.T) {
 	recvBefore(t, 5*time.Second, r.rep.finished, "the finish report")
 	if m := r.rcv.maxFinish.Load(); m != 1 {
 		t.Errorf("%d verifies of one copy ran at once", m)
+	}
+}
+
+// A node that stops while a copy arrives must not reopen its copy files
+// before the receive has closed its stage: grpc's Stop cancels the call but
+// does not wait for the handler, and a restart that resumed from the .part
+// file while the old handler still synced it would race it. Wait returns
+// only once every receive has closed its stage.
+func TestWaitReturnsOnlyAfterEveryReceiveClosedItsStage(t *testing.T) {
+	smallChunks(t)
+	r := newRig(t, TransportOptions{}, 2)
+	r.rcv.closeTook = 300 * time.Millisecond
+	if _, reply := rawBegin(t, r, 1, descOf(1, 4*64<<10)); reply.GetError() != "" {
+		t.Fatalf("the copy was refused: %s", reply.GetError())
+	}
+	r.gsrv.Stop()
+	r.srv.Wait()
+	if n := r.rcv.closes.Load(); n != 1 {
+		t.Fatalf("Wait returned with %d stages closed, want 1", n)
 	}
 }
