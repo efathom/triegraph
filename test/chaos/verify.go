@@ -402,6 +402,21 @@ func DiffReplicas(dirA, dirB string, pid uint32, max int) ([]string, error) {
 		sorted = append(sorted, k)
 	}
 	sort.Strings(sorted)
+	// Keys whose current value differs come first: they are the divergence.
+	// Keys that differ only in older versions follow, and are often only
+	// each store's own garbage collection having reached further.
+	current := func(vs []string) string {
+		if len(vs) == 0 || strings.HasSuffix(vs[0], "=DEL") {
+			return ""
+		}
+		_, v, _ := strings.Cut(vs[0], "=")
+		return v
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		di := current(a[sorted[i]]) != current(b[sorted[i]])
+		dj := current(a[sorted[j]]) != current(b[sorted[j]])
+		return di && !dj
+	})
 	var out []string
 	for _, k := range sorted {
 		va, vb := a[k], b[k]
