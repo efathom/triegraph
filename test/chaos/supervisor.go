@@ -961,5 +961,17 @@ func (s *Supervisor) keepLogsOnFailure(t *testing.T) {
 			}
 		}
 		t.Logf("chaos: %s logs kept in %s", role, dir)
+		// CHAOS_KEEP_DATA=1 keeps each node's data directory as well, for a
+		// divergence whose cause is in how the store holds a key rather than
+		// in what the logs say was applied.
+		if role == "node" && os.Getenv("CHAOS_KEEP_DATA") != "" {
+			for _, id := range s.ids {
+				out := filepath.Join(dir, fmt.Sprintf("data-%d", id))
+				if b, err := exec.Command("cp", "-R", s.DataDir(id), out).CombinedOutput(); err != nil {
+					t.Logf("chaos: keep the data of node %d: %v: %s", id, err, b)
+				}
+			}
+			t.Logf("chaos: node data kept in %s", dir)
+		}
 	})
 }
