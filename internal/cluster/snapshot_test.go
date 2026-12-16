@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -749,5 +750,45 @@ func TestCopiesAreCountedAndAnInstallStopsAtTheHookedBatch(t *testing.T) {
 	}
 	if got, want := dst.InstalledCopiesForTest(), []InstalledCopy{{Partition: 1, Index: idx, Term: 1}}; !slices.Equal(got, want) {
 		t.Errorf("installed copies = %v, want %v", got, want)
+	}
+}
+
+// A copy's rows are installed in several writes, and the store may flush
+// and compact between them: another install drops its partition, which
+// pushes everything written so far to the bottom of the tree. A key whose
+// newest version is a tombstone must stay deleted once compaction is free
+// to drop the tombstone. Written newest first, the tombstone reached the
+// bottom alone and was dropped there, and the older version written after
+// it, still above, became the key's value again: a deleted transaction
+// lock reappeared on one replica in the chaos bank.
+func TestADeletedRowStaysDeletedWhenItsVersionsLandInSeveralWrites(t *testing.T) {
+	smallBatches(t, 1) // every version a batch of its own
+	src := openManagedNode(t)
+	writeHistory(t, src)
+	var dst *Node
+	dst = newNode(t, func(c *Config) {
+		c.ManagedStore = StoreMode(true)
+		c.InstallBatchHook = func(_ uint32, _ int) error {
+			// Another partition's install, between two of this one's
+			// writes.
+			other := kv.DataKey(7, []byte("other"), 1)
+			if err := dst.data.ApplyOpsAt(1, []kv.Op{{Key: other, Val: []byte("x")}}); err != nil {
+				return err
+			}
+			return dst.data.DropPrefix(kv.PartitionPrefix(7))
+		}
+	})
+	idx, desc := copyInto(t, src, dst, 1)
+	// Every version is below the discard point: compaction may drop a
+	// tombstone, and every version beneath it, as soon as it meets them.
+	dst.data.SetDiscardBelow(math.MaxUint64 - 1)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatal(err)
+	}
+	got, want := dumpPartition(t, dst, 1), dumpPartition(t, src, 1)
+	for k, v := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("deleted key %x is visible again: %q", k, v)
+		}
 	}
 }

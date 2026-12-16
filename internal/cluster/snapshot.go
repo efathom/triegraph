@@ -275,6 +275,25 @@ func (n *Node) writeCopy(ctx context.Context, scan *kv.VersionScan, h snapfile.H
 		used += size
 		return nil
 	}
+	// A key's versions go into the copy oldest first, though the scan
+	// gives them newest first. The installer writes the batches in order,
+	// in separate commits, and the store may flush and compact between two
+	// of them. Newest first, a key's tombstone can be pushed down and
+	// dropped by compaction, once below the discard point, before the
+	// older versions beneath it are even written; they then land above
+	// where it was, and the deleted key has a value again. Oldest first,
+	// every version is written before the ones that supersede it, which is
+	// the order the store's compaction is built for.
+	var key []kv.Op
+	addKey := func() error {
+		for i := len(key) - 1; i >= 0; i-- {
+			if err := add(key[i]); err != nil {
+				return err
+			}
+		}
+		key = key[:0]
+		return nil
+	}
 	err = scan.Each(func(op kv.Op) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -284,8 +303,17 @@ func (n *Node) writeCopy(ctx context.Context, scan *kv.VersionScan, h snapfile.H
 		if bytes.Equal(op.Key, appliedAt) {
 			return nil
 		}
-		return add(op)
+		if len(key) > 0 && !bytes.Equal(key[0].Key, op.Key) {
+			if err := addKey(); err != nil {
+				return err
+			}
+		}
+		key = append(key, op)
+		return nil
 	})
+	if err == nil {
+		err = addKey()
+	}
 	if err == nil {
 		err = add(applied)
 	}

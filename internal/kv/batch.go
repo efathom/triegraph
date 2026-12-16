@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -183,6 +184,15 @@ func (s *Store) ApplyVersionedOps(ops []Op) error {
 	if len(ops) == 0 {
 		return nil
 	}
+	// Oldest version first. The write batch commits in pieces when it is
+	// large, and the store may flush and compact between two of them. A
+	// key's newer version, a tombstone above all, written in an earlier
+	// piece than an older one can be compacted down and dropped alone once
+	// it is below the discard point; the older version, written after it,
+	// is then the key's value again. Written oldest first, no version is
+	// ever written after one that supersedes it.
+	ops = slices.Clone(ops)
+	slices.SortStableFunc(ops, func(a, b Op) int { return cmp.Compare(a.Version, b.Version) })
 	return retryWhileBlocked(func() error {
 		return s.write(func() error {
 			wb := s.db.NewManagedWriteBatch()
