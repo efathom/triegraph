@@ -107,6 +107,7 @@ vet:
 	$(GO) vet -tags chaos ./test/chaos/...
 	$(GO) vet -tags boltgate ./test/bolt/ ./test/chaos/
 	$(GO) vet -tags crashpoints ./internal/txn/
+	$(GO) vet -tags gate ./test/cluster/
 
 # Generated code is excluded; everything hand-written must be gofmt-clean.
 # `gofmt -l` prints offending files and exits 0, so the exit status has to
