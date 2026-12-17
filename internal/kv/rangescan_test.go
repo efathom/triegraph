@@ -416,7 +416,7 @@ func bulkWrite(t *testing.T, pace func(*Store)) (most, full int) {
 func TestPaceWritesKeepsLevelZeroShortOfTheStall(t *testing.T) {
 	unpaced, full := bulkWrite(t, func(*Store) {})
 	paced, _ := bulkWrite(t, func(s *Store) {
-		if _, gaveUp := s.PaceWrites(time.Minute); gaveUp {
+		if _, gaveUp := s.PaceWrites(nil, time.Minute); gaveUp {
 			t.Fatal("level 0 did not drain in a minute")
 		}
 	})
@@ -448,7 +448,7 @@ func TestPaceWritesGivesUpAtItsLimit(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	holdLevelZero(t, 100)
-	waited, gaveUp := s.PaceWrites(200 * time.Millisecond)
+	waited, gaveUp := s.PaceWrites(nil, 200*time.Millisecond)
 	if !gaveUp || waited < 200*time.Millisecond || waited > 5*time.Second {
 		t.Errorf("PaceWrites = %v, %v; want it to give up after about 200ms", waited, gaveUp)
 	}
@@ -464,7 +464,7 @@ func TestPaceWritesStopsWhenTheStoreCloses(t *testing.T) {
 	holdLevelZero(t, 100)
 	done := make(chan time.Duration)
 	go func() {
-		waited, _ := s.PaceWrites(time.Minute)
+		waited, _ := s.PaceWrites(nil, time.Minute)
 		done <- waited
 	}()
 	time.Sleep(200 * time.Millisecond)
@@ -477,7 +477,24 @@ func TestPaceWritesStopsWhenTheStoreCloses(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("PaceWrites went on waiting after the store closed")
 	}
-	if waited, gaveUp := s.PaceWrites(time.Minute); waited > time.Second || gaveUp {
+	if waited, gaveUp := s.PaceWrites(nil, time.Minute); waited > time.Second || gaveUp {
 		t.Errorf("PaceWrites on a closed store = %v, %v; want it to return at once", waited, gaveUp)
+	}
+}
+
+// A writer whose owner is shutting down stops waiting at once, even with
+// the store still open and level 0 still full.
+func TestPaceWritesStopsWhenAskedTo(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	holdLevelZero(t, 100)
+	stop := make(chan struct{})
+	time.AfterFunc(200*time.Millisecond, func() { close(stop) })
+	waited, gaveUp := s.PaceWrites(stop, time.Minute)
+	if gaveUp || waited > 5*time.Second {
+		t.Errorf("PaceWrites = %v, %v; want it to stop about 200ms in, when asked", waited, gaveUp)
 	}
 }

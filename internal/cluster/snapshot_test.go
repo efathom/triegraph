@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -355,8 +356,8 @@ func TestACopyThatIsNotStagedIsRefused(t *testing.T) {
 // through one does; the returned func undoes it.
 func killBatches(t *testing.T, nth int) (revive func()) {
 	t.Helper()
-	real := installRows
-	revive = func() { installRows = real }
+	saved := installRows
+	revive = func() { installRows = saved }
 	t.Cleanup(revive)
 	calls := 0
 	installRows = func(s *kv.Store, ops []kv.Op) error {
@@ -364,7 +365,7 @@ func killBatches(t *testing.T, nth int) (revive func()) {
 		if calls == nth {
 			return errKilled
 		}
-		return real(s, ops)
+		return saved(s, ops)
 	}
 	return revive
 }
@@ -455,12 +456,12 @@ func TestACopyLargerThanTheOldLimitInstallsInBatches(t *testing.T) {
 	}
 
 	idx, desc := copyInto(t, src, dst, 1)
-	real := installRows
-	t.Cleanup(func() { installRows = real })
+	saved := installRows
+	t.Cleanup(func() { installRows = saved })
 	writes := 0
 	installRows = func(s *kv.Store, ops []kv.Op) error {
 		writes++
-		return real(s, ops)
+		return saved(s, ops)
 	}
 	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
 		t.Fatal(err)
@@ -603,8 +604,8 @@ func TestARowLargerThanABatchIsCopied(t *testing.T) {
 func TestACopyIsRefusedUpFrontWhenTheDiskIsShort(t *testing.T) {
 	n := singleNode(t)
 	writeHistory(t, n)
-	real := freeBytes
-	t.Cleanup(func() { freeBytes = real })
+	saved := freeBytes
+	t.Cleanup(func() { freeBytes = saved })
 	freeBytes = func(string) (uint64, error) { return 1 << 20, nil } // under any margin
 	b, err := n.OpenSnapshot(1, n.appliedIndex(1), 1, nil)
 	if err != nil {
@@ -630,8 +631,8 @@ func TestACopyIsAbandonedWhenTheDiskRunsShortPartWay(t *testing.T) {
 	n := singleNode(t)
 	writeHistory(t, n)
 	smallBatches(t, 64) // a batch or two per row
-	real := freeBytes
-	t.Cleanup(func() { freeBytes = real })
+	saved := freeBytes
+	t.Cleanup(func() { freeBytes = saved })
 	var calls atomic.Int64
 	freeBytes = func(string) (uint64, error) {
 		if calls.Add(1) <= 2 {
@@ -815,10 +816,10 @@ func TestAnInstallStopsWaitingForCompactionOnceItsBudgetIsSpent(t *testing.T) {
 
 	limit, budget := installPaceLimit, installPaceBudget
 	installPaceLimit, installPaceBudget = 20*time.Millisecond, 100*time.Millisecond
-	real := paceWrites
-	t.Cleanup(func() { installPaceLimit, installPaceBudget, paceWrites = limit, budget, real })
+	saved := paceWrites
+	t.Cleanup(func() { installPaceLimit, installPaceBudget, paceWrites = limit, budget, saved })
 	var waits []time.Duration
-	paceWrites = func(_ *kv.Store, limit time.Duration) (time.Duration, bool) {
+	paceWrites = func(_ *kv.Store, _ <-chan struct{}, limit time.Duration) (time.Duration, bool) {
 		waits = append(waits, limit)
 		time.Sleep(limit)
 		return limit, true
@@ -851,5 +852,64 @@ func TestAnInstallStopsWaitingForCompactionOnceItsBudgetIsSpent(t *testing.T) {
 		if !bytes.Equal(got[k], v) {
 			t.Fatalf("key %x differs after the install", k)
 		}
+	}
+}
+
+// A node closed while an install waits for compaction closes promptly: the
+// install stops waiting as the node begins to close, rather than at the
+// end of its budget, which would hold the partition's raft loop, and the
+// close waiting on it, for minutes.
+func TestANodeClosedWhileAnInstallWaitsClosesPromptly(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	seedVertices(t, src, 1, 1)
+	val := bytes.Repeat([]byte{0xEF}, 1<<10)
+	ops := make([]kv.Op, 0, 128)
+	for j := range 128 {
+		ops = append(ops, kv.Op{Key: kv.DataKey(1, fmt.Appendf(nil, "row-%04d", j), 1), Val: val})
+	}
+	if err := src.data.ApplyOps(ops); err != nil {
+		t.Fatal(err)
+	}
+	smallBatches(t, 16<<10)
+	idx, desc := copyInto(t, src, dst, 1)
+
+	// Level 0 held full, as if compaction had stopped: each wait lasts
+	// its whole limit unless the node stops it.
+	saved := paceWrites
+	t.Cleanup(func() { paceWrites = saved })
+	waiting := make(chan struct{})
+	var once sync.Once
+	paceWrites = func(_ *kv.Store, stop <-chan struct{}, limit time.Duration) (time.Duration, bool) {
+		once.Do(func() { close(waiting) })
+		began := time.Now()
+		select {
+		case <-stop:
+			return time.Since(began), false
+		case <-time.After(limit):
+			return limit, true
+		}
+	}
+	// Counted among the node's loops, so that the close waits for the
+	// install before it closes the store, as it waits for the raft loop
+	// an install runs on.
+	done := make(chan error, 1)
+	dst.loops.Add(1)
+	go func() {
+		defer dst.loops.Done()
+		done <- dst.InstallSnapshot(1, idx, desc)
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the install never waited for compaction")
+	}
+	closed := time.Now()
+	closing := make(chan error, 1)
+	go func() { closing <- dst.Close() }()
+	select {
+	case err := <-closing:
+		t.Logf("the node closed in %v (%v); the install returned %v", time.Since(closed).Round(time.Millisecond), err, <-done)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node did not close in 10s: the install went on waiting for compaction")
 	}
 }

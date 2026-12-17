@@ -1099,16 +1099,23 @@ func (s *Store) Memo(key any, make func() (any, error)) (any, error) {
 //
 // The limit is for a compaction that does not come: past it, the writer
 // goes on, and Badger's own stall still bounds it. A store that is closing
-// is not waited on at all.
-func (s *Store) PaceWrites(limit time.Duration) (waited time.Duration, gaveUp bool) {
+// is not waited on at all, and neither is anything once stop is closed:
+// the writer's owner is shutting down, and must not wait behind it.
+func (s *Store) PaceWrites(stop <-chan struct{}, limit time.Duration) (waited time.Duration, gaveUp bool) {
 	o := s.db.Opts()
 	full := PaceLevelZero(o.NumLevelZeroTables, o.NumLevelZeroTablesStall)
 	began := time.Now()
+	tick := time.NewTicker(paceEvery)
+	defer tick.Stop()
 	for !s.closing.Load() && levelZero(s) >= full {
 		if time.Since(began) >= limit {
 			return time.Since(began), true
 		}
-		time.Sleep(paceEvery)
+		select {
+		case <-stop:
+			return time.Since(began), false
+		case <-tick.C:
+		}
 	}
 	return time.Since(began), false
 }

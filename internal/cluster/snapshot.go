@@ -599,7 +599,10 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		// At compaction's pace, so that the memory the store takes for the
 		// install does not grow with the partition, within the budget.
 		if pacing {
-			waited, gaveUp := paceWrites(n.data, min(installPaceLimit, installPaceBudget-paced))
+			// gcOff closes as the node starts to close, before it stops
+			// the groups and waits for their loops, this install's among
+			// them: the install stops waiting then, not at its budget.
+			waited, gaveUp := paceWrites(n.data, n.gcOff, min(installPaceLimit, installPaceBudget-paced))
 			paced += waited
 			if gaveUp && waited >= installPaceLimit {
 				log.Printf("cluster: partition %d: install of copy %s waited %v for compaction before batch %d, "+
