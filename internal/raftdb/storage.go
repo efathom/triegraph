@@ -30,6 +30,33 @@ type DB struct {
 // repair fixes it.
 func Open(dir string) (*DB, error) { return openWith(dir, nil) }
 
+// Sizes bounds the memory a raft log's store takes: its block cache, its
+// memtables and how many of them wait to be flushed before writes stall. A
+// zero keeps Badger's default (256 MiB, 64 MiB and 5).
+type Sizes struct {
+	BlockCacheSize, MemTableSize int64
+	NumMemtables                 int
+}
+
+// OpenSized is Open with the store's memory sized. Several nodes in one
+// process, as the cluster tests run them, each take Badger's defaults
+// otherwise, and a raft log full of large entries flushes 64 MiB memtables
+// that a test measuring memory cannot afford.
+func OpenSized(dir string, sz Sizes) (*DB, error) {
+	return openWith(dir, func(o badger.Options) badger.Options {
+		if sz.BlockCacheSize > 0 {
+			o = o.WithBlockCacheSize(sz.BlockCacheSize)
+		}
+		if sz.MemTableSize > 0 {
+			o = o.WithMemTableSize(sz.MemTableSize)
+		}
+		if sz.NumMemtables > 0 {
+			o = o.WithNumMemtables(sz.NumMemtables)
+		}
+		return o
+	})
+}
+
 // openWith is Open with a hook over the Badger options, for tests that need
 // a transaction limit small enough to reach.
 func openWith(dir string, tweak func(badger.Options) badger.Options) (*DB, error) {

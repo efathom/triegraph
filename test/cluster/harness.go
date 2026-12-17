@@ -17,6 +17,7 @@ import (
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
+	"triegraph/internal/raftdb"
 	"triegraph/internal/rpc"
 	"triegraph/internal/server"
 	"triegraph/internal/snapfile"
@@ -75,6 +76,10 @@ type startOptions struct {
 	// spare is how many extra stores to bring up holding an empty replica
 	// of every partition that no configuration names. See WithSpareNode.
 	spare int
+	// dataStore and raftStore size every node's stores. See
+	// WithDataStore.
+	dataStore *kv.Options
+	raftStore *raftdb.Sizes
 }
 
 // WithSnapshotSizes makes partition copies small-grained: chunk is the size
@@ -104,6 +109,16 @@ func WithSnapshotBytesPerSec(n int64) Option {
 // configuration change names it.
 func WithSpareNode() Option {
 	return func(o *startOptions) { o.spare = 1 }
+}
+
+// WithDataStore sizes every node's stores' memory -- block caches,
+// memtables, compactors -- instead of the production defaults: the data
+// store by data (cluster.Config.DataStore) and the raft log's by raft
+// (cluster.Config.RaftStore). Every node of the harness shares one process,
+// so a test that measures memory shrinks the caches that would otherwise
+// fill to gigabytes and hide what it measures.
+func WithDataStore(data kv.Options, raft raftdb.Sizes) Option {
+	return func(so *startOptions) { so.dataStore, so.raftStore = &data, &raft }
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -325,6 +340,8 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			GCInterval:          o.gcInterval,
 			ManagedStore:        cluster.StoreMode(o.managed),
 			SnapshotBytesPerSec: o.snapshotBytesPerSec,
+			DataStore:           o.dataStore,
+			RaftStore:           o.raftStore,
 		}
 		if o.snapshotEntries != 0 {
 			// Copies as often as the old periodic snapshots: a log kept

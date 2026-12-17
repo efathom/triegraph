@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/raftdb"
 )
 
 // Partition is one partition's membership.
@@ -137,6 +140,17 @@ type Config struct {
 	// all transfers together, so that catching up a replica does not crowd
 	// out client traffic on a shared link. 0 means no cap.
 	SnapshotBytesPerSec int64 `json:"snapshot_bytes_per_sec,omitempty"`
+	// DataStore, when set, sizes the data store's memory: its block cache,
+	// memtables and compactors (kv.Options BlockCacheSize, MemTableSize,
+	// NumMemtables and NumCompactors; a zero keeps the default). Its
+	// directory and mode come from DataDir and ManagedStore. It exists for
+	// tests that run several nodes in one process with small caches, so
+	// that memory which grows with the data is not hidden behind caches
+	// filling; production keeps the defaults.
+	DataStore *kv.Options `json:"-"`
+	// RaftStore, when set, sizes the raft log's store the same way, for the
+	// same tests; nil keeps Badger's defaults.
+	RaftStore *raftdb.Sizes `json:"-"`
 	// InstallBatchHook, when set, is called before each batch of a copy is
 	// installed, counting from 1. An error stops the install at that batch,
 	// as a crash there would, leaving the install marker set. It exists for

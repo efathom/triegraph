@@ -174,7 +174,11 @@ func Open(cfg Config) (*Node, error) {
 	fail := func(err error) (*Node, error) {
 		return nil, errors.Join(err, n.Close())
 	}
-	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
+	raftSizes := raftdb.Sizes{}
+	if cfg.RaftStore != nil {
+		raftSizes = *cfg.RaftStore
+	}
+	if n.raft, err = raftdb.OpenSized(cfg.RaftDir, raftSizes); err != nil {
 		return nil, err
 	}
 	managed, err := kv.ResolveMode(cfg.DataDir, false, cfg.ManagedStore, cfg.managedByDefault())
@@ -186,7 +190,12 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("cluster: %w", err), n.raft.Close())
 	}
-	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: managed}); err != nil {
+	dataOpts := kv.Options{}
+	if cfg.DataStore != nil {
+		dataOpts = *cfg.DataStore
+	}
+	dataOpts.Dir, dataOpts.Managed = cfg.DataDir, managed
+	if n.data, err = kv.Open(dataOpts); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
 	}
 	// Seed the fallback timestamp counter above whatever the store already
