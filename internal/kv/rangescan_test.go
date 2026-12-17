@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 )
 
 // seedPartition writes vertices' rows across every tag a split has to move.
@@ -337,4 +338,80 @@ func TestExtIDEntriesMoveWithTheirVertex(t *testing.T) {
 	if v, ok := present(t, s, 30, in); !ok || v != string(vid8(60)) {
 		t.Errorf("after the merge back the parent's entry = %x,%v, want vertex 60", v, ok)
 	}
+}
+
+// MemoryStats reports the block cache filling as a scan reads the store,
+// and never past its configured size, which is what lets a test of a long
+// read tell a cache reaching its bound from memory growing with the data.
+func TestMemoryStatsReportTheBlockCacheWithinItsBound(t *testing.T) {
+	const limit = 1 << 20
+	s, err := Open(Options{Dir: t.TempDir(), MemTableSize: 1 << 20, BlockCacheSize: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	val := make([]byte, 512)
+	for i := uint64(1); i <= 20_000; i++ {
+		if err := s.Update(func(x *Txn) error {
+			return x.Set(VertexPropKey(1, i, 1), val)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := s.MemoryStats()
+	if st.BlockCacheLimit != limit || st.MemTableSize != 1<<20 || st.MemTableArena <= st.MemTableSize ||
+		st.NumMemtables == 0 || st.L0Stall == 0 {
+		t.Fatalf("bounds = %+v", st)
+	}
+	// Twice the cache's size, so that it fills and evicts.
+	for range 2 {
+		if err := s.ScanVersions(PartitionPrefix(1), func(Op) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ristretto admits entries through a buffer, so the cost lands shortly
+	// after the reads.
+	deadline := time.Now().Add(5 * time.Second)
+	for st = s.MemoryStats(); st.BlockCacheBytes == 0 && time.Now().Before(deadline); st = s.MemoryStats() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.BlockCacheBytes == 0 || st.BlockCacheBytes > st.BlockCacheLimit {
+		t.Errorf("block cache holds %d bytes after the scans; want some, and at most %d", st.BlockCacheBytes, st.BlockCacheLimit)
+	}
+}
+
+// A bulk writer that paces itself with PaceWrites goes no faster than
+// compaction: level 0 stays near the table count that starts a compaction,
+// instead of filling to Badger's stall with memtables queued behind it, the
+// memory a snapshot install of a large partition would otherwise pile up.
+func TestPaceWritesKeepsLevelZeroAtTheCompactionTrigger(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir(), MemTableSize: 1 << 20, Managed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	trigger := s.db.Opts().NumLevelZeroTables
+	val := make([]byte, 900)
+	most := 0
+	version := uint64(1)
+	for b := range 300 {
+		if waited := s.PaceWrites(time.Minute); waited >= time.Minute {
+			t.Fatalf("batch %d: level 0 did not drain in a minute", b)
+		}
+		ops := make([]Op, 0, 1200)
+		for i := range 1200 {
+			ops = append(ops, Op{Key: VertexPropKey(1, uint64(b*1200+i+1), 1), Val: val, Version: version})
+		}
+		version++
+		if err := s.ApplyVersionedOps(ops); err != nil {
+			t.Fatal(err)
+		}
+		most = max(most, s.MemoryStats().L0Tables)
+	}
+	// A batch written once level 0 is below the trigger can flush a
+	// memtable or two before compaction takes level 0 again.
+	if most > trigger+2 {
+		t.Errorf("level 0 reached %d tables; paced writes should keep it within two of the compaction trigger, %d", most, trigger)
+	}
+	t.Logf("level 0 peaked at %d tables; a compaction starts at %d", most, trigger)
 }

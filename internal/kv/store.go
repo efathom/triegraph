@@ -17,6 +17,7 @@ import (
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/skl"
 )
 
 // Store is the per-node Badger instance (spec §4.2): one LSM per node,
@@ -111,6 +112,10 @@ type Options struct {
 	// determines when PartitionSize starts reporting anything: an unflushed
 	// partition has no tables and estimates to zero.
 	MemTableSize int64
+
+	// NumMemtables is how many full memtables Badger keeps waiting to be
+	// flushed before it stalls writes; 0 keeps Badger's default of 5.
+	NumMemtables int
 
 	// Managed opens the DB in externally-timestamped mode. Required for
 	// snapshot reads at an explicit ts and for incremental backup.
@@ -339,6 +344,9 @@ func Open(opts Options) (*Store, error) {
 		WithSyncWrites(false). // Raft WAL provides durability
 		WithInMemory(o.InMemory).
 		WithLogger(nil) // route through our obs layer in prod
+	if o.NumMemtables > 0 {
+		bo = bo.WithNumMemtables(o.NumMemtables)
+	}
 
 	var (
 		db  *badger.DB
@@ -965,6 +973,57 @@ func (s *Store) StreamTo(w io.Writer, since uint64) error {
 	return err
 }
 
+// MemoryStats is what a store holds in memory that its options bound, and
+// the bounds. Badger caches blocks up to BlockCacheLimit, and keeps up to
+// NumMemtables full memtables plus the one being written before it stalls
+// writes; each takes MemTableArena bytes, which is MemTableSize plus room
+// Badger reserves for one batch. L0Tables is how many tables wait in level
+// 0 for compaction, and L0Stall is the count at which Badger stalls writes
+// until compaction catches up. CompactionDue says some level is over its
+// target, so a compaction is running or about to.
+type MemoryStats struct {
+	BlockCacheBytes, BlockCacheLimit uint64
+	MemTableSize, MemTableArena      uint64
+	NumMemtables                     int
+	L0Tables, L0Stall                int
+	CompactionDue                    bool
+}
+
+// MemTableArena is the memory one memtable of memTableSize takes: Badger's
+// arenaSize, which it does not export, the size plus 15% for one batch and
+// a skiplist node for each entry of it.
+func MemTableArena(memTableSize int64) uint64 {
+	batch := 15 * memTableSize / 100
+	return uint64(memTableSize + batch + batch/int64(skl.MaxNodeSize)*int64(skl.MaxNodeSize))
+}
+
+// MemoryStats reports the store's memory against its bounds. A test of a
+// long operation reads it to tell a cache filling to its configured size
+// from memory that grows with the data.
+func (s *Store) MemoryStats() MemoryStats {
+	o := s.db.Opts()
+	st := MemoryStats{
+		BlockCacheLimit: uint64(o.BlockCacheSize),
+		MemTableSize:    uint64(o.MemTableSize),
+		NumMemtables:    o.NumMemtables,
+		L0Stall:         o.NumLevelZeroTablesStall,
+	}
+	st.MemTableArena = MemTableArena(o.MemTableSize)
+	if m := s.db.BlockCacheMetrics(); m != nil {
+		st.BlockCacheBytes = m.CostAdded() - m.CostEvicted()
+	}
+	for _, l := range s.db.Levels() {
+		if l.Level == 0 {
+			st.L0Tables = l.NumTables
+		}
+		// Badger compacts the levels whose adjusted score is at least 1.
+		if l.Adjusted >= 1 {
+			st.CompactionDue = true
+		}
+	}
+	return st
+}
+
 // MaxVersion reports the highest MVCC version present (for PITR planning).
 func (s *Store) MaxVersion() uint64 { return s.db.MaxVersion() }
 
@@ -1017,4 +1076,37 @@ func (s *Store) Memo(key any, make func() (any, error)) (any, error) {
 	}
 	s.memo[key] = v
 	return v, nil
+}
+
+// PaceWrites holds a bulk writer back, up to limit, while level 0 holds as
+// many tables as starts a compaction of it, and returns how long it waited.
+//
+// Badger takes writes faster than it compacts them. A writer that never
+// waits fills level 0 to its stall count, and the memtables that cannot be
+// flushed meanwhile queue up behind it, each one a full arena of memory,
+// with table builders for the flushes and compactions that are running
+// behind. A snapshot install writes a whole partition this way, so how much
+// memory it took would depend on how much there was to write. Waiting for
+// level 0 to drain below the trigger before each batch keeps the writer at
+// compaction's pace, and the memory flat.
+//
+// The limit is for a compaction that does not come: past it, the writer
+// goes on, and Badger's own stall still bounds it.
+func (s *Store) PaceWrites(limit time.Duration) time.Duration {
+	trigger := s.db.Opts().NumLevelZeroTables
+	began := time.Now()
+	for time.Since(began) < limit && s.levelZeroTables() >= trigger {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return time.Since(began)
+}
+
+// levelZeroTables is how many tables wait in level 0.
+func (s *Store) levelZeroTables() int {
+	for _, l := range s.db.Levels() {
+		if l.Level == 0 {
+			return l.NumTables
+		}
+	}
+	return 0
 }

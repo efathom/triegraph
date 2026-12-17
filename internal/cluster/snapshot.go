@@ -481,6 +481,11 @@ func (n *Node) checkRows(pid uint32, wb *rpc.WriteBatch, haveApplied bool) (ops 
 // so that a test can make the disk look full.
 var freeBytes = snapfile.FreeBytes
 
+// installPaceLimit bounds how long an install waits for compaction before
+// one batch. A compaction that has not drained level 0 in a minute is not
+// coming soon, and Badger's own stall still holds the install back.
+const installPaceLimit = time.Minute
+
 // installRows writes a batch of a snapshot's rows. A variable so that a
 // test can kill an install part way.
 var installRows = (*kv.Store).ApplyVersionedOps
@@ -544,6 +549,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		haveApplied bool
 		applied     = kv.AppliedIndexKey(pid)
 		batches     int
+		paced       time.Duration
 	)
 	for {
 		b, err := r.Next()
@@ -575,6 +581,9 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		// replica's history matches its peers' -- without the sender's
 		// applied state.
 		rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
+		// At compaction's pace, so that the memory the store takes for the
+		// install does not grow with the partition: see kv.PaceWrites.
+		paced += n.data.PaceWrites(installPaceLimit)
 		if err := installRows(n.data, rows); err != nil {
 			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 		}
@@ -586,8 +595,8 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	// crash left an install to redo from this file.
 	n.snaps.Remove(d)
 	n.copyInstalled(InstalledCopy{Partition: pid, Index: d.Index, Term: d.Term})
-	log.Printf("cluster: partition %d: installed copy %s, %d bytes in %d batches, in %v",
-		pid, d.ID(), d.Size, batches, time.Since(began).Round(time.Millisecond))
+	log.Printf("cluster: partition %d: installed copy %s, %d bytes in %d batches, in %v, %v of it waiting for compaction",
+		pid, d.ID(), d.Size, batches, time.Since(began).Round(time.Millisecond), paced.Round(time.Millisecond))
 	return nil
 }
 
