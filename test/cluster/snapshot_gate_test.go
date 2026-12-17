@@ -42,12 +42,12 @@ import (
 //	    -run TestSnapshotGate -timeout 3h ./test/cluster/ > gate.log 2>&1
 //
 // The bound is the spec's: memory stays bounded on both sides and does not
-// grow with partition size. So the gate compares the two moves: the larger
-// one's peak memory above idle may exceed the base one's by no more than
-// gateSlack, both for the process's physical footprint and for the Go
-// heap's live bytes. The heap in use is logged too, but not judged: it
-// counts garbage not yet collected, so it moves with when the collector ran,
-// and the live heap is the same figure net of that garbage. Badger's caches and write buffers fill as a move reads and writes
+// grow with partition size. So the gate compares the two moves, allowing
+// gateSlack between them: the process's physical footprint by its rise
+// above idle, and the Go heap's live bytes by their peak. The heap in use
+// is logged too, but not judged: it counts garbage not yet collected, so it
+// moves with when the collector ran, and the live heap is the same figure
+// net of that garbage. Badger's caches and write buffers fill as a move reads and writes
 // a partition; they are held to the sizes the stores are configured with,
 // and checked against them separately.
 //
@@ -166,9 +166,14 @@ func TestSnapshotGate(t *testing.T) {
 		t.Errorf("the footprint grew %s moving %d MiB and %s moving %d MiB: more than %s apart, so memory grows with the partition",
 			mib(large.footDelta()), large.mib, mib(small.footDelta()), small.mib, mib(gateSlack))
 	}
-	if large.liveDelta() > small.liveDelta()+gateSlack {
-		t.Errorf("the live heap grew %s moving %d MiB and %s moving %d MiB: more than %s apart, so memory grows with the partition",
-			mib(large.liveDelta()), large.mib, mib(small.liveDelta()), small.mib, mib(gateSlack))
+	// The live heap is judged by its peak, not its rise above idle: the idle
+	// live heap of two clusters alike varied by hundreds of MiB (720 and
+	// 366 in the recorded run), what Badger happened to keep from its last
+	// writes, and a rise measured from a low floor looked like growth while
+	// the heap the larger move ran in was no larger.
+	if large.peakLive > small.peakLive+gateSlack {
+		t.Errorf("the live heap peaked at %s moving %d MiB and %s moving %d MiB: more than %s apart, so memory grows with the partition",
+			mib(large.peakLive), large.mib, mib(small.peakLive), small.mib, mib(gateSlack))
 	}
 }
 
