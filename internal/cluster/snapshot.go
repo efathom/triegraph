@@ -481,10 +481,24 @@ func (n *Node) checkRows(pid uint32, wb *rpc.WriteBatch, haveApplied bool) (ops 
 // so that a test can make the disk look full.
 var freeBytes = snapfile.FreeBytes
 
-// installPaceLimit bounds how long an install waits for compaction before
-// one batch. A compaction that has not drained level 0 in a minute is not
-// coming soon, and Badger's own stall still holds the install back.
-const installPaceLimit = time.Minute
+// An install waits for compaction before a batch while the store's level 0
+// is nearly full (kv.PaceWrites), and the waits are bounded twice over.
+// One wait lasts at most installPaceLimit: a compaction that has not
+// drained level 0 by then is not coming soon. All of an install's waits
+// together last at most installPaceBudget, after which it writes its other
+// batches without waiting: the install runs on the partition's raft loop,
+// which nothing else moves meanwhile, and level 0 is the whole store's, so
+// another partition's steady writes could otherwise hold it back batch
+// after batch. Badger's own stall still bounds an install that stops
+// waiting. Variables so that a test can make the budget run out quickly.
+var (
+	installPaceLimit  = time.Minute
+	installPaceBudget = 2 * time.Minute
+)
+
+// paceWrites is kv.Store.PaceWrites, a variable so that a test can hold an
+// install back as if compaction had stopped.
+var paceWrites = (*kv.Store).PaceWrites
 
 // installRows writes a batch of a snapshot's rows. A variable so that a
 // test can kill an install part way.
@@ -550,6 +564,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		applied     = kv.AppliedIndexKey(pid)
 		batches     int
 		paced       time.Duration
+		pacing      = true
 	)
 	for {
 		b, err := r.Next()
@@ -582,8 +597,21 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		// applied state.
 		rows := slices.DeleteFunc(ops, func(op kv.Op) bool { return bytes.Equal(op.Key, applied) })
 		// At compaction's pace, so that the memory the store takes for the
-		// install does not grow with the partition: see kv.PaceWrites.
-		paced += n.data.PaceWrites(installPaceLimit)
+		// install does not grow with the partition, within the budget.
+		if pacing {
+			waited, gaveUp := paceWrites(n.data, min(installPaceLimit, installPaceBudget-paced))
+			paced += waited
+			if gaveUp && waited >= installPaceLimit {
+				log.Printf("cluster: partition %d: install of copy %s waited %v for compaction before batch %d, "+
+					"and goes on without it", pid, d.ID(), waited.Round(time.Millisecond), batches)
+			}
+			if paced >= installPaceBudget {
+				pacing = false
+				log.Printf("cluster: partition %d: install of copy %s has spent its %v budget waiting for compaction, "+
+					"with %d batches written; it writes the rest without waiting", pid, d.ID(),
+					paced.Round(time.Millisecond), batches-1)
+			}
+		}
 		if err := installRows(n.data, rows); err != nil {
 			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 		}

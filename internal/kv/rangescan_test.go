@@ -380,38 +380,104 @@ func TestMemoryStatsReportTheBlockCacheWithinItsBound(t *testing.T) {
 	}
 }
 
-// A bulk writer that paces itself with PaceWrites goes no faster than
-// compaction: level 0 stays near the table count that starts a compaction,
-// instead of filling to Badger's stall with memtables queued behind it, the
-// memory a snapshot install of a large partition would otherwise pile up.
-func TestPaceWritesKeepsLevelZeroAtTheCompactionTrigger(t *testing.T) {
-	s, err := Open(Options{Dir: t.TempDir(), MemTableSize: 1 << 20, Managed: true})
+// bulkWrite writes batches of rows into a fresh store with tiny memtables,
+// calling pace before each, and returns the most tables level 0 held after
+// any batch. About 22 MB in all, through 256 KiB memtables: some ninety
+// flushes, enough for an unpaced writer to fill level 0 to Badger's stall.
+func bulkWrite(t *testing.T, pace func(*Store)) (most, full int) {
+	t.Helper()
+	s, err := Open(Options{Dir: t.TempDir(), MemTableSize: 256 << 10, Managed: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	trigger := s.db.Opts().NumLevelZeroTables
+	o := s.db.Opts()
+	full = PaceLevelZero(o.NumLevelZeroTables, o.NumLevelZeroTablesStall)
 	val := make([]byte, 900)
-	most := 0
-	version := uint64(1)
-	for b := range 300 {
-		if waited := s.PaceWrites(time.Minute); waited >= time.Minute {
-			t.Fatalf("batch %d: level 0 did not drain in a minute", b)
+	for b := range 60 {
+		pace(s)
+		ops := make([]Op, 0, 400)
+		for i := range 400 {
+			ops = append(ops, Op{Key: VertexPropKey(1, uint64(b*400+i+1), 1), Val: val, Version: uint64(b + 1)})
 		}
-		ops := make([]Op, 0, 1200)
-		for i := range 1200 {
-			ops = append(ops, Op{Key: VertexPropKey(1, uint64(b*1200+i+1), 1), Val: val, Version: version})
-		}
-		version++
 		if err := s.ApplyVersionedOps(ops); err != nil {
 			t.Fatal(err)
 		}
 		most = max(most, s.MemoryStats().L0Tables)
 	}
-	// A batch written once level 0 is below the trigger can flush a
-	// memtable or two before compaction takes level 0 again.
-	if most > trigger+2 {
-		t.Errorf("level 0 reached %d tables; paced writes should keep it within two of the compaction trigger, %d", most, trigger)
+	return most, full
+}
+
+// A bulk writer that paces itself with PaceWrites keeps level 0 short of
+// Badger's stall, where flushes stop and memtables queue up in memory, the
+// memory a snapshot install of a large partition would otherwise pile up.
+// The same writes unpaced reach the stall, which is what shows the pacing
+// at work.
+func TestPaceWritesKeepsLevelZeroShortOfTheStall(t *testing.T) {
+	unpaced, full := bulkWrite(t, func(*Store) {})
+	paced, _ := bulkWrite(t, func(s *Store) {
+		if _, gaveUp := s.PaceWrites(time.Minute); gaveUp {
+			t.Fatal("level 0 did not drain in a minute")
+		}
+	})
+	t.Logf("level 0 peaked at %d tables unpaced and %d paced; pacing waits at %d", unpaced, paced, full)
+	// A batch written just below the mark can flush a memtable or two
+	// before compaction takes level 0 again.
+	if paced > full+2 {
+		t.Errorf("paced, level 0 reached %d tables; it should stay within two of %d", paced, full)
 	}
-	t.Logf("level 0 peaked at %d tables; a compaction starts at %d", most, trigger)
+	if unpaced <= full+2 {
+		t.Errorf("unpaced, level 0 reached only %d tables: the writes are too few to show the pacing", unpaced)
+	}
+}
+
+// holdLevelZero makes every store's level 0 read n tables, as if
+// compaction had stopped with it full, until the test ends.
+func holdLevelZero(t *testing.T, n int) {
+	saved := levelZero
+	levelZero = func(*Store) int { return n }
+	t.Cleanup(func() { levelZero = saved })
+}
+
+// A wait for a compaction that does not come gives up at its limit and
+// says so, so that the writer can go on.
+func TestPaceWritesGivesUpAtItsLimit(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	holdLevelZero(t, 100)
+	waited, gaveUp := s.PaceWrites(200 * time.Millisecond)
+	if !gaveUp || waited < 200*time.Millisecond || waited > 5*time.Second {
+		t.Errorf("PaceWrites = %v, %v; want it to give up after about 200ms", waited, gaveUp)
+	}
+}
+
+// A store that closes stops a writer's wait at once: the writer has
+// nothing to wait for, and a node closing must not wait behind it.
+func TestPaceWritesStopsWhenTheStoreCloses(t *testing.T) {
+	s, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdLevelZero(t, 100)
+	done := make(chan time.Duration)
+	go func() {
+		waited, _ := s.PaceWrites(time.Minute)
+		done <- waited
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case waited := <-done:
+		t.Logf("the wait ended %v after it began", waited)
+	case <-time.After(5 * time.Second):
+		t.Fatal("PaceWrites went on waiting after the store closed")
+	}
+	if waited, gaveUp := s.PaceWrites(time.Minute); waited > time.Second || gaveUp {
+		t.Errorf("PaceWrites on a closed store = %v, %v; want it to return at once", waited, gaveUp)
+	}
 }

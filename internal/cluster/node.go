@@ -190,11 +190,13 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("cluster: %w", err), n.raft.Close())
 	}
-	dataOpts := kv.Options{}
-	if cfg.DataStore != nil {
-		dataOpts = *cfg.DataStore
+	dataOpts := kv.Options{Dir: cfg.DataDir, Managed: managed}
+	if sz := cfg.DataStore; sz != nil {
+		// Only the sizes: where the store is and what it holds are the
+		// node's to say, not a test's.
+		dataOpts.BlockCacheSize, dataOpts.MemTableSize = sz.BlockCacheSize, sz.MemTableSize
+		dataOpts.NumMemtables, dataOpts.NumCompactors = sz.NumMemtables, sz.NumCompactors
 	}
-	dataOpts.Dir, dataOpts.Managed = cfg.DataDir, managed
 	if n.data, err = kv.Open(dataOpts); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
 	}

@@ -64,6 +64,9 @@ type Store struct {
 	logs     map[int]bool
 	// dir is where the store is; empty in memory.
 	dir string
+	// closing is set as Close begins, so that a writer waiting in
+	// PaceWrites stops waiting on a store that is going away.
+	closing atomic.Bool
 	// autoMu serialises UpdateAuto on a managed store; see there.
 	autoMu sync.Mutex
 
@@ -380,7 +383,10 @@ func Open(opts Options) (*Store, error) {
 	return st, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.closing.Store(true)
+	return s.db.Close()
+}
 
 // Sync makes every committed write durable. The store runs without fsync
 // per commit, so a caller that must not rely on a write surviving a crash
@@ -1078,28 +1084,49 @@ func (s *Store) Memo(key any, make func() (any, error)) (any, error) {
 	return v, nil
 }
 
-// PaceWrites holds a bulk writer back, up to limit, while level 0 holds as
-// many tables as starts a compaction of it, and returns how long it waited.
+// PaceWrites holds a bulk writer back, up to limit, while level 0 holds
+// PaceLevelZero or more tables. It returns how long it waited, and whether
+// it gave up at the limit with level 0 still that full.
 //
 // Badger takes writes faster than it compacts them. A writer that never
 // waits fills level 0 to its stall count, and the memtables that cannot be
 // flushed meanwhile queue up behind it, each one a full arena of memory,
 // with table builders for the flushes and compactions that are running
 // behind. A snapshot install writes a whole partition this way, so how much
-// memory it took would depend on how much there was to write. Waiting for
-// level 0 to drain below the trigger before each batch keeps the writer at
-// compaction's pace, and the memory flat.
+// memory it took would depend on how much there was to write. Waiting while
+// level 0 is well short of the stall keeps flushes moving, so memtables do
+// not queue, and the memory stays flat however much is written.
 //
 // The limit is for a compaction that does not come: past it, the writer
-// goes on, and Badger's own stall still bounds it.
-func (s *Store) PaceWrites(limit time.Duration) time.Duration {
-	trigger := s.db.Opts().NumLevelZeroTables
+// goes on, and Badger's own stall still bounds it. A store that is closing
+// is not waited on at all.
+func (s *Store) PaceWrites(limit time.Duration) (waited time.Duration, gaveUp bool) {
+	o := s.db.Opts()
+	full := PaceLevelZero(o.NumLevelZeroTables, o.NumLevelZeroTablesStall)
 	began := time.Now()
-	for time.Since(began) < limit && s.levelZeroTables() >= trigger {
-		time.Sleep(10 * time.Millisecond)
+	for !s.closing.Load() && levelZero(s) >= full {
+		if time.Since(began) >= limit {
+			return time.Since(began), true
+		}
+		time.Sleep(paceEvery)
 	}
-	return time.Since(began)
+	return time.Since(began), false
 }
+
+// PaceLevelZero is the level-0 table count at which PaceWrites waits:
+// halfway from where Badger starts compacting level 0 to where it stalls
+// writes, 10 with Badger's defaults of 5 and 15. Below it, compaction is
+// running and flushes go through; at the stall, memtables queue.
+func PaceLevelZero(trigger, stall int) int { return (trigger + stall) / 2 }
+
+// paceEvery is how often PaceWrites looks at level 0. Reading it asks
+// Badger for every level's state, under each level's lock, so not too
+// often; a compaction takes far longer than this anyway.
+const paceEvery = 50 * time.Millisecond
+
+// levelZero reads how many tables wait in level 0. A variable so that a
+// test can hold level 0 full as if compaction had stopped.
+var levelZero = (*Store).levelZeroTables
 
 // levelZeroTables is how many tables wait in level 0.
 func (s *Store) levelZeroTables() int {

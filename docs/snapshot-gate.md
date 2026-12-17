@@ -17,7 +17,7 @@ The gate tests that directly. It moves a 1 GiB partition and a 4 GiB one, each o
 - **the process's physical footprint, by its rise above idle.** The 4 GiB move's peak minus idle may exceed the 1 GiB move's by at most 256 MiB.
 - **the Go heap's live bytes (`/gc/heap/live:bytes`), by their peak.** The 4 GiB move's peak may exceed the 1 GiB move's peak by at most 256 MiB. This is the revised check; see below.
 
-The heap in use (`HeapInuse`) is logged but not judged, because it includes garbage the collector has not yet freed: it moves with when the collector last ran. The live heap is the same figure without that garbage. This is a departure from the plan, which named `HeapInuse`, and the controller accepted it. Badger's own caches are checked separately against their configured sizes:
+The heap in use (`HeapInuse`) is logged but not judged, because it includes garbage the collector has not yet freed: it moves with when the collector last ran. The live heap is the same figure without that garbage. This is a departure from the plan, which named `HeapInuse`, and the controller accepted it after the recorded run. Badger's own caches are checked separately against their configured sizes:
 - each block cache is at most `BlockCacheSize`;
 - the memtables of all stores are at most (`NumMemtables`+1) memtable arenas per store.
 
@@ -89,9 +89,16 @@ Production keeps a 1 GiB data block cache and Badger's defaults (64 MiB memtable
   - **At 4 GiB:** the receiver's level 0 sat at Badger's stall count of 15 tables for the whole install, with memtables (1.2 GiB) and flush and compaction table builders (1.3 GiB) queued behind it.
   - **Where the memory was:** heap profiles at the peak put 97% of it in Badger. The copy code held one batch at a time.
 - **The fix:**
-  - `kv.Store.PaceWrites` holds the install before each batch while level 0 holds as many tables as starts a compaction (5).
-  - Level 0 now peaks at 5 or 6 tables at either size, and the memtables stay flat.
-  - The install is slower, because it goes at compaction's pace: most of its time is spent waiting for compaction (the table above).
+  - `kv.Store.PaceWrites` holds the install before each batch while level 0 is too full.
+  - In the recorded run, "too full" meant 5 tables, the count at which Badger starts compacting level 0. Level 0 then peaked at 5 or 6 tables at either size, and the memtables stayed flat. The install was slower, because it went at compaction's pace: most of its time was spent waiting for compaction (the table above).
+- **The pacing as it stands, revised after review** (not run in the gate):
+  - **Threshold:** the install waits only while level 0 holds 10 tables or more, halfway between the compaction trigger (5) and Badger's stall (15).
+    - The memory that piled up came from the stall: flushes stop there, and memtables and builders queue behind level 0. Below the stall, flushes keep moving.
+    - In `TestPaceWritesKeepsLevelZeroShortOfTheStall`, 60 batches written through 256 KiB memtables reach the stall (15 tables) unpaced, and peak at 10 paced. So the waits are fewer and the memory stays flat.
+  - **Budget:** each wait lasts at most a minute, and one install's waits at most 2 minutes in all. After that it writes the rest without waiting, and Badger's own stall still bounds it.
+    - Why a budget: the install runs on the partition's raft loop, and level 0 is the whole store's, so other partitions' writes could otherwise hold it back batch after batch.
+    - A wait that reaches its limit is logged, and so is a spent budget, once.
+  - **Closing:** a store that is closing ends a wait at once.
 
 **The first measurements were misleading.** Each of these was fixed in the gate before the recorded run:
 - **Cold block cache:** the sender's cache filled to its configured size during the build. A busy node has a full cache, so the gate now warms it before idle.
@@ -107,7 +114,11 @@ The recorded run judged the live heap by its rise above idle, and that measured 
 
 So the gate now compares the live heap's peaks. The footprint is still judged by its rise above idle, which was steady across sizes (1155 and 1011 MiB).
 
-**The recorded run predates this revision.** Its logged numbers meet the revised check, but the committed test has not been rerun at 4 GiB since: the run takes about 12 minutes and most of the machine. To reproduce:
+**The recorded run predates this revision**, and the revised pacing above.
+- Its logged numbers meet the revised check, but the committed test has not been rerun at 4 GiB since: the run takes about 12 minutes and most of the machine.
+- The idle floor varied by more than the 256 MiB slack, and a peak includes its floor. So a result within a few tens of MiB of the bound, passing or failing, should be rerun before it is trusted.
+
+To reproduce:
 
 ```
 SNAPSHOT_GATE_GIB=4 GOMAXPROCS=4 nohup caffeinate -dims go test -tags gate -v \
@@ -120,5 +131,5 @@ SNAPSHOT_GATE_GIB=4 GOMAXPROCS=4 nohup caffeinate -dims go test -tags gate -v \
 
 - One process holds all four nodes, so these figures are not per node.
 - The store sizes are the gate's, not production's. With production sizes, the block cache filling to 1 GiB on the sender is expected and bounded.
-- The raft log's store is sized small in the gate only, through `raftdb.Sizes` (`cluster.Config.RaftStore`, which production leaves nil). With Badger's defaults, four raft logs flushing 64 MiB memtables of whole raft entries at once took the fill past the gate's 4 GiB ceiling. This is a departure from the plan, which named only the data store, and the controller accepted it.
+- The raft log's store is sized small in the gate only, through `raftdb.Sizes` (`cluster.Config.RaftStore`, which production leaves nil). With Badger's defaults, four raft logs flushing 64 MiB memtables of whole raft entries at once took the fill past the gate's 4 GiB ceiling. This is a departure from the plan, which named only the data store, and the controller accepted it after the recorded run.
 - `kv.PartitionSize` counts only LSM tables. A partition of large values (stored in the value log) reads as small, which is why the gate uses 900-byte values.

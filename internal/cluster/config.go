@@ -141,9 +141,10 @@ type Config struct {
 	// out client traffic on a shared link. 0 means no cap.
 	SnapshotBytesPerSec int64 `json:"snapshot_bytes_per_sec,omitempty"`
 	// DataStore, when set, sizes the data store's memory: its block cache,
-	// memtables and compactors (kv.Options BlockCacheSize, MemTableSize,
-	// NumMemtables and NumCompactors; a zero keeps the default). Its
-	// directory and mode come from DataDir and ManagedStore. It exists for
+	// memtables and compactors. Only kv.Options' BlockCacheSize,
+	// MemTableSize, NumMemtables and NumCompactors are read, and a zero
+	// keeps the default; the directory and mode come from DataDir and
+	// ManagedStore. It exists for
 	// tests that run several nodes in one process with small caches, so
 	// that memory which grows with the data is not hidden behind caches
 	// filling; production keeps the defaults.

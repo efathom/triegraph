@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -789,6 +791,65 @@ func TestADeletedRowStaysDeletedWhenItsVersionsLandInSeveralWrites(t *testing.T)
 	for k, v := range got {
 		if _, ok := want[k]; !ok {
 			t.Errorf("deleted key %x is visible again: %q", k, v)
+		}
+	}
+}
+
+// An install held back batch after batch, as by a compaction that never
+// comes, waits no longer than its budget in all, says so once, and then
+// writes the rest of the copy without waiting: it runs on the partition's
+// raft loop, which must not stop for as long as the store is busy.
+func TestAnInstallStopsWaitingForCompactionOnceItsBudgetIsSpent(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	seedVertices(t, src, 1, 1)
+	val := bytes.Repeat([]byte{0xCD}, 1<<10)
+	ops := make([]kv.Op, 0, 512)
+	for j := range 512 {
+		ops = append(ops, kv.Op{Key: kv.DataKey(1, fmt.Appendf(nil, "row-%04d", j), 1), Val: val})
+	}
+	if err := src.data.ApplyOps(ops); err != nil {
+		t.Fatal(err)
+	}
+	smallBatches(t, 16<<10)
+	idx, desc := copyInto(t, src, dst, 1)
+
+	limit, budget := installPaceLimit, installPaceBudget
+	installPaceLimit, installPaceBudget = 20*time.Millisecond, 100*time.Millisecond
+	real := paceWrites
+	t.Cleanup(func() { installPaceLimit, installPaceBudget, paceWrites = limit, budget, real })
+	var waits []time.Duration
+	paceWrites = func(_ *kv.Store, limit time.Duration) (time.Duration, bool) {
+		waits = append(waits, limit)
+		time.Sleep(limit)
+		return limit, true
+	}
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatal(err)
+	}
+	var total time.Duration
+	for _, w := range waits {
+		total += w
+	}
+	if len(waits) != 5 || total != installPaceBudget {
+		t.Errorf("the install waited %v, %v in all; want five waits of 20ms, the 100ms budget", waits, total)
+	}
+	if n := strings.Count(logs.String(), "has spent its"); n != 1 {
+		t.Errorf("the spent budget was logged %d times, want once:\n%s", n, logs.String())
+	}
+	if n := strings.Count(logs.String(), "and goes on without it"); n != 5 {
+		t.Errorf("%d waits that reached their limit were logged, want 5:\n%s", n, logs.String())
+	}
+	got, want := dumpPartition(t, dst, 1), dumpPartition(t, src, 1)
+	if len(got) != len(want) {
+		t.Fatalf("installed %d keys, source holds %d", len(got), len(want))
+	}
+	for k, v := range want {
+		if !bytes.Equal(got[k], v) {
+			t.Fatalf("key %x differs after the install", k)
 		}
 	}
 }

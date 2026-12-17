@@ -439,8 +439,9 @@ type gateSampler struct {
 // With GATE_DIAG set to a file path, each reading is taken just after a
 // forced collection, so the heap figure is what is live rather than what
 // the collector has yet to free, each reading is logged, and a heap profile
-// is written to that path, suffixed with the move's size, whenever the live
-// heap passes its peak by 256 MiB. The profile names what holds the memory
+// is written to that path, suffixed with the move's size, whenever the heap
+// in use passes its peak by 256 MiB; just after a collection, that is
+// nearly all live. The profile names what holds the memory
 // at its highest; the forced collections change the run, which is why they
 // are not the default.
 func startSampling(t *testing.T, c *Cluster, ids []uint64, label string) *gateSampler {
@@ -673,17 +674,6 @@ func gateConverged(t *testing.T, c *Cluster, pid uint32, ids []uint64) {
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-// processRSS reads this process's resident size from ps, which works on
-// macOS, where there is no /proc, and on Linux alike. ps reports KiB.
-func processRSS() (uint64, error) {
-	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
-	if err != nil {
-		return 0, err
-	}
-	kib, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
-	return kib << 10, err
 }
 
 // logRegions logs what the process's resident memory is made of, from
