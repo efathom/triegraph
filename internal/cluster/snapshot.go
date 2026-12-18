@@ -870,6 +870,11 @@ func (f nodeSnapshotFiles) Supersede(group uint64, d snapfile.Descriptor) error 
 	if err := f.checkGroup(group, d); err != nil {
 		return err
 	}
+	if hook := f.n.cfg.ReceiveCopyHook; hook != nil {
+		if err := hook(d.Partition, d.ID()); err != nil {
+			return err
+		}
+	}
 	f.n.snaps.Supersede(d, f.n.installMayRead)
 	return nil
 }

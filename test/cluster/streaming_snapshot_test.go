@@ -558,9 +558,26 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
 		WithSnapshotBytesPerSec(throttle))
 	victim := behindTheLog(t, c)
+	// While hold is set the follower refuses every copy but the old
+	// leader's, so the new leader's copy cannot replace it before it is
+	// delivered: the late delivery happens on every run, not when the race
+	// goes that way. The new leader retries once hold is cleared.
+	var hold atomic.Bool
+	var staleID atomic.Value
+	staleID.Store("")
+	c.Configure(victim, func(cfg *cluster.Config) {
+		cfg.ReceiveCopyHook = func(_ uint32, id string) error {
+			if hold.Load() && id != staleID.Load().(string) {
+				return fmt.Errorf("copy %s held back by the test until the old leader's has landed", id)
+			}
+			return nil
+		}
+	})
 	c.Restart(t, victim)
 	halfCopied(t, c, victim)
 	stale := copyInFlight(t, c, victim)
+	staleID.Store(fmt.Sprintf("%d-%d-%d", stale.Partition, stale.Index, stale.Term))
+	hold.Store(true)
 	old := c.Leader(1)
 	oldID := c.LeaderID(1)
 	sentBefore := old.CopyStats().Sent
@@ -577,12 +594,10 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 		t.Fatalf("transfer leadership to %d: %v", target, err)
 	}
 	waitFor(t, time.Minute, "leadership to move", func() bool { return c.LeaderID(1) == target })
-	// The old copy either lands first, and raft drops it for its term, or
-	// the new leader's copy reaches the follower first and replaces it,
-	// which ends the old transfer.
-	waitFor(t, copyWait, fmt.Sprintf("node %d, no longer leading, to finish sending its copy or be replaced", oldID), func() bool {
-		return c.Node(oldID).CopyStats().Sent > sentBefore || len(copyFiles(t, c, victim, stale)) == 0
+	waitFor(t, copyWait, fmt.Sprintf("node %d, no longer leading, to finish sending its copy", oldID), func() bool {
+		return c.Node(oldID).CopyStats().Sent > sentBefore
 	})
+	hold.Store(false)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
 	installs := c.Node(victim).InstalledCopiesForTest()
 	t.Logf("the old leader's copy: %+v; installs: %+v", stale, installs)

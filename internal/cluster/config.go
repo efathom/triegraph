@@ -158,6 +158,11 @@ type Config struct {
 	// tests that kill a replica part way through an install; production
 	// never sets it.
 	InstallBatchHook func(pid uint32, batch int) error `json:"-"`
+	// ReceiveCopyHook, when set, is called as a copy begins to arrive,
+	// before anything is held or deleted for it, with the copy's id. An
+	// error refuses the copy, and its sender retries later. It exists for
+	// tests that order two copies' arrival; production never sets it.
+	ReceiveCopyHook func(pid uint32, id string) error `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the
