@@ -2,6 +2,7 @@ package raftx
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -340,6 +341,24 @@ func TestProposalsApplyInOrder(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		if len(log.data[i]) != 1 || log.data[i][0] != byte(i) {
 			t.Fatalf("entry %d = %v", i, log.data[i])
+		}
+	}
+}
+
+// A request the loop ran is answered with fn's own result, even when the
+// loop stopped right after it -- stopped by what fn did, as a Step of a
+// snapshot the state machine refuses stops it. Both are ready by the time
+// the caller looks; told "stopped", a caller whose Step went in would take
+// its own message for the failure (found as a cluster test failing at the
+// Step of the snapshot it meant the group to refuse).
+func TestARequestRunBeforeTheLoopStoppedReturnsItsOwnResult(t *testing.T) {
+	g := &Group{done: make(chan struct{}), failErr: errors.New("refused")}
+	close(g.done)
+	for i := 0; i < 200; i++ {
+		reply := make(chan error, 1)
+		reply <- nil
+		if err := g.awaitReply(context.Background(), reply); err != nil {
+			t.Fatalf("attempt %d: a request that ran returned %v", i, err)
 		}
 	}
 }

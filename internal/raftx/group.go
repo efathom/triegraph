@@ -482,12 +482,29 @@ func (g *Group) doCtx(ctx context.Context, fn func(*raft.RawNode) error) error {
 		return ctx.Err()
 	case g.reqc <- req:
 	}
+	return g.awaitReply(ctx, req.reply)
+}
+
+// awaitReply waits for the answer to a request the loop has taken.
+//
+// The loop answers before it can stop, so once it has stopped the answer
+// is there, and it is fn's own result that is returned. A select over both
+// picks either at random, and a request whose fn ran -- a Step of a
+// snapshot the state machine then refuses, which stops the group -- was
+// reported as the stop it caused: the caller took its delivered message
+// for a failed one.
+func (g *Group) awaitReply(ctx context.Context, reply <-chan error) error {
 	select {
 	case <-g.done:
-		return g.stoppedErr()
+		select {
+		case err := <-reply:
+			return err
+		default:
+			return g.stoppedErr()
+		}
 	case <-ctx.Done():
 		return ctx.Err()
-	case err := <-req.reply:
+	case err := <-reply:
 		return err
 	}
 }
