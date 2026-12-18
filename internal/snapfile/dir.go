@@ -298,7 +298,8 @@ func (d *Dir) Sweep(now time.Time, keep func(Descriptor) bool) {
 }
 
 // Supersede deletes the partials and staged files of desc's partition that
-// are older than desc, the copy about to be received. A receiver keeps only
+// are older than desc, the copy about to be received, in (term, index)
+// order. A receiver keeps only
 // the newest copy of a partition: an older one can never be installed once a
 // newer has arrived, and left on disk it would count against the newer
 // one's space -- on a disk with room for one copy, for good. A staged file
@@ -322,7 +323,11 @@ func (d *Dir) Supersede(desc Descriptor, keepStaged func(Descriptor) bool) {
 		if _, err := fmt.Sscanf(name, "%d-%d-%d", &x.Partition, &x.Index, &x.Term); err != nil {
 			continue
 		}
-		if x.Partition != desc.Partition || x.Index >= desc.Index {
+		// Ordered as raft orders leaders: by term, then by index. A copy
+		// from a later term replaces one from an earlier term whatever its
+		// index, since the earlier leader's copy can no longer be installed.
+		older := x.Term < desc.Term || x.Term == desc.Term && x.Index < desc.Index
+		if x.Partition != desc.Partition || !older {
 			continue
 		}
 		if ext == extStaged && keepStaged != nil && keepStaged(x) {

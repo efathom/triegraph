@@ -691,3 +691,39 @@ func TestANewerCopySupersedesTheOlderOnesOfItsPartition(t *testing.T) {
 		t.Errorf("an older copy deleted a newer partial: %v", listing(t, path))
 	}
 }
+
+// Copies are ordered by (term, index), as raft orders leaders: a copy from
+// a later term replaces one from an earlier term even at a higher index,
+// and a copy from an earlier term replaces nothing of a later one.
+func TestSupersedeOrdersCopiesByTermThenIndex(t *testing.T) {
+	d, path := newDir(t)
+	stage := func(desc Descriptor) {
+		t.Helper()
+		st, err := d.Stage(desc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := make([]byte, desc.Size/2)
+		if err := st.WriteAt(0, p, ChunkCRC(p)); err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+	}
+	has := func(desc Descriptor) bool {
+		m, _ := filepath.Glob(filepath.Join(path, desc.ID()+".*"))
+		return len(m) > 0
+	}
+	oldTerm := Descriptor{Partition: 1, Index: 12, Term: 1, Size: 100}
+	newTerm := Descriptor{Partition: 1, Index: 9, Term: 2, Size: 100}
+
+	stage(newTerm)
+	d.Supersede(oldTerm, nil)
+	if !has(newTerm) {
+		t.Errorf("a copy from an earlier term, at a higher index, deleted one from a later term: %v", listing(t, path))
+	}
+	stage(oldTerm)
+	d.Supersede(newTerm, nil)
+	if has(oldTerm) {
+		t.Errorf("a copy from a later term left one from an earlier term: %v", listing(t, path))
+	}
+}
