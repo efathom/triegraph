@@ -258,8 +258,17 @@ func TestTwoTicksAMomentApartAreNotAnIdleInterval(t *testing.T) {
 
 // An idle partition is closed every interval, however long a close takes
 // within one: here a fifth of it.
+//
+// The interval is long enough for the close to stay within it on a loaded
+// -race runner. At 50ms, a proposal there took the close past the interval
+// -- the next tick then finds it still in flight and is rightly skipped --
+// and the test saw every other interval closed, which is also what the bug
+// it guards against looks like (CI, PR #66: 20 closes in 40 intervals).
 func TestAnIdlePartitionIsClosedEveryIntervalWhenClosesAreSlow(t *testing.T) {
-	const every = 50 * time.Millisecond
+	const (
+		every     = 250 * time.Millisecond
+		intervals = 16
+	)
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = every
@@ -267,11 +276,11 @@ func TestAnIdlePartitionIsClosedEveryIntervalWhenClosesAreSlow(t *testing.T) {
 	n.closeDelay.Store(int64(every / 5))
 	time.Sleep(3 * every) // past the first close
 	closes := countCloses(n)
-	time.Sleep(40 * every)
-	// About 40 when closes keep the interval; the bug this guards against
-	// gives about 20 (every other interval). Over 25 leaves a loaded runner
+	time.Sleep(intervals * every)
+	// About 16 when closes keep the interval; the bug this guards against
+	// gives about 8 (every other interval). Over 11 leaves a loaded runner
 	// room to lose a quarter of its ticks without failing.
-	if got := closes.Load(); got <= 25 {
-		t.Errorf("%d closes in 40 intervals, want about 40", got)
+	if got := closes.Load(); got <= intervals*3/4-1 {
+		t.Errorf("%d closes in %d intervals, want about %d", got, intervals, intervals)
 	}
 }
