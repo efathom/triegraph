@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/raftx"
@@ -948,4 +949,41 @@ func TestANewerCopyKeepsOnlyAStagedFileAnInstallMayNeed(t *testing.T) {
 	if staged(t, dst, desc) {
 		t.Error("a newer copy left an older staged file that no install needs")
 	}
+}
+
+// A staged copy raft has accepted -- its index and term are in raftdb's
+// snapshot record -- but whose install has not set the marker yet, as
+// between raft's save and the install, or after a crash between them, is
+// what the install will read. A newer copy arriving then must not delete
+// it, or the install fails and the group stops for good.
+func TestANewerCopyKeepsTheStagedCopyRaftHasAccepted(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	writeHistory(t, src)
+	idx, desc := copyInto(t, src, dst, 1)
+	d, err := snapfile.ParseDescriptor(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := dst.raft.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ApplySnapshot(&raftpb.Snapshot{Data: desc, Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(d.Index), Term: proto.Uint64(d.Term),
+		ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	newer := d
+	newer.Index, newer.Term = d.Index+10, d.Term+1
+	if err := (nodeSnapshotFiles{dst}).Supersede(1, newer); err != nil {
+		t.Fatal(err)
+	}
+	if !staged(t, dst, desc) {
+		t.Fatal("a newer copy deleted the staged copy raft had accepted")
+	}
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
+		t.Fatalf("install the accepted copy: %v", err)
+	}
+	sameState(t, dst, src, 1)
 }

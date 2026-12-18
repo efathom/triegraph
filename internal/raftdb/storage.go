@@ -96,21 +96,44 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	return s, nil
 }
 
-// FirstIndex returns a group's first log index without registering the
-// group. A caller judging a group this node may not host uses it: Storage
-// would add the group to the set the log GC walks, and cache a Storage
-// nothing else owns.
-func (d *DB) FirstIndex(group uint64) (uint64, error) {
+// lookup returns a group's Storage without registering the group: the one
+// in use if there is one, else a throwaway loaded from disk. A caller
+// judging a group this node may not host uses it, since Storage would add
+// the group to the set the log GC walks and cache a Storage nothing owns.
+func (d *DB) lookup(group uint64) (*Storage, error) {
 	d.mu.Lock()
 	s, ok := d.groups[group]
 	d.mu.Unlock()
-	if !ok {
-		s = &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
-		if err := s.load(); err != nil {
-			return 0, err
-		}
+	if ok {
+		return s, nil
+	}
+	s = &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// FirstIndex returns a group's first log index without registering the
+// group (see lookup).
+func (d *DB) FirstIndex(group uint64) (uint64, error) {
+	s, err := d.lookup(group)
+	if err != nil {
+		return 0, err
 	}
 	return s.FirstIndex()
+}
+
+// SnapshotID returns the index and term of a group's newest snapshot
+// record, zero if it has none, without registering the group (see lookup).
+func (d *DB) SnapshotID(group uint64) (index, term uint64, err error) {
+	s, err := d.lookup(group)
+	if err != nil {
+		return 0, 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.GetMetadata().GetIndex(), s.snap.GetMetadata().GetTerm(), nil
 }
 
 // Storage implements raft.Storage for one group.

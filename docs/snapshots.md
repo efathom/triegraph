@@ -48,12 +48,13 @@ can be copied; disk space is the practical limit.
   is durable, and checks the whole file against the descriptor's checksum
   when the last chunk lands. Only then is the file renamed `<id>.staged` and
   raft's message handed to the follower's group.
-- A receiver keeps only the newest copy of a partition. When a copy with a
-  higher index arrives, the partition's older partial and staged files are
-  deleted before its space is checked, so a copy that can never be
-  installed does not keep a newer one off a tight disk. The one exception
-  is a staged file while the partition's install marker is set, since a
-  cut-off install is redone from it.
+- A receiver keeps only the newest copy of a partition, ordered by term,
+  then index. When a newer copy arrives, the partition's older partial and
+  staged files are deleted before its space is checked, so a copy that can
+  never be installed does not keep a newer one off a tight disk. A staged
+  file an install may still read stays: the one raft has accepted (named by
+  raftdb's snapshot record), and any while the partition's install marker
+  is set, since a cut-off install is redone from it.
 
 **Installed, on the follower.**
 

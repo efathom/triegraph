@@ -865,14 +865,32 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 }
 
 // Supersede deletes the partition's older copies on disk, which d replaces.
-// A staged one stays while the partition's install marker is set: the
-// install that set it may have been cut off, and is redone from that file.
+// A staged one an install may still read stays: see installMayRead.
 func (f nodeSnapshotFiles) Supersede(group uint64, d snapfile.Descriptor) error {
 	if err := f.checkGroup(group, d); err != nil {
 		return err
 	}
-	f.n.snaps.Supersede(d, func(x snapfile.Descriptor) bool { return f.n.installing(x.Partition) })
+	f.n.snaps.Supersede(d, f.n.installMayRead)
 	return nil
+}
+
+// installMayRead reports whether an install may still read staged copy x.
+// It may while the partition's install marker is set: an install cut off
+// part way is redone from the file. It may also when x is the copy raft
+// has accepted -- raftdb's snapshot record names its index and term --
+// since raft saves the record before the install sets the marker, and a
+// crash between the two leaves the install to be done at the next start.
+// Deleting that file would fail the install and stop the group for good.
+// When the record cannot be read, the file is kept.
+func (n *Node) installMayRead(x snapfile.Descriptor) bool {
+	if n.installing(x.Partition) {
+		return true
+	}
+	index, term, err := n.raft.SnapshotID(uint64(x.Partition))
+	if err != nil {
+		return true
+	}
+	return index == x.Index && term == x.Term
 }
 
 func (f nodeSnapshotFiles) FreeBytes() (uint64, error) { return freeBytes(f.n.snapDir) }
