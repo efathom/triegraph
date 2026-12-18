@@ -233,6 +233,11 @@ func (s *Store) ApplyVersionedOps(ops []Op) error {
 func (s *Store) DropPrefix(prefix []byte) error {
 	// Exclusive: no commit may be in flight when Badger stops the write
 	// goroutine. See Store.dropMu.
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
 	s.dropMu.Lock()
 	defer s.dropMu.Unlock()
 	return s.db.DropPrefix(prefix)

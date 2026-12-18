@@ -739,6 +739,10 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	return nil
 }
 
+// retireHook runs as a donor's retirement timer fires, before the
+// retirement. A test seam: nil outside tests.
+var retireHook func(from uint32)
+
 // scheduleRetire arranges for a merged-away donor to be dropped after the
 // retention window. Idempotent: a replay of the merge does not reset the
 // clock.
@@ -751,7 +755,23 @@ func (n *Node) scheduleRetire(from uint32) {
 	if _, pending := n.retiring[from]; pending {
 		return
 	}
+	select {
+	case <-n.gcOff:
+		// Close has stopped the timers it found; nothing would stop this
+		// one, and it would fire against closed stores. The merge is
+		// durable: the next Open finds the donor and drops it then.
+		return
+	default:
+	}
+	// Counted in loops from arming until the retirement ends, or until
+	// Close stops the timer before it fires: the retirement drops rows and
+	// a raft log, and Close must not close the stores under it.
+	n.loops.Add(1)
 	n.retiring[from] = time.AfterFunc(n.donorRetention(), func() {
+		defer n.loops.Done()
+		if retireHook != nil {
+			retireHook(from)
+		}
 		n.mu.Lock()
 		delete(n.retiring, from)
 		n.mu.Unlock()

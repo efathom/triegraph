@@ -621,8 +621,9 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	n.mu.Lock()
 	select {
 	case <-n.gcOff:
-		// Close has taken the groups it stops: one started now -- by the
-		// PD heartbeat, say -- would run on over closed stores.
+		// Close has taken the groups it stops: one started now -- by a
+		// split applied on a group loop Close has yet to stop -- would run
+		// on over closed stores.
 		n.mu.Unlock()
 		g.Stop()
 		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrClosing)
@@ -1169,7 +1170,11 @@ func (n *Node) Close() error {
 		}
 		n.groups = map[uint32]*raftx.Group{}
 		for pid, t := range n.retiring {
-			t.Stop()
+			// Stopped before it fired, its retirement never runs to end
+			// its count in loops; one already running ends it itself.
+			if t.Stop() {
+				n.loops.Done()
+			}
 			delete(n.retiring, pid)
 		}
 		n.mu.Unlock()

@@ -67,10 +67,10 @@ type Store struct {
 	// closing is set as Close begins, so that a writer waiting in
 	// PaceWrites stops waiting on a store that is going away.
 	closing atomic.Bool
-	// closeMu and closed keep Sync off a closed Badger, whose Sync
-	// dereferences a memtable Close has freed (a nil-pointer panic, or a
-	// hang): Sync holds closeMu for reading, and Close marks the store
-	// closed under it before closing Badger.
+	// closeMu and closed keep Sync, DropPrefix and RunValueLogGC off a
+	// closed Badger, whose Sync dereferences a memtable Close has freed (a
+	// nil-pointer panic, or a hang): each holds closeMu for reading, and
+	// Close marks the store closed under it before closing Badger.
 	closeMu sync.RWMutex
 	closed  bool
 	// autoMu serialises UpdateAuto on a managed store; see there.
@@ -975,7 +975,14 @@ func (s *Store) SetDiscardBelow(ts uint64) {
 func (s *Store) DiscardBelow() uint64 { return s.discard.Load() }
 
 // RunValueLogGC is invoked by the node's janitor loop (spec §4.5).
-func (s *Store) RunValueLogGC() error { return s.db.RunValueLogGC(0.5) }
+func (s *Store) RunValueLogGC() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.db.RunValueLogGC(0.5)
+}
 
 // StreamTo writes a backup to w (spec §14.3). since == 0 takes a full
 // backup in either mode; an incremental backup from a timestamp needs a
