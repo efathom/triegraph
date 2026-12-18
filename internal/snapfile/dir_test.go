@@ -618,3 +618,76 @@ func TestHeldIsWhatAResumeWouldStartFrom(t *testing.T) {
 		t.Fatalf("Held of a staged copy = %d, %v; want %d", got, err, desc.Size)
 	}
 }
+
+// A receiver keeps only the newest copy of a partition: a newer one
+// replaces the older partials and staged files, which could never be
+// installed and would otherwise hold their disk until a newer copy
+// installed -- which, on a disk too small for both, never happens. A staged
+// file keepStaged vouches for (an install may still read it) stays, as do
+// other partitions' files and the finished copies this node sends.
+func TestANewerCopySupersedesTheOlderOnesOfItsPartition(t *testing.T) {
+	d, path := newDir(t)
+	stage := func(desc Descriptor, finish bool) {
+		t.Helper()
+		st, err := d.Stage(desc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		p := make([]byte, desc.Size)
+		if !finish {
+			p = p[:desc.Size/2]
+		}
+		if err := st.WriteAt(0, p, ChunkCRC(p)); err != nil {
+			t.Fatal(err)
+		}
+		if finish {
+			if err := st.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	zeros := func(desc Descriptor) Descriptor {
+		desc.CRC = ChunkCRC(make([]byte, desc.Size))
+		return desc
+	}
+	oldPart := Descriptor{Partition: 1, Index: 4, Term: 1, Size: 100}
+	oldStaged := zeros(Descriptor{Partition: 1, Index: 5, Term: 1, Size: 100})
+	installing := zeros(Descriptor{Partition: 1, Index: 6, Term: 1, Size: 100})
+	other := Descriptor{Partition: 2, Index: 3, Term: 1, Size: 100}
+	stage(oldPart, false)
+	stage(oldStaged, true)
+	stage(installing, true)
+	stage(other, false)
+	sent := commit(t, d, Header{Partition: 1, Index: 2, Term: 1}, []byte("x"))
+
+	newer := Descriptor{Partition: 1, Index: 9, Term: 2, Size: 100}
+	d.Supersede(newer, func(x Descriptor) bool { return x.Index == installing.Index })
+
+	has := func(desc Descriptor) bool {
+		m, _ := filepath.Glob(filepath.Join(path, desc.ID()+".*"))
+		return len(m) > 0
+	}
+	if has(oldPart) {
+		t.Errorf("the older partial survived: %v", listing(t, path))
+	}
+	if has(oldStaged) {
+		t.Errorf("the older staged copy survived: %v", listing(t, path))
+	}
+	if _, ok := d.Staged(installing); !ok {
+		t.Errorf("a staged copy an install may still read was deleted: %v", listing(t, path))
+	}
+	if !has(other) {
+		t.Errorf("another partition's partial was deleted: %v", listing(t, path))
+	}
+	if _, err := os.Stat(filepath.Join(path, sent.ID()+extSnap)); err != nil {
+		t.Errorf("a finished copy this node sends was deleted: %v", listing(t, path))
+	}
+
+	// An older copy arriving later replaces nothing newer than itself.
+	stage(newer, false)
+	d.Supersede(oldPart, nil)
+	if !has(newer) {
+		t.Errorf("an older copy deleted a newer partial: %v", listing(t, path))
+	}
+}

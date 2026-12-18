@@ -452,6 +452,7 @@ func TestTheSenderIsKilledMidTransfer(t *testing.T) {
 	victim := behindTheLog(t, c)
 	c.Restart(t, victim)
 	halfCopied(t, c, victim)
+	stale := copyInFlight(t, c, victim)
 	sender := c.LeaderID(1)
 	c.Kill(sender)
 	waitFor(t, time.Minute, "a new leader", func() bool {
@@ -470,6 +471,11 @@ func TestTheSenderIsKilledMidTransfer(t *testing.T) {
 	}
 	if got := c.Node(c.LeaderID(1)).CopyStats().Sent; got == 0 {
 		t.Error("the new leader sent no copy")
+	}
+	// The killed sender's copy can never be finished; the new leader's
+	// replaced it, and its partial must not hold the disk.
+	if left := copyFiles(t, c, victim, stale); len(left) != 0 {
+		t.Errorf("the killed sender's partial copy is still on disk: %v", left)
 	}
 	c.Restart(t, sender)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
@@ -571,8 +577,11 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 		t.Fatalf("transfer leadership to %d: %v", target, err)
 	}
 	waitFor(t, time.Minute, "leadership to move", func() bool { return c.LeaderID(1) == target })
-	waitFor(t, copyWait, fmt.Sprintf("node %d, no longer leading, to finish sending its copy", oldID), func() bool {
-		return c.Node(oldID).CopyStats().Sent > sentBefore
+	// The old copy either lands first, and raft drops it for its term, or
+	// the new leader's copy reaches the follower first and replaces it,
+	// which ends the old transfer.
+	waitFor(t, copyWait, fmt.Sprintf("node %d, no longer leading, to finish sending its copy or be replaced", oldID), func() bool {
+		return c.Node(oldID).CopyStats().Sent > sentBefore || len(copyFiles(t, c, victim, stale)) == 0
 	})
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
 	installs := c.Node(victim).InstalledCopiesForTest()
@@ -592,6 +601,28 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 	if last := installs[len(installs)-1]; !copyAfter(last, stale) {
 		t.Errorf("the last install %+v is not after the old leader's copy %+v", last, stale)
 	}
+	if left := copyFiles(t, c, victim, stale); len(left) != 0 {
+		t.Errorf("the old leader's superseded copy is still on disk: %v", left)
+	}
+}
+
+// copyFiles lists what node id holds of a copy as a receiver: its partial
+// and staged files.
+func copyFiles(t *testing.T, c *Cluster, id uint64, cp cluster.InstalledCopy) []string {
+	t.Helper()
+	dir := c.cfgs[id].SnapshotDir
+	if dir == "" {
+		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
+	}
+	var out []string
+	for _, ext := range []string{".part", ".staged"} {
+		m, err := filepath.Glob(filepath.Join(dir, fmt.Sprintf("%d-%d-%d.*%s", cp.Partition, cp.Index, cp.Term, ext)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, m...)
+	}
+	return out
 }
 
 // copyAfter reports whether copy a is strictly after copy b in (term,

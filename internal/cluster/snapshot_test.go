@@ -913,3 +913,39 @@ func TestANodeClosedWhileAnInstallWaitsClosesPromptly(t *testing.T) {
 		t.Fatal("the node did not close in 10s: the install went on waiting for compaction")
 	}
 }
+
+// A newer copy arriving replaces the older ones of its partition, except a
+// staged copy while the partition's install marker is set: an install cut
+// off part way is redone from its staged file at the next start.
+func TestANewerCopyKeepsOnlyAStagedFileAnInstallMayNeed(t *testing.T) {
+	src, dst := singleNode(t), singleNode(t)
+	writeHistory(t, src)
+	idx, desc := copyInto(t, src, dst, 1)
+	d, err := snapfile.ParseDescriptor(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := d
+	newer.Index = idx + 10
+	files := nodeSnapshotFiles{dst}
+
+	if err := dst.data.SetAuto(kv.InstallingKey(1), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Supersede(1, newer); err != nil {
+		t.Fatal(err)
+	}
+	if !staged(t, dst, desc) {
+		t.Fatal("a newer copy deleted the staged file of an install under way")
+	}
+
+	if err := dst.data.SetAuto(kv.InstallingKey(1), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.Supersede(1, newer); err != nil {
+		t.Fatal(err)
+	}
+	if staged(t, dst, desc) {
+		t.Error("a newer copy left an older staged file that no install needs")
+	}
+}

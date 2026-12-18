@@ -34,6 +34,10 @@ type SnapshotFiles interface {
 	// It is read before staging so that the space check charges a resume
 	// only for what is still to come.
 	Held(group uint64, d snapfile.Descriptor) (int64, error)
+	// Supersede deletes what is held of the group's older copies, which d
+	// replaces, so that they no longer take up the disk d is checked
+	// against. It runs before the space check.
+	Supersede(group uint64, d snapfile.Descriptor) error
 }
 
 // SnapshotStallTimeout is how long a copy transfer may go without progress,
@@ -391,6 +395,13 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 		}
 	}()
 
+	// A receiver keeps only the newest copy of a partition. The older ones
+	// go first, so that the space check does not count them: on a disk with
+	// room for one copy, an older partial would otherwise keep every newer
+	// copy out for good.
+	if err := s.files.Supersede(begin.GetGroup(), d); err != nil {
+		return refuse(stream, "%v", err)
+	}
 	// Checked before anything is staged: a copy that cannot fit must cost
 	// the receiver nothing, not a file it then has to clean up. Bytes already
 	// held count as used, so a resume needs only what is still to come, and

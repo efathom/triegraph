@@ -297,6 +297,41 @@ func (d *Dir) Sweep(now time.Time, keep func(Descriptor) bool) {
 	}
 }
 
+// Supersede deletes the partials and staged files of desc's partition that
+// are older than desc, the copy about to be received. A receiver keeps only
+// the newest copy of a partition: an older one can never be installed once a
+// newer has arrived, and left on disk it would count against the newer
+// one's space -- on a disk with room for one copy, for good. A staged file
+// keepStaged accepts stays, since an install that was cut off may still read
+// it; a nil keepStaged keeps none. Finished copies this node sends are not
+// touched.
+func (d *Dir) Supersede(desc Descriptor, keepStaged func(Descriptor) bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	es, err := os.ReadDir(d.path)
+	if err != nil {
+		return
+	}
+	for _, de := range es {
+		name := de.Name()
+		ext := filepath.Ext(name)
+		if ext != extPart && ext != extStaged && ext != extOff {
+			continue
+		}
+		var x Descriptor
+		if _, err := fmt.Sscanf(name, "%d-%d-%d", &x.Partition, &x.Index, &x.Term); err != nil {
+			continue
+		}
+		if x.Partition != desc.Partition || x.Index >= desc.Index {
+			continue
+		}
+		if ext == extStaged && keepStaged != nil && keepStaged(x) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(d.path, name))
+	}
+}
+
 // Stage is a copy being received. It holds a .part file that grows in order,
 // so an interrupted transfer resumes from Offset.
 //

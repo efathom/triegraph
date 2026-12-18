@@ -866,6 +866,17 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 	return st, nil
 }
 
+// Supersede deletes the partition's older copies on disk, which d replaces.
+// A staged one stays while the partition's install marker is set: the
+// install that set it may have been cut off, and is redone from that file.
+func (f nodeSnapshotFiles) Supersede(group uint64, d snapfile.Descriptor) error {
+	if err := f.checkGroup(group, d); err != nil {
+		return err
+	}
+	f.n.snaps.Supersede(d, func(x snapfile.Descriptor) bool { return f.n.installing(x.Partition) })
+	return nil
+}
+
 func (f nodeSnapshotFiles) FreeBytes() (uint64, error) { return freeBytes(f.n.snapDir) }
 
 func (f nodeSnapshotFiles) Held(group uint64, d snapfile.Descriptor) (int64, error) {

@@ -114,6 +114,8 @@ func (f *fakeFiles) Held(_ uint64, d snapfile.Descriptor) (int64, error) {
 	return f.held[d.ID()], nil
 }
 
+func (f *fakeFiles) Supersede(uint64, snapfile.Descriptor) error { return nil }
+
 func (f *fakeFiles) setFree(n uint64) {
 	f.mu.Lock()
 	f.free = n
@@ -344,7 +346,17 @@ type rig struct {
 // newRig wires node 1's transport to a live server for node 2.
 func newRig(t *testing.T, opts TransportOptions, maxReceives int, srvOpts ...grpc.ServerOption) *rig {
 	t.Helper()
+	return newRigWith(t, opts, maxReceives, nil, srvOpts...)
+}
+
+// newRigWith is newRig with node 2 receiving into files of the test's
+// choosing; nil means the rig's fakeFiles.
+func newRigWith(t *testing.T, opts TransportOptions, maxReceives int, files SnapshotFiles, srvOpts ...grpc.ServerOption) *rig {
+	t.Helper()
 	r := &rig{send: newFakeFiles(), rcv: newFakeFiles(), rep: newChanReporter()}
+	if files == nil {
+		files = r.rcv
+	}
 	r.router = &signalRouter{files: r.rcv, got: make(chan delivery, 4096)}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -360,7 +372,7 @@ func newRig(t *testing.T, opts TransportOptions, maxReceives int, srvOpts ...grp
 	})
 	gsrv := grpc.NewServer(append(append(ServerOptions(), track), srvOpts...)...)
 	RegisterRaftTransportServer(gsrv, NewServer(r.router))
-	r.srv = NewSnapshotServer(r.router, r.rcv, maxReceives)
+	r.srv = NewSnapshotServer(r.router, files, maxReceives)
 	RegisterSnapshotTransferServer(gsrv, r.srv)
 	r.gsrv = gsrv
 	go func() { _ = gsrv.Serve(lis) }()
