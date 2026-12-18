@@ -217,6 +217,17 @@ partition.
 A replica killed part way through an install is not stopped: it starts with
 its install marker set and installs again from its staged file.
 
+## Known limitations
+
+**A merge on a replica whose donor needs a copy.** An acceptor replica
+whose own donor replica can only catch up by a copy cannot take part in
+the merge. The donor's copy is built after the leader has applied the
+merge, so it holds none of the donor's rows. Rather than apply the merge
+from it and silently diverge, the acceptor replica stops after waiting
+30 s for its donor, and is reported. It stays stopped until it is repaired.
+The fix, recovering the acceptor from a copy of the acceptor, is a planned
+follow-up.
+
 ## Upgrading from a release before copy files
 
 A data directory written by the earlier release may hold, in raftdb, a
