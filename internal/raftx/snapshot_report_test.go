@@ -178,15 +178,40 @@ func startLagging(t *testing.T, net *memNet) (map[uint64]*Group, *Group) {
 	return net.groups, leader
 }
 
+// propose has the group apply n more entries.
+//
+// Proposals a leader accepted are lost when it loses an election before
+// they commit: the new leader's log replaces its tail. With TickMS 1 a
+// loaded -race runner elects anew in the middle of a batch (CI, PR #66:
+// node 2 elected while node 1 held 64 accepted proposals, and the leader
+// never applied the count). The entries are filler, so what did not apply
+// is proposed again, through leader, which forwards to whichever node now
+// leads.
 func propose(t *testing.T, leader *Group, n int) {
 	t.Helper()
 	want := leader.AppliedIndex() + uint64(n)
-	for i := 0; i < n; i++ {
-		if err := leader.Propose([]byte{byte(i)}); err != nil {
-			t.Fatal(err)
+	deadline := time.Now().Add(20 * time.Second)
+	for left := n; ; {
+		for i := 0; i < left; i++ {
+			// Dropped: no leader to forward to, mid-election. Proposed
+			// again on the next round.
+			if err := leader.Propose([]byte{byte(i)}); err != nil && !errors.Is(err, raft.ErrProposalDropped) {
+				t.Fatal(err)
+			}
 		}
+		round := time.Now().Add(time.Second)
+		for leader.AppliedIndex() < want && time.Now().Before(round) {
+			time.Sleep(time.Millisecond)
+		}
+		applied := leader.AppliedIndex()
+		if applied >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for the leader to apply the writes: applied %d, want %d", applied, want)
+		}
+		left = int(want - applied)
 	}
-	waitFor(t, "the leader to apply the writes", func() bool { return leader.AppliedIndex() >= want })
 }
 
 // awaitCaughtUp waits for node 3 to apply everything the leader has, then
