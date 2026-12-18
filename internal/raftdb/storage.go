@@ -96,6 +96,23 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	return s, nil
 }
 
+// FirstIndex returns a group's first log index without registering the
+// group. A caller judging a group this node may not host uses it: Storage
+// would add the group to the set the log GC walks, and cache a Storage
+// nothing else owns.
+func (d *DB) FirstIndex(group uint64) (uint64, error) {
+	d.mu.Lock()
+	s, ok := d.groups[group]
+	d.mu.Unlock()
+	if !ok {
+		s = &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
+		if err := s.load(); err != nil {
+			return 0, err
+		}
+	}
+	return s.FirstIndex()
+}
+
 // Storage implements raft.Storage for one group.
 //
 // FirstIndex, LastIndex and Term run on nearly every Ready, so they are served

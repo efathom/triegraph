@@ -353,3 +353,34 @@ func TestSetSnapshotDataKeepsTheMetadata(t *testing.T) {
 		t.Errorf("size = %d, want 3", size)
 	}
 }
+
+// FirstIndex reads a group's log start without registering the group: one
+// this node does not host must not join the set the log GC walks, nor be
+// cached as if it were live.
+func TestFirstIndexOfAGroupLeavesItUnregistered(t *testing.T) {
+	d := openTestDB(t)
+	s, err := d.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 2}, [2]uint64{4, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(3); err != nil {
+		t.Fatal(err)
+	}
+	// As after a restart of a node that no longer hosts the group.
+	d.mu.Lock()
+	delete(d.groups, 1)
+	d.mu.Unlock()
+
+	if fi, err := d.FirstIndex(1); err != nil || fi != 4 {
+		t.Errorf("FirstIndex = %d, %v; want 4", fi, err)
+	}
+	d.mu.Lock()
+	_, registered := d.groups[1]
+	d.mu.Unlock()
+	if registered {
+		t.Error("reading the first index registered the group")
+	}
+}

@@ -811,13 +811,11 @@ func (n *Node) keepCopy(d snapfile.Descriptor) bool {
 	if !hosted && !n.installing(d.Partition) {
 		return false
 	}
-	st, err := n.raft.Storage(uint64(d.Partition))
+	// Read without registering the group: the partition may not be
+	// hosted, only marked as installing, and must not join raftdb's GC.
+	first, err := n.raft.FirstIndex(uint64(d.Partition))
 	if err != nil {
 		return true // kept when it cannot be judged
-	}
-	first, err := st.FirstIndex()
-	if err != nil {
-		return true
 	}
 	return d.Index+1 >= first
 }
