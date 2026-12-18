@@ -67,6 +67,12 @@ type Store struct {
 	// closing is set as Close begins, so that a writer waiting in
 	// PaceWrites stops waiting on a store that is going away.
 	closing atomic.Bool
+	// closeMu and closed keep Sync off a closed Badger, whose Sync
+	// dereferences a memtable Close has freed (a nil-pointer panic, or a
+	// hang): Sync holds closeMu for reading, and Close marks the store
+	// closed under it before closing Badger.
+	closeMu sync.RWMutex
+	closed  bool
 	// autoMu serialises UpdateAuto on a managed store; see there.
 	autoMu sync.Mutex
 
@@ -385,13 +391,28 @@ func Open(opts Options) (*Store, error) {
 
 func (s *Store) Close() error {
 	s.closing.Store(true)
+	s.closeMu.Lock()
+	s.closed = true
+	s.closeMu.Unlock()
 	return s.db.Close()
 }
 
+// ErrClosed is returned by a call that arrives after the store is closed.
+var ErrClosed = errors.New("kv: store is closed")
+
 // Sync makes every committed write durable. The store runs without fsync
 // per commit, so a caller that must not rely on a write surviving a crash
-// calls it first. It is the same on a managed and an unmanaged store.
-func (s *Store) Sync() error { return s.db.Sync() }
+// calls it first. It is the same on a managed and an unmanaged store. On a
+// closed store it returns ErrClosed: a background pass can outlive the
+// store it syncs.
+func (s *Store) Sync() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.db.Sync()
+}
 
 // Managed reports whether the store was opened in managed mode.
 func (s *Store) Managed() bool { return s.managed }

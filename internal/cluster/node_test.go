@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,5 +252,44 @@ func TestGCFloorForAnUnknownPartitionKeepsEverything(t *testing.T) {
 	n := singleNode(t)
 	if got := n.appliedFloor(99); got != 0 {
 		t.Errorf("appliedFloor(99) = %d, want 0 so nothing is discarded", got)
+	}
+}
+
+// Close waits for a raft log GC pass that is under way before it closes
+// the stores the pass uses: a pass that outlived Close synced a closed
+// data store, and Badger panicked on its freed memtable (CI, PR #66).
+func TestCloseWaitsForALogGCPass(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	real := syncDataForLogGC
+	syncDataForLogGC = func(s *kv.Store) error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return real(s)
+	}
+	t.Cleanup(func() { syncDataForLogGC = real })
+	n := newNode(t, func(c *Config) { c.LogGCInterval = 5 * time.Millisecond })
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no log GC pass reached its sync")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- n.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a log GC pass was still syncing the data store", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return once the log GC pass ended")
 	}
 }

@@ -227,7 +227,9 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}
+	n.loops.Add(1)
 	go func() {
+		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
@@ -236,7 +238,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 				return
 			case <-t.C:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), every)
+			ctx, cancel := context.WithTimeout(n.stopped, every)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if err != nil {
 				cancel()

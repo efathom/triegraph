@@ -84,10 +84,17 @@ type Node struct {
 	// tsFn, when set, stands in for PD as the timestamp source. A test
 	// seam: it lets a test count and shape allocations.
 	tsFn atomic.Pointer[func(context.Context) (uint64, error)]
-	// loops counts the closer, the seal sweeper and the goroutines they
-	// start, every one of which reads the data store: Close waits for them
-	// before closing it.
+	// loops counts every background goroutine that uses the stores: the
+	// raft log GC, the MVCC GC, the value-log janitor, the PD heartbeat,
+	// the closer, the seal sweeper and the goroutines they start. Close
+	// waits for them before closing the stores: a raft log GC pass that
+	// outlived Close synced a closed data store, and Badger panicked.
 	loops sync.WaitGroup
+	// stopped is cancelled as Close begins, so that what a background
+	// goroutine waits on -- PD, a peer, a proposal -- ends with the node
+	// rather than at its own timeout, and Close's wait for loops is short.
+	stopped context.Context
+	stop    context.CancelFunc
 	// localTS is the single-partition fallback when there is no PD. It
 	// orders writes within one partition and nowhere else, which is
 	// exactly the scope commitTS allows it.
@@ -167,6 +174,7 @@ func Open(cfg Config) (*Node, error) {
 		published: map[uint32]uint64{},
 		gcOff:     make(chan struct{}),
 	}
+	n.stopped, n.stop = context.WithCancel(context.Background())
 
 	var err error
 	// fail closes the half-open node and reports the cause together with
@@ -321,11 +329,37 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
+	n.loops.Add(1)
+	go func() {
+		defer n.loops.Done()
+		n.runLogGC(cfg)
+	}()
+	horizon := cfg.MVCCGCHorizon
+	if horizon == 0 {
+		horizon = 10 * time.Minute
+	}
+	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
+	n.runCloser(n.gcOff, cfg.CloseInterval)
+	n.runSealSweeper(n.gcOff, cfg.SealTimeout)
+	// The value-log janitor was written but never started: nothing called
+	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
+	// ValueLogGC pass. It shares the gcOff lifecycle -- Close stops it, and
+	// waits for it.
+	n.loops.Add(1)
+	go func() {
+		defer n.loops.Done()
+		n.data.Janitor(n.gcOff)
+	}()
+	return n, nil
+}
+
+// runLogGC truncates the raft logs until Close. See raftdb.RunGC.
+func (n *Node) runLogGC(cfg Config) {
 	logEvery := cfg.LogGCInterval
 	if logEvery == 0 {
 		logEvery = cfg.GCInterval
 	}
-	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{
+	n.raft.RunGC(n.gcOff, raftdb.GCConfig{
 		Interval:    logEvery,
 		KeepEntries: cfg.LogKeepEntries,
 		ValueLogGC:  true,
@@ -337,21 +371,16 @@ func Open(cfg Config) (*Node, error) {
 		// first and then runs this, so that everything a floor reported
 		// is durable before the log is truncated to it; a floor read after
 		// the sync could count writes the sync never saw.
-		SyncData: n.data.Sync,
+		SyncData: func() error { return syncDataForLogGC(n.data) },
 	})
-	horizon := cfg.MVCCGCHorizon
-	if horizon == 0 {
-		horizon = 10 * time.Minute
-	}
-	n.RunGC(n.gcOff, cfg.GCInterval, horizon)
-	n.runCloser(n.gcOff, cfg.CloseInterval)
-	n.runSealSweeper(n.gcOff, cfg.SealTimeout)
-	// The value-log janitor was written but never started: nothing called
-	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
-	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.
-	go n.data.Janitor(n.gcOff)
-	return n, nil
 }
+
+// ErrClosing refuses work that arrives once the node has begun to close.
+var ErrClosing = errors.New("cluster: node is closing")
+
+// syncDataForLogGC is the raft log GC's sync of the data store, a
+// variable so that a test can hold a pass inside it.
+var syncDataForLogGC = (*kv.Store).Sync
 
 // TopologyKind says which side of a split or merge an event reports.
 type TopologyKind uint8
@@ -590,6 +619,15 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)
 	}
 	n.mu.Lock()
+	select {
+	case <-n.gcOff:
+		// Close has taken the groups it stops: one started now -- by the
+		// PD heartbeat, say -- would run on over closed stores.
+		n.mu.Unlock()
+		g.Stop()
+		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrClosing)
+	default:
+	}
 	n.groups[pid] = g
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()
@@ -1110,6 +1148,7 @@ func (n *Node) Close() error {
 	var first error
 	n.closeOnce.Do(func() {
 		close(n.gcOff)
+		n.stop()
 		if n.gsrv != nil {
 			// Stop, NOT GracefulStop. GracefulStop blocks until every open
 			// RPC returns, and the raft Stream is long-lived by design — it
@@ -1137,10 +1176,10 @@ func (n *Node) Close() error {
 		for _, g := range groups {
 			g.Stop()
 		}
-		// The closer, the sweeper and their goroutines read the data
-		// store through ViewAt: let them finish (gcOff is closed and the
-		// groups stopped, so every proposal they wait on has returned)
-		// before it is closed under them.
+		// Every background goroutine uses the stores (see loops): let
+		// them finish before the stores are closed under them. gcOff is
+		// closed, stopped is cancelled and the groups are stopped, so
+		// nothing they wait on outlasts this.
 		n.loops.Wait()
 		if n.tr != nil {
 			n.tr.Close()
