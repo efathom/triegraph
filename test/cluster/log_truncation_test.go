@@ -151,7 +151,7 @@ func TestALargePartitionKeepsItsLogBoundedWhileAFollowerCatchesUp(t *testing.T) 
 	logsShort("the live replicas' logs to be truncated with a follower down")
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without a copy")
 	}
 	logsShort("every log to be truncated after the catch-up")

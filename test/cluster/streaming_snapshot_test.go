@@ -281,24 +281,34 @@ func follower(t *testing.T, c *Cluster, pid uint32, skip uint64) uint64 {
 	return 0
 }
 
-// copies sums the copy counts of the listed nodes, running or not: a node
-// that is down counts nothing. The counts are each node's in memory, and a
-// restart sets them back to zero, so a before-and-after comparison holds
-// only when every node restarted in between neither built nor sent a copy,
-// as with a restarted follower: compare a restarted node's own counts
-// from its restart on instead.
+// copies sums the copy counts of the listed nodes over every run of each
+// (Cluster.CopyStats), so a restart between two reads loses nothing.
 func copies(c *Cluster, ids ...uint64) cluster.CopyStats {
 	var s cluster.CopyStats
 	for _, id := range ids {
-		if n := c.Node(id); n != nil {
-			cs := n.CopyStats()
-			s.Built += cs.Built
-			s.Sent += cs.Sent
-			s.Resumed += cs.Resumed
-			s.Installed += cs.Installed
-		}
+		s = addCopyStats(s, c.CopyStats(id))
 	}
 	return s
+}
+
+// countWait bounds how long a copy's count may trail the copy's effect: a
+// node counts an install once its rows are visible, and a send once the
+// receiver has the copy, so a test that has seen a replica converge can
+// read the count a moment too early. Far longer than that moment, and far
+// shorter than a copy: a copy never made is not counted in it either.
+const countWait = 10 * time.Second
+
+// counted reports whether cond, a check of copy counts, holds within
+// countWait. A test asserts on it rather than reading a count once.
+func counted(cond func() bool) bool {
+	deadline := time.Now().Add(countWait)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
 }
 
 // behindTheLog kills a follower of partition 1, fills the partition with
@@ -341,11 +351,11 @@ func TestAFollowerFarBehindCatchesUpByCopy(t *testing.T) {
 	victim := behindTheLog(t, c)
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without installing a copy; the test proves nothing")
 	}
-	if got := copies(c, 1, 2, 3); got.Sent == 0 {
-		t.Errorf("no copy was sent: %+v", got)
+	if !counted(func() bool { return copies(c, 1, 2, 3).Sent > 0 }) {
+		t.Errorf("no copy was sent: %+v", copies(c, 1, 2, 3))
 	}
 }
 
@@ -391,7 +401,7 @@ func TestPDAddsAReplicaToALargePartition(t *testing.T) {
 	if !slices.Equal(got, voters) {
 		t.Errorf("voters after the move = %v, want %v", got, voters)
 	}
-	if n := c.Node(spare).CopyStats().Installed; n == 0 {
+	if !counted(func() bool { return c.CopyStats(spare).Installed > 0 }) {
 		t.Error("the new replica was caught up without a copy; the test proves nothing")
 	}
 }
@@ -466,10 +476,10 @@ func TestTheSenderIsKilledMidTransfer(t *testing.T) {
 		}
 	}
 	waitConverged(t, c, 1, others)
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without a copy")
 	}
-	if got := c.Node(c.LeaderID(1)).CopyStats().Sent; got == 0 {
+	if lead := c.LeaderID(1); !counted(func() bool { return c.CopyStats(lead).Sent > 0 }) {
 		t.Error("the new leader sent no copy")
 	}
 	// The killed sender's copy can never be finished; the new leader's
@@ -493,10 +503,10 @@ func TestTheReceiverIsKilledMidTransfer(t *testing.T) {
 	c.Kill(victim)
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
-	if got := c.Node(sender).CopyStats(); got.Resumed == 0 {
-		t.Errorf("the second attempt started from the first byte: %+v", got)
+	if !counted(func() bool { return c.CopyStats(sender).Resumed > 0 }) {
+		t.Errorf("the second attempt started from the first byte: %+v", c.CopyStats(sender))
 	}
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without a copy")
 	}
 }
@@ -530,11 +540,16 @@ func TestTheReceiverIsKilledMidInstall(t *testing.T) {
 		t.Fatalf("the install never reached batch %d", killAt)
 	}
 	c.Kill(victim)
+	// The copy was delivered before its install began; its send is counted
+	// a moment later, and must be by the time it is compared.
+	if !counted(func() bool { return copies(c, 1, 2, 3).Sent > 0 }) {
+		t.Fatal("the copy being installed was never counted as sent")
+	}
 	sent := copies(c, 1, 2, 3)
 	c.Configure(victim, func(cfg *cluster.Config) { cfg.InstallBatchHook = nil })
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the restarted follower did not install the staged copy")
 	}
 	after := copies(c, 1, 2, 3)
@@ -599,6 +614,7 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 	})
 	hold.Store(false)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	counted(func() bool { return len(c.Node(victim).InstalledCopiesForTest()) > 0 })
 	installs := c.Node(victim).InstalledCopiesForTest()
 	t.Logf("the old leader's copy: %+v; installs: %+v", stale, installs)
 	if len(installs) == 0 {
@@ -713,7 +729,7 @@ func TestASplitDuringACopy(t *testing.T) {
 			}
 		}
 	}
-	if got := c.Node(victim).CopyStats().Installed; got == 0 {
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without a copy")
 	}
 }

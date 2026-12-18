@@ -34,6 +34,10 @@ type Cluster struct {
 	// member takes its catalog ids from PD and refuses new names until it
 	// links, so a node opened without the link cannot register a schema.
 	pd *PDCluster
+	// copiesBefore holds each node's copy counts from its earlier runs:
+	// a node counts in memory, from zero at each start, so the harness
+	// keeps what a node had counted when it closes. See CopyStats.
+	copiesBefore map[uint64]cluster.CopyStats
 }
 
 // Option customises a cluster before its nodes open.
@@ -635,7 +639,39 @@ func (c *Cluster) WaitForLeader(t *testing.T, pid uint32) {
 func (c *Cluster) Kill(id uint64) {
 	if n, ok := c.nodes[id]; ok {
 		_ = n.Close()
+		c.keepCopyStats(id, n)
 		delete(c.nodes, id)
+	}
+}
+
+// keepCopyStats adds a closed node's copy counts to those of its earlier
+// runs. Read after the close: a transfer the close cut short is not
+// counted, and nothing counts once the node is closed.
+func (c *Cluster) keepCopyStats(id uint64, n *cluster.Node) {
+	if c.copiesBefore == nil {
+		c.copiesBefore = map[uint64]cluster.CopyStats{}
+	}
+	c.copiesBefore[id] = addCopyStats(c.copiesBefore[id], n.CopyStats())
+}
+
+// CopyStats is node id's copy counts over every run of it in this test,
+// running or not: what each earlier run had counted when it closed, and
+// the running node's own counts. A node's counts are published a moment
+// after the event they count -- an install is counted once its rows are
+// visible, a send once the receiver has the copy -- so a test that has
+// seen a copy's effect waits for its count rather than reading it once.
+func (c *Cluster) CopyStats(id uint64) cluster.CopyStats {
+	s := c.copiesBefore[id]
+	if n, ok := c.nodes[id]; ok {
+		s = addCopyStats(s, n.CopyStats())
+	}
+	return s
+}
+
+func addCopyStats(a, b cluster.CopyStats) cluster.CopyStats {
+	return cluster.CopyStats{
+		Built: a.Built + b.Built, Sent: a.Sent + b.Sent,
+		Resumed: a.Resumed + b.Resumed, Installed: a.Installed + b.Installed,
 	}
 }
 
@@ -651,6 +687,7 @@ func (c *Cluster) Restart(t *testing.T, id uint64) {
 func (c *Cluster) Stop() {
 	for id, n := range c.nodes {
 		_ = n.Close()
+		c.keepCopyStats(id, n)
 		delete(c.nodes, id)
 	}
 }
