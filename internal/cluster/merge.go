@@ -612,11 +612,12 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			if err != nil {
 				// Stopped rather than waited out. A donor this far behind is
 				// caught up by a copy, and that copy is built after the
-				// leader applied the merge: it holds none of the donor's
-				// rows and no range record, so applying the merge from it
-				// would absorb nothing and silently diverge. A stopped
-				// acceptor is reported and repaired instead (see Known
-				// limitations in docs/snapshots.md).
+				// leader applied the merge. It still holds the donor's rows,
+				// but not its range record, which the merge deleted, so
+				// applyMerge would take the donor for already absorbed,
+				// absorb nothing, and silently diverge. A stopped acceptor
+				// is reported and repaired instead (see Known limitations
+				// in docs/snapshots.md).
 				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
 					"its seal at %d within %s (at %d): %w",
 					from, pid, s, mergeDonorWait, dg.AppliedIndex(), err)

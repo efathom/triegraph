@@ -223,8 +223,10 @@ its install marker set and installs again from its staged file.
 **A merge on a replica whose donor needs a copy.** An acceptor replica
 whose own donor replica can only catch up by a copy cannot take part in
 the merge. The donor's copy is built after the leader has applied the
-merge, so it holds none of the donor's rows. Rather than apply the merge
-from it and silently diverge, the acceptor replica stops after waiting
+merge. It still holds the donor's rows, but not the donor's range record,
+which the merge deleted, so the acceptor would take the donor for already
+absorbed and take in none of its rows. Rather than apply the merge from it
+and silently diverge, the acceptor replica stops after waiting
 30 s for its donor, and is reported. It stays stopped until it is repaired.
 The fix, recovering the acceptor from a copy of the acceptor, is a planned
 follow-up.
