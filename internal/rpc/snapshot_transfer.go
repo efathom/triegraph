@@ -8,6 +8,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -63,6 +64,10 @@ type SnapshotStage interface {
 	// receiver tell a slow disk from a hung one while Finish runs.
 	Verified() int64
 	Close()
+	// Discard closes the stage and deletes what it received, for a copy
+	// given up on because it cannot fit: resuming it later could only fill
+	// the disk again.
+	Discard()
 }
 
 // copyDescriptor returns the descriptor of a MsgSnap that names a copy file.
@@ -476,7 +481,24 @@ func (s *SnapshotServer) Send(stream SnapshotTransfer_SendServer) error {
 		if c == nil {
 			return refuse(stream, "expected a chunk")
 		}
+		// The check before the receive is a forecast: the data store and
+		// raftdb share this disk and keep writing while the copy lands. A
+		// full disk fails their writes too, and stops every group on the
+		// node, so each chunk is checked again and the receive gives up
+		// while the margin is still free. Its partial goes with it: a
+		// resume of a copy that does not fit could only fill the disk.
+		if err := claim.fits(uint64(len(c.GetData())), d.Size); err != nil {
+			closeStage = false
+			st.Discard()
+			return refuse(stream, "%v", err)
+		}
 		if err := st.WriteAt(int64(c.GetOffset()), c.GetData(), c.GetCrc32C()); err != nil { //nolint:gosec // WriteAt rejects what does not fit
+			// A disk that filled anyway, under some other writer, is
+			// given back at once rather than held for a resume.
+			if errors.Is(err, syscall.ENOSPC) {
+				closeStage = false
+				st.Discard()
+			}
 			return refuse(stream, "%v", err)
 		}
 		// The bytes now on disk are no longer free, so the claim on them
@@ -605,6 +627,25 @@ func (c *claim) shrink(n uint64) {
 	n = min(n, c.remaining)
 	c.remaining -= n
 	c.s.reserved -= n
+}
+
+// fits reports whether n more bytes of a copy of the given size can land
+// and still leave its margin free, counting the space other receives have
+// claimed as used. This receive's own claim is not counted: those are the
+// bytes it is about to write.
+func (c *claim) fits(n, size uint64) error {
+	c.s.spaceMu.Lock()
+	defer c.s.spaceMu.Unlock()
+	free, err := c.s.files.FreeBytes()
+	if err != nil {
+		return fmt.Errorf("cannot tell how much disk is free: %w", err)
+	}
+	others := c.s.reserved - c.remaining
+	if need := others + n + snapfile.Margin(size); free < need {
+		return fmt.Errorf("the disk ran short part way: %d free, %d promised to other copies, "+
+			"and the next %d bytes would leave less than the %d to keep free", free, others, n, snapfile.Margin(size))
+	}
+	return nil
 }
 
 // release gives back whatever is still claimed. It must run on every exit.

@@ -1,11 +1,14 @@
 package rpc
 
 import (
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"go.etcd.io/raft/v3/raftpb"
 
 	"triegraph/internal/snapfile"
 )
@@ -21,6 +24,10 @@ type dirFiles struct {
 	// shrink, when set, is taken off the free space, standing for other
 	// writers on the same disk.
 	shrink atomic.Uint64
+	// frees counts FreeBytes calls; shrinkAt, when non-zero, is the call
+	// from which shrinkBy is taken off too, for a disk that fills part way.
+	frees              atomic.Int64
+	shrinkAt, shrinkBy uint64
 }
 
 func newDirFiles(t *testing.T, capacity uint64) *dirFiles {
@@ -61,6 +68,9 @@ func (f *dirFiles) used() uint64 {
 
 func (f *dirFiles) FreeBytes() (uint64, error) {
 	used := f.used() + f.shrink.Load()
+	if n := uint64(f.frees.Add(1)); f.shrinkAt != 0 && n >= f.shrinkAt { //nolint:gosec // a count
+		used += f.shrinkBy
+	}
 	return f.capacity - min(f.capacity, used), nil
 }
 
@@ -107,5 +117,53 @@ func TestANewerCopyIsAcceptedOverAnOlderPartialOnATightDisk(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(files.path, old.ID()+".*")); len(m) != 0 {
 		t.Errorf("the older partial is still on disk: %v", m)
+	}
+}
+
+// crcOf is the descriptor checksum of the bytes genReader serves.
+func crcOf(size int64) uint32 {
+	b := make([]byte, size)
+	_, _ = genReader{size: size}.ReadAt(b, 0)
+	return crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli))
+}
+
+// The space check before a receive is only a forecast: other writers on
+// the disk -- the data store, and raftdb's log -- can take the room while
+// the copy lands. The receive must notice before it fills the disk they
+// share, give up while the margin is still free, and leave no partial
+// behind, since one that cannot fit would only hold the disk. The node goes
+// on: the slot and the space claimed are given back, and the next copy that
+// fits is received.
+func TestAReceiveGivesUpWhenTheDiskRunsShortPartWay(t *testing.T) {
+	smallChunks(t)
+	const chunk = 64 << 10
+	size := uint64(16 * chunk)
+	files := newDirFiles(t, 1<<40)
+	files.shrinkAt, files.shrinkBy = 5, 1<<40-snapfile.Margin(size) // the margin, barely
+	r := newRigWith(t, TransportOptions{}, 0, files)
+
+	d := snapfile.Descriptor{Partition: 1, Index: 5, Term: 1, Size: size, CRC: crcOf(int64(size))}
+	r.group(1).Send([]*raftpb.Message{copyMsg(2, d)})
+	recvWithin(t, r.rep.failed, "the failure report")
+	until(t, "the receive slot to free itself", func() bool { return len(r.srv.slots) == 0 })
+	if files.frees.Load() < 5 {
+		t.Errorf("free space was read %d times; the receive never checked it after the start", files.frees.Load())
+	}
+	if left := files.files(); len(left) != 0 {
+		t.Errorf("a receive the disk could not hold left %v", left)
+	}
+	r.srv.spaceMu.Lock()
+	reserved := r.srv.reserved
+	r.srv.spaceMu.Unlock()
+	if reserved != 0 {
+		t.Errorf("%d bytes are still claimed after the receive gave up", reserved)
+	}
+
+	files.shrinkAt = 0
+	next := snapfile.Descriptor{Partition: 2, Index: 5, Term: 1, Size: size, CRC: crcOf(int64(size))}
+	r.group(2).Send([]*raftpb.Message{copyMsg(2, next)})
+	recvWithin(t, r.rep.finished, "the next copy to be received")
+	if _, ok := files.dir.Staged(next); !ok {
+		t.Errorf("the next copy is not staged: %v", files.files())
 	}
 }

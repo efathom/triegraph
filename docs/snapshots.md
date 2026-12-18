@@ -108,7 +108,11 @@ in flight, plus the margin:
   its file, while the margin is still free.
 - The receiver refuses a copy, before any chunk is sent, when what it still
   has to receive plus the margin exceeds the free space less what other
-  receives in progress have yet to write.
+  receives in progress have yet to write. Other writers on the disk can
+  take the room while the copy lands, so the receiver checks again before
+  every chunk. If the next chunk would leave less than the margin, it gives
+  up, deletes the partial (a resume could only fill the disk again), and
+  tells the sender, which reports the copy failed to raft.
 - **Leave headroom beyond the margin.** A build holds its store read open
   until it finishes, and Badger cannot delete table files that compaction
   replaced while a read still uses them. On a busy partition those files

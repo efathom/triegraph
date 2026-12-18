@@ -532,6 +532,23 @@ func (s *Stage) Close() {
 	s.f = nil
 }
 
+// Discard gives up on the copy: the file is closed and the partial and its
+// offset deleted, so nothing is left to resume. It is for a copy that cannot
+// fit on the disk, whose partial would only hold space it cannot finish in.
+// A copy that was already staged, or that Finish has staged, is kept.
+func (s *Stage) Discard() {
+	if s.done || s.final {
+		return
+	}
+	if s.f != nil {
+		_ = s.f.Close()
+		s.f = nil
+	}
+	s.final = true
+	_ = os.Remove(s.dir.stageFile(s.desc, extPart))
+	_ = os.Remove(s.offFile())
+}
+
 // Staged returns the path of the verified, complete copy, if there is one.
 func (d *Dir) Staged(desc Descriptor) (path string, ok bool) {
 	p := d.stageFile(desc, extStaged)

@@ -228,6 +228,13 @@ func (s *fakeStage) Finish() error {
 	return nil
 }
 
+func (s *fakeStage) Discard() {
+	s.Close()
+	s.f.mu.Lock()
+	delete(s.f.held, s.d.ID())
+	s.f.mu.Unlock()
+}
+
 func (s *fakeStage) Close() {
 	time.Sleep(s.f.closeTook)
 	s.f.closes.Add(1)
