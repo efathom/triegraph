@@ -406,6 +406,9 @@ func (s *Storage) put(key, val []byte) error {
 	})
 }
 
+// maxBlockedWait bounds a write's wait for a drop. A variable for tests.
+var maxBlockedWait = blockedwrite.MaxWait
+
 // write runs one of the store's writes. Every write goes through here.
 //
 // This store holds every group's log on the node, and Badger blocks writes
@@ -423,9 +426,6 @@ func (s *Storage) put(key, val []byte) error {
 // guard, not on Badger, and gives up with blocked writes once
 // maxBlockedWait has passed. The retry also covers a block the guard does
 // not see, such as the store closing.
-// maxBlockedWait bounds a write's wait for a drop. A variable for tests.
-var maxBlockedWait = blockedwrite.MaxWait
-
 func (s *Storage) write(fn func() error) error {
 	// One deadline for the whole wait: for the drop guard, and for Badger's
 	// block. The guard is tried, not waited on, so that a drop that hangs

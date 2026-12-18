@@ -138,11 +138,25 @@ large partition. A follower silent for longer is presumed gone and stops
 holding the log; when it comes back it gets a copy.
 
 **Data store sync before truncation.** The data store does not fsync its
-writes; raftdb does. Each truncation pass therefore syncs the data store,
-then reads how far it has applied, then truncates no further than that. A
-node that loses unsynced writes in a power failure comes back with its data
-at or past the log's first index, and replays the rest from its log. That
-costs one fsync per pass.
+writes; raftdb does. Each truncation pass therefore reads how far the data
+store has applied, then syncs it, then truncates no further than what it
+read. The read comes first because the applied index keeps moving: a value
+read after the sync could count writes the sync never saw, while one read
+before it is durable once the sync returns. A node that loses unsynced
+writes in a power failure comes back with its data at or past the log's
+first index, and replays the rest from its log. That costs one fsync per
+pass.
+
+**Dropping a partition's log stalls the node's raft writes.** raftdb keeps
+every partition's log on the node in one store, and dropping one
+partition's log (a merged-away donor retired, or a replica moved off the
+node) blocks writes to the whole store while it runs. Rather than fail,
+and stop the groups whose log writes fail, every raft write on the node
+waits for the drop, for up to 30 s (`blockedwrite.MaxWait`). Meanwhile no
+group on the node can append or persist its state: its leaders stop
+heartbeating and may lose leadership, and its writes stall. A drop is
+normally short; the 30 s is the worst case before a write gives up and its
+group stops.
 
 ## What an operator sees in the logs
 
@@ -209,8 +223,11 @@ A data directory written by the earlier release may hold, in raftdb, a
 snapshot record with a whole dump of the partition in it. Such a directory
 starts on this release unchanged. If the data store is behind the record,
 the dump is installed once, the way the earlier release installed every
-snapshot (such dumps are at most 32 MiB); in every case the record is then
-rewritten to keep only its metadata. Old and new releases cannot exchange
+snapshot (such dumps are at most 32 MiB), and the record is then rewritten
+to keep only its metadata. If the data store is already current, the record
+is left as it is, dump included, until a later snapshot replaces it. That is
+harmless: the dump is neither installed again nor sent, and costs at most 32 MiB of
+raftdb per partition. Old and new releases cannot exchange
 copies: upgrade the whole cluster together.
 
 ## Testing notes
