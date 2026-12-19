@@ -12,6 +12,7 @@ import (
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -226,7 +227,8 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	}
 	// Before the first heartbeat: PD takes a leader's reported ConfVer as
 	// it is, and a store that kept none would report its own low count.
-	confVersAdopted := n.adoptConfVers(ctx, c)
+	adoption := &confVerAdoption{}
+	n.adoptConfVers(ctx, c, adoption)
 	// Retained, not just used for heartbeats: on a managed store every
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
@@ -258,11 +260,9 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
-			if !confVersAdopted {
-				if confVersAdopted = n.adoptConfVers(ctx, c); !confVersAdopted {
-					cancel()
-					continue
-				}
+			if !n.adoptConfVers(ctx, c, adoption) {
+				cancel()
+				continue
 			}
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if err != nil {
@@ -361,38 +361,61 @@ func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
 	}
 }
 
+// confVerAdoption is where StartPDLink's adoption of PD's conf_vers
+// stands: whether PD's directory has been read, and the conf_ver it held
+// for each partition still waiting to adopt it.
+type confVerAdoption struct {
+	read bool
+	want map[uint32]uint64
+}
+
 // adoptConfVers gives every hosted partition whose group started with no
 // saved ConfVer the one PD's directory holds for it, when PD's is higher;
-// see raftx.Group.AdoptConfVer. It reports false when PD's directory could
-// not be read, and the caller tries again before it heartbeats.
-func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) bool {
-	var todo []uint32
-	for _, pid := range n.Partitions() {
-		if g, err := n.group(pid); err == nil && g.NeedsConfVer() {
-			todo = append(todo, pid)
+// see raftx.Group.AdoptConfVer. PD's values are read once, before the
+// first heartbeat, which would otherwise replace them with this node's
+// own low counts. A group still applying its committed log adopts on a
+// later call, from the values read then. It reports false while PD's
+// directory has not been read, and the caller does not heartbeat yet.
+func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client, a *confVerAdoption) bool {
+	if !a.read {
+		var todo []uint32
+		for _, pid := range n.Partitions() {
+			if g, err := n.group(pid); err == nil && g.NeedsConfVer() {
+				todo = append(todo, pid)
+			}
 		}
+		if len(todo) > 0 {
+			d, err := c.RefreshDirectory(ctx)
+			if err != nil {
+				log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
+				return false
+			}
+			a.want = map[uint32]uint64{}
+			for _, pid := range todo {
+				if p, ok := d.Partitions[pid]; ok {
+					a.want[pid] = p.ConfVer
+				}
+			}
+		}
+		a.read = true
 	}
-	if len(todo) == 0 {
-		return true
-	}
-	d, err := c.RefreshDirectory(ctx)
-	if err != nil {
-		log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
-		return false
-	}
-	for _, pid := range todo {
-		p, ok := d.Partitions[pid]
+	for pid, v := range a.want {
 		g, err := n.group(pid)
-		if !ok || err != nil {
+		if err != nil {
+			delete(a.want, pid)
 			continue
 		}
-		adopted, err := g.AdoptConfVer(p.ConfVer)
-		if err != nil {
-			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, p.ConfVer, err)
-		} else if adopted {
+		adopted, err := g.AdoptConfVer(v)
+		switch {
+		case errors.Is(err, raftx.ErrBehindCommit):
+			continue // still applying its log: next time
+		case err != nil:
+			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, v, err)
+		case adopted:
 			log.Printf("cluster: node %d: partition %d had no saved conf_ver; adopted PD's %d",
-				n.cfg.NodeID, pid, p.ConfVer)
+				n.cfg.NodeID, pid, v)
 		}
+		delete(a.want, pid)
 	}
 	return true
 }

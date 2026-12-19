@@ -91,10 +91,11 @@ func (n *Node) putReplicaRecord(pid uint32, r ReplicaRecord) error {
 
 // writeMeta lands node-local meta records (under kv.MetaPID) in one batch.
 //
-// On a managed store at a version above every one the store holds: a
-// split writes its child's record at the split's timestamp, which is PD's
-// and runs far ahead of the store's own counter, and a later record
-// written below it would be hidden under it.
+// On a managed store at a version above every one the store holds, not
+// at SetAuto's counter: a split writes its child's record at the split's
+// timestamp, which is PD's and runs far ahead of that counter, so a later
+// tombstone written with SetAuto would land below it and stay hidden
+// under the split's record.
 func (n *Node) writeMeta(ops []kv.Op) error {
 	if !n.data.Managed() {
 		return n.data.ApplyOps(ops)
@@ -119,14 +120,36 @@ func (n *Node) replicaRecords() (map[uint32]ReplicaRecord, error) {
 	return out, err
 }
 
+// recordsSeeded reports whether this node has seeded its replica records.
+func (n *Node) recordsSeeded() (bool, error) {
+	var found bool
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		_, err := x.Get(kv.ReplicasSeededKey())
+		if errors.Is(err, kv.ErrNotFound) {
+			return nil
+		}
+		found = err == nil
+		return err
+	})
+	return found, err
+}
+
 // seedReplicaRecords writes, on the first start of a node that keeps
 // records, the records of what it actually hosts: what the previous
 // release's Open started -- configured voters and learners, and split
 // children found by their range records -- as normal, and retired donors
-// as tombstones. One synced batch, so a crash leaves all of them or none,
-// and the next start seeds again.
+// as tombstones. A partition that already has a record keeps it.
+//
+// One synced batch, with the seeded marker: a crash leaves all of them or
+// none, and the next start seeds again. The marker is written even when
+// there is nothing to record, so a node that hosted nothing at the
+// upgrade does not take a partition added to its config later.
 func (n *Node) seedReplicaRecords(discovered map[uint32][]uint64) error {
 	cfg := n.cfg
+	have, err := n.replicaRecords()
+	if err != nil {
+		return err
+	}
 	recs := map[uint32]ReplicaRecord{}
 	for pid := range cfg.Partitions {
 		if cfg.Hosts(pid) || cfg.HostsAsLearner(pid) {
@@ -138,7 +161,7 @@ func (n *Node) seedReplicaRecords(discovered map[uint32][]uint64) error {
 			recs[pid] = ReplicaRecord{State: ReplicaNormal}
 		}
 	}
-	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+	err = n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.RetiredPrefix(), func(k, _ []byte) error {
 			recs[kv.RetiredPIDOf(k)] = ReplicaRecord{State: ReplicaTombstone}
 			return nil
@@ -147,13 +170,14 @@ func (n *Node) seedReplicaRecords(discovered map[uint32][]uint64) error {
 	if err != nil {
 		return err
 	}
-	ops := make([]kv.Op, 0, len(recs))
+	ops := make([]kv.Op, 0, len(recs)+1)
 	for pid, r := range recs {
-		ops = append(ops, replicaOp(pid, r))
+		if _, ok := have[pid]; !ok {
+			ops = append(ops, replicaOp(pid, r))
+		}
 	}
-	if len(ops) == 0 {
-		return nil
-	}
+	seeded := len(ops)
+	ops = append(ops, kv.Op{Key: kv.ReplicasSeededKey(), Val: []byte{1}})
 	if err := n.writeMeta(ops); err != nil {
 		return fmt.Errorf("cluster: seed replica records: %w", err)
 	}
@@ -161,7 +185,7 @@ func (n *Node) seedReplicaRecords(discovered map[uint32][]uint64) error {
 		return fmt.Errorf("cluster: seed replica records: %w", err)
 	}
 	log.Printf("cluster: node %d: recorded the %d replicas it holds; they, not the config, now say what it hosts",
-		cfg.NodeID, len(ops))
+		cfg.NodeID, seeded)
 	return nil
 }
 

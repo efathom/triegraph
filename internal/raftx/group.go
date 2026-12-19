@@ -1424,6 +1424,10 @@ func (g *Group) NeedsConfVer() bool {
 	return g.noSavedConfVer
 }
 
+// ErrBehindCommit refuses AdoptConfVer while the group has committed
+// entries it has not applied yet; the caller tries again later.
+var ErrBehindCommit = errors.New("raftx: committed entries are not applied yet")
+
 // AdoptConfVer raises the group's ConfVer to v, which PD knows for it, when
 // the group started with none saved and v is higher; and reports whether
 // it did. A store written before the ConfVer was kept counts from 0 the
@@ -1431,11 +1435,12 @@ func (g *Group) NeedsConfVer() bool {
 // reported it. A group with a saved ConfVer keeps its own: never replaced,
 // and never lowered.
 //
-// The adopted count is persisted as reached at the higher of the applied
-// and the committed index, not the applied index alone. A restarted group
-// replays its committed entries after it starts, and PD's count already
-// holds every conf change among them: counted again as they replay, they
-// would carry the count past PD's.
+// Refused with ErrBehindCommit while the group has committed entries it
+// has not applied. A restarted group replays its committed log after it
+// starts, and PD's count already holds every conf change in it: adopted
+// before they replay, they would be counted again on top of it. Once
+// applied equals commit, the count is persisted as reached at that index,
+// so no conf change is counted twice or skipped.
 func (g *Group) AdoptConfVer(v uint64) (bool, error) {
 	var adopted bool
 	err := g.do(func(rn *raft.RawNode) error {
@@ -1445,7 +1450,10 @@ func (g *Group) AdoptConfVer(v uint64) (bool, error) {
 		if !unsaved || v <= cur || cs == nil {
 			return nil
 		}
-		at := max(g.applied.Load(), rn.BasicStatus().GetCommit())
+		at := g.applied.Load()
+		if commit := rn.BasicStatus().GetCommit(); at < commit {
+			return fmt.Errorf("%w: partition %d applied %d of %d", ErrBehindCommit, g.cfg.PartitionID, at, commit)
+		}
 		if err := g.st.SetConfState(cs, v, at); err != nil {
 			return fmt.Errorf("raftx: partition %d: persist adopted conf_ver %d: %w", g.cfg.PartitionID, v, err)
 		}

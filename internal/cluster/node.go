@@ -308,11 +308,11 @@ func (n *Node) startFromRecords(torn []uint32) error {
 	if err != nil {
 		return err
 	}
-	recs, err := n.replicaRecords()
+	seeded, err := n.recordsSeeded()
 	if err != nil {
 		return err
 	}
-	if len(recs) == 0 {
+	if !seeded {
 		if err := n.seedReplicaRecords(discovered); err != nil {
 			return err
 		}

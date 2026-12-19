@@ -133,6 +133,32 @@ func TestRecordsWinOverConfigAfterUpgrade(t *testing.T) {
 	}
 }
 
+// A node that hosted nothing on its first start has still been upgraded:
+// a partition added to its config later is refused like any other.
+func TestANodeWithNoPartitionsIgnoresOneAddedLater(t *testing.T) {
+	cfg := recordsConfig(t, map[uint32]Partition{})
+	n, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf syncBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	cfg.Partitions[9] = Partition{Voters: []uint64{1}}
+	n = openFor(t, cfg)
+	if got := n.Partitions(); len(got) != 0 {
+		t.Errorf("running partitions = %v, want none", got)
+	}
+	const want = "config lists partition 9, which this node's records do not hold"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("the log does not say %q:\n%s", want, buf.String())
+	}
+}
+
 // A tombstone keeps a partition down, whatever the config says.
 func TestATombstonedPartitionIsNotStarted(t *testing.T) {
 	cfg := recordsConfig(t, map[uint32]Partition{
@@ -279,7 +305,9 @@ func forgetConfVer(t *testing.T, raftDir string) {
 }
 
 // linkedConfVer opens cfg, links it to PD, and reports partition 1's
-// ConfVer once linked, then again after a restart.
+// ConfVer once the link has settled -- the group needs no ConfVer any
+// more, and PD holds the one its heartbeat reported -- then again after a
+// restart.
 func linkedConfVer(t *testing.T, cfg Config, c *pd.Client) (linked, restarted uint64) {
 	t.Helper()
 	n, err := Open(cfg)
@@ -288,12 +316,18 @@ func linkedConfVer(t *testing.T, cfg Config, c *pd.Client) (linked, restarted ui
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := n.StartPDLink(ctx, c, time.Hour); err != nil {
+	if err := n.StartPDLink(ctx, c, 20*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if linked, err = n.ConfVer(1); err != nil {
+	g, err := n.group(1)
+	if err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "the link to settle", func() bool {
+		d, err := c.RefreshDirectory(ctx)
+		return err == nil && !g.NeedsConfVer() && d.Partitions[1].ConfVer == g.ConfVer()
+	})
+	linked = g.ConfVer()
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}

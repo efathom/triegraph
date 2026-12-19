@@ -99,6 +99,12 @@ const (
 	// Under the RESERVED meta partition, as TagRetired is and for the same
 	// reason: a tombstone must outlive the drop of the partition's prefix.
 	TagReplicaState Tag = 0x15
+
+	// TagReplicasSeeded marks, under the meta partition, that this node
+	// has written its replica records from what it hosted at the upgrade.
+	// Written once, with those records; a node whose seed held none is
+	// upgraded all the same.
+	TagReplicasSeeded Tag = 0x16
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -346,6 +352,14 @@ func ReplicaStateKey(pid uint32) []byte {
 	k := make([]byte, HdrLen+PIDLen)
 	putHdr(k, MetaPID, TagReplicaState)
 	binary.BigEndian.PutUint32(k[HdrLen:], pid)
+	return k
+}
+
+// ReplicasSeededKey marks that the replica records were seeded. See
+// TagReplicasSeeded.
+func ReplicasSeededKey() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagReplicasSeeded)
 	return k
 }
 
