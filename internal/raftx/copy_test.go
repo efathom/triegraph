@@ -297,15 +297,32 @@ func waitCaughtUp(t *testing.T, nodes map[uint64]*copyNode, lead, id uint64) {
 			propose(t, nodes[lead].g, 1)
 		}
 	}
-	if a, b := counter(nodes[id].sm), counter(nodes[lead].sm); a != b {
-		t.Fatalf("node %d counts %d entries and the leader %d", id, a, b)
+	// The counts are compared at one index. Compared as read, they raced the
+	// entries still applying -- the writer's last batch, cut off when it was
+	// stopped, commits over several Readys on a synced store -- and the
+	// leader, a message ahead, had counted one more (CI, PR #66).
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		ai, a := counterAt(nodes[id].sm)
+		bi, b := counterAt(nodes[lead].sm)
+		if ai == bi {
+			if a != b {
+				t.Fatalf("node %d counts %d entries and the leader %d, both at index %d", id, a, b, ai)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node %d's state machine is at %d and the leader's at %d", id, ai, bi)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
-func counter(sm *counterSM) uint64 {
+// counterAt is sm's last applied index and its count there, read together.
+func counterAt(sm *counterSM) (index, n uint64) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	return sm.n
+	return sm.index, sm.n
 }
 
 // No follower behind the log means no copy is ever built, however much is
