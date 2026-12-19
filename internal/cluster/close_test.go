@@ -45,33 +45,57 @@ func TestAnIdlePartitionsNewestTimestampAdvances(t *testing.T) {
 // The interval dwarfs the write gap. A stall on a loaded runner as long as
 // the interval does make the partition idle, and a close then is right; a
 // close any sooner is not.
+//
+// Each close is judged at its decision, against the writes before it: when
+// the closer read the applied index it judged idle, the last write applied
+// must have been issued at least the interval less a tenth before. Judged
+// by when it landed, a close rightly decided in a writer stall lands just
+// after the first write the writer gets out once it resumes, and looks
+// like a close of a busy partition (CI, PR #66 and #65).
+//
+// A write's issue time is no later than its apply, and the closer cannot
+// see an index before it is applied, so a correct closer never fails this.
+// Only a write whose apply was heard before the decision counts: one heard
+// after was either applied after the read, or applied before it with the
+// index then standing from after its issue.
 func TestABusyPartitionIsNotClosed(t *testing.T) {
+	const every = 300 * time.Millisecond
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = StoreMode(true)
-		c.CloseInterval = 300 * time.Millisecond
+		c.CloseInterval = every
 	})
-	// Every close, with how long the partition had applied nothing before
-	// it. One after a whole interval of nothing is right: the writer
-	// stalled (a slow disk, a starved runner). One sooner is a close of a
-	// busy partition.
-	var mu sync.Mutex
-	var early []time.Duration
-	last := time.Now()
+	type heard struct{ at, issued time.Time }
+	var (
+		mu        sync.Mutex
+		issued    = map[string]time.Time{} // a write's key: when it was issued
+		writes    []heard                  // applies of writes, in order
+		decisions []time.Time
+	)
 	n.OnApply(func(e ApplyEvent) {
+		if len(e.Ops) == 0 {
+			return
+		}
+		now := time.Now()
 		mu.Lock()
 		defer mu.Unlock()
-		now := time.Now()
-		if len(e.Ops) == 0 && e.Topology == nil && now.Sub(last) < 270*time.Millisecond {
-			early = append(early, now.Sub(last))
+		if at, ok := issued[string(e.Ops[0].Key)]; ok {
+			writes = append(writes, heard{now, at})
 		}
-		last = now
 	})
+	decided := func(_ uint32, read time.Time) {
+		mu.Lock()
+		defer mu.Unlock()
+		decisions = append(decisions, read)
+	}
+	n.closeDecided.Store(&decided)
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for i := uint64(1); time.Now().Before(deadline); i++ {
+		key := kv.VertexStubKey(1, i)
+		mu.Lock()
+		issued[string(key)] = time.Now()
+		mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := n.Write(ctx, 1, func(x *kv.Txn) error {
-			return x.Set(kv.VertexStubKey(1, i), []byte("v"))
-		})
+		err := n.Write(ctx, 1, func(x *kv.Txn) error { return x.Set(key, []byte("v")) })
 		cancel()
 		if err != nil {
 			t.Fatal(err)
@@ -80,9 +104,24 @@ func TestABusyPartitionIsNotClosed(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if len(writes) == 0 {
+		t.Fatal("no write was heard applied: the writes' keys are not what the listener sees")
+	}
+	var early []time.Duration
+	for _, d := range decisions {
+		var last time.Time
+		for _, w := range writes {
+			if w.at.Before(d) {
+				last = w.issued
+			}
+		}
+		if !last.IsZero() && d.Sub(last) < every-every/10 {
+			early = append(early, d.Sub(last))
+		}
+	}
 	if len(early) > 0 {
-		t.Errorf("closes applied %v after the write before them, on a partition taking writes "+
-			"every 10ms; a close waits for the 300ms interval less a tenth", early)
+		t.Errorf("closes decided %v after the last write issued before them, on a partition taking "+
+			"writes every 10ms; a close waits for the 300ms interval less a tenth", early)
 	}
 }
 

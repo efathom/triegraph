@@ -54,6 +54,10 @@ type Node struct {
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
 	closeDelay atomic.Int64
+	// closeDecided, when set, is told of each close the closer decides on,
+	// with when it read the applied index it judged idle: a test seam for
+	// judging the decision rather than when the close landed.
+	closeDecided atomic.Pointer[func(pid uint32, read time.Time)]
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer

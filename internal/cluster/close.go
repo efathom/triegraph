@@ -447,6 +447,9 @@ func (n *Node) runCloser(stop <-chan struct{}, every time.Duration) {
 				}
 				idle = append(idle, pid)
 				at[pid] = mark{idx, read}
+				if f := n.closeDecided.Load(); f != nil {
+					(*f)(pid, read)
+				}
 			}
 			// One timestamp for every idle partition's close: a close
 			// needs only a time above that partition's L, and one PD
