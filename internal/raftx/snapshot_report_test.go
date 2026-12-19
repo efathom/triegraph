@@ -33,7 +33,8 @@ type memNet struct {
 	dropApp    map[uint64]bool // drop MsgApp to these nodes: slow, not gone
 	held       []*raftpb.Message
 	// sent, if set, sees every message a node hands the transport, before
-	// any is cut off, dropped or held.
+	// any is cut off, dropped or held. It runs under mu, so it must not
+	// touch the memNet (set, release, or any field).
 	sent    func(m *raftpb.Message)
 	dropped atomic.Int64
 	lost    atomic.Int64

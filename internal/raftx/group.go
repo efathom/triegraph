@@ -1061,6 +1061,9 @@ func (g *Group) drainReady() error {
 		// 4. ReadStates answer outstanding ReadIndex barriers.
 		g.wakeReaders(rd.ReadStates)
 
+		// No raft call between the g.applied stores above and this
+		// Advance: sendable.FirstIndex floors on g.applied, which in that
+		// window runs ahead of the applied index raft holds until Advance.
 		g.rn.Advance(rd)
 	}
 	if lead := g.rn.BasicStatus().Lead; lead != g.LeaderID() {
@@ -1252,6 +1255,10 @@ func (g *Group) raftFirstIndex() (uint64, error) {
 	return sendable{Storage: g.st, g: g}.FirstIndex()
 }
 
+// FirstIndex floors on g.applied, not on raft's own applied index. The
+// two differ between a Ready's g.applied store and its Advance, where
+// g.applied is ahead: no raft call may happen in that window (see
+// drainReady), or raft could see the floor before it has applied index 1.
 func (s sendable) FirstIndex() (uint64, error) {
 	first, err := s.Storage.FirstIndex()
 	if err != nil || s.g.cfg.OpenSnapshot == nil || s.g.applied.Load() == 0 {

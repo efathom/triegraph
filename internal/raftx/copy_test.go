@@ -1178,8 +1178,99 @@ func TestWithoutCopiesAPeerAtTheLogsStartIsCaughtUpFromTheLog(t *testing.T) {
 	waitFor(t, "the learner to apply the log", func() bool {
 		return learner.AppliedIndex() >= leader.AppliedIndex()
 	})
-	if _, n := counterAt(sm); n != 21 {
-		_, ln := counterAt(lsm)
-		t.Fatalf("the learner applied %d commands and the leader %d, want 21", n, ln)
+	waitFor(t, "the learner's state machine at the leader's index", func() bool {
+		i, _ := counterAt(sm)
+		li, _ := counterAt(lsm)
+		return i == li
+	})
+	i, n := counterAt(sm)
+	li, ln := counterAt(lsm)
+	if i != li || n != ln {
+		t.Fatalf("the learner counts %d commands at %d and the leader %d at %d", n, i, ln, li)
+	}
+}
+
+// The floor is every replica's, so a new leader also sends a peer at Next
+// 1 a copy and never the log from its start: leadership moves while the
+// learner waits for its copy, and it is still filled by exactly one copy.
+func TestAPeerAtTheLogsStartIsSentACopyAfterALeaderChange(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	var fromStart atomic.Int64
+	net.sent = func(m *raftpb.Message) {
+		if m.GetType() != raftpb.MsgApp || m.GetTo() != 4 {
+			return
+		}
+		for _, e := range m.GetEntries() {
+			if e.GetIndex() == 1 {
+				fromStart.Add(1)
+			}
+		}
+	}
+	var installed atomic.Int64
+	rig.install = func(uint64) { installed.Add(1) }
+	// Every build waits for release: the first leader's, and the new
+	// leader's own.
+	release := make(chan struct{})
+	var builds atomic.Int64
+	rig.write = func(ctx context.Context, abort <-chan struct{}) error {
+		builds.Add(1)
+		select {
+		case <-release:
+			return nil
+		case <-abort:
+			return errors.New("aborted")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var once sync.Once
+	releaseBuilds := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseBuilds)
+
+	o := copyOpts{keep: 64, hold: time.Minute}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	nodes[4] = rig.startNode(t, net, o, 4, nil)
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+	if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner in the leader's membership", func() bool {
+		return slices.Contains(leader.ConfState().GetLearners(), 4)
+	})
+	propose(t, leader, 20)
+	waitFor(t, "a copy to be built for the learner", func() bool {
+		return builds.Load() >= 1 || fromStart.Load() > 0
+	})
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+	}
+
+	next := otherThan(map[uint64]*copyNode{1: nodes[1], 2: nodes[2], 3: nodes[3]}, lead)
+	if err := leader.TransferLeader(next); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "leadership to move", func() bool {
+		l := nodes[next].g.LeaderID()
+		return l != 0 && l != lead && nodes[l].g.LeaderID() == l
+	})
+	newLead := nodes[next].g.LeaderID()
+	propose(t, nodes[newLead].g, 20)
+	waitFor(t, "the new leader to build its own copy for the learner", func() bool {
+		return builds.Load() >= 2 || fromStart.Load() > 0
+	})
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner after the leader change", n)
+	}
+	releaseBuilds()
+	waitFor(t, "the learner to apply what the new leader has", func() bool {
+		l := nodes[4].g.LeaderID()
+		return l != 0 && nodes[4].g.AppliedIndex() >= nodes[l].g.AppliedIndex()
+	})
+	if n := installed.Load(); n != 1 {
+		t.Fatalf("the learner installed %d copies, want 1", n)
+	}
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner", n)
 	}
 }
