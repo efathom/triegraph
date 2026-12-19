@@ -15,6 +15,8 @@ run:
     # gate builds into triegraphd (internal/txn/crashpoints.go).
     - boltgate
     - crashpoints
+    # The streaming-snapshot size gate (test/cluster/snapshot_gate_test.go).
+    - gate
 
 linters:
   enable:
@@ -23,6 +25,22 @@ linters:
     - ineffassign
     - staticcheck
     - unused
+    - depguard
+  settings:
+    depguard:
+      rules:
+        # internal/testkit scales test deadlines and retries around leader
+        # changes. Production code that waited on it would be hiding the
+        # very timing it should own.
+        testkit-is-test-only:
+          files:
+            - "$all"
+            - "!$test"
+            - "!**/test/**"
+            - "!**/internal/testkit/**"
+          deny:
+            - pkg: triegraph/internal/testkit
+              desc: test-only helpers; production code must not import them
 
 issues:
   max-issues-per-linter: 0

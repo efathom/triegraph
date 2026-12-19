@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"triegraph/internal/catalog"
+	"triegraph/internal/cluster"
 	"triegraph/internal/exec"
 	"triegraph/internal/kv"
 	"triegraph/internal/server"
@@ -201,7 +202,7 @@ func TestM5CypherAccountsSurviveASplitAndAMerge(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := c.Leader(1).Merge(ctx, 1, 3); err != nil {
+	if err := c.OnLeader(t, 1, func(l *cluster.Node) error { return l.Merge(ctx, 1, 3) }); err != nil {
 		t.Fatalf("merge partition 3 into 1: %v", err)
 	}
 	reportTopology(t, c, p, 1, 2)
@@ -237,7 +238,7 @@ func TestM5CypherAccountsSurviveTheirCreatorMergingAway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c.WaitForLeader(t, 3)
-	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+	if err := c.OnLeader(t, 3, func(l *cluster.Node) error { return l.Merge(ctx, 3, 1) }); err != nil {
 		t.Fatalf("merge partition 1 into 3: %v", err)
 	}
 	reportTopology(t, c, p, 2, 3)
@@ -290,17 +291,7 @@ func TestM5AReadRoutedByADirectoryOlderThanItsSnapshotIsNotShort(t *testing.T) {
 	}
 	c.SplitPartition(t, 1, 3, vids[accounts/2])
 	// PD hears of it a little later, as from a heartbeat.
-	reported := make(chan struct{})
-	go func() {
-		defer close(reported)
-		time.Sleep(2 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, n := range c.Nodes() {
-			_ = n.ReportToPD(ctx, p.Client())
-		}
-	}()
-	defer func() { <-reported }()
+	defer reportLater(c, p)()
 
 	if rows := driverRun(t, c, p, "MATCH (a:Account) RETURN a.id", nil); len(rows) != accounts {
 		t.Errorf("after the split the scan found %d accounts, want %d: a short read", len(rows), accounts)
@@ -373,13 +364,15 @@ func testDistributedRunAfterAnUnreportedSplit(t *testing.T, managed bool) {
 		}
 	}
 	const n = 16
-	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
-		for v := uint64(10); v < 10+n; v++ {
-			if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
-				return err
+	if err := c.OnLeader(t, 1, func(l *cluster.Node) error {
+		return l.Write(ctx, 1, func(x *kv.Txn) error {
+			for v := uint64(10); v < 10+n; v++ {
+				if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
+			return nil
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,17 +381,7 @@ func testDistributedRunAfterAnUnreportedSplit(t *testing.T, managed bool) {
 		t.Fatalf("before the split the scan found %d vertices, want %d", len(rows), n)
 	}
 	c.SplitPartition(t, 1, 3, 10+n/2)
-	reported := make(chan struct{})
-	go func() {
-		defer close(reported)
-		time.Sleep(2 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, nd := range c.Nodes() {
-			_ = nd.ReportToPD(ctx, p.Client())
-		}
-	}()
-	defer func() { <-reported }()
+	defer reportLater(c, p)()
 	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
 		t.Errorf("after the split the scan found %d vertices, want %d: a short read", len(rows), n)
 	}
@@ -438,13 +421,15 @@ func TestM5AnUnmanagedRunRefusesASplitDuringTheQuery(t *testing.T) {
 		}
 	}
 	const n = 16
-	if err := c.Leader(1).Write(ctx, 1, func(x *kv.Txn) error {
-		for v := uint64(10); v < 10+n; v++ {
-			if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
-				return err
+	if err := c.OnLeader(t, 1, func(l *cluster.Node) error {
+		return l.Write(ctx, 1, func(x *kv.Txn) error {
+			for v := uint64(10); v < 10+n; v++ {
+				if err := x.CreateVertex(1, v, []uint16{label}); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
+			return nil
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +537,7 @@ func TestM5AReadByADirectoryFromBeforeAMergeIsNotStale(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+	if err := c.OnLeader(t, 3, func(l *cluster.Node) error { return l.Merge(ctx, 3, 1) }); err != nil {
 		t.Fatalf("merge partition 1 into 3: %v", err)
 	}
 	// A write to account 0 in the acceptor, which the stale directory
@@ -565,22 +550,14 @@ func TestM5AReadByADirectoryFromBeforeAMergeIsNotStale(t *testing.T) {
 	if !ok {
 		t.Fatal("no balance property in the acceptor's catalog")
 	}
-	if err := c.Leader(3).Write(ctx, 3, func(x *kv.Txn) error {
-		return x.Set(kv.VertexPropKey(3, vids[0], balance), exec.EncodeValue(exec.Int(1234)))
+	if err := c.OnLeader(t, 3, func(l *cluster.Node) error {
+		return l.Write(ctx, 3, func(x *kv.Txn) error {
+			return x.Set(kv.VertexPropKey(3, vids[0], balance), exec.EncodeValue(exec.Int(1234)))
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reported := make(chan struct{})
-	go func() {
-		defer close(reported)
-		time.Sleep(2 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		for _, n := range c.Nodes() {
-			_ = n.ReportToPD(ctx, p.Client())
-		}
-	}()
-	defer func() { <-reported }()
+	defer reportLater(c, p)()
 	if rows := readOnlyRetrying(t, c, p, q, nil); len(rows) != 1 || rows[0][0] != int64(1234) {
 		t.Errorf("after the merge account 0 = %v, want [[1234]]: a stale read from the retired donor", rows)
 	}
@@ -632,7 +609,7 @@ func TestM5CreateOutlivesTheEnginesFirstPartition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c.WaitForLeader(t, 3)
-	if err := c.Leader(3).Merge(ctx, 3, 1); err != nil {
+	if err := c.OnLeader(t, 3, func(l *cluster.Node) error { return l.Merge(ctx, 3, 1) }); err != nil {
 		t.Fatalf("merge partition 1 into 3: %v", err)
 	}
 	reportTopology(t, c, p, 2, 3)
@@ -667,5 +644,36 @@ func TestM5AnExternalIDCheckDoesNotMissASplit(t *testing.T) {
 	w.c.SplitPartition(t, 1, 3, at)
 	if err := tx.Commit(testCtx(t)); !errors.Is(err, exec.ErrConflict) {
 		t.Fatalf("commit after a split of a partition it asked = %v, want a conflict", err)
+	}
+}
+
+// reportLater has every node report to PD from 2 s on, and again every
+// 250 ms, until the returned stop is called: a split or merge PD hears of
+// a little later, as from the heartbeat loop the harness does not run.
+// It reports again, as that loop does, because one report can fail under
+// load, and a test that reported once would then wait on a directory that
+// is never refreshed.
+func reportLater(c *Cluster, p *PDCluster) (stop func()) {
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		wait := 2 * time.Second
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(wait):
+			}
+			wait = 250 * time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			for _, n := range c.Nodes() {
+				_ = n.ReportToPD(ctx, p.Client())
+			}
+			cancel()
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
 	}
 }

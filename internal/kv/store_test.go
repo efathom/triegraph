@@ -185,3 +185,13 @@ func TestInMemoryStoreAcceptsAValueLargerThanTheOnDiskThreshold(t *testing.T) {
 		t.Errorf("read back %d bytes, wrote %d", len(got), len(want))
 	}
 }
+
+func TestStoreSyncSucceeds(t *testing.T) {
+	s := openTestStore(t)
+	if err := s.Update(func(x *Txn) error { return x.Set(VertexPropKey(1, 1, 1), []byte("v")) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Errorf("Sync = %v", err)
+	}
+}

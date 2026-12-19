@@ -53,3 +53,11 @@ func encodeReadCtx(node, seq uint64) []byte {
 	binary.BigEndian.PutUint64(out[8:16], seq)
 	return out
 }
+
+// EntryPayload is the state machine's command in a normal log entry, as
+// Apply is handed it: the entry's data without the proposal header. It lets
+// a caller replay entries read from the log through its own apply.
+func EntryPayload(data []byte) ([]byte, error) {
+	_, _, payload, err := decodeProposal(data)
+	return payload, err
+}

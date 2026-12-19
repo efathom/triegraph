@@ -14,6 +14,8 @@ import (
 // DB is the node's Raft log store: one Badger instance shared by every group.
 type DB struct {
 	db *badger.DB
+	// drop orders DropGroup against every write; see Storage.write.
+	drop *sync.RWMutex
 
 	mu     sync.Mutex
 	groups map[uint64]*Storage
@@ -27,6 +29,33 @@ type DB struct {
 // already has — which is divergence, not data loss, and no amount of later
 // repair fixes it.
 func Open(dir string) (*DB, error) { return openWith(dir, nil) }
+
+// Sizes bounds the memory a raft log's store takes: its block cache, its
+// memtables and how many of them wait to be flushed before writes stall. A
+// zero keeps Badger's default (256 MiB, 64 MiB and 5).
+type Sizes struct {
+	BlockCacheSize, MemTableSize int64
+	NumMemtables                 int
+}
+
+// OpenSized is Open with the store's memory sized. Several nodes in one
+// process, as the cluster tests run them, each take Badger's defaults
+// otherwise, and a raft log full of large entries flushes 64 MiB memtables
+// that a test measuring memory cannot afford.
+func OpenSized(dir string, sz Sizes) (*DB, error) {
+	return openWith(dir, func(o badger.Options) badger.Options {
+		if sz.BlockCacheSize > 0 {
+			o = o.WithBlockCacheSize(sz.BlockCacheSize)
+		}
+		if sz.MemTableSize > 0 {
+			o = o.WithMemTableSize(sz.MemTableSize)
+		}
+		if sz.NumMemtables > 0 {
+			o = o.WithNumMemtables(sz.NumMemtables)
+		}
+		return o
+	})
+}
 
 // openWith is Open with a hook over the Badger options, for tests that need
 // a transaction limit small enough to reach.
@@ -45,7 +74,7 @@ func openWith(dir string, tweak func(badger.Options) badger.Options) (*DB, error
 	if err != nil {
 		return nil, fmt.Errorf("raftdb: open %s: %w", dir, err)
 	}
-	return &DB{db: db, groups: map[uint64]*Storage{}}, nil
+	return &DB{db: db, drop: &sync.RWMutex{}, groups: map[uint64]*Storage{}}, nil
 }
 
 func (d *DB) Close() error { return d.db.Close() }
@@ -59,12 +88,52 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 	if s, ok := d.groups[group]; ok {
 		return s, nil
 	}
-	s := &Storage{db: d.db, group: group, pin: ^uint64(0)}
+	s := &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
 	d.groups[group] = s
 	return s, nil
+}
+
+// lookup returns a group's Storage without registering the group: the one
+// in use if there is one, else a throwaway loaded from disk. A caller
+// judging a group this node may not host uses it, since Storage would add
+// the group to the set the log GC walks and cache a Storage nothing owns.
+func (d *DB) lookup(group uint64) (*Storage, error) {
+	d.mu.Lock()
+	s, ok := d.groups[group]
+	d.mu.Unlock()
+	if ok {
+		return s, nil
+	}
+	s = &Storage{db: d.db, drop: d.drop, group: group, pin: ^uint64(0)}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// FirstIndex returns a group's first log index without registering the
+// group (see lookup).
+func (d *DB) FirstIndex(group uint64) (uint64, error) {
+	s, err := d.lookup(group)
+	if err != nil {
+		return 0, err
+	}
+	return s.FirstIndex()
+}
+
+// SnapshotID returns the index and term of a group's newest snapshot
+// record, zero if it has none, without registering the group (see lookup).
+func (d *DB) SnapshotID(group uint64) (index, term uint64, err error) {
+	s, err := d.lookup(group)
+	if err != nil {
+		return 0, 0, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.snap.GetMetadata().GetIndex(), s.snap.GetMetadata().GetTerm(), nil
 }
 
 // Storage implements raft.Storage for one group.
@@ -73,6 +142,7 @@ func (d *DB) Storage(group uint64) (*Storage, error) {
 // from `st` rather than from Badger; only Entries and Snapshot read the store.
 type Storage struct {
 	db    *badger.DB
+	drop  *sync.RWMutex
 	group uint64
 
 	mu sync.RWMutex
@@ -86,10 +156,9 @@ type Storage struct {
 	// (see Snapshot), and snapSize is how big it is.
 	snap     *raftpb.Snapshot
 	snapSize int
-	// uncovered lets the GC loop truncate past snap, though never past
-	// pin. See TruncateUncovered and PinLog.
-	uncovered bool
-	pin       uint64
+	// pin is the lowest index a follower still needs; the GC loop never
+	// truncates past it. See PinLog.
+	pin uint64
 }
 
 // indexState is the log's boundaries. truncIndex/truncTerm describe the last
@@ -254,31 +323,20 @@ func (s *Storage) SnapshotInfo() (uint64, int) {
 	return s.snap.GetMetadata().GetIndex(), s.snapSize
 }
 
-// TruncateUncovered lets the GC loop truncate past the newest snapshot, for
-// a group that cannot take one it could send: its log is bounded the way
-// it was before truncation waited for snapshots. Not persisted: the group
-// finds out again after a restart.
-func (s *Storage) TruncateUncovered(on bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.uncovered = on
-}
-
-// PinLog keeps truncation past the snapshot from discarding any entry
-// above index: the leader's slowest active follower needs them. ^uint64(0)
-// (raftx.NoPin) pins nothing.
+// PinLog keeps truncation from discarding any entry above index: the
+// leader's slowest active follower needs them. ^uint64(0) (raftx.NoPin)
+// pins nothing.
 func (s *Storage) PinLog(index uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pin = index
 }
 
-// uncoveredLimit is how far truncation past the snapshot may go, and
-// whether it may at all.
-func (s *Storage) uncoveredLimit() (uint64, bool) {
+// pinned is the index truncation may not pass.
+func (s *Storage) pinned() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.pin, s.uncovered
+	return s.pin
 }
 
 // SnapshotIndex is the index of the newest snapshot, 0 when there is none.

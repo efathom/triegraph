@@ -85,6 +85,9 @@ func TestNemesisLosesNothing(t *testing.T) {
 	// Everything healed; let the cluster settle before it is judged.
 	c.WaitReady(t)
 	time.Sleep(10 * time.Second)
+	// Counted once the cluster has settled: a node the nemesis restarted
+	// near the end may be caught up by a copy only now.
+	requireCopies(t, c.Supervisor)
 
 	// The nemesis kills, pauses and cuts links. A daemon that ended any
 	// other way crashed, and that is a defect whether or not the bank
@@ -177,6 +180,7 @@ func TestNemesisLosesNothing(t *testing.T) {
 	}
 	if err := CompareReplicasByPartition(all); err != nil {
 		t.Errorf("%v", err)
+		ExplainDivergence(t, dataDirs(c.Supervisor), all)
 		dumpEvents(t, events)
 		c.DumpLogs(t, 20)
 	}

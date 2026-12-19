@@ -17,6 +17,8 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
+
+	"triegraph/internal/snapfile"
 )
 
 // ApplyFunc applies one committed entry to the partition state machine
@@ -33,6 +35,11 @@ import (
 type ApplyFunc func(index uint64, data []byte) error
 
 // SnapshotFunc asks the state machine for a dump of itself.
+//
+// PD's group is what uses it: its state machine lives in memory and is
+// small, so it is dumped whole, recorded in the log store and sent in line
+// (GroupConfig.Snapshot). Partitions build copies on demand instead
+// (GroupConfig.OpenSnapshot). This path is live for PD, not left over.
 //
 // It returns the index the dump corresponds to rather than taking one,
 // because only the state machine knows how far it has actually persisted —
@@ -72,6 +79,15 @@ type GroupConfig struct {
 	// "unknown", and the Raft store's own record stands in for it.
 	Volatile bool
 
+	// AppliedKnown says Applied is the state machine's own durable record,
+	// read back on this start, so that 0 is "nothing applied" just as it is
+	// for a Volatile state machine. internal/cluster keeps its applied index
+	// in kvdb beside the rows, and a kvdb with none has no rows to stand
+	// behind any index: it is empty, or was emptied. The Raft store's own
+	// record, which survives that, would skip the log or the old-format
+	// record the state machine still needs, and leave it empty for good.
+	AppliedKnown bool
+
 	// NoProposalForwarding refuses a proposal on a node that does not lead
 	// with raft.ErrProposalDropped, instead of passing it to the leader.
 	NoProposalForwarding bool
@@ -80,12 +96,30 @@ type GroupConfig struct {
 	// volatile group, for tests and single-node runs.
 	Storage Storage
 
-	// Snapshot and Install are the state machine's half of snapshotting.
-	// Both nil disables it, and the log then grows without bound once a
-	// follower falls behind — which is a legitimate choice for a
-	// single-voter group that can never have one.
+	// Snapshot and Install are the state machine's half of snapshotting,
+	// for a state machine small enough to dump whole in memory every
+	// SnapshotEntries. PD's group depends on it: keep it while PD does. A
+	// partition copies itself on demand instead; see OpenSnapshot. Neither set disables snapshots, and the log then
+	// grows without bound once a follower falls behind — which is a
+	// legitimate choice for a single-voter group that can never have one.
 	Snapshot SnapshotFunc
 	Install  InstallFunc
+
+	// OpenSnapshot, if set, makes this group build a copy of its state
+	// machine on demand, when a follower needs one, instead of dumping it
+	// every SnapshotEntries. It is called on the loop goroutine between
+	// applied entries, with the last applied index, that entry's term and
+	// the ConfState in force at it. It must return quickly, having fixed a
+	// consistent read as of index; the copy itself is written by the
+	// build's Write, on its own goroutine. With it set, Snapshot is not
+	// used, and Install and CheckSnapshot are given the copy's descriptor
+	// (or, from an old raftdb record, a legacy dump).
+	OpenSnapshot func(index, term uint64, cs *raftpb.ConfState) (SnapshotBuild, error)
+
+	// InstallLegacy, if set, installs an old-format snapshot record -- a
+	// whole in-memory dump -- found at startup with the state machine behind
+	// it. It runs once: the record is then rewritten as metadata only.
+	InstallLegacy InstallFunc
 
 	// CheckSnapshot, if set, refuses a received snapshot Install would
 	// refuse -- undecodable, for another partition, from a replica in the
@@ -98,16 +132,12 @@ type GroupConfig struct {
 	CheckSnapshot func(index uint64, data []byte) error
 
 	// SnapshotEntries is how many applied entries to accumulate past the
-	// last snapshot before taking another. 0 means 8192.
+	// last snapshot before taking another, with Snapshot. 0 means 8192.
 	SnapshotEntries uint64
 
-	// MaxSnapshotBytes is the largest snapshot payload that can be sent to
-	// a peer; 0 means no limit. A larger one is neither recorded nor kept.
-	MaxSnapshotBytes int
-
-	// HoldLaggingFor applies to a group that cannot take a snapshot it can
-	// send, while it leads: its log is not truncated past what a follower
-	// heard from within this long still needs. 0 means 5 minutes.
+	// HoldLaggingFor applies to a group that builds copies on demand, while
+	// it leads: its log is not truncated past what a follower heard from
+	// within this long still needs. 0 means 5 minutes.
 	HoldLaggingFor time.Duration
 
 	// ResendAfter is how long ProposeResend waits for a proposal to be
@@ -188,16 +218,13 @@ type Group struct {
 	// snapTried what was applied when one was last attempted. Loop
 	// goroutine only, once started. See maybeSnapshot.
 	snapIndex, snapTried uint64
-	// snapWait is how many applied entries past snapTried the next attempt
-	// waits for: SnapshotEntries, doubled after each dump too large to
-	// send, up to maxSnapBackoff times that. tooLarge says the last one
-	// was. Loop goroutine only.
-	snapWait uint64
-	tooLarge bool
 	// heard is when each follower was last seen active, and pin the log
 	// index last handed to Storage.PinLog. Loop goroutine only. See pinLog.
 	heard map[uint64]time.Time
 	pin   uint64
+	// copies are the copies a group with OpenSnapshot builds on demand.
+	// Loop goroutine only. See copy.go.
+	copies copies
 
 	mu      sync.Mutex
 	lead    uint64
@@ -213,11 +240,6 @@ type request struct {
 }
 
 var ErrStopped = errors.New("raftx: group stopped")
-
-// ErrSnapshotTooLarge is what a SnapshotFunc returns when the dump would be
-// larger than GroupConfig.MaxSnapshotBytes. It is not a failure of the
-// group: see maybeSnapshot.
-var ErrSnapshotTooLarge = errors.New("raftx: snapshot too large to send")
 
 // StartGroup creates (or recovers) a group. On first boot, Bootstrap(peers)
 // seeds membership; on restart, the Storage must already hold HardState and
@@ -253,6 +275,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		pending: map[uint64]chan error{},
 		heard:   map[uint64]time.Time{},
 		pin:     NoPin,
+		copies:  newCopies(),
 		readers: map[string]chan uint64{},
 		waiters: map[uint64][]chan struct{}{},
 	}
@@ -267,7 +290,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	fresh := raft.IsEmptyHardState(hs) && len(cs.GetVoters()) == 0
 
 	applied := cfg.Applied
-	if applied == 0 && !cfg.Volatile {
+	if applied == 0 && !cfg.Volatile && !cfg.AppliedKnown {
 		applied = st.Applied()
 	}
 	if fresh && len(cfg.Peers) > 0 {
@@ -291,12 +314,15 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	// store's own copy is an upper bound that a crash can leave above the
 	// state machine, and AppliedIndex is what read barriers poll.
 	g.applied.Store(applied)
-	g.snapWait = cfg.SnapshotEntries
-	// One too large to send, recorded before there was a limit, is as good
-	// as none: the group takes another as soon as it can.
-	if idx, size := st.SnapshotInfo(); !g.oversize(size) {
-		g.snapIndex = idx
+	if cfg.OpenSnapshot != nil {
+		g.copies.replayed = st.Applied()
+		// The membership persisted is that of the last conf change the
+		// store applied, which the replay above reaches before any copy.
+		if _, cs, err := st.InitialState(); err == nil {
+			g.copies.cs = cloneConfState(cs)
+		}
 	}
+	g.snapIndex, _ = st.SnapshotInfo()
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -380,6 +406,14 @@ func repairInterruptedBootstrap(cfg GroupConfig, st Storage, applied uint64) err
 // N. raft cannot replay what was truncated, and refuses to start applied
 // below its first index; the snapshot on disk is what the state machine is
 // missing.
+//
+// The record holds a copy's descriptor, or, written before copies were
+// built on demand, a whole dump. A dump is installed with InstallLegacy
+// when there is one, and the record is then emptied: it is never sent, and
+// never needed again. A record with nothing in it, or none, cannot catch
+// the state machine up, and the group does not start. Nothing is discarded
+// to make it start -- not the log, not the hard state -- since a replica
+// that forgets what it acknowledged can undo a commit.
 func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, error) {
 	first, err := st.FirstIndex()
 	if err != nil {
@@ -388,21 +422,46 @@ func catchUpToSnapshot(cfg GroupConfig, st Storage, applied uint64) (uint64, err
 	if applied >= first-1 {
 		return applied, nil
 	}
+	gap := fmt.Sprintf("applied %d is below the log's first index %d, and the gap [%d, %d]",
+		applied, first, applied+1, first-1)
 	snap, err := st.Snapshot()
+	if errors.Is(err, raft.ErrSnapshotTemporarilyUnavailable) {
+		snap, err = nil, nil // no record
+	}
 	if err != nil {
-		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
-			"and the snapshot is unreadable: %w", cfg.PartitionID, applied, first, err)
+		return 0, fmt.Errorf("raftx: partition %d: %s cannot be read from the snapshot: %w", cfg.PartitionID, gap, err)
 	}
 	idx := snap.GetMetadata().GetIndex()
 	if raft.IsEmptySnap(snap) || idx < first-1 {
-		return 0, fmt.Errorf("raftx: partition %d: applied %d is below the log's first index %d "+
-			"and no snapshot covers the gap", cfg.PartitionID, applied, first)
+		return 0, fmt.Errorf("raftx: partition %d: %s is covered by no snapshot", cfg.PartitionID, gap)
 	}
-	if cfg.Install != nil {
-		if err := cfg.Install(idx, snap.GetData()); err != nil {
+	data := snap.GetData()
+	switch {
+	case cfg.Install == nil && cfg.InstallLegacy == nil:
+		// A group that does not snapshot has no state machine to catch up.
+	case snapfile.IsDescriptor(data) || len(data) > 0 && cfg.InstallLegacy == nil:
+		if cfg.Install == nil {
+			return 0, fmt.Errorf("raftx: partition %d: %s needs the snapshot at %d, and nothing installs one",
+				cfg.PartitionID, gap, idx)
+		}
+		if err := cfg.Install(idx, data); err != nil {
 			return 0, fmt.Errorf("raftx: partition %d: re-install snapshot at %d: %w",
 				cfg.PartitionID, idx, err)
 		}
+	case len(data) > 0:
+		if err := cfg.InstallLegacy(idx, data); err != nil {
+			return 0, fmt.Errorf("raftx: partition %d: install the old-format snapshot at %d: %w",
+				cfg.PartitionID, idx, err)
+		}
+		// Not fatal: the state machine has it, and a record left whole is
+		// installed again only if the state machine falls behind it again.
+		if err := st.SetSnapshotData(nil); err != nil {
+			log.Printf("raftx: partition %d: empty the old-format snapshot at %d: %v",
+				cfg.PartitionID, idx, err)
+		}
+	default:
+		return 0, fmt.Errorf("raftx: partition %d: %s is covered by a snapshot at %d with no copy to install",
+			cfg.PartitionID, gap, idx)
 	}
 	return idx, nil
 }
@@ -423,12 +482,29 @@ func (g *Group) doCtx(ctx context.Context, fn func(*raft.RawNode) error) error {
 		return ctx.Err()
 	case g.reqc <- req:
 	}
+	return g.awaitReply(ctx, req.reply)
+}
+
+// awaitReply waits for the answer to a request the loop has taken.
+//
+// The loop answers before it can stop, so once it has stopped the answer
+// is there, and it is fn's own result that is returned. A select over both
+// picks either at random, and a request whose fn ran -- a Step of a
+// snapshot the state machine then refuses, which stops the group -- was
+// reported as the stop it caused: the caller took its delivered message
+// for a failed one.
+func (g *Group) awaitReply(ctx context.Context, reply <-chan error) error {
 	select {
 	case <-g.done:
-		return g.stoppedErr()
+		select {
+		case err := <-reply:
+			return err
+		default:
+			return g.stoppedErr()
+		}
 	case <-ctx.Done():
 		return ctx.Err()
-	case err := <-req.reply:
+	case err := <-reply:
 		return err
 	}
 }
@@ -782,6 +858,7 @@ func (g *Group) SetTickInterval(d time.Duration) {
 
 func (g *Group) loop() {
 	defer close(g.done)
+	defer g.stopCopies()
 	t := time.NewTicker(time.Duration(g.cfg.TickMS) * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -798,6 +875,8 @@ func (g *Group) loop() {
 			req.reply <- req.fn(g.rn)
 		case <-g.reportc:
 			g.applyReports()
+		case r := <-g.copies.builtc:
+			g.copyBuilt(r)
 		}
 		// Drain after every tick AND every request: waiting for the next
 		// tick to persist a proposal's entries puts a TickMS-sized floor
@@ -822,6 +901,9 @@ func (g *Group) loop() {
 			g.mu.Unlock()
 			return
 		}
+		// Between Readys every entry handed out is applied: the point a
+		// copy is opened at.
+		g.maybeOpenCopy()
 	}
 }
 
@@ -890,7 +972,7 @@ func (g *Group) drainReady() error {
 			}
 			g.installs.Add(1)
 			g.snapIndex = idx
-			g.snapFits()
+			g.copies.cs = cloneConfState(snap.GetMetadata().GetConfState())
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
@@ -905,7 +987,9 @@ func (g *Group) drainReady() error {
 		//    entry this node has not persisted is a promise it cannot keep
 		//    across a restart.
 		if len(rd.Messages) > 0 {
-			g.cfg.Transport.Send(rd.Messages)
+			if msgs := g.copiesSent(rd.Messages); len(msgs) > 0 {
+				g.cfg.Transport.Send(msgs)
+			}
 		}
 
 		// 3. Apply committed entries.
@@ -1000,8 +1084,12 @@ func (g *Group) drainReady() error {
 // A log already truncated past its newest snapshot -- the GC loop used to
 // cut a slow group's without one -- gets a snapshot at once. Until it has
 // one, a follower behind the truncation is stuck.
+//
+// It is PD's path (GroupConfig.Snapshot). A group that builds copies on
+// demand (OpenSnapshot) takes none: its log is truncated as it applies,
+// and a follower behind it is sent a copy.
 func (g *Group) maybeSnapshot() error {
-	if g.cfg.Snapshot == nil {
+	if g.cfg.Snapshot == nil || g.cfg.OpenSnapshot != nil {
 		return nil
 	}
 	first, err := g.st.FirstIndex()
@@ -1012,16 +1100,12 @@ func (g *Group) maybeSnapshot() error {
 	uncovered := g.snapIndex+1 < first && g.snapTried == 0
 	// Counted from the last attempt too: one that came to nothing costs a
 	// dump of the whole state machine, and is not repeated every Ready.
-	if !uncovered && applied < max(g.snapIndex+g.cfg.SnapshotEntries, g.snapTried+g.snapWait) {
+	if !uncovered && applied < max(g.snapIndex, g.snapTried)+g.cfg.SnapshotEntries {
 		return nil
 	}
 	g.snapTried = applied
 
 	index, data, err := g.cfg.Snapshot()
-	if errors.Is(err, ErrSnapshotTooLarge) || err == nil && g.oversize(len(data)) {
-		g.snapTooLarge()
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("raftx: partition %d: generate snapshot: %w", g.cfg.PartitionID, err)
 	}
@@ -1044,7 +1128,7 @@ func (g *Group) maybeSnapshot() error {
 	}
 	if _, err := g.st.CreateSnapshot(index, cs, data); err != nil {
 		if !errors.Is(err, raft.ErrSnapOutOfDate) { // another pass already covered this index
-			// Not fatal: a dump too big to record loses nothing but the
+			// Not fatal: a dump not recorded loses nothing but the
 			// truncation it would have allowed.
 			log.Printf("raftx: partition %d: record snapshot at %d (%d bytes): %v; the log is kept",
 				g.cfg.PartitionID, index, len(data), err)
@@ -1052,7 +1136,6 @@ func (g *Group) maybeSnapshot() error {
 		return nil
 	}
 	g.snapIndex = index
-	g.snapFits()
 	// Short of the snapshot, so that a follower a little behind catches up
 	// from the log instead of being sent the whole state machine.
 	keep := g.cfg.SnapshotEntries / 8
@@ -1066,50 +1149,15 @@ func (g *Group) maybeSnapshot() error {
 	return nil
 }
 
-// maxSnapBackoff bounds how far apart attempts at a snapshot too large to
-// send get, in multiples of SnapshotEntries.
-const maxSnapBackoff = 64
-
-// oversize says whether a snapshot payload of size bytes is too large to
-// send.
-func (g *Group) oversize(size int) bool {
-	return g.cfg.MaxSnapshotBytes > 0 && size > g.cfg.MaxSnapshotBytes
-}
-
-// snapTooLarge handles a dump too large to send: nothing is recorded, the
-// log is truncated without one (as it was before truncation waited for a
-// snapshot), and the next attempt waits twice as long. A replica that falls
-// behind the log can then not be caught up; docs/partition-size-limits.md.
-func (g *Group) snapTooLarge() {
-	if !g.tooLarge {
-		log.Printf("raftx: partition %d: snapshot over the %d-byte limit; its log is truncated "+
-			"without one, and a replica that falls behind the log cannot be caught up",
-			g.cfg.PartitionID, g.cfg.MaxSnapshotBytes)
-		g.tooLarge = true
-		g.pinLog() // before truncation may pass the snapshot
-		g.st.TruncateUncovered(true)
-	}
-	g.snapWait = min(2*g.snapWait, maxSnapBackoff*g.cfg.SnapshotEntries)
-}
-
-// snapFits records that the group has a snapshot it can send again.
-func (g *Group) snapFits() {
-	g.snapWait = g.cfg.SnapshotEntries
-	if g.tooLarge {
-		log.Printf("raftx: partition %d: snapshots fit in the limit again", g.cfg.PartitionID)
-		g.tooLarge = false
-		g.st.TruncateUncovered(false)
-	}
-}
-
 // NoPin is the Storage.PinLog value that pins nothing.
 const NoPin = ^uint64(0)
 
-// pinLog keeps the log of a group that cannot send a snapshot from being
+// pinLog keeps the log of a group that builds copies on demand from being
 // truncated past what its active followers still need.
 //
-// Truncation without a snapshot strands a follower behind it for good, and
-// a follower that is merely slow -- a loaded disk, a slow network, a GC
+// Its log is truncated as it applies, without a snapshot to cover it, and
+// a follower behind it costs a copy of the whole state machine; a
+// follower that is merely slow -- a loaded disk, a slow network, a GC
 // pause -- falls more than the GC's window behind under ordinary load. So
 // while this node leads, the log is pinned at the lowest match of the
 // followers heard from within HoldLaggingFor. One heard from longer ago is
@@ -1117,10 +1165,22 @@ const NoPin = ^uint64(0)
 // the slowest replica. One already behind the log's start pins nothing
 // either. Followers pin nothing; only the leader knows who is
 // behind.
+//
+// It also pins at every copy in flight (copyPin). A follower a copy was
+// sent to is pinned by that copy, not by the hold: its Match is from before
+// the copy until it acknowledges it.
 func (g *Group) pinLog() {
 	pin := NoPin
-	if g.tooLarge && g.rn.BasicStatus().RaftState == raft.StateLeader {
-		now := time.Now()
+	leading := g.rn.BasicStatus().RaftState == raft.StateLeader
+	now := time.Now()
+	if g.cfg.OpenSnapshot != nil {
+		if leading {
+			pin = g.copyPin(now)
+		} else {
+			g.copiesNotLeading()
+		}
+	}
+	if leading && g.cfg.OpenSnapshot != nil {
 		first, err := g.st.FirstIndex()
 		if err != nil {
 			first = 0 // pin as though nobody were stranded
@@ -1141,6 +1201,9 @@ func (g *Group) pinLog() {
 			// heard from nobody yet, and must not truncate past anyone meanwhile.
 			if _, seen := g.heard[id]; pr.RecentActive || !seen {
 				g.heard[id] = now
+			}
+			if a, sent := g.copies.attempts[id]; sent && a.pins(now) {
+				return
 			}
 			if at, ok := g.heard[id]; ok && now.Sub(at) < g.cfg.HoldLaggingFor {
 				pin = min(pin, pr.Match)
@@ -1166,8 +1229,11 @@ type sendable struct {
 }
 
 func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
-	idx, size := s.SnapshotInfo()
-	if first, err := s.FirstIndex(); err != nil || idx == 0 || idx+1 < first || s.g.oversize(size) {
+	if s.g.cfg.OpenSnapshot != nil {
+		return s.g.copySnapshot()
+	}
+	idx, _ := s.SnapshotInfo()
+	if first, err := s.FirstIndex(); err != nil || idx == 0 || idx+1 < first {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
 	snap, err := s.Storage.Snapshot()
@@ -1213,6 +1279,7 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 		return fmt.Errorf("raftx: partition %d: persist conf state at index %d: %w",
 			g.cfg.PartitionID, e.GetIndex(), err)
 	}
+	g.copies.cs = cloneConfState(st)
 	g.mu.Lock()
 	g.state = st
 	g.confVer++

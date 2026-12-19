@@ -1,7 +1,6 @@
 package clustertest
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -10,12 +9,19 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/raftdb"
+	"triegraph/internal/testkit"
 )
 
-// writeMany puts n rows in partition 1 through node's log.
-func writeMany(t *testing.T, c *Cluster, id uint64, n int) {
+// writeMany puts n rows in partition 1 through its leader, 16 at a time.
+//
+// Each write goes to whichever node leads when it is tried, and is tried
+// again on the next leader if it meets an election (raft dropping it for
+// want of a leader, or its deadline passing mid-election): with 16 writers
+// and copies in flight on a loaded -race runner, leadership can move in
+// the middle of a batch. Setting row-i again is harmless.
+func writeMany(t *testing.T, c *Cluster, n int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(2*time.Minute))
 	defer cancel()
 	var wg sync.WaitGroup
 	for w := 0; w < 16; w++ {
@@ -24,7 +30,7 @@ func writeMany(t *testing.T, c *Cluster, id uint64, n int) {
 			defer wg.Done()
 			for i := w; i < n; i += 16 {
 				key := kv.DataKey(1, fmt.Appendf(nil, "row-%d", i), 1)
-				if err := c.Node(id).Write(ctx, 1, func(x *kv.Txn) error { return x.Set(key, []byte("v")) }); err != nil {
+				if err := retryOnLeader(ctx, c, 1, func(x *kv.Txn) error { return x.Set(key, []byte("v")) }); err != nil {
 					t.Error(err)
 					return
 				}
@@ -46,7 +52,7 @@ func oneDown(t *testing.T) (c *Cluster, down, leader uint64) {
 	leader = c.LeaderID(1)
 	down = leader%3 + 1
 	c.Kill(down)
-	writeMany(t, c, leader, 1600)
+	writeMany(t, c, 1600)
 	time.Sleep(500 * time.Millisecond) // several GC passes
 	return c, down, leader
 }
@@ -117,84 +123,45 @@ func TestALogTruncatedWithoutASnapshotHeals(t *testing.T) {
 	Eventually(t, "the replica to catch up", func() bool { return converged(t, c, 1) })
 }
 
-// A partition too big to snapshot is not dumped and kept in memory: it
-// records no snapshot, its log is still truncated, and it keeps serving.
-func TestAPartitionTooBigToSnapshotKeepsItsLogBounded(t *testing.T) {
-	c := Start(t, 3, 1, WithMaxSnapshotBytes(4096), WithGCInterval(50*time.Millisecond))
-	leader := c.LeaderID(1)
-	writeMany(t, c, leader, 3000)
-	// Not a race against the clock under -race: first every replica has
-	// what the leader applied, and only then is the log expected short.
-	caughtUp(t, c, leader)
-	eventuallyWithin(t, time.Minute, "every log to be truncated", func() bool {
-		for _, n := range c.Nodes() {
-			entries, _, _, err := n.RaftLogForTest(1)
-			if err != nil {
-				t.Fatal(err)
+// A partition far larger than the old 32 MiB snapshot limit keeps every
+// replica's log short while a follower is down and while it is caught up
+// by a copy, and no raftdb snapshot record holds its rows. This replaces
+// TestAPartitionTooBigToSnapshotKeepsItsLogBounded, which proved the same
+// for a partition too big to snapshot at all; there is no such partition
+// now.
+func TestALargePartitionKeepsItsLogBoundedWhileAFollowerCatchesUp(t *testing.T) {
+	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
+		WithGCInterval(50*time.Millisecond))
+	// The harness keeps 8 entries; the bound leaves room for what applies
+	// between two truncation passes under -race.
+	const bound = 256
+	logsShort := func(what string) {
+		t.Helper()
+		waitFor(t, time.Minute, what, func() bool {
+			for _, n := range c.Nodes() {
+				entries, _, size, err := n.RaftLogForTest(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if size > 1024 {
+					t.Fatalf("node %d's raftdb snapshot record is %d bytes: it holds rows", n.ID(), size)
+				}
+				if entries > bound {
+					return false
+				}
 			}
-			if entries > 1024+256 {
-				return false
-			}
-		}
-		return true
-	})
-	for _, n := range c.Nodes() {
-		if _, idx, size, err := n.RaftLogForTest(1); err != nil || size > 4096 {
-			t.Errorf("node %d recorded a snapshot at %d of %d bytes over a 4096-byte limit (%v)", n.ID(), idx, size, err)
-		}
+			return true
+		})
 	}
-	writeMany(t, c, leader, 100)
-	caughtUp(t, c, leader)
-	Eventually(t, "the replicas to converge", func() bool { return convergedBetweenGCs(t, c, 1) })
-}
-
-// caughtUp waits for every replica of partition 1 to apply what the
-// leader had applied when it was called.
-func caughtUp(t *testing.T, c *Cluster, leader uint64) {
-	t.Helper()
-	want := c.AppliedIndex(t, leader, 1)
-	eventuallyWithin(t, time.Minute, "every replica to apply what the leader has", func() bool {
-		for _, n := range c.Nodes() {
-			if c.AppliedIndex(t, n.ID(), 1) < want {
-				return false
-			}
-		}
-		return true
-	})
-}
-
-// eventuallyWithin is Eventually with its own deadline.
-func eventuallyWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(d)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(5 * time.Millisecond)
+	victim := behindTheLog(t, c)
+	writeMany(t, c, 3000)
+	logsShort("the live replicas' logs to be truncated with a follower down")
+	c.Restart(t, victim)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
+	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
+		t.Error("the follower caught up without a copy")
 	}
-}
-
-// convergedBetweenGCs is converged, but blind to the two keys every MVCC
-// GC round moves: the applied index and the GC safe point. WithGCInterval
-// sets that round's interval too, and at 50 ms a round lands between the
-// replicas' dumps under -race, so the replicas never look identical though
-// none is behind on anything else.
-func convergedBetweenGCs(t *testing.T, c *Cluster, pid uint32) bool {
-	t.Helper()
-	moving := map[string]bool{string(kv.AppliedIndexKey(pid)): true, string(kv.TxnGCSafePointKey(pid)): true}
-	nodes := c.Nodes()
-	want := dump(t, nodes[0], pid)
-	for _, n := range nodes[1:] {
-		got := dump(t, n, pid)
-		if len(got) != len(want) {
-			return false
-		}
-		for k, wv := range want {
-			if !moving[k] && !bytes.Equal(got[k], wv) {
-				return false
-			}
-		}
-	}
-	return true
+	logsShort("every log to be truncated after the catch-up")
+	writeMany(t, c, 100)
+	waitConverged(t, c, 1, []uint64{1, 2, 3})
 }

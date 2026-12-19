@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"triegraph/internal/raftdb"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
 // ErrNotHosted is returned for a partition this node is not a voter in.
@@ -37,10 +39,25 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+	// snaps holds the partition copies this node builds and receives, in
+	// snapDir.
+	snaps   *snapfile.Dir
+	snapDir string
+	// copiesBuilt and copiesInstalled count the copies this node has
+	// written for a follower and installed from a leader; see CopyStats.
+	copiesBuilt, copiesInstalled atomic.Uint64
+	// installedCopies is the copies installed here, oldest first, kept
+	// for tests: InstalledCopiesForTest.
+	installedMu     sync.Mutex
+	installedCopies []InstalledCopy
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
 	closeDelay atomic.Int64
+	// closeDecided, when set, is told of each close the closer decides on,
+	// with when it read the applied index it judged idle: a test seam for
+	// judging the decision rather than when the close landed.
+	closeDecided atomic.Pointer[func(pid uint32, read time.Time)]
 	// retiring holds the timers that retire merged-away donors; see
 	// applyMerge. Cancelled on Close.
 	retiring map[uint32]*time.Timer
@@ -71,10 +88,17 @@ type Node struct {
 	// tsFn, when set, stands in for PD as the timestamp source. A test
 	// seam: it lets a test count and shape allocations.
 	tsFn atomic.Pointer[func(context.Context) (uint64, error)]
-	// loops counts the closer, the seal sweeper and the goroutines they
-	// start, every one of which reads the data store: Close waits for them
-	// before closing it.
+	// loops counts every background goroutine that uses the stores: the
+	// raft log GC, the MVCC GC, the value-log janitor, the PD heartbeat,
+	// the closer, the seal sweeper and the goroutines they start. Close
+	// waits for them before closing the stores: a raft log GC pass that
+	// outlived Close synced a closed data store, and Badger panicked.
 	loops sync.WaitGroup
+	// stopped is cancelled as Close begins, so that what a background
+	// goroutine waits on -- PD, a peer, a proposal -- ends with the node
+	// rather than at its own timeout, and Close's wait for loops is short.
+	stopped context.Context
+	stop    context.CancelFunc
 	// localTS is the single-partition fallback when there is no PD. It
 	// orders writes within one partition and nowhere else, which is
 	// exactly the scope commitTS allows it.
@@ -127,6 +151,9 @@ type Node struct {
 	// which ClosedTS never goes below; see closedTS. Guarded by mu.
 	published map[uint32]uint64
 
+	// snapSrv receives copies; Close waits for its receives to end.
+	snapSrv *rpc.SnapshotServer
+
 	closeOnce sync.Once
 }
 
@@ -139,6 +166,7 @@ func Open(cfg Config) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	applyTestKnobs(&cfg)
 	n := &Node{
 		cfg:       cfg,
 		groups:    map[uint32]*raftx.Group{},
@@ -150,6 +178,7 @@ func Open(cfg Config) (*Node, error) {
 		published: map[uint32]uint64{},
 		gcOff:     make(chan struct{}),
 	}
+	n.stopped, n.stop = context.WithCancel(context.Background())
 
 	var err error
 	// fail closes the half-open node and reports the cause together with
@@ -157,7 +186,11 @@ func Open(cfg Config) (*Node, error) {
 	fail := func(err error) (*Node, error) {
 		return nil, errors.Join(err, n.Close())
 	}
-	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
+	raftSizes := raftdb.Sizes{}
+	if cfg.RaftStore != nil {
+		raftSizes = *cfg.RaftStore
+	}
+	if n.raft, err = raftdb.OpenSized(cfg.RaftDir, raftSizes); err != nil {
 		return nil, err
 	}
 	managed, err := kv.ResolveMode(cfg.DataDir, false, cfg.ManagedStore, cfg.managedByDefault())
@@ -169,7 +202,14 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("cluster: %w", err), n.raft.Close())
 	}
-	if n.data, err = kv.Open(kv.Options{Dir: cfg.DataDir, Managed: managed}); err != nil {
+	dataOpts := kv.Options{Dir: cfg.DataDir, Managed: managed}
+	if sz := cfg.DataStore; sz != nil {
+		// Only the sizes: where the store is and what it holds are the
+		// node's to say, not a test's.
+		dataOpts.BlockCacheSize, dataOpts.MemTableSize = sz.BlockCacheSize, sz.MemTableSize
+		dataOpts.NumMemtables, dataOpts.NumCompactors = sz.NumMemtables, sz.NumCompactors
+	}
+	if n.data, err = kv.Open(dataOpts); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
 	}
 	// Seed the fallback timestamp counter above whatever the store already
@@ -184,7 +224,18 @@ func Open(cfg Config) (*Node, error) {
 	if n.reg, err = rpc.NewRegistry(cfg.NodeID, cfg.Peers); err != nil {
 		return fail(err)
 	}
-	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{})
+	n.snapDir = cfg.SnapshotDir
+	if n.snapDir == "" {
+		n.snapDir = filepath.Join(cfg.DataDir, "snapshots")
+	}
+	if n.snaps, err = snapfile.OpenDir(n.snapDir); err != nil {
+		return fail(fmt.Errorf("cluster: open the copy directory: %w", err))
+	}
+	files := nodeSnapshotFiles{n}
+	n.tr = rpc.NewTransport(n.reg, rpc.TransportOptions{
+		Snapshots:           files,
+		SnapshotBytesPerSec: cfg.SnapshotBytesPerSec,
+	})
 
 	// The listener comes up before the groups: a peer may Step a message at
 	// us the instant our first outbound heartbeat lands.
@@ -195,6 +246,8 @@ func Open(cfg Config) (*Node, error) {
 	}
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
+	n.snapSrv = rpc.NewSnapshotServer(n, files, 0)
+	rpc.RegisterSnapshotTransferServer(n.gsrv, n.snapSrv)
 	rpc.RegisterExpansionServer(n.gsrv, rpc.NewExpansionService(n))
 	rpc.RegisterTxnStepsServer(n.gsrv, &txnStepsServer{n: n})
 	// Extra services go on before Serve: grpc-go panics on a
@@ -280,14 +333,11 @@ func Open(cfg Config) (*Node, error) {
 		}
 	}
 
-	go n.raft.RunGC(n.gcOff, raftdb.GCConfig{
-		Interval:   cfg.GCInterval,
-		ValueLogGC: true,
-		// Truncation stops at what the DATA store has applied, not at
-		// raftdb's index: the two diverge after a crash, and recovery
-		// replays from the data store's. See GCConfig.AppliedFloor.
-		AppliedFloor: n.appliedFloor,
-	})
+	n.loops.Add(1)
+	go func() {
+		defer n.loops.Done()
+		n.runLogGC(cfg)
+	}()
 	horizon := cfg.MVCCGCHorizon
 	if horizon == 0 {
 		horizon = 10 * time.Minute
@@ -297,10 +347,44 @@ func Open(cfg Config) (*Node, error) {
 	n.runSealSweeper(n.gcOff, cfg.SealTimeout)
 	// The value-log janitor was written but never started: nothing called
 	// Store.Janitor, so RunValueLogGC ran only inside the raft GC loop's
-	// ValueLogGC pass. It shares the gcOff lifecycle — Close stops it.
-	go n.data.Janitor(n.gcOff)
+	// ValueLogGC pass. It shares the gcOff lifecycle -- Close stops it, and
+	// waits for it.
+	n.loops.Add(1)
+	go func() {
+		defer n.loops.Done()
+		n.data.Janitor(n.gcOff)
+	}()
 	return n, nil
 }
+
+// runLogGC truncates the raft logs until Close. See raftdb.RunGC.
+func (n *Node) runLogGC(cfg Config) {
+	logEvery := cfg.LogGCInterval
+	if logEvery == 0 {
+		logEvery = cfg.GCInterval
+	}
+	n.raft.RunGC(n.gcOff, raftdb.GCConfig{
+		Interval:    logEvery,
+		KeepEntries: cfg.LogKeepEntries,
+		ValueLogGC:  true,
+		// Truncation stops at what the DATA store has applied, not at
+		// raftdb's index: the two diverge after a crash, and recovery
+		// replays from the data store's. See GCConfig.AppliedFloor.
+		AppliedFloor: n.appliedFloor,
+		// The data store runs without fsync. Each pass reads the floors
+		// first and then runs this, so that everything a floor reported
+		// is durable before the log is truncated to it; a floor read after
+		// the sync could count writes the sync never saw.
+		SyncData: func() error { return syncDataForLogGC(n.data) },
+	})
+}
+
+// ErrClosing refuses work that arrives once the node has begun to close.
+var ErrClosing = errors.New("cluster: node is closing")
+
+// syncDataForLogGC is the raft log GC's sync of the data store, a
+// variable so that a test can hold a pass inside it.
+var syncDataForLogGC = (*kv.Store).Sync
 
 // TopologyKind says which side of a split or merge an event reports.
 type TopologyKind uint8
@@ -507,19 +591,22 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		Peers:       peers,
 		Storage:     st,
 		Applied:     applied,
-		Apply:       func(i uint64, b []byte) error { return n.apply(pid, i, b) },
-		Transport:   n.tr.ForGroup(uint64(pid)),
-		TickMS:      n.cfg.TickMS,
-		// Snapshotting is what makes the GC loop's truncation survivable:
-		// without it, a follower that falls behind the retained window can
-		// never be caught up.
-		Snapshot:        func() (uint64, []byte, error) { return n.GenerateSnapshot(pid) },
-		Install:         func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
-		CheckSnapshot:   func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
-		SnapshotEntries: n.cfg.SnapshotEntries,
-		// Not GenerateSnapshot's limit alone: a payload raft cannot send
-		// must not be recorded either.
-		MaxSnapshotBytes: n.snapshotLimit(),
+		// kvdb's record is the only one that moves with the rows, so an
+		// absent one means no rows, not an index to look up elsewhere.
+		AppliedKnown:   true,
+		Apply:          func(i uint64, b []byte) error { return n.apply(pid, i, b) },
+		Transport:      n.tr.ForGroup(uint64(pid)),
+		TickMS:         n.cfg.TickMS,
+		HoldLaggingFor: n.cfg.HoldLaggingFor,
+		// A follower behind the log is sent a copy of the partition, built
+		// when it needs one; that is what makes the GC loop's truncation
+		// survivable.
+		OpenSnapshot: func(i, term uint64, cs *raftpb.ConfState) (raftx.SnapshotBuild, error) {
+			return n.OpenSnapshot(pid, i, term, cs)
+		},
+		Install:       func(i uint64, b []byte) error { return n.InstallSnapshot(pid, i, b) },
+		InstallLegacy: func(i uint64, b []byte) error { return n.installLegacy(pid, i, b) },
+		CheckSnapshot: func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
 		// gets no more entries, so what it keeps for subscribers -- its
 		// delta ring -- is dead weight. The group itself stays: it holds
@@ -536,6 +623,16 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, err)
 	}
 	n.mu.Lock()
+	select {
+	case <-n.gcOff:
+		// Close has taken the groups it stops: one started now -- by a
+		// split applied on a group loop Close has yet to stop -- would run
+		// on over closed stores.
+		n.mu.Unlock()
+		g.Stop()
+		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrClosing)
+	default:
+	}
 	n.groups[pid] = g
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()
@@ -988,14 +1085,6 @@ func (n *Node) CommitTSForTest(ctx context.Context, pid uint32) (uint64, error) 
 	return n.commitTS(ctx, pid)
 }
 
-// snapshotLimit is Config.MaxSnapshotBytes with its default.
-func (n *Node) snapshotLimit() int {
-	if n.cfg.MaxSnapshotBytes > 0 {
-		return n.cfg.MaxSnapshotBytes
-	}
-	return rpc.MaxSnapshotBytes
-}
-
 // RaftLogForTest reports how many entries partition pid's raft log holds and
 // its newest snapshot's index and size. TEST-ONLY, as CommitTSForTest.
 func (n *Node) RaftLogForTest(pid uint32) (entries, snapIndex uint64, snapSize int, err error) {
@@ -1064,12 +1153,19 @@ func (n *Node) Close() error {
 	var first error
 	n.closeOnce.Do(func() {
 		close(n.gcOff)
+		n.stop()
 		if n.gsrv != nil {
 			// Stop, NOT GracefulStop. GracefulStop blocks until every open
 			// RPC returns, and the raft Stream is long-lived by design — it
 			// ends when the PEER closes it, which a shutting-down node
 			// cannot make happen. GracefulStop here deadlocks forever.
 			n.gsrv.Stop() // also closes n.lis
+		}
+		if n.snapSrv != nil {
+			// Stop ends a receive but does not wait for it. One still
+			// closing its stage when the node is reopened on the same
+			// directory would race the resume of its .part file.
+			n.snapSrv.Wait()
 		}
 		n.mu.Lock()
 		groups := make([]*raftx.Group, 0, len(n.groups))
@@ -1078,17 +1174,21 @@ func (n *Node) Close() error {
 		}
 		n.groups = map[uint32]*raftx.Group{}
 		for pid, t := range n.retiring {
-			t.Stop()
+			// Stopped before it fired, its retirement never runs to end
+			// its count in loops; one already running ends it itself.
+			if t.Stop() {
+				n.loops.Done()
+			}
 			delete(n.retiring, pid)
 		}
 		n.mu.Unlock()
 		for _, g := range groups {
 			g.Stop()
 		}
-		// The closer, the sweeper and their goroutines read the data
-		// store through ViewAt: let them finish (gcOff is closed and the
-		// groups stopped, so every proposal they wait on has returned)
-		// before it is closed under them.
+		// Every background goroutine uses the stores (see loops): let
+		// them finish before the stores are closed under them. gcOff is
+		// closed, stopped is cancelled and the groups are stopped, so
+		// nothing they wait on outlasts this.
 		n.loops.Wait()
 		if n.tr != nil {
 			n.tr.Close()

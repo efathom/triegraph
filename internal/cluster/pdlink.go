@@ -209,6 +209,14 @@ func (n *Node) ReportToPD(ctx context.Context, c *pd.Client) error {
 // briefly unreachable must not stop a store from serving traffic it already
 // has the data for.
 func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duration) error {
+	// Refused once closing, before it touches a store. Checked again
+	// under n.mu where the heartbeat is counted in loops: Close's Wait
+	// must not race the Add.
+	select {
+	case <-n.gcOff:
+		return ErrClosing
+	default:
+	}
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -227,7 +235,17 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}
+	n.mu.Lock()
+	select {
+	case <-n.gcOff:
+		n.mu.Unlock()
+		return ErrClosing
+	default:
+	}
+	n.loops.Add(1)
+	n.mu.Unlock()
 	go func() {
+		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
@@ -236,7 +254,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 				return
 			case <-t.C:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), every)
+			ctx, cancel := context.WithTimeout(n.stopped, every)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if err != nil {
 				cancel()

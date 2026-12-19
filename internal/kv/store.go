@@ -17,6 +17,7 @@ import (
 	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
+	"github.com/dgraph-io/badger/v4/skl"
 )
 
 // Store is the per-node Badger instance (spec §4.2): one LSM per node,
@@ -63,6 +64,15 @@ type Store struct {
 	logs     map[int]bool
 	// dir is where the store is; empty in memory.
 	dir string
+	// closing is set as Close begins, so that a writer waiting in
+	// PaceWrites stops waiting on a store that is going away.
+	closing atomic.Bool
+	// closeMu and closed keep Sync, DropPrefix and RunValueLogGC off a
+	// closed Badger, whose Sync dereferences a memtable Close has freed (a
+	// nil-pointer panic, or a hang): each holds closeMu for reading, and
+	// Close marks the store closed under it before closing Badger.
+	closeMu sync.RWMutex
+	closed  bool
 	// autoMu serialises UpdateAuto on a managed store; see there.
 	autoMu sync.Mutex
 
@@ -111,6 +121,10 @@ type Options struct {
 	// determines when PartitionSize starts reporting anything: an unflushed
 	// partition has no tables and estimates to zero.
 	MemTableSize int64
+
+	// NumMemtables is how many full memtables Badger keeps waiting to be
+	// flushed before it stalls writes; 0 keeps Badger's default of 5.
+	NumMemtables int
 
 	// Managed opens the DB in externally-timestamped mode. Required for
 	// snapshot reads at an explicit ts and for incremental backup.
@@ -339,6 +353,9 @@ func Open(opts Options) (*Store, error) {
 		WithSyncWrites(false). // Raft WAL provides durability
 		WithInMemory(o.InMemory).
 		WithLogger(nil) // route through our obs layer in prod
+	if o.NumMemtables > 0 {
+		bo = bo.WithNumMemtables(o.NumMemtables)
+	}
 
 	var (
 		db  *badger.DB
@@ -372,7 +389,30 @@ func Open(opts Options) (*Store, error) {
 	return st, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.closing.Store(true)
+	s.closeMu.Lock()
+	s.closed = true
+	s.closeMu.Unlock()
+	return s.db.Close()
+}
+
+// ErrClosed is returned by a call that arrives after the store is closed.
+var ErrClosed = errors.New("kv: store is closed")
+
+// Sync makes every committed write durable. The store runs without fsync
+// per commit, so a caller that must not rely on a write surviving a crash
+// calls it first. It is the same on a managed and an unmanaged store. On a
+// closed store it returns ErrClosed: a background pass can outlive the
+// store it syncs.
+func (s *Store) Sync() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.db.Sync()
+}
 
 // Managed reports whether the store was opened in managed mode.
 func (s *Store) Managed() bool { return s.managed }
@@ -935,7 +975,14 @@ func (s *Store) SetDiscardBelow(ts uint64) {
 func (s *Store) DiscardBelow() uint64 { return s.discard.Load() }
 
 // RunValueLogGC is invoked by the node's janitor loop (spec §4.5).
-func (s *Store) RunValueLogGC() error { return s.db.RunValueLogGC(0.5) }
+func (s *Store) RunValueLogGC() error {
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.db.RunValueLogGC(0.5)
+}
 
 // StreamTo writes a backup to w (spec §14.3). since == 0 takes a full
 // backup in either mode; an incremental backup from a timestamp needs a
@@ -958,6 +1005,57 @@ func (s *Store) StreamTo(w io.Writer, since uint64) error {
 	st.LogPrefix = "triegraph.backup"
 	_, err := st.Backup(w, since)
 	return err
+}
+
+// MemoryStats is what a store holds in memory that its options bound, and
+// the bounds. Badger caches blocks up to BlockCacheLimit, and keeps up to
+// NumMemtables full memtables plus the one being written before it stalls
+// writes; each takes MemTableArena bytes, which is MemTableSize plus room
+// Badger reserves for one batch. L0Tables is how many tables wait in level
+// 0 for compaction, and L0Stall is the count at which Badger stalls writes
+// until compaction catches up. CompactionDue says some level is over its
+// target, so a compaction is running or about to.
+type MemoryStats struct {
+	BlockCacheBytes, BlockCacheLimit uint64
+	MemTableSize, MemTableArena      uint64
+	NumMemtables                     int
+	L0Tables, L0Stall                int
+	CompactionDue                    bool
+}
+
+// MemTableArena is the memory one memtable of memTableSize takes: Badger's
+// arenaSize, which it does not export, the size plus 15% for one batch and
+// a skiplist node for each entry of it.
+func MemTableArena(memTableSize int64) uint64 {
+	batch := 15 * memTableSize / 100
+	return uint64(memTableSize + batch + batch/int64(skl.MaxNodeSize)*int64(skl.MaxNodeSize))
+}
+
+// MemoryStats reports the store's memory against its bounds. A test of a
+// long operation reads it to tell a cache filling to its configured size
+// from memory that grows with the data.
+func (s *Store) MemoryStats() MemoryStats {
+	o := s.db.Opts()
+	st := MemoryStats{
+		BlockCacheLimit: uint64(o.BlockCacheSize),
+		MemTableSize:    uint64(o.MemTableSize),
+		NumMemtables:    o.NumMemtables,
+		L0Stall:         o.NumLevelZeroTablesStall,
+	}
+	st.MemTableArena = MemTableArena(o.MemTableSize)
+	if m := s.db.BlockCacheMetrics(); m != nil {
+		st.BlockCacheBytes = m.CostAdded() - m.CostEvicted()
+	}
+	for _, l := range s.db.Levels() {
+		if l.Level == 0 {
+			st.L0Tables = l.NumTables
+		}
+		// Badger compacts the levels whose adjusted score is at least 1.
+		if l.Adjusted >= 1 {
+			st.CompactionDue = true
+		}
+	}
+	return st
 }
 
 // MaxVersion reports the highest MVCC version present (for PITR planning).
@@ -1012,4 +1110,65 @@ func (s *Store) Memo(key any, make func() (any, error)) (any, error) {
 	}
 	s.memo[key] = v
 	return v, nil
+}
+
+// PaceWrites holds a bulk writer back, up to limit, while level 0 holds
+// PaceLevelZero or more tables. It returns how long it waited, and whether
+// it gave up at the limit with level 0 still that full.
+//
+// Badger takes writes faster than it compacts them. A writer that never
+// waits fills level 0 to its stall count, and the memtables that cannot be
+// flushed meanwhile queue up behind it, each one a full arena of memory,
+// with table builders for the flushes and compactions that are running
+// behind. A snapshot install writes a whole partition this way, so how much
+// memory it took would depend on how much there was to write. Waiting while
+// level 0 is well short of the stall keeps flushes moving, so memtables do
+// not queue, and the memory stays flat however much is written.
+//
+// The limit is for a compaction that does not come: past it, the writer
+// goes on, and Badger's own stall still bounds it. A store that is closing
+// is not waited on at all, and neither is anything once stop is closed:
+// the writer's owner is shutting down, and must not wait behind it.
+func (s *Store) PaceWrites(stop <-chan struct{}, limit time.Duration) (waited time.Duration, gaveUp bool) {
+	o := s.db.Opts()
+	full := PaceLevelZero(o.NumLevelZeroTables, o.NumLevelZeroTablesStall)
+	began := time.Now()
+	tick := time.NewTicker(paceEvery)
+	defer tick.Stop()
+	for !s.closing.Load() && levelZero(s) >= full {
+		if time.Since(began) >= limit {
+			return time.Since(began), true
+		}
+		select {
+		case <-stop:
+			return time.Since(began), false
+		case <-tick.C:
+		}
+	}
+	return time.Since(began), false
+}
+
+// PaceLevelZero is the level-0 table count at which PaceWrites waits:
+// halfway from where Badger starts compacting level 0 to where it stalls
+// writes, 10 with Badger's defaults of 5 and 15. Below it, compaction is
+// running and flushes go through; at the stall, memtables queue.
+func PaceLevelZero(trigger, stall int) int { return (trigger + stall) / 2 }
+
+// paceEvery is how often PaceWrites looks at level 0. Reading it asks
+// Badger for every level's state, under each level's lock, so not too
+// often; a compaction takes far longer than this anyway.
+const paceEvery = 50 * time.Millisecond
+
+// levelZero reads how many tables wait in level 0. A variable so that a
+// test can hold level 0 full as if compaction had stopped.
+var levelZero = (*Store).levelZeroTables
+
+// levelZeroTables is how many tables wait in level 0.
+func (s *Store) levelZeroTables() int {
+	for _, l := range s.db.Levels() {
+		if l.Level == 0 {
+			return l.NumTables
+		}
+	}
+	return 0
 }

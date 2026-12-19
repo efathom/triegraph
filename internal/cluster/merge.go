@@ -610,6 +610,14 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			err := dg.WaitApplied(wctx, s)
 			cancel()
 			if err != nil {
+				// Stopped rather than waited out. A donor this far behind is
+				// caught up by a copy, and that copy is built after the
+				// leader applied the merge. It still holds the donor's rows,
+				// but not its range record, which the merge deleted, so
+				// applyMerge would take the donor for already absorbed,
+				// absorb nothing, and silently diverge. A stopped acceptor
+				// is reported and repaired instead (see Known limitations
+				// in docs/snapshots.md).
 				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
 					"its seal at %d within %s (at %d): %w",
 					from, pid, s, mergeDonorWait, dg.AppliedIndex(), err)
@@ -731,6 +739,10 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	return nil
 }
 
+// retireHook runs as a donor's retirement timer fires, before the
+// retirement. A test seam: nil outside tests.
+var retireHook func(from uint32)
+
 // scheduleRetire arranges for a merged-away donor to be dropped after the
 // retention window. Idempotent: a replay of the merge does not reset the
 // clock.
@@ -743,7 +755,23 @@ func (n *Node) scheduleRetire(from uint32) {
 	if _, pending := n.retiring[from]; pending {
 		return
 	}
+	select {
+	case <-n.gcOff:
+		// Close has stopped the timers it found; nothing would stop this
+		// one, and it would fire against closed stores. The merge is
+		// durable: the next Open finds the donor and drops it then.
+		return
+	default:
+	}
+	// Counted in loops from arming until the retirement ends, or until
+	// Close stops the timer before it fires: the retirement drops rows and
+	// a raft log, and Close must not close the stores under it.
+	n.loops.Add(1)
 	n.retiring[from] = time.AfterFunc(n.donorRetention(), func() {
+		defer n.loops.Done()
+		if retireHook != nil {
+			retireHook(from)
+		}
 		n.mu.Lock()
 		delete(n.retiring, from)
 		n.mu.Unlock()

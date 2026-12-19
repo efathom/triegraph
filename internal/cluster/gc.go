@@ -92,7 +92,9 @@ func (n *Node) RunGC(stop <-chan struct{}, every, horizon time.Duration) {
 		// degrades to slower reclamation, not to data loss.
 		horizon = time.Minute
 	}
+	n.loops.Add(1)
 	go func() {
+		defer n.loops.Done()
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
@@ -101,6 +103,9 @@ func (n *Node) RunGC(stop <-chan struct{}, every, horizon time.Duration) {
 				return
 			case <-t.C:
 			}
+			// Copy files are swept on the same tick, leader or not: a
+			// follower's staged copies are what most often go stale.
+			n.sweepCopies(time.Now())
 			n.gcRound(hlc.Encode(time.Now().Add(-horizon).UnixMilli(), 0), every)
 		}
 	}()
@@ -119,7 +124,7 @@ func (n *Node) gcRound(safe uint64, each time.Duration) {
 	if len(led) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), each)
+	ctx, cancel := context.WithTimeout(n.stopped, each)
 	err := n.decisionsSettled(ctx, safe)
 	cancel()
 	if err != nil {
@@ -128,7 +133,7 @@ func (n *Node) gcRound(safe uint64, each time.Duration) {
 		return
 	}
 	for _, pid := range led {
-		ctx, cancel := context.WithTimeout(context.Background(), each)
+		ctx, cancel := context.WithTimeout(n.stopped, each)
 		if err := n.ProposeGC(ctx, pid, safe); err != nil {
 			log.Printf("cluster: node %d: gc partition %d: %v", n.cfg.NodeID, pid, err)
 		}

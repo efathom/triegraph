@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/txn"
@@ -40,6 +41,24 @@ func AccountIDs(n int) []uint64 {
 // routes it the way it routes any vertex. txn wraps it in its own tags.
 func AccountKey(id uint64) []byte { return kv.VertexStubKey(1, id) }
 
+// PadKey is the transactional key holding an account's padding: rows seeded
+// beside the balance, and never read or written again, so that the bank's
+// partitions are large enough to need a partition copy that a fault can
+// interrupt. A property of the account's own vertex, so it lives in the
+// account's partition and moves with it on a split.
+func PadKey(id uint64) []byte { return kv.VertexPropKey(1, id, 1) }
+
+// pad is an account's padding: seedPadBytes of bytes that do not compress,
+// the same for every seed of the account.
+func pad(id uint64) []byte {
+	b := make([]byte, seedPadBytes)
+	r := rand.New(rand.NewPCG(id, 0x7061640a))
+	for i := 0; i+8 <= len(b); i += 8 {
+		binary.LittleEndian.PutUint64(b[i:], r.Uint64())
+	}
+	return b
+}
+
 func encodeBalance(v int64) []byte {
 	return binary.BigEndian.AppendUint64(nil, uint64(v))
 }
@@ -51,8 +70,9 @@ func decodeBalance(b []byte) (int64, error) {
 	return int64(binary.BigEndian.Uint64(b)), nil
 }
 
-// Seed gives every account its starting balance, one transaction per
-// account so a failure part-way is visible rather than all-or-nothing.
+// Seed gives every account its starting balance and its padding, one
+// transaction per account so a failure part-way is visible rather than
+// all-or-nothing.
 func Seed(ctx context.Context, c *txn.Coordinator, accounts int, each int64) error {
 	for _, id := range AccountIDs(accounts) {
 		tx, err := c.Begin(ctx)
@@ -60,6 +80,7 @@ func Seed(ctx context.Context, c *txn.Coordinator, accounts int, each int64) err
 			return err
 		}
 		tx.Set(AccountKey(id), encodeBalance(each))
+		tx.Set(PadKey(id), pad(id))
 		if _, err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("chaos: seed account %d: %w", id, err)
 		}

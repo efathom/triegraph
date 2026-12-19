@@ -208,11 +208,8 @@ func TestInstallSnapshotRefreshesTheCatalogHandle(t *testing.T) {
 	if _, err := dc.EnsureProp("local"); err != nil {
 		t.Fatal(err)
 	}
-	idx, data, err := src.GenerateSnapshot(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := dst.InstallSnapshot(1, idx, data); err != nil {
+	idx, desc := copyInto(t, src, dst, 1)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
 		t.Fatal(err)
 	}
 	if got := dc.PropName(1); got != "fromSource" {

@@ -119,6 +119,15 @@ type Supervisor struct {
 	env func(id uint64) []string
 }
 
+// storageKnobs are environment variables every spawned node is given, and
+// storageTags build tags every daemon is built with. A chaos build sets
+// both (copies_chaos.go), so that its nodes send partition copies under
+// faults; a build for the Bolt gate leaves them empty.
+var (
+	storageKnobs []string
+	storageTags  []string
+)
+
 // Exit is a process that ended without the harness killing it.
 type Exit struct {
 	ID  uint64
@@ -211,6 +220,7 @@ func Start(t *testing.T, n int) *Supervisor {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return s
 }
 
@@ -310,8 +320,11 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	}
 	cmd := exec.Command(s.bin, args...)
 	cmd.Stdout, cmd.Stderr = logf, logf
-	if s.env != nil {
-		cmd.Env = append(os.Environ(), s.env(id)...)
+	if s.env != nil || len(storageKnobs) > 0 {
+		cmd.Env = append(os.Environ(), storageKnobs...)
+		if s.env != nil {
+			cmd.Env = append(cmd.Env, s.env(id)...)
+		}
 	}
 	// Its own process group, so a kill reaches this node and nothing else.
 	//
@@ -735,6 +748,7 @@ func StartPDFor(t *testing.T, n, stores int) *Supervisor {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return s
 }
 
@@ -906,4 +920,58 @@ func (s *Supervisor) DumpGoroutines(t *testing.T) {
 		}
 		t.Logf("node %d: goroutine dump (%d bytes):\n%s", id, len(b), b)
 	}
+}
+
+// keepLogsOnFailure copies every node's log out of t.TempDir, which is
+// deleted when the test ends, if the test failed and CHAOS_ARTIFACTS names
+// a directory: $CHAOS_ARTIFACTS/<test>/<role>-<id>.log. A failed chaos run
+// is otherwise diagnosed from the test output alone, and the daemons' own
+// logs are where the cause is. CHAOS_KEEP_LOGS=always keeps them from a
+// passing run too, to compare against a failing one.
+func (s *Supervisor) keepLogsOnFailure(t *testing.T) {
+	root := os.Getenv("CHAOS_ARTIFACTS")
+	if root == "" {
+		return
+	}
+	// Registered after StopAll, so it runs before it: the copies are taken
+	// while the processes may still be writing, which loses at most a few
+	// final lines and keeps a hung shutdown from losing them all.
+	t.Cleanup(func() {
+		if !t.Failed() && os.Getenv("CHAOS_KEEP_LOGS") != "always" {
+			return
+		}
+		dir := filepath.Join(root, strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Logf("chaos: keep logs: %v", err)
+			return
+		}
+		role := "node"
+		if s.role == "pd" {
+			role = "pd"
+		}
+		for _, id := range s.ids {
+			b, err := os.ReadFile(s.logPath(id))
+			if err != nil {
+				t.Logf("chaos: keep the log of %s %d: %v", role, id, err)
+				continue
+			}
+			out := filepath.Join(dir, fmt.Sprintf("%s-%d.log", role, id))
+			if err := os.WriteFile(out, b, 0o644); err != nil {
+				t.Logf("chaos: keep the log of %s %d: %v", role, id, err)
+			}
+		}
+		t.Logf("chaos: %s logs kept in %s", role, dir)
+		// CHAOS_KEEP_DATA=1 keeps each node's data directory as well, for a
+		// divergence whose cause is in how the store holds a key rather than
+		// in what the logs say was applied.
+		if role == "node" && os.Getenv("CHAOS_KEEP_DATA") != "" {
+			for _, id := range s.ids {
+				out := filepath.Join(dir, fmt.Sprintf("data-%d", id))
+				if b, err := exec.Command("cp", "-R", s.DataDir(id), out).CombinedOutput(); err != nil {
+					t.Logf("chaos: keep the data of node %d: %v: %s", id, err, b)
+				}
+			}
+			t.Logf("chaos: node data kept in %s", dir)
+		}
+	})
 }

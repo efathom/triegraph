@@ -123,3 +123,38 @@ func TestACommitSyncsTheLogsThatWereSealed(t *testing.T) {
 		})
 	}
 }
+
+// A sync that arrives once the store is closed -- a background pass that
+// outlived its node -- is refused with an error, not a nil dereference
+// inside Badger.
+func TestSyncAfterCloseIsAnError(t *testing.T) {
+	st, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sync(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Sync after Close = %v, want ErrClosed", err)
+	}
+}
+
+// The other calls a background pass makes -- dropping a retired
+// partition's rows, collecting the value log -- are refused on a closed
+// store too.
+func TestDropAndValueLogGCAfterCloseAreErrors(t *testing.T) {
+	st, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DropPrefix(PartitionPrefix(1)); !errors.Is(err, ErrClosed) {
+		t.Errorf("DropPrefix after Close = %v, want ErrClosed", err)
+	}
+	if err := st.RunValueLogGC(); !errors.Is(err, ErrClosed) {
+		t.Errorf("RunValueLogGC after Close = %v, want ErrClosed", err)
+	}
+}

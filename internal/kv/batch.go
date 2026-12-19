@@ -1,13 +1,14 @@
 package kv
 
 import (
-	"errors"
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
-	"time"
 
 	badger "github.com/dgraph-io/badger/v4"
+
+	"triegraph/internal/blockedwrite"
 )
 
 // MaxBlockedWriteWait bounds how long a write waits out a DropPrefix.
@@ -27,25 +28,12 @@ import (
 // stop a group on an unmarked error it became the other extreme: partition 2
 // STOPPED and will not recover, mid-run, because an unrelated partition was
 // being merged.
-const MaxBlockedWriteWait = 30 * time.Second
+const MaxBlockedWriteWait = blockedwrite.MaxWait
 
-// retryWhileBlocked runs fn until it stops reporting blocked writes.
-//
-// fn is re-invoked whole rather than retried in place: a Badger WriteBatch is
-// consumed by Flush, so a retry needs a fresh one.
+// retryWhileBlocked runs fn until it stops reporting blocked writes; see
+// blockedwrite.Retry, which the Raft log store shares.
 func retryWhileBlocked(fn func() error) error {
-	const step = 5 * time.Millisecond
-	deadline := time.Now().Add(MaxBlockedWriteWait)
-	for {
-		err := fn()
-		if !errors.Is(err, badger.ErrBlockedWrites) {
-			return err
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("kv: writes stayed blocked for %s: %w", MaxBlockedWriteWait, err)
-		}
-		time.Sleep(step)
-	}
+	return blockedwrite.Retry(fn)
 }
 
 // Op is one replicated key/value effect.
@@ -196,6 +184,15 @@ func (s *Store) ApplyVersionedOps(ops []Op) error {
 	if len(ops) == 0 {
 		return nil
 	}
+	// Oldest version first. The write batch commits in pieces when it is
+	// large, and the store may flush and compact between two of them. A
+	// key's newer version, a tombstone above all, written in an earlier
+	// piece than an older one can be compacted down and dropped alone once
+	// it is below the discard point; the older version, written after it,
+	// is then the key's value again. Written oldest first, no version is
+	// ever written after one that supersedes it.
+	ops = slices.Clone(ops)
+	slices.SortStableFunc(ops, func(a, b Op) int { return cmp.Compare(a.Version, b.Version) })
 	return retryWhileBlocked(func() error {
 		return s.write(func() error {
 			wb := s.db.NewManagedWriteBatch()
@@ -236,6 +233,11 @@ func (s *Store) ApplyVersionedOps(ops []Op) error {
 func (s *Store) DropPrefix(prefix []byte) error {
 	// Exclusive: no commit may be in flight when Badger stops the write
 	// goroutine. See Store.dropMu.
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
 	s.dropMu.Lock()
 	defer s.dropMu.Unlock()
 	return s.db.DropPrefix(prefix)

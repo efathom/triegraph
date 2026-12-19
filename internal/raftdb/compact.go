@@ -93,6 +93,14 @@ type GCConfig struct {
 	//
 	// Nil means no floor is known and only KeepEntries applies.
 	AppliedFloor func(group uint64) uint64
+	// SyncData makes the data store durable. It runs once per pass, AFTER
+	// every group's AppliedFloor has been read and before any log is
+	// truncated: the data store runs without fsync, so a floor is only a
+	// floor on what a crash keeps once a sync that began after the read has
+	// returned. Syncing first would not do, as writes applied after the
+	// sync are counted by a later read yet were never synced. An error skips
+	// the pass. Nil skips the sync.
+	SyncData func() error
 }
 
 func (c GCConfig) withDefaults() GCConfig {
@@ -106,8 +114,8 @@ func (c GCConfig) withDefaults() GCConfig {
 }
 
 // RunGC truncates every group's log on a timer -- to KeepEntries below its
-// applied index, and never past its newest snapshot -- until
-// stop closes. Run one per node.
+// applied index, and never past its pin -- until stop closes. Run one per
+// node.
 func (d *DB) RunGC(stop <-chan struct{}, cfg GCConfig) {
 	cfg = cfg.withDefaults()
 	t := time.NewTicker(cfg.Interval)
@@ -139,7 +147,16 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 	}
 	d.mu.Unlock()
 
-	var firstErr error
+	// Read every group's applied index and floor first, then sync once, then
+	// truncate to what was read. The data store runs without fsync and its
+	// applied index moves while we work, so a floor read after the sync could
+	// count writes the sync never saw. A floor read before it is durable once
+	// the sync returns.
+	type pending struct {
+		s      *Storage
+		target uint64
+	}
+	var work []pending
 	for _, s := range groups {
 		applied := s.Applied()
 		if applied <= cfg.KeepEntries {
@@ -152,16 +169,21 @@ func (d *DB) gcOnce(cfg GCConfig) error {
 				target = floor
 			}
 		}
-		// Nor past the newest snapshot: a follower behind the truncation
-		// can be caught up by nothing else. raftx takes one every
-		// GroupConfig.SnapshotEntries applied, which bounds the log --
-		// unless the group cannot take one that can be sent, and says so.
-		// Then it stops at what the leader's active followers still need.
-		if pin, ok := s.uncoveredLimit(); ok {
-			target = min(target, pin)
-		} else {
-			target = min(target, s.SnapshotIndex())
+		work = append(work, pending{s, target})
+	}
+	if cfg.SyncData != nil {
+		if err := cfg.SyncData(); err != nil {
+			return err
 		}
+	}
+
+	var firstErr error
+	for _, w := range work {
+		s, target := w.s, w.target
+		// Nor past what the leader's slowest active follower, or a copy in
+		// flight, still needs. Not held at the newest snapshot: a follower
+		// behind the truncation is sent a copy built for it.
+		target = min(target, s.pinned())
 		first, _ := s.FirstIndex()
 		if target < first {
 			continue

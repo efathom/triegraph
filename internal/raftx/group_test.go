@@ -2,6 +2,8 @@ package raftx
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,6 +11,8 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+
+	"triegraph/internal/testkit"
 )
 
 // recordingTransport captures outbound messages.
@@ -76,16 +80,52 @@ func startSingleNode(t *testing.T, apply ApplyFunc, tr Transport) *Group {
 	return g
 }
 
+// waitFor polls cond until it holds, failing the test after a scaled 20s:
+// a trio applying 20000 entries under -race on a 2-core runner needs more
+// than the 5s this once allowed.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
+	testkit.WaitFor(t, 20*time.Second, cond, "%s", what)
+}
+
+// leadership is who a group's member saw leading, and in which term.
+type leadership struct{ lead, term uint64 }
+
+// leadershipOf is what g sees now.
+func leadershipOf(t *testing.T, g *Group) leadership {
+	t.Helper()
+	lead, term, err := g.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leadership{lead, term}
+}
+
+// heldOn reports whether g still sees the same leader in the same term.
+func (l leadership) heldOn(g *Group) bool {
+	lead, term, err := g.Status()
+	return err == nil && lead == l.lead && term == l.term
+}
+
+// untilLeadershipHolds runs scenario as a subtest, again if it reports that
+// leadership moved while it ran, up to three times. A test of what one
+// leader does (its pins, its builds, its forwarding) cannot judge a run in
+// which another took over: such a run is inconclusive, neither a pass nor
+// a failure. Three moves in a row fail the test.
+func untilLeadershipHolds(t *testing.T, scenario func(t *testing.T) (moved bool)) {
+	t.Helper()
+	for attempt := 1; attempt <= 3; attempt++ {
+		moved := false
+		ok := t.Run(fmt.Sprintf("attempt%d", attempt), func(t *testing.T) {
+			if moved = scenario(t); moved {
+				t.Skip("leadership moved during the run: inconclusive")
+			}
+		})
+		if !ok || !moved {
 			return
 		}
-		time.Sleep(time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s", what)
+	t.Fatal("leadership moved in each of three runs")
 }
 
 // B3: raft.RawNode is not goroutine-safe — raft.Node is. Propose, Step,
@@ -185,15 +225,17 @@ func TestProposalAppliesWithoutWaitingForATick(t *testing.T) {
 	defer g.Stop()
 	waitFor(t, "leader elected", func() bool { return g.LeaderID() == 1 })
 
-	// Now slow the ticker right down; the proposal must not wait for it.
-	g.SetTickInterval(2 * time.Second)
+	// Now slow the ticker right down; the proposal must not wait for it. A
+	// tick a minute apart is far beyond any bound a slow runner needs, so a
+	// proposal drained only on a tick fails however the bound is scaled.
+	g.SetTickInterval(time.Minute)
 	start := time.Now()
 	if err := g.Propose([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "proposal applied", func() bool { return log.count() >= 1 })
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("proposal took %v; Ready is only being drained on a tick", elapsed)
+	if elapsed, limit := time.Since(start), testkit.Scale(time.Second); elapsed > limit {
+		t.Errorf("proposal took %v, over %v; Ready is only being drained on a tick", elapsed, limit)
 	}
 }
 
@@ -340,6 +382,24 @@ func TestProposalsApplyInOrder(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		if len(log.data[i]) != 1 || log.data[i][0] != byte(i) {
 			t.Fatalf("entry %d = %v", i, log.data[i])
+		}
+	}
+}
+
+// A request the loop ran is answered with fn's own result, even when the
+// loop stopped right after it -- stopped by what fn did, as a Step of a
+// snapshot the state machine refuses stops it. Both are ready by the time
+// the caller looks; told "stopped", a caller whose Step went in would take
+// its own message for the failure (found as a cluster test failing at the
+// Step of the snapshot it meant the group to refuse).
+func TestARequestRunBeforeTheLoopStoppedReturnsItsOwnResult(t *testing.T) {
+	g := &Group{done: make(chan struct{}), failErr: errors.New("refused")}
+	close(g.done)
+	for i := 0; i < 200; i++ {
+		reply := make(chan error, 1)
+		reply <- nil
+		if err := g.awaitReply(context.Background(), reply); err != nil {
+			t.Fatalf("attempt %d: a request that ran returned %v", i, err)
 		}
 	}
 }

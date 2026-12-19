@@ -97,6 +97,7 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 		s.spawn(t, id)
 	}
 	t.Cleanup(s.StopAll)
+	s.keepLogsOnFailure(t)
 	return c
 }
 

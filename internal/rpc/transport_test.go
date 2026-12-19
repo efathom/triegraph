@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -410,21 +409,6 @@ func TestADroppedSnapshotIsReportedToItsGroup(t *testing.T) {
 	})
 }
 
-
-// refusingRouter refuses every message for one group, as a node does for a
-// group it does not host or is stopping.
-type refusingRouter struct {
-	recordingRouter
-	refuse uint64
-}
-
-func (r *refusingRouter) Deliver(group uint64, m *raftpb.Message) error {
-	if group == r.refuse {
-		return errors.New("group not hosted")
-	}
-	return r.recordingRouter.Deliver(group, m)
-}
-
 // liveTransport is a transport from node 1 to a real server for node 2.
 func liveTransport(t *testing.T, router Router) *Transport {
 	t.Helper()
@@ -469,36 +453,9 @@ func TestASentSnapshotIsReportedSent(t *testing.T) {
 	}
 }
 
-// A snapshot the receiving node refused (its Deliver failed: the group is
-// not hosted there, or is stopping) is reported as a snapshot failure once
-// the batch's ack says so, so raft sends another rather than waiting.
-func TestASnapshotTheReceiverRefusedIsReportedFailed(t *testing.T) {
-	router := &refusingRouter{refuse: 5}
-	tr := liveTransport(t, router)
-	g, rep := tr.ForGroup(5), &recordingReporter{}
-	g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
-	other, orep := tr.ForGroup(6), &recordingReporter{}
-	other.(interface{ SetReporter(raftx.Reporter) }).SetReporter(orep)
-	g.Send([]*raftpb.Message{snapMsg(2)})
-	other.Send([]*raftpb.Message{snapMsg(2)})
-	deadline := time.Now().Add(10 * time.Second)
-	for rep.snapshotsFailed(2) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("a snapshot the receiver refused was never reported failed")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	waitFor := time.Now().Add(10 * time.Second)
-	for router.count() == 0 && time.Now().Before(waitFor) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if orep.snapshotsFailed(2) != 0 {
-		t.Errorf("group 6's snapshot was delivered but reported failed: %v", orep.snapFailed)
-	}
-}
-
-// A snapshot as large as one may be reaches the peer when other messages
-// were queued beside it: it is sent in a frame of its own.
+// A snapshot carried in line, nearly as large as a frame, reaches the peer
+// when other messages were queued beside it: it is sent in a frame of its
+// own.
 func TestASnapshotAtTheLimitIsSentAlone(t *testing.T) {
 	router := &recordingRouter{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -525,7 +482,8 @@ func TestASnapshotAtTheLimitIsSentAlone(t *testing.T) {
 		return m
 	}
 	snap := snapMsg(2)
-	snap.Snapshot = &raftpb.Snapshot{Data: make([]byte, MaxSnapshotBytes)}
+	// Nearly the frame cap, with room for the message's envelope.
+	snap.Snapshot = &raftpb.Snapshot{Data: make([]byte, MaxMessageBytes-64<<10)}
 	g.Send([]*raftpb.Message{big(), big(), snap, big(), big()})
 	tr.paused.Store(false)
 

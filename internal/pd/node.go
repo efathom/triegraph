@@ -186,6 +186,9 @@ func Open(cfg Config) (*Node, error) {
 	n.gsrv = grpc.NewServer(rpc.ServerOptions()...)
 	rpc.RegisterPdServer(n.gsrv, NewServer(n))
 	rpc.RegisterRaftTransportServer(n.gsrv, rpc.NewServer(n))
+	// No copy files yet: a node refuses an incoming copy until it has
+	// somewhere to stage one.
+	rpc.RegisterSnapshotTransferServer(n.gsrv, rpc.NewSnapshotServer(n, nil, 0))
 	go func() { _ = n.gsrv.Serve(n.lis) }()
 	return n, nil
 }

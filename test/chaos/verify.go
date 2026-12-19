@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -370,4 +371,127 @@ func DumpKey(dir string, pid uint32, key []byte, max int) (KeyState, error) {
 		return nil
 	})
 	return st, err
+}
+
+// DiffReplicas lists how two replicas' copies of partition pid differ: each
+// key one holds and the other does not, or holds at a different value, with
+// every version each holds of it (a managed store's history, tombstones
+// included). At most max keys are listed.
+//
+// The digest says only that two replicas differ, and the stores are deleted
+// when the run ends; the key that differs, and its history on each side, is
+// what says which code wrote it.
+func DiffReplicas(dirA, dirB string, pid uint32, max int) ([]string, error) {
+	a, err := partitionVersions(dirA, pid)
+	if err != nil {
+		return nil, err
+	}
+	b, err := partitionVersions(dirB, pid)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for k := range a {
+		keys[k] = true
+	}
+	for k := range b {
+		keys[k] = true
+	}
+	sorted := make([]string, 0, len(keys))
+	for k := range keys {
+		sorted = append(sorted, k)
+	}
+	sort.Strings(sorted)
+	// Keys whose current value differs come first: they are the divergence.
+	// Keys that differ only in older versions follow, and are often only
+	// each store's own garbage collection having reached further.
+	current := func(vs []string) string {
+		if len(vs) == 0 || strings.HasSuffix(vs[0], "=DEL") {
+			return ""
+		}
+		_, v, _ := strings.Cut(vs[0], "=")
+		return v
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		di := current(a[sorted[i]]) != current(b[sorted[i]])
+		dj := current(a[sorted[j]]) != current(b[sorted[j]])
+		return di && !dj
+	})
+	var out []string
+	for _, k := range sorted {
+		va, vb := a[k], b[k]
+		if slices.Equal(va, vb) {
+			continue
+		}
+		if len(out) == max {
+			out = append(out, "... more keys differ")
+			break
+		}
+		out = append(out, fmt.Sprintf("key %x (tag %d)\n      A: %s\n      B: %s",
+			k, []byte(k)[min(kv.PIDLen, len(k)-1)], strings.Join(va, " "), strings.Join(vb, " ")))
+	}
+	return out, nil
+}
+
+// partitionVersions reads every version of every key of pid but the apply
+// state, as "v<version>=<value>" or "v<version>=DEL", newest first.
+func partitionVersions(dir string, pid uint32) (map[string][]string, error) {
+	s, err := openStore(dir)
+	if err != nil {
+		return nil, fmt.Errorf("chaos: reopen %s: %w", dir, err)
+	}
+	defer func() { _ = s.Close() }()
+	out := map[string][]string{}
+	err = s.ScanVersions(kv.PartitionPrefix(pid), func(op kv.Op) error {
+		if isApplyState(op.Key) {
+			return nil
+		}
+		v := fmt.Sprintf("v%d=%x", op.Version, op.Val)
+		if op.Delete {
+			v = fmt.Sprintf("v%d=DEL", op.Version)
+		}
+		out[string(op.Key)] = append(out[string(op.Key)], v)
+		return nil
+	})
+	return out, err
+}
+
+// ExplainDivergence logs, for every partition where replicas at the same
+// applied index differ, how the first two of them differ key by key.
+func ExplainDivergence(t interface{ Logf(string, ...any) }, dirs map[uint64]string, all map[uint64]map[uint32]Digest) {
+	byPID := map[uint32]map[uint64][]uint64{} // pid -> applied -> nodes
+	for node, ds := range all {
+		for pid, d := range ds {
+			if byPID[pid] == nil {
+				byPID[pid] = map[uint64][]uint64{}
+			}
+			byPID[pid][d.Applied] = append(byPID[pid][d.Applied], node)
+		}
+	}
+	for pid, byIdx := range byPID {
+		for idx, nodes := range byIdx {
+			sort.Slice(nodes, func(i, j int) bool { return nodes[i] < nodes[j] })
+			for _, n := range nodes[1:] {
+				if all[n][pid].Sum == all[nodes[0]][pid].Sum {
+					continue
+				}
+				lines, err := DiffReplicas(dirs[nodes[0]], dirs[n], pid, 20)
+				if err != nil {
+					t.Logf("partition %d: diff node %d against node %d: %v", pid, nodes[0], n, err)
+					continue
+				}
+				t.Logf("partition %d at applied %d: node %d (A) against node %d (B):\n    %s",
+					pid, idx, nodes[0], n, strings.Join(lines, "\n    "))
+			}
+		}
+	}
+}
+
+// dataDirs is every node's data directory.
+func dataDirs(s *Supervisor) map[uint64]string {
+	out := map[uint64]string{}
+	for _, id := range s.AllIDs() {
+		out[id] = s.DataDir(id)
+	}
+	return out
 }

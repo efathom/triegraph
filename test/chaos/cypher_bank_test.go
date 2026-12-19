@@ -5,6 +5,7 @@ package chaos
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -142,6 +143,9 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	d.WaitReady(t)
 	d.WaitServing(t, 2*time.Minute)
 	time.Sleep(15 * time.Second)
+	// Counted once the cluster has settled: a node the nemesis restarted
+	// near the end may be caught up by a copy only now.
+	requireCopies(t, d.Supervisor)
 	if exits := d.Exits(); len(exits) > 0 {
 		for _, e := range exits {
 			t.Error(e.String())
@@ -242,6 +246,7 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 	}
 	if err := CompareReplicasByPartition(all); err != nil {
 		t.Errorf("%v", err)
+		ExplainDivergence(t, dataDirs(d.Supervisor), all)
 		dumpEvents(t, events)
 	}
 }
@@ -543,8 +548,11 @@ func seedCypherBank(t *testing.T, d *Daemons, drivers map[uint64]neo4j.DriverWit
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			sess := drivers[node].NewSession(ctx, neo4j.SessionConfig{})
 			_, err := sess.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
-				res, err := tx.Run(ctx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b",
-					map[string]any{"id": int64(i), "b": StartingBalance})
+				// The padding is a property no query reads: it makes each
+				// bank partition large enough to need a partition copy
+				// that a fault can interrupt (seedPadBytes).
+				res, err := tx.Run(ctx, "MERGE (a:Account {id: $id}) ON CREATE SET a.balance = $b, a.pad = $pad",
+					map[string]any{"id": int64(i), "b": StartingBalance, "pad": padString(uint64(i))})
 				if err != nil {
 					return nil, err
 				}
@@ -572,6 +580,10 @@ func seedCypherBank(t *testing.T, d *Daemons, drivers map[uint64]neo4j.DriverWit
 	}
 	t.Logf("seeded %d accounts of %d", accounts, StartingBalance)
 }
+
+// padString is an account's padding as a Cypher string: its pad bytes as
+// hex, half as many bytes so the property is seedPadBytes long.
+func padString(id uint64) string { return hex.EncodeToString(pad(id)[:seedPadBytes/2]) }
 
 // cypherBalances reads every account in ONE read transaction — one
 // snapshot — trying each live node in turn until one answers. An account

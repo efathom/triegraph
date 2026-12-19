@@ -14,7 +14,7 @@ import (
 )
 
 // A snapshot's rows do not fit one Badger commit, so a kill can land
-// between any two of them. The dump carries the sender's applied state as
+// between any two of them. The copy carries the sender's applied state as
 // one row among the rest, so a torn install could read as a complete one.
 
 var errKilled = errors.New("killed during the install")
@@ -67,13 +67,12 @@ func persistSnapshot(t *testing.T, dir string, group, index uint64, data []byte)
 	}
 }
 
+// An old-format record's install, killed part way, is redone from the
+// record at the next start: the record is emptied only once it has landed.
 func TestATornSnapshotInstallIsRedoneAtTheNextStart(t *testing.T) {
 	src := openManagedNode(t)
 	seedVertices(t, src, 1, 1, 2, 3, 4, 5, 6)
-	idx, data, err := src.GenerateSnapshot(1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	idx, data := legacyDump(t, src, 1)
 	want := dumpPartition(t, src, 1)
 
 	cfg := Config{
@@ -119,23 +118,18 @@ func TestATornInstallDoesNotLoseASplitsChild(t *testing.T) {
 	if err := n.Split(directCtx(t), 1, 2, 50); err != nil {
 		t.Fatal(err)
 	}
-	idx, data, err := n.GenerateSnapshot(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if idx == 0 {
+	if n.appliedIndex(2) == 0 {
 		// The child has applied nothing of its own yet; a write gives its
-		// snapshot an index.
+		// copy an index.
 		waitFor(t, "the child to lead", func() bool { return n.LeaderID(2) != 0 })
 		f := counterFrom(max(rawNewestTS(t, n, 1), rawNewestTS(t, n, 2)))
 		n.tsFn.Store(&f)
 		seedVertices(t, n, 2, 70)
-		if idx, data, err = n.GenerateSnapshot(2); err != nil || idx == 0 {
-			t.Fatalf("GenerateSnapshot = %d, %v", idx, err)
-		}
 	}
+	idx, desc := buildCopy(t, n, 2, 0)
+	stageCopy(t, n.snaps, n.snaps, desc)
 	revive := killInstalls(t, isStub)
-	if err := n.InstallSnapshot(2, idx, data); !errors.Is(err, errKilled) {
+	if err := n.InstallSnapshot(2, idx, desc); !errors.Is(err, errKilled) {
 		t.Fatalf("InstallSnapshot = %v, want the kill", err)
 	}
 	_ = n.Close()
@@ -159,13 +153,9 @@ func TestAnInstalledSnapshotBringsItsLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedVertices(t, src, 1, 11) // L moves past the lock
-	idx, data, err := src.GenerateSnapshot(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	dst := openManagedNode(t)
-	if err := dst.InstallSnapshot(1, idx, data); err != nil {
+	idx, desc := copyInto(t, src, dst, 1)
+	if err := dst.InstallSnapshot(1, idx, desc); err != nil {
 		t.Fatal(err)
 	}
 	held := dst.HeldLocks(1)

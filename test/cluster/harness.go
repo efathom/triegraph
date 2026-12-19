@@ -5,18 +5,25 @@ package clustertest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
+	"triegraph/internal/raftdb"
 	"triegraph/internal/rpc"
 	"triegraph/internal/server"
+	"triegraph/internal/snapfile"
+	"triegraph/internal/testkit"
 	"triegraph/internal/txn"
 )
 
@@ -30,6 +37,10 @@ type Cluster struct {
 	// member takes its catalog ids from PD and refuses new names until it
 	// links, so a node opened without the link cannot register a schema.
 	pd *PDCluster
+	// copiesBefore holds each node's copy counts from its earlier runs:
+	// a node counts in memory, from zero at each start, so the harness
+	// keeps what a node had counted when it closes. See CopyStats.
+	copiesBefore map[uint64]cluster.CopyStats
 }
 
 // Option customises a cluster before its nodes open.
@@ -61,10 +72,60 @@ type startOptions struct {
 	// snapshotEntries and gcInterval: see WithProductionSnapshots and
 	// WithGCInterval.
 	snapshotEntries uint64
-	maxSnapshot     int
 	gcInterval      time.Duration
 	// ringBytes overrides a node's delta ring size. See WithDeltaRingBytes.
 	ringBytes map[uint64]int
+	// chunkBytes and batchBytes override snapfile's copy sizes, and
+	// snapshotBytesPerSec caps every node's copy bandwidth. See
+	// WithSnapshotSizes and WithSnapshotBytesPerSec.
+	chunkBytes, batchBytes int
+	snapshotBytesPerSec    int64
+	// spare is how many extra stores to bring up holding an empty replica
+	// of every partition that no configuration names. See WithSpareNode.
+	spare int
+	// dataStore and raftStore size every node's stores. See
+	// WithDataStore.
+	dataStore *kv.Options
+	raftStore *raftdb.Sizes
+}
+
+// WithSnapshotSizes makes partition copies small-grained: chunk is the size
+// of one piece on the wire (snapfile.ChunkBytes) and batch the size a copy's
+// batches aim at (snapfile.BatchBytes). A partition of a few tens of MiB then
+// spans hundreds of chunks and batches, so a test can stop a transfer or an
+// install part way. The sizes are package variables, so they hold for every
+// node in the process, and are restored when the test ends.
+func WithSnapshotSizes(chunk, batch int) Option {
+	return func(o *startOptions) { o.chunkBytes, o.batchBytes = chunk, batch }
+}
+
+// WithSnapshotBytesPerSec caps each node's copy bandwidth
+// (cluster.Config.SnapshotBytesPerSec), so a transfer lasts long enough for
+// a test to act on it part way.
+func WithSnapshotBytesPerSec(n int64) Option {
+	return func(o *startOptions) { o.snapshotBytesPerSec = n }
+}
+
+// WithSpareNode adds one store that hosts an empty replica of every
+// partition and is in no partition's configuration: the shape a store
+// takes when an operator moves a replica onto it. A node starts a group
+// only for a partition its configuration lists, so a store hosting nothing
+// (WithNonHostingNode) cannot take a replica; this one is listed as a
+// learner in its own configuration, which starts the group with no peers,
+// and the harness never adds it, so raft knows nothing of it until a
+// configuration change names it.
+func WithSpareNode() Option {
+	return func(o *startOptions) { o.spare = 1 }
+}
+
+// WithDataStore sizes every node's stores' memory -- block caches,
+// memtables, compactors -- instead of the production defaults: the data
+// store by data (cluster.Config.DataStore) and the raft log's by raft
+// (cluster.Config.RaftStore). Every node of the harness shares one process,
+// so a test that measures memory shrinks the caches that would otherwise
+// fill to gigabytes and hide what it measures.
+func WithDataStore(data kv.Options, raft raftdb.Sizes) Option {
+	return func(so *startOptions) { so.dataStore, so.raftStore = &data, &raft }
 }
 
 // WithRanges gives the partitions explicit vid ranges instead of
@@ -137,16 +198,13 @@ func WithDonorRetention(d time.Duration) Option {
 	return func(o *startOptions) { o.donorRetention = d }
 }
 
-// WithProductionSnapshots takes raft snapshots as often as production does,
-// instead of every 64 entries: a test of what the log keeps must not have
-// a snapshot covering it at every turn.
+// WithProductionSnapshots keeps and truncates the raft log as production
+// does -- 1024 entries kept, a lagging follower held for 5 minutes --
+// instead of keeping 8 entries and holding for none, which sends a
+// follower a copy as soon as it falls a little behind: a test of what the
+// log keeps must not have a copy covering it at every turn.
 func WithProductionSnapshots() Option {
 	return func(o *startOptions) { o.snapshotEntries = 0 }
-}
-
-// WithMaxSnapshotBytes caps snapshots (cluster.Config.MaxSnapshotBytes).
-func WithMaxSnapshotBytes(n int) Option {
-	return func(o *startOptions) { o.maxSnapshot = n }
 }
 
 // WithGCInterval sets how often the Raft log is truncated
@@ -187,6 +245,16 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	if o.ranges != nil && len(o.ranges) != parts {
 		t.Fatalf("Start(%d, %d): %d ranges given", nodes, parts, len(o.ranges))
 	}
+	if o.chunkBytes != 0 || o.batchBytes != 0 {
+		chunk, batch := snapfile.ChunkBytes, snapfile.BatchBytes
+		t.Cleanup(func() { snapfile.ChunkBytes, snapfile.BatchBytes = chunk, batch })
+		if o.chunkBytes != 0 {
+			snapfile.ChunkBytes = o.chunkBytes
+		}
+		if o.batchBytes != 0 {
+			snapfile.BatchBytes = o.batchBytes
+		}
+	}
 
 	// Every node's Peers map must be complete before ANY node starts, so
 	// the addresses are reserved up front — and the sockets are held open
@@ -212,6 +280,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		observerIDs = append(observerIDs, id)
 		peers[id], lis[id] = reservePort(t)
 	}
+	spareIDs := make([]uint64, 0, o.spare)
+	for i := nodes + o.learners + o.nonHosting + 1; i <= nodes+o.learners+o.nonHosting+o.spare; i++ {
+		id := uint64(i)
+		spareIDs = append(spareIDs, id)
+		peers[id], lis[id] = reservePort(t)
+	}
 	pmap := map[uint32]cluster.Partition{}
 	pids := make([]uint32, 0, parts)
 	for p := 1; p <= parts; p++ {
@@ -228,7 +302,8 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		nodes: map[uint64]*cluster.Node{},
 		parts: pids,
 	}
-	for _, id := range append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...) {
+	all := append(append(append([]uint64(nil), ids...), learnerIDs...), observerIDs...)
+	for _, id := range append(all, spareIDs...) {
 		partitions := pmap
 		if o.placement != nil {
 			partitions = map[uint32]cluster.Partition{}
@@ -241,6 +316,12 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		for _, obs := range observerIDs {
 			if id == obs {
 				partitions = map[uint32]cluster.Partition{}
+			}
+		}
+		if slices.Contains(spareIDs, id) {
+			partitions = map[uint32]cluster.Partition{}
+			for pid, part := range pmap {
+				partitions[pid] = cluster.Partition{Voters: part.Voters, Learners: []uint64{id}}
 			}
 		}
 		c.cfgs[id] = cluster.Config{
@@ -262,11 +343,26 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			// leader resign, and the resulting election churn can stop
 			// progress entirely. That is what failed PR #5's CI — a test
 			// that kills a FOLLOWER saw the leader step down anyway.
-			TickMS:           100,
-			SnapshotEntries:  o.snapshotEntries,
-			MaxSnapshotBytes: o.maxSnapshot,
-			GCInterval:       o.gcInterval,
-			ManagedStore:     cluster.StoreMode(o.managed),
+			TickMS:              100,
+			GCInterval:          o.gcInterval,
+			ManagedStore:        cluster.StoreMode(o.managed),
+			SnapshotBytesPerSec: o.snapshotBytesPerSec,
+			DataStore:           o.dataStore,
+			RaftStore:           o.raftStore,
+		}
+		if o.snapshotEntries != 0 {
+			// Copies as often as the old periodic snapshots: a log kept
+			// to an eighth of snapshotEntries, truncated every 50 ms, and
+			// a follower that stops answering held for one second, not
+			// five minutes, so a test sees it caught up by a copy in
+			// seconds.
+			cfg := c.cfgs[id]
+			cfg.LogKeepEntries = o.snapshotEntries / 8
+			if o.gcInterval == 0 {
+				cfg.LogGCInterval = 50 * time.Millisecond
+			}
+			cfg.HoldLaggingFor = time.Second
+			c.cfgs[id] = cfg
 		}
 		if o.services != nil {
 			cfg := c.cfgs[id]
@@ -306,17 +402,13 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		if o.ranges != nil {
 			r = o.ranges[i]
 		}
-		leader := c.Leader(pid)
-		if leader == nil {
-			c.WaitForLeader(t, pid)
-			leader = c.Leader(pid)
-		}
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := leader.SetRange(sctx, pid, r); err != nil {
-			cancel()
+		if err := c.OnLeader(t, pid, func(leader *cluster.Node) error {
+			sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return leader.SetRange(sctx, pid, r)
+		}); err != nil {
 			t.Fatalf("set range for partition %d: %v", pid, err)
 		}
-		cancel()
 		Eventually(t, fmt.Sprintf("partition %d's range to replicate", pid), func() bool {
 			for _, n := range c.Nodes() {
 				if !slices.Contains(n.Partitions(), pid) {
@@ -332,11 +424,44 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 
 	// Coordinator-only nodes last: they host nothing, so the range
-	// replication above must not wait on them.
-	for _, id := range observerIDs {
+	// replication above must not wait on them. Spare nodes too: their
+	// replicas are in no configuration until a test moves one there.
+	for _, id := range append(observerIDs, spareIDs...) {
 		c.open(t, id)
 	}
 	return c
+}
+
+// Configure changes a node's configuration from its next start on: a test
+// kills the node, configures it and restarts it.
+func (c *Cluster) Configure(id uint64, fn func(*cluster.Config)) {
+	cfg := c.cfgs[id]
+	fn(&cfg)
+	c.cfgs[id] = cfg
+}
+
+// CopyBytesHeld is how many bytes of partition copies node id holds in its
+// copy directory as a receiver: partly received copies and staged ones. A
+// test reads it to act when a transfer is part way.
+func (c *Cluster) CopyBytesHeld(t *testing.T, id uint64) int64 {
+	t.Helper()
+	dir := c.cfgs[id].SnapshotDir
+	if dir == "" {
+		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
+	}
+	var held int64
+	for _, ext := range []string{".part", ".staged"} {
+		m, err := filepath.Glob(filepath.Join(dir, "*"+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range m {
+			if st, err := os.Stat(p); err == nil {
+				held += st.Size()
+			}
+		}
+	}
+	return held
 }
 
 // ShardBounds splits the keyspace into `parts` contiguous slices.
@@ -513,7 +638,39 @@ func (c *Cluster) WaitForLeader(t *testing.T, pid uint32) {
 func (c *Cluster) Kill(id uint64) {
 	if n, ok := c.nodes[id]; ok {
 		_ = n.Close()
+		c.keepCopyStats(id, n)
 		delete(c.nodes, id)
+	}
+}
+
+// keepCopyStats adds a closed node's copy counts to those of its earlier
+// runs. Read after the close: a transfer the close cut short is not
+// counted, and nothing counts once the node is closed.
+func (c *Cluster) keepCopyStats(id uint64, n *cluster.Node) {
+	if c.copiesBefore == nil {
+		c.copiesBefore = map[uint64]cluster.CopyStats{}
+	}
+	c.copiesBefore[id] = addCopyStats(c.copiesBefore[id], n.CopyStats())
+}
+
+// CopyStats is node id's copy counts over every run of it in this test,
+// running or not: what each earlier run had counted when it closed, and
+// the running node's own counts. A node's counts are published a moment
+// after the event they count -- an install is counted once its rows are
+// visible, a send once the receiver has the copy -- so a test that has
+// seen a copy's effect waits for its count rather than reading it once.
+func (c *Cluster) CopyStats(id uint64) cluster.CopyStats {
+	s := c.copiesBefore[id]
+	if n, ok := c.nodes[id]; ok {
+		s = addCopyStats(s, n.CopyStats())
+	}
+	return s
+}
+
+func addCopyStats(a, b cluster.CopyStats) cluster.CopyStats {
+	return cluster.CopyStats{
+		Built: a.Built + b.Built, Sent: a.Sent + b.Sent,
+		Resumed: a.Resumed + b.Resumed, Installed: a.Installed + b.Installed,
 	}
 }
 
@@ -529,6 +686,7 @@ func (c *Cluster) Restart(t *testing.T, id uint64) {
 func (c *Cluster) Stop() {
 	for id, n := range c.nodes {
 		_ = n.Close()
+		c.keepCopyStats(id, n)
 		delete(c.nodes, id)
 	}
 }
@@ -568,16 +726,37 @@ func (c *Cluster) AppliedIndex(t *testing.T, id uint64, pid uint32) uint64 {
 
 // Eventually polls cond until it holds or the deadline passes. Elections and
 // replication are asynchronous; a fixed sleep is either flaky or slow.
+//
+// The deadline is a scaled 20s: with the harness's 8-entry log and 1s hold,
+// a follower a loaded runner stalls is caught up by a file copy, not from
+// the log, and that is the wait every catch-up here may include.
 func Eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
+	testkit.WaitFor(t, 20*time.Second, cond, "%s", what)
+}
+
+// OnLeader runs fn on the node leading pid, again on whichever node then
+// leads while no node knows a leader or raft dropped the proposal for want
+// of one: a dropped proposal was never in the log, so running fn again
+// cannot apply it twice. Any other error is fn's and is returned. It gives
+// up after a scaled 30s.
+//
+// Leader reads one node's belief, which can be stale or empty for an
+// election's length; a single write through it then fails or panics.
+func (c *Cluster) OnLeader(t *testing.T, pid uint32, fn func(*cluster.Node) error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(30*time.Second))
+	defer cancel()
+	errNoLeader := errors.New("no node knows a leader")
+	return testkit.Retry(ctx, func(err error) bool {
+		return errors.Is(err, errNoLeader) || errors.Is(err, raft.ErrProposalDropped)
+	}, func() error {
+		l := c.Leader(pid)
+		if l == nil {
+			return fmt.Errorf("partition %d: %w", pid, errNoLeader)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
+		return fn(l)
+	})
 }
 
 // SplitPartition cuts a partition on whichever node leads it and waits for

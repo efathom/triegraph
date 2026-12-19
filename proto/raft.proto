@@ -46,8 +46,58 @@ message RaftAck {
   // a dropped message on its own, and reporting them would cost a round trip
   // on the hot path.
   string error = 2;
-  // The groups whose snapshot (MsgSnap) in this batch the receiver refused
-  // to deliver. Unlike other messages, a lost snapshot is not something
-  // raft retransmits on its own: the sender must report it.
-  repeated uint64 refused_snapshots = 3;
+  // Field 3 carried the groups whose snapshot the receiver refused. A
+  // snapshot is now either a descriptor sent on SnapshotTransfer, which
+  // answers for itself, or legacy data whose loss the sender recovers from by
+  // probing, so nothing is reported here any more.
+  reserved 3;
+}
+
+// SnapshotTransfer carries a partition copy file between two nodes, beside
+// the raft stream rather than on it, so a copy of any size never delays a
+// heartbeat and a broken connection resumes instead of restarting.
+//
+// One call is one copy: the sender opens with a SnapshotBegin, learns from
+// the first reply how much the receiver already holds, then sends chunks from
+// that offset. The receiver delivers the MsgSnap to its group only after the
+// whole file has been verified, and then replies done.
+service SnapshotTransfer {
+  rpc Send(stream SnapshotUpload) returns (stream SnapshotReply);
+}
+
+message SnapshotUpload {
+  oneof body {
+    SnapshotBegin begin = 1;
+    SnapshotChunk chunk = 2;
+  }
+}
+
+message SnapshotBegin {
+  // Sending node id.
+  uint64 from = 1;
+  // Partition id the MsgSnap is for.
+  uint64 group = 2;
+  // A marshalled raftpb.MsgSnap whose Snapshot.Data is a snapfile descriptor.
+  // Opaque for the same reason as GroupMessage.msg.
+  bytes msg = 3;
+}
+
+message SnapshotChunk {
+  // Byte offset of data within the copy file.
+  uint64 offset = 1;
+  bytes data = 2;
+  // CRC32C of data.
+  uint32 crc32c = 3;
+}
+
+message SnapshotReply {
+  // How much of the copy the receiver holds. The first reply tells the
+  // sender where to resume. While the receiver verifies the finished file it
+  // carries the number of bytes verified so far instead, and the sender
+  // counts only a rising value as progress.
+  uint64 offset = 1;
+  // The copy is complete, verified and delivered to its group.
+  bool done = 2;
+  // Non-empty when the transfer failed or was refused. It is the last reply.
+  string error = 3;
 }

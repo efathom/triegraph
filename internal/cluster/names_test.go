@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/testkit"
 )
 
 // fakeRegistry is PD's name registry with a client-side cache, as pd.Client
@@ -138,12 +140,44 @@ func TestConcurrentLookupMissesShareFetches(t *testing.T) {
 		wg.Add(1)
 		go look(string(rune('a' + i)))
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Every miss is waiting on the first fetch before it is let go. One
+	// that reached fetch only after the first returned starts another, and
+	// after the second, a third: a fixed sleep here let a slow runner do
+	// that.
+	testkit.WaitFor(t, 10*time.Second, func() bool { return parkedIn("(*pdNames).fetch") == 20 },
+		"20 misses waiting on the first fetch")
 	close(f.gate)
 	wg.Wait()
 	if got := f.fetches.Load(); got > 2 {
 		t.Errorf("21 concurrent misses made %d fetches, want at most 2", got)
 	}
+}
+
+// parkedIn counts the goroutines blocked in a select or a channel receive
+// directly in the function whose name ends with fn.
+func parkedIn(fn string) int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	k := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		lines := strings.SplitN(g, "\n", 3)
+		if len(lines) < 2 {
+			continue
+		}
+		head, top := lines[0], lines[1]
+		if (strings.Contains(head, "[select") || strings.Contains(head, "[chan receive")) &&
+			strings.Contains(top, fn+"(") {
+			k++
+		}
+	}
+	return k
 }
 
 // A member of a cluster that has (or will have) PD must never allocate an

@@ -3,10 +3,12 @@ package cluster
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/testkit"
 )
 
 var errNoSuchThing = errors.New("cluster: deliberate test failure")
@@ -49,16 +51,10 @@ func newNode(t *testing.T, tweak func(*Config)) *Node {
 	return n
 }
 
+// waitFor polls cond until it holds, failing the test after a scaled 10s.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
+	testkit.WaitFor(t, 10*time.Second, cond, "%s", what)
 }
 
 // The write path end to end: the closure runs once, its effects replicate,
@@ -189,6 +185,7 @@ func TestConfigValidation(t *testing.T) {
 		"voter not in topology":    func(c *Config) { c.Partitions[1] = Partition{Voters: []uint64{1, 5}} },
 		"partition with no voters": func(c *Config) { c.Partitions[1] = Partition{} },
 		"same dir for both stores": func(c *Config) { c.DataDir = c.RaftDir },
+		"negative copy bandwidth":  func(c *Config) { c.SnapshotBytesPerSec = -1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := base()
@@ -250,5 +247,121 @@ func TestGCFloorForAnUnknownPartitionKeepsEverything(t *testing.T) {
 	n := singleNode(t)
 	if got := n.appliedFloor(99); got != 0 {
 		t.Errorf("appliedFloor(99) = %d, want 0 so nothing is discarded", got)
+	}
+}
+
+// Close waits for a raft log GC pass that is under way before it closes
+// the stores the pass uses: a pass that outlived Close synced a closed
+// data store, and Badger panicked on its freed memtable (CI, PR #66).
+func TestCloseWaitsForALogGCPass(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	real := syncDataForLogGC
+	syncDataForLogGC = func(s *kv.Store) error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return real(s)
+	}
+	t.Cleanup(func() { syncDataForLogGC = real })
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	// Registered before the node's own Close, so it runs after it: a
+	// test that fails early still lets the held pass go, and the
+	// Cleanup's Close returns.
+	t.Cleanup(letGo)
+	n := newNode(t, func(c *Config) { c.LogGCInterval = 5 * time.Millisecond })
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no log GC pass reached its sync")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- n.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a log GC pass was still syncing the data store", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	letGo()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return once the log GC pass ended")
+	}
+}
+
+// Close waits for a donor retirement whose timer has fired: the
+// retirement drops rows and a raft log, and t.Stop does not wait for a
+// timer that is already running.
+func TestCloseWaitsForADonorRetirement(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	real := retireHook
+	retireHook = func(uint32) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	t.Cleanup(func() { retireHook = real })
+	t.Cleanup(letGo)
+	n := newNode(t, func(c *Config) { c.DonorRetention = time.Millisecond })
+	const donor = 99 // no such partition: the retirement has nothing to drop
+	n.scheduleRetire(donor)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the retirement timer never fired")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- n.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a donor retirement was still running", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	letGo()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return once the retirement ended")
+	}
+}
+
+// A merge applied while the node closes, after Close has stopped the
+// retirement timers, arms none: nothing would stop it, and it would fire
+// against closed stores.
+func TestARetirementIsNotArmedOnceClosing(t *testing.T) {
+	n := singleNode(t)
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n.scheduleRetire(99)
+	n.mu.Lock()
+	armed := len(n.retiring)
+	n.mu.Unlock()
+	if armed != 0 {
+		t.Fatalf("%d retirement timers armed after Close", armed)
+	}
+}
+
+// A PD link started on a closed node is refused, before it touches a store
+// or starts a heartbeat Close will not wait for.
+func TestAPDLinkIsRefusedOnceClosed(t *testing.T) {
+	n := singleNode(t)
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.StartPDLink(context.Background(), nil, time.Second); !errors.Is(err, ErrClosing) {
+		t.Fatalf("StartPDLink after Close = %v, want ErrClosing", err)
 	}
 }

@@ -5,6 +5,7 @@ package chaos
 import (
 	"encoding/binary"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"triegraph/internal/kv"
@@ -166,5 +167,60 @@ func TestDumpKeyReportsWhatAKeyHolds(t *testing.T) {
 		t.Fatal(err)
 	} else if other.Locked || len(other.Versions) != 0 {
 		t.Errorf("partition 2 reported state for a partition 1 key: %s", other)
+	}
+}
+
+// A divergence is explained key by key: the one key only B holds is listed,
+// and the keys both hold alike are not.
+func TestDiffReplicasListsTheKeyThatDiffers(t *testing.T) {
+	base := t.TempDir()
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	writeStore(t, a, map[string]string{"\x00\x00\x00\x01\x04a": "1"}, 10)
+	writeStore(t, b, map[string]string{"\x00\x00\x00\x01\x04a": "1", "\x00\x00\x00\x01\x04b": "2"}, 10)
+	lines, err := DiffReplicas(a, b, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "000000010462") {
+		t.Fatalf("diff = %q, want the one key only B holds", lines)
+	}
+}
+
+// A key whose current value differs is listed before keys that differ only
+// in older versions, which each store's garbage collection trims on its
+// own schedule.
+func TestDiffReplicasListsACurrentDifferenceFirst(t *testing.T) {
+	base := t.TempDir()
+	write := func(dir string, ops []kv.Op) {
+		if err := kv.MarkMode(dir, true); err != nil {
+			t.Fatal(err)
+		}
+		s, err := kv.Open(kv.Options{Dir: dir, Managed: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ApplyVersionedOps(ops); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := "\x00\x00\x00\x01\x04a" // differs in history only
+	cur := "\x00\x00\x00\x01\x04z" // differs in its current value
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	write(a, []kv.Op{
+		{Key: []byte(old), Val: []byte("1"), Version: 5}, {Key: []byte(old), Val: []byte("2"), Version: 9},
+	})
+	write(b, []kv.Op{
+		{Key: []byte(old), Val: []byte("2"), Version: 9},
+		{Key: []byte(cur), Val: []byte("3"), Version: 9},
+	})
+	lines, err := DiffReplicas(a, b, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 || !strings.Contains(lines[0], "00000001047a") {
+		t.Fatalf("diff = %q, want the key whose current value differs first", lines)
 	}
 }

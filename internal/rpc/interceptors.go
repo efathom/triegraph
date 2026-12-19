@@ -20,10 +20,6 @@ const (
 	// cap an unpatched client ignores.
 	MaxMessageBytes = 32 << 20
 
-	// MaxSnapshotBytes is the largest raft snapshot payload sent: one
-	// message, with room left for its envelope.
-	MaxSnapshotBytes = MaxMessageBytes - 64<<10
-
 	// MaxDeadline bounds how long any single RPC may run. A caller asking
 	// for longer is capped rather than refused — the request is legitimate,
 	// the open-ended resource hold is not.
@@ -63,6 +59,12 @@ const (
 	// SubscribeDeltasMethod is a change feed: open for as long as the
 	// trainer wants changes.
 	SubscribeDeltasMethod = Sampling_SubscribeDeltas_FullMethodName
+
+	// SnapshotSendMethod carries one partition copy between two nodes. A
+	// copy of tens of gigabytes takes far longer than MaxDeadline, so it is
+	// exempt. It is bounded instead by SnapshotStallTimeout, which ends it when
+	// either side stops making progress, and the receiver resumes it.
+	SnapshotSendMethod = SnapshotTransfer_Send_FullMethodName
 )
 
 // LongLivedStreams are exempt from the deadline rule. Keeping this an
@@ -80,6 +82,7 @@ var LongLivedStreams = map[string]bool{
 	ExpandStreamMethod:    true,
 	PieAwaitReleaseMethod: true,
 	SubscribeDeltasMethod: true,
+	SnapshotSendMethod:    true,
 }
 
 // ServerOptions is the whole server-side policy: deadline enforcement, trace

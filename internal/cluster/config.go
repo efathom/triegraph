@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/raftdb"
 )
 
 // Partition is one partition's membership.
@@ -106,13 +109,60 @@ type Config struct {
 	// transaction's versions are ever reclaimed. 0 means the default, 10
 	// minutes; anything under a minute is clamped up. See Node.RunGC.
 	MVCCGCHorizon time.Duration `json:"mvcc_gc_horizon,omitempty"`
-	// SnapshotEntries is how many applied entries to accumulate before
-	// taking a snapshot; 0 means raftx's default.
+	// SnapshotEntries no longer changes anything: a partition is copied
+	// when a follower needs a copy, not every so many entries, and its log
+	// is truncated by the GC loop (GCInterval). It is kept so that a
+	// configuration naming it still loads.
 	SnapshotEntries uint64 `json:"snapshot_entries,omitempty"`
-	// MaxSnapshotBytes is the largest snapshot a partition takes: one
-	// larger cannot be sent in one message. 0 means rpc.MaxSnapshotBytes;
-	// tests set less. See docs/partition-size-limits.md.
-	MaxSnapshotBytes int `json:"-"`
+	// The three below tune when a lagging follower is sent a copy rather
+	// than the log. They exist for tests, which want copies in seconds, and
+	// are not operator settings: the defaults are the production policy,
+	// and a short HoldLaggingFor would turn every slow follower into a
+	// stream of whole-partition copies. Hence no JSON names.
+	//
+	// LogKeepEntries is how many applied entries a partition's log keeps
+	// below its applied index, so a follower a little behind catches up
+	// from the log rather than by a copy; 0 means raftdb's default (1024).
+	LogKeepEntries uint64 `json:"-"`
+	// LogGCInterval is how often the Raft logs are truncated; 0 means
+	// GCInterval.
+	LogGCInterval time.Duration `json:"-"`
+	// HoldLaggingFor is how long a leader keeps the log a follower it has
+	// heard from still needs, so that a slow follower is not sent a whole
+	// copy; 0 means raftx's default (5 minutes).
+	HoldLaggingFor time.Duration `json:"-"`
+	// SnapshotDir is where partition copies are written to be sent, and
+	// staged as they are received; empty means a snapshots directory in
+	// DataDir. A copy is refused when it would leave this directory's disk
+	// short of space.
+	SnapshotDir string `json:"snapshot_dir,omitempty"`
+	// SnapshotBytesPerSec caps the bandwidth of every copy this node sends,
+	// all transfers together, so that catching up a replica does not crowd
+	// out client traffic on a shared link. 0 means no cap.
+	SnapshotBytesPerSec int64 `json:"snapshot_bytes_per_sec,omitempty"`
+	// DataStore, when set, sizes the data store's memory: its block cache,
+	// memtables and compactors. Only kv.Options' BlockCacheSize,
+	// MemTableSize, NumMemtables and NumCompactors are read, and a zero
+	// keeps the default; the directory and mode come from DataDir and
+	// ManagedStore. It exists for
+	// tests that run several nodes in one process with small caches, so
+	// that memory which grows with the data is not hidden behind caches
+	// filling; production keeps the defaults.
+	DataStore *kv.Options `json:"-"`
+	// RaftStore, when set, sizes the raft log's store the same way, for the
+	// same tests; nil keeps Badger's defaults.
+	RaftStore *raftdb.Sizes `json:"-"`
+	// InstallBatchHook, when set, is called before each batch of a copy is
+	// installed, counting from 1. An error stops the install at that batch,
+	// as a crash there would, leaving the install marker set. It exists for
+	// tests that kill a replica part way through an install; production
+	// never sets it.
+	InstallBatchHook func(pid uint32, batch int) error `json:"-"`
+	// ReceiveCopyHook, when set, is called as a copy begins to arrive,
+	// before anything is held or deleted for it, with the copy's id. An
+	// error refuses the copy, and its sender retries later. It exists for
+	// tests that order two copies' arrival; production never sets it.
+	ReceiveCopyHook func(pid uint32, id string) error `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the
@@ -221,6 +271,11 @@ func (c Config) Validate() error {
 				"cluster: RaftDir and DataDir must be different directories — " +
 					"they are separate Badger instances with opposite SyncWrites settings")
 		}
+	}
+	if c.SnapshotBytesPerSec < 0 {
+		// The pacer would read it as no cap at all: a typo'd sign would
+		// lift the very limit the operator meant to set.
+		return fmt.Errorf("cluster: SnapshotBytesPerSec is %d; use 0 for no cap", c.SnapshotBytesPerSec)
 	}
 	for id, a := range c.PD {
 		if id == 0 || a == "" {

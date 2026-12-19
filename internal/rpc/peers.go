@@ -27,6 +27,7 @@ type Peer struct {
 	pie       PieClient
 	txnSteps  TxnStepsClient
 	sampling  SamplingClient
+	snapshots SnapshotTransferClient
 }
 
 // Client returns the raft transport stub for this peer.
@@ -53,6 +54,10 @@ func (p *Peer) TxnSteps() TxnStepsClient { return p.txnSteps }
 // this node does not hold, asked of the node that does. Shares the peer's
 // single ClientConn like the others.
 func (p *Peer) Sampling() SamplingClient { return p.sampling }
+
+// Snapshots returns the copy-transfer stub for this peer. It shares the
+// peer's single ClientConn like the others.
+func (p *Peer) Snapshots() SnapshotTransferClient { return p.snapshots }
 
 // Registry maps node ids to addresses and owns one gRPC connection per peer.
 //
@@ -151,6 +156,7 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 		pie:       NewPieClient(conn),
 		txnSteps:  NewTxnStepsClient(conn),
 		sampling:  NewSamplingClient(conn),
+		snapshots: NewSnapshotTransferClient(conn),
 	}
 	r.peers[id] = p
 	return p, nil

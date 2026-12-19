@@ -70,38 +70,6 @@ func mustSnapshot(t *testing.T, s *Storage, index uint64) {
 	}
 }
 
-// Truncation past the newest snapshot leaves a follower behind it with
-// nothing to catch up from, so GC stops there; without one it truncates
-// nothing.
-func TestGCNeverTruncatesPastTheSnapshot(t *testing.T) {
-	db := openTestDB(t)
-	s, err := db.Storage(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var e []*raftpb.Entry
-	for i := uint64(1); i <= 200; i++ {
-		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1), Data: []byte{byte(i)}})
-	}
-	if err := s.Append(e); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetApplied(200); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct{ snap, first uint64 }{{0, 1}, {100, 101}, {190, 181}} {
-		if c.snap > 0 {
-			mustSnapshot(t, s, c.snap)
-		}
-		if err := db.gcOnce(GCConfig{KeepEntries: 20}); err != nil {
-			t.Fatal(err)
-		}
-		if first, _ := s.FirstIndex(); first != c.first {
-			t.Errorf("with a snapshot at %d, FirstIndex after GC = %d, want %d", c.snap, first, c.first)
-		}
-	}
-}
-
 // The GC loop is what keeps the log bounded in a running node.
 func TestRunGCTruncatesToTheAppliedIndex(t *testing.T) {
 	db := openTestDB(t)
@@ -249,5 +217,170 @@ func TestGCKeepsEntriesARecoveringNodeMustReplay(t *testing.T) {
 			"recovering from kvdb's honest index %d must replay %d..%d and can "+
 			"no longer do so from its own log: %v",
 			honestApplied+1, fi, honestApplied, honestApplied+1, lastIndex, err)
+	}
+}
+
+// seedGroup gives group a log of n one-term entries, all applied.
+func seedGroup(t *testing.T, db *DB, group, n uint64) *Storage {
+	t.Helper()
+	s, err := db.Storage(group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e []*raftpb.Entry
+	for i := uint64(1); i <= n; i++ {
+		e = append(e, &raftpb.Entry{Index: proto.Uint64(i), Term: proto.Uint64(1)})
+	}
+	if err := s.Append(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetApplied(n); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The data store runs without fsync, so a floor is only durable once a sync
+// that began after it was read has returned: SyncData runs after AppliedFloor
+// and before any truncation, and a failed sync must truncate nothing.
+func TestGCSyncsDataAfterReadingTheFloorAndBeforeTruncating(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 200)
+	var order []string
+	cfg := GCConfig{
+		KeepEntries: 20,
+		SyncData: func() error {
+			order = append(order, "sync")
+			if first, _ := s.FirstIndex(); first != 1 {
+				t.Errorf("log truncated to %d before the sync", first)
+			}
+			return nil
+		},
+		AppliedFloor: func(uint64) uint64 {
+			order = append(order, "floor")
+			return 1000
+		},
+	}
+	if err := db.gcOnce(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "floor" || order[1] != "sync" {
+		t.Errorf("call order = %v, want floor, then sync", order)
+	}
+	if first, _ := s.FirstIndex(); first != 181 {
+		t.Errorf("FirstIndex = %d, want 181", first)
+	}
+
+	s2 := seedGroup(t, db, 2, 200)
+	order = nil
+	cfg.SyncData = func() error { order = append(order, "sync"); return errors.New("disk") }
+	if err := db.gcOnce(cfg); err == nil {
+		t.Error("gcOnce returned nil after a failed sync")
+	}
+	if first, _ := s2.FirstIndex(); first != 1 {
+		t.Errorf("FirstIndex after a failed sync = %d, want 1", first)
+	}
+}
+
+func TestAPinHoldsTruncationWithoutTruncateUncovered(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 5000)
+	s.PinLog(100)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s.FirstIndex(); first != 101 {
+		t.Errorf("FirstIndex pinned at 100 = %d, want 101", first)
+	}
+
+	// The pin holds with a snapshot above it too.
+	s2 := seedGroup(t, db, 2, 5000)
+	mustSnapshot(t, s2, 4000)
+	s2.PinLog(100)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s2.FirstIndex(); first != 101 {
+		t.Errorf("FirstIndex pinned at 100 with a snapshot = %d, want 101", first)
+	}
+}
+
+// raft asks for the term of the entry just below the log to check a append's
+// match, so truncation must keep answering it.
+func TestTheTermBeforeTheFirstIndexSurvivesTruncation(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 3000)
+	if err := db.gcOnce(GCConfig{KeepEntries: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := s.FirstIndex()
+	if first <= 1 {
+		t.Fatalf("nothing was truncated: first = %d", first)
+	}
+	term, err := s.Term(first - 1)
+	if err != nil || term != 1 {
+		t.Errorf("Term(%d) = %d, %v; want 1, nil", first-1, term, err)
+	}
+}
+
+func TestSetSnapshotDataKeepsTheMetadata(t *testing.T) {
+	db := openTestDB(t)
+	s := seedGroup(t, db, 1, 50)
+	want, err := s.CreateSnapshot(30, nil, []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSnapshotData(nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.GetData()) != 0 {
+		t.Errorf("data = %q, want none", got.GetData())
+	}
+	if !proto.Equal(got.GetMetadata(), want.GetMetadata()) {
+		t.Errorf("metadata = %v, want %v", got.GetMetadata(), want.GetMetadata())
+	}
+	if idx, size := s.SnapshotInfo(); idx != 30 || size != 0 {
+		t.Errorf("SnapshotInfo = %d, %d; want 30, 0", idx, size)
+	}
+	if err := s.SetSnapshotData([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if _, size := s.SnapshotInfo(); size != 3 {
+		t.Errorf("size = %d, want 3", size)
+	}
+}
+
+// FirstIndex reads a group's log start without registering the group: one
+// this node does not host must not join the set the log GC walks, nor be
+// cached as if it were live.
+func TestFirstIndexOfAGroupLeavesItUnregistered(t *testing.T) {
+	d := openTestDB(t)
+	s, err := d.Storage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(ents([2]uint64{1, 1}, [2]uint64{2, 1}, [2]uint64{3, 2}, [2]uint64{4, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(3); err != nil {
+		t.Fatal(err)
+	}
+	// As after a restart of a node that no longer hosts the group.
+	d.mu.Lock()
+	delete(d.groups, 1)
+	d.mu.Unlock()
+
+	if fi, err := d.FirstIndex(1); err != nil || fi != 4 {
+		t.Errorf("FirstIndex = %d, %v; want 4", fi, err)
+	}
+	d.mu.Lock()
+	_, registered := d.groups[1]
+	d.mu.Unlock()
+	if registered {
+		t.Error("reading the first index registered the group")
 	}
 }

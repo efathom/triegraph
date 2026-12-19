@@ -388,30 +388,108 @@ func (s *Store) PartitionSize(pid uint32) (uint64, error) {
 // at 40 finds the value a read at the source would not.
 func (s *Store) ScanVersions(prefix []byte, fn func(op Op) error) error {
 	return s.db.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = prefix
-		opts.AllVersions = s.managed
-		it := txn.NewIterator(opts)
-		defer it.Close()
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			item := it.Item()
-			op := Op{Key: item.KeyCopy(nil)}
-			if s.managed {
-				op.Version = item.Version()
-			}
-			if item.IsDeletedOrExpired() {
-				op.Delete = true
-			} else {
-				v, err := item.ValueCopy(nil)
-				if err != nil {
-					return err
-				}
-				op.Val = v
-			}
-			if err := fn(op); err != nil {
+		return scanVersions(txn, s.managed, prefix, fn)
+	})
+}
+
+// VersionScan is Store.ScanVersions through an iterator opened when the
+// scan is opened and walked later, perhaps from another goroutine. A
+// partition copy needs exactly that: its read is fixed on the group's apply
+// loop, at the index the copy is labelled with, and written off it.
+//
+// The iterator is opened up front, not at the walk, because opening it is
+// what pins the store's tables: compaction may rewrite them afterwards, but
+// what the iterator reads stays as it was when it was opened. A read
+// transaction alone pins nothing on a managed store, so a discard
+// timestamp moved past the read between the open and the walk could let
+// compaction drop a version the read still needs.
+//
+// The scan sees what its transaction sees. On a managed store that is every
+// version at or below the transaction's read timestamp, including versions
+// written there after the scan was opened; the caller picks a timestamp no
+// later write lands at or below. On an unmanaged store it is the store as
+// of the transaction's start.
+type VersionScan struct {
+	it      *badger.Iterator
+	prefix  []byte
+	managed bool
+}
+
+// OpenVersionScan opens a scan of every version under prefix in this read
+// transaction. The caller must Close it before discarding the transaction.
+func (x *Txn) OpenVersionScan(prefix []byte) *VersionScan {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = x.managed
+	return &VersionScan{
+		it:      x.t.NewIterator(opts),
+		prefix:  append([]byte(nil), prefix...),
+		managed: x.managed,
+	}
+}
+
+// Each walks the scan once, as Store.ScanVersions does.
+func (s *VersionScan) Each(fn func(op Op) error) error {
+	return walkVersions(s.it, s.managed, s.prefix, fn)
+}
+
+// Close lets go of the iterator, and with it the tables it pinned.
+func (s *VersionScan) Close() { s.it.Close() }
+
+func scanVersions(txn *badger.Txn, managed bool, prefix []byte, fn func(op Op) error) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.AllVersions = managed
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	return walkVersions(it, managed, prefix, fn)
+}
+
+func walkVersions(it *badger.Iterator, managed bool, prefix []byte, fn func(op Op) error) error {
+	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+		item := it.Item()
+		op := Op{Key: item.KeyCopy(nil)}
+		if managed {
+			op.Version = item.Version()
+		}
+		if item.IsDeletedOrExpired() {
+			op.Delete = true
+		} else {
+			v, err := item.ValueCopy(nil)
+			if err != nil {
 				return err
 			}
+			op.Val = v
 		}
-		return nil
-	})
+		if err := fn(op); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PartitionCopySize estimates the bytes a copy of partition pid will hold:
+// its LSM tables (PartitionSize) plus its share of the value log.
+//
+// A value above the store's ValueThreshold (1 KiB by default) lives in the
+// value log, not the LSM tree, and the value log is not kept by prefix, so
+// a partition's part of it cannot be summed. It is taken in proportion to
+// the partition's part of the LSM tree: the store's value log times
+// PartitionSize over the store's LSM size. That is an estimate, and so is
+// PartitionSize, but it costs only table metadata, where summing the
+// partition exactly would be a pass over every key of it before the copy
+// makes its own. Badger refreshes its store sizes about once a minute, and
+// reports none when its metrics are off; the estimate is then the LSM part
+// alone.
+func (s *Store) PartitionCopySize(pid uint32) (uint64, error) {
+	part, err := s.PartitionSize(pid)
+	if err != nil || part == 0 {
+		return part, err
+	}
+	lsm, vlog := s.db.Size()
+	if lsm <= 0 || vlog <= 0 {
+		return part, nil
+	}
+	share := float64(vlog) * float64(part) / float64(lsm)
+	return part + uint64(share), nil
 }
