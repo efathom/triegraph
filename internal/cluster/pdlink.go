@@ -224,6 +224,9 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if err := n.registerHeldNames(ctx, c); err != nil {
 		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
 	}
+	// Before the first heartbeat: PD takes a leader's reported ConfVer as
+	// it is, and a store that kept none would report its own low count.
+	confVersAdopted := n.adoptConfVers(ctx, c)
 	// Retained, not just used for heartbeats: on a managed store every
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
@@ -255,6 +258,12 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
+			if !confVersAdopted {
+				if confVersAdopted = n.adoptConfVers(ctx, c); !confVersAdopted {
+					cancel()
+					continue
+				}
+			}
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if err != nil {
 				cancel()
@@ -350,6 +359,42 @@ func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
 		log.Printf("cluster: node %d: partition %d adopted range [%d,%d) from PD",
 			n.cfg.NodeID, pid, p.Range.Lo, p.Range.Hi)
 	}
+}
+
+// adoptConfVers gives every hosted partition whose group started with no
+// saved ConfVer the one PD's directory holds for it, when PD's is higher;
+// see raftx.Group.AdoptConfVer. It reports false when PD's directory could
+// not be read, and the caller tries again before it heartbeats.
+func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) bool {
+	var todo []uint32
+	for _, pid := range n.Partitions() {
+		if g, err := n.group(pid); err == nil && g.NeedsConfVer() {
+			todo = append(todo, pid)
+		}
+	}
+	if len(todo) == 0 {
+		return true
+	}
+	d, err := c.RefreshDirectory(ctx)
+	if err != nil {
+		log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
+		return false
+	}
+	for _, pid := range todo {
+		p, ok := d.Partitions[pid]
+		g, err := n.group(pid)
+		if !ok || err != nil {
+			continue
+		}
+		adopted, err := g.AdoptConfVer(p.ConfVer)
+		if err != nil {
+			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, p.ConfVer, err)
+		} else if adopted {
+			log.Printf("cluster: node %d: partition %d had no saved conf_ver; adopted PD's %d",
+				n.cfg.NodeID, pid, p.ConfVer)
+		}
+	}
+	return true
 }
 
 // splitMissing names which half of a SPLIT operator the caller left out.

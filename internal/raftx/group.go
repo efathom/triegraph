@@ -235,7 +235,11 @@ type Group struct {
 	// counted, or the copy that carried it. A conf change at or below it
 	// is one a restart replays, already counted. Loop goroutine only.
 	confVerAt uint64
-	failErr   error
+	// noSavedConfVer is set when the group started from a store holding no
+	// ConfVer: one written before it was kept. Such a group counts from 0
+	// the conf changes it replays, and AdoptConfVer may raise it to PD's.
+	noSavedConfVer bool
+	failErr        error
 }
 
 // request is one unit of work for the loop goroutine.
@@ -329,6 +333,8 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	g.snapIndex, _ = st.SnapshotInfo()
 	g.confVer, g.confVerAt = startConfVer(st, g.snapIndex)
+	// A fresh group has nothing to have saved: its count starts here.
+	g.noSavedConfVer = !fresh && g.confVerAt == 0
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -1408,6 +1414,49 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 		fn(proto.Clone(st).(*raftpb.ConfState))
 	}
 	return nil
+}
+
+// NeedsConfVer reports whether the group started with no saved ConfVer
+// and has not adopted one since; see AdoptConfVer.
+func (g *Group) NeedsConfVer() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.noSavedConfVer
+}
+
+// AdoptConfVer raises the group's ConfVer to v, which PD knows for it, when
+// the group started with none saved and v is higher; and reports whether
+// it did. A store written before the ConfVer was kept counts from 0 the
+// conf changes it replays, below the count PD holds from the leaders that
+// reported it. A group with a saved ConfVer keeps its own: never replaced,
+// and never lowered.
+//
+// The adopted count is persisted as reached at the higher of the applied
+// and the committed index, not the applied index alone. A restarted group
+// replays its committed entries after it starts, and PD's count already
+// holds every conf change among them: counted again as they replay, they
+// would carry the count past PD's.
+func (g *Group) AdoptConfVer(v uint64) (bool, error) {
+	var adopted bool
+	err := g.do(func(rn *raft.RawNode) error {
+		g.mu.Lock()
+		cur, cs, unsaved := g.confVer, g.state, g.noSavedConfVer
+		g.mu.Unlock()
+		if !unsaved || v <= cur || cs == nil {
+			return nil
+		}
+		at := max(g.applied.Load(), rn.BasicStatus().GetCommit())
+		if err := g.st.SetConfState(cs, v, at); err != nil {
+			return fmt.Errorf("raftx: partition %d: persist adopted conf_ver %d: %w", g.cfg.PartitionID, v, err)
+		}
+		g.confVerAt = at
+		g.mu.Lock()
+		g.confVer, g.noSavedConfVer = v, false
+		g.mu.Unlock()
+		adopted = true
+		return nil
+	})
+	return adopted, err
 }
 
 // ConfVer counts the membership changes this group has APPLIED. It is the
