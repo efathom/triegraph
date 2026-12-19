@@ -1372,3 +1372,24 @@ func TestARestartDoesNotCountReplayedConfChangesAgain(t *testing.T) {
 		t.Fatalf("the ConfVer is %d after a restart that replayed the log, and was %d before", got, want)
 	}
 }
+
+// A group restored from a stored copy stamped with a ConfVer starts from
+// that count, whether or not it builds copies itself: here one without
+// OpenSnapshot, its state machine already at the copy's index.
+func TestAStampedStoredCopyRestoresTheConfVerWithoutOpenSnapshot(t *testing.T) {
+	desc := snapfile.Descriptor{Partition: 1, Index: 10, Term: 5, Size: 8, ConfVer: 7, HasConfVer: true}.Marshal()
+	st := storedGroup(t, desc)
+	sm := &counterSM{}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1, Storage: st, Applied: 10, TickMS: 1,
+		Apply: sm.apply, Install: (&installs{}).fn("install"),
+		Transport: &recordingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	if got := g.ConfVer(); got != 7 {
+		t.Fatalf("the ConfVer is %d, want the 7 the stored copy carries", got)
+	}
+}

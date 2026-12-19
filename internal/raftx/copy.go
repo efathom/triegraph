@@ -306,7 +306,7 @@ func (g *Group) copyBuilt(r builtCopy) {
 		c.backoff = 0
 		c.ready = &readyCopy{
 			snap: &raftpb.Snapshot{
-				Data: withConfVer(r.desc, r.build.confVer),
+				Data: g.withConfVer(r.desc, r.build.index, r.build.confVer),
 				Metadata: &raftpb.SnapshotMetadata{
 					Index: proto.Uint64(r.build.index), Term: proto.Uint64(r.build.term),
 					ConfState: r.build.cs,
@@ -325,10 +325,16 @@ func (g *Group) copyBuilt(r builtCopy) {
 // index, so that the replica it fills takes it as its own (see
 // Group.ConfVer). It is stamped here, not by the state machine that built
 // the copy, because the count is the group's. Anything not a descriptor is
-// returned as it is.
-func withConfVer(desc []byte, confVer uint64) []byte {
+// returned as it is; so is a descriptor that does not parse, which is
+// logged as an error: the replica it fills keeps its own count.
+func (g *Group) withConfVer(desc []byte, index, confVer uint64) []byte {
+	if !snapfile.IsDescriptor(desc) {
+		return desc
+	}
 	d, err := snapfile.ParseDescriptor(desc)
 	if err != nil {
+		log.Printf("raftx: partition %d: ERROR: the copy at %d has a descriptor that does not parse, "+
+			"and is sent without the ConfVer %d: %v", g.cfg.PartitionID, index, confVer, err)
 		return desc
 	}
 	d.ConfVer, d.HasConfVer = confVer, true

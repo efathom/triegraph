@@ -328,7 +328,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		}
 	}
 	g.snapIndex, _ = st.SnapshotInfo()
-	g.confVer, g.confVerAt = startConfVer(cfg, st, g.snapIndex)
+	g.confVer, g.confVerAt = startConfVer(st, g.snapIndex)
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -373,11 +373,12 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 // A store written before the ConfVer was kept has none, and its group
 // counts from 0 the conf changes it replays, as it always has. So does a
 // group whose newest snapshot carries none: an old copy's descriptor, or
-// a whole dump.
-func startConfVer(cfg GroupConfig, st Storage, snapIndex uint64) (confVer, at uint64) {
+// a whole dump. Any group's snapshot is looked at, not only one that
+// builds copies: whichever installed a stamped copy restores its count.
+func startConfVer(st Storage, snapIndex uint64) (confVer, at uint64) {
 	confVer, at = st.ConfVer()
-	if cfg.OpenSnapshot == nil || snapIndex <= at {
-		return confVer, at // a dump is not read just to find no ConfVer
+	if snapIndex <= at {
+		return confVer, at
 	}
 	snap, err := st.Snapshot()
 	if err != nil {
