@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
+	"triegraph/internal/testkit"
 )
 
 // Time on a partition advances only by applying a timestamped command, so
@@ -227,20 +229,51 @@ func (s *syncBuffer) String() string {
 }
 
 // Idle partitions are closed at one timestamp per tick, not one each.
+//
+// Judged by the closes themselves: a timestamp that both partitions' closes
+// landed at was allocated once for both. Counting allocations against
+// closes instead depends on every tick finding both partitions idle, and a
+// close that outlasts the interval on a loaded runner leaves its partition
+// in flight for the next tick, which then closes the other alone (CI: "5
+// timestamps allocated for 8 closes").
 func TestIdleClosesShareOneTimestampPerTick(t *testing.T) {
 	n := twoPartitions(t, 50*time.Millisecond)
-	var allocs, next atomic.Uint64
+	var next atomic.Uint64
 	next.Store(1_000_000)
-	f := func(context.Context) (uint64, error) {
-		allocs.Add(1)
-		return next.Add(1), nil
+	f := func(context.Context) (uint64, error) { return next.Add(1), nil }
+	var (
+		mu   sync.Mutex
+		byTS = map[uint64]map[uint32]bool{} // a close's timestamp: the partitions closed at it
+	)
+	shared := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		k := 0
+		for _, pids := range byTS {
+			if len(pids) == 2 {
+				k++
+			}
+		}
+		return k
 	}
-	closes := countCloses(n)
+	n.OnApply(func(e ApplyEvent) {
+		if len(e.Ops) != 0 || e.Topology != nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if byTS[e.TS] == nil {
+			byTS[e.TS] = map[uint32]bool{}
+		}
+		byTS[e.TS][e.PID] = true
+	})
 	n.tsFn.Store(&f)
-	waitFor(t, "closes on both partitions", func() bool { return closes.Load() >= 8 })
-	a, c := allocs.Load(), uint64(closes.Load())
-	if a*3 > c*2 { // one timestamp serves two partitions' closes: ~c/2
-		t.Errorf("%d timestamps allocated for %d closes, want about one per tick (half as many)", a, c)
+	// One timestamp per partition gives none shared, however long it runs.
+	if !testkit.Within(10*time.Second, func() bool { return shared() >= 4 }) {
+		k := shared()
+		mu.Lock()
+		defer mu.Unlock()
+		t.Errorf("%d timestamps shared by both partitions' closes, want 4; closes by timestamp: %v", k, byTS)
 	}
 }
 
@@ -298,28 +331,54 @@ func TestTwoTicksAMomentApartAreNotAnIdleInterval(t *testing.T) {
 // An idle partition is closed every interval, however long a close takes
 // within one: here a fifth of it.
 //
-// The interval is long enough for the close to stay within it on a loaded
-// -race runner. At 50ms, a proposal there took the close past the interval
-// -- the next tick then finds it still in flight and is rightly skipped --
-// and the test saw every other interval closed, which is also what the bug
-// it guards against looks like (CI, PR #66: 20 closes in 40 intervals).
+// Judged by the gaps between the closer's decisions (closeDecided), not by
+// counting closes in a window of sleeps: a correct closer decides about
+// every interval, and the bug this guards against (dating a close's idle
+// time from when it finished) decides every other interval. The median
+// gap tells the two apart however many single gaps a stalled runner
+// stretches (CI, PR #66: 11 closes in 16 intervals).
+//
+// The interval is scaled for the runner: the close must stay within it.
+// When it does not, the next tick finds it still in flight and is rightly
+// skipped, which is also what the bug looks like (CI, PR #66: at 50ms, 20
+// closes in 40 intervals).
 func TestAnIdlePartitionIsClosedEveryIntervalWhenClosesAreSlow(t *testing.T) {
-	const (
-		every     = 250 * time.Millisecond
-		intervals = 16
-	)
+	every := testkit.Scale(250 * time.Millisecond)
+	const gaps = 12
 	n := newNode(t, func(c *Config) {
 		c.ManagedStore = StoreMode(true)
 		c.CloseInterval = every
 	})
 	n.closeDelay.Store(int64(every / 5))
-	time.Sleep(3 * every) // past the first close
-	closes := countCloses(n)
-	time.Sleep(intervals * every)
-	// About 16 when closes keep the interval; the bug this guards against
-	// gives about 8 (every other interval). Over 11 leaves a loaded runner
-	// room to lose a quarter of its ticks without failing.
-	if got := closes.Load(); got <= intervals*3/4-1 {
-		t.Errorf("%d closes in %d intervals, want about %d", got, intervals, intervals)
+	var (
+		mu        sync.Mutex
+		decisions []time.Time
+	)
+	decided := func(_ uint32, read time.Time) {
+		mu.Lock()
+		defer mu.Unlock()
+		decisions = append(decisions, read)
+	}
+	n.closeDecided.Store(&decided)
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(decisions)
+	}
+	// The first decision follows the first look, not a close: skipped.
+	testkit.WaitFor(t, 30*time.Second, func() bool { return count() >= gaps+2 }, "%d close decisions", gaps+2)
+	mu.Lock()
+	ds := slices.Clone(decisions[1 : gaps+2])
+	mu.Unlock()
+	var between []time.Duration
+	for i := 1; i < len(ds); i++ {
+		between = append(between, ds[i].Sub(ds[i-1]))
+	}
+	sorted := slices.Clone(between)
+	slices.Sort(sorted)
+	// About one interval when closes keep it; about two for the bug.
+	if median := sorted[len(sorted)/2]; median > every*3/2 {
+		t.Errorf("closes decided a median %v apart at an interval of %v, want about one interval; gaps %v",
+			median, every, between)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/testkit"
 )
 
 var errNoSuchThing = errors.New("cluster: deliberate test failure")
@@ -50,16 +51,10 @@ func newNode(t *testing.T, tweak func(*Config)) *Node {
 	return n
 }
 
+// waitFor polls cond until it holds, failing the test after a scaled 10s.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
+	testkit.WaitFor(t, 10*time.Second, cond, "%s", what)
 }
 
 // The write path end to end: the closure runs once, its effects replicate,
