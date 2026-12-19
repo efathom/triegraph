@@ -268,7 +268,7 @@ func (g *Group) maybeOpenCopy() {
 // backed off: raft asks for a copy without saying for whom, and one for a
 // backed-off follower is not built.
 func (g *Group) copyNeeded(now time.Time) bool {
-	first, err := g.st.FirstIndex()
+	first, err := g.raftFirstIndex()
 	if err != nil {
 		return true
 	}

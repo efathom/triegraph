@@ -1023,3 +1023,127 @@ func TestACopyNotReadyYetIsAskedForAgainWithoutBackingOff(t *testing.T) {
 		t.Fatalf("the copy was opened %v after the first refusal: the refusals backed the builds off", took)
 	}
 }
+
+// A peer whose next entry is the log's first, index 1, is sent a copy and
+// never the log from its start: a placeholder replica is filled only by a
+// copy, whoever leads. The log still begins at 1 when the copy is asked
+// for: the GC keeps more than is written by then. While the learner waits
+// for its copy it holds nothing: more writes, and the leader's log is
+// truncated.
+func TestAPeerAtTheLogsStartIsSentACopy(t *testing.T) {
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		var fromStart atomic.Int64
+		net.sent = func(m *raftpb.Message) {
+			if m.GetType() != raftpb.MsgApp || m.GetTo() != 4 {
+				return
+			}
+			for _, e := range m.GetEntries() {
+				if e.GetIndex() == 1 {
+					fromStart.Add(1)
+				}
+			}
+		}
+		var installed atomic.Int64
+		rig.install = func(uint64) { installed.Add(1) }
+		// The build waits for release, so the learner waits for its copy
+		// while the leader writes.
+		release, building := make(chan struct{}), make(chan struct{}, 1)
+		rig.write = func(ctx context.Context, abort <-chan struct{}) error {
+			select {
+			case building <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return nil
+			case <-abort:
+				return errors.New("aborted")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		var once sync.Once
+		releaseBuild := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(releaseBuild)
+
+		o := copyOpts{keep: 64, hold: time.Minute}
+		nodes, lead := rig.copyTrio(t, net, o)
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		nodes[4] = rig.startNode(t, net, o, 4, nil)
+		typ, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the learner in the leader's membership", func() bool {
+			return slices.Contains(leader.ConfState().GetLearners(), 4)
+		})
+		propose(t, leader, 50)
+		testkit.WaitFor(t, 20*time.Second, func() bool {
+			select {
+			case <-building:
+				return true
+			default:
+				return fromStart.Load() > 0
+			}
+		}, "a copy to be built for the learner")
+		if n := fromStart.Load(); n > 0 {
+			t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+		}
+		if first := firstIndex(nodes[lead].st); first != 1 {
+			t.Fatalf("the leader's log starts at %d, want 1: the test needs a log not yet truncated", first)
+		}
+		propose(t, leader, 50)
+		waitFor(t, "the leader's log to be truncated while the learner waits for its copy", func() bool {
+			return firstIndex(nodes[lead].st) > 1
+		})
+		releaseBuild()
+		waitCaughtUp(t, nodes, lead, 4)
+		if !was.heldOn(leader) {
+			return true
+		}
+		if n := installed.Load(); n != 1 {
+			t.Fatalf("the learner installed %d copies, want 1", n)
+		}
+		if n := fromStart.Load(); n > 0 {
+			t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+		}
+		return false
+	})
+}
+
+// A group restarted before it applied anything applies its log from index
+// 1: the floor raft sees is only for a group that has applied something.
+func TestARestartBeforeTheFirstApplyStillApplies(t *testing.T) {
+	st := NewMemStorage()
+	start := func(sm *counterSM) *Group {
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: 1, Peers: []raft.Peer{{ID: 1}}, Storage: st, Volatile: true, TickMS: 1,
+			Apply: sm.apply, Install: newCopyRig().installer(sm), OpenSnapshot: newCopyRig().openSnapshot(sm),
+			Transport: &recordingTransport{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start(&counterSM{})
+	waitFor(t, "a leader", func() bool { return g.LeaderID() == 1 })
+	propose(t, g, 20)
+	want := g.AppliedIndex()
+	g.Stop()
+
+	sm := &counterSM{}
+	g = start(sm)
+	t.Cleanup(g.Stop)
+	waitFor(t, "the restarted group to apply its log", func() bool { return g.AppliedIndex() >= want })
+	if first := firstIndex(st); first != 1 {
+		t.Fatalf("the log starts at %d, want 1: the test needs a log that is not truncated", first)
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.n != 20 {
+		t.Fatalf("the restarted group applied %d commands, want the 20 written", sm.n)
+	}
+}

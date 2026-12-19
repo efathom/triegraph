@@ -1181,7 +1181,7 @@ func (g *Group) pinLog() {
 		}
 	}
 	if leading && g.cfg.OpenSnapshot != nil {
-		first, err := g.st.FirstIndex()
+		first, err := g.raftFirstIndex()
 		if err != nil {
 			first = 0 // pin as though nobody were stranded
 		}
@@ -1223,9 +1223,56 @@ func (g *Group) pinLog() {
 // sendable is the Storage raft reads. It offers raft only a snapshot that
 // can be sent and that still covers where the log starts: a follower sent
 // one older would ask again forever.
+//
+// Once the group has applied anything, it also tells raft that the log
+// starts at 2 at the earliest: index 1 is presented as compacted. raft
+// sends a snapshot only to a follower whose next entry the log no longer
+// holds, so a peer at Next 1 -- an empty replica -- is then always sent a
+// copy, never the log from its start, whichever replica leads. A copy is
+// built at the applied index, at least 1, so it covers where the log
+// starts. The floor waits for the first apply: a group restarted with
+// nothing applied replays its log from index 1, and raft reads what it
+// applies through here.
 type sendable struct {
 	Storage
 	g *Group
+}
+
+// logFloor is the lowest first index raft is shown once anything is
+// applied.
+const logFloor = 2
+
+// raftFirstIndex is where raft sees the log start (sendable.FirstIndex).
+// The leader's judgement of who is stranded behind the log, and so needs a
+// copy and holds nothing, must agree with raft's: a follower at Next 1 is
+// sent a copy, never the log.
+func (g *Group) raftFirstIndex() (uint64, error) {
+	return sendable{Storage: g.st, g: g}.FirstIndex()
+}
+
+func (s sendable) FirstIndex() (uint64, error) {
+	first, err := s.Storage.FirstIndex()
+	if err != nil || s.g.applied.Load() == 0 {
+		return first, err
+	}
+	return max(first, logFloor), nil
+}
+
+// Term answers raft.ErrCompacted below the term raft may read, the one
+// just before FirstIndex, as a truncated log does.
+func (s sendable) Term(i uint64) (uint64, error) {
+	if first, err := s.FirstIndex(); err == nil && i+1 < first {
+		return 0, raft.ErrCompacted
+	}
+	return s.Storage.Term(i)
+}
+
+// Entries answers raft.ErrCompacted for a range starting below FirstIndex.
+func (s sendable) Entries(lo, hi, maxSize uint64) ([]*raftpb.Entry, error) {
+	if first, err := s.FirstIndex(); err == nil && lo < first {
+		return nil, raft.ErrCompacted
+	}
+	return s.Storage.Entries(lo, hi, maxSize)
 }
 
 func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
