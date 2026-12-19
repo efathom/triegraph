@@ -414,3 +414,35 @@ func TestAProvisionalLeaderReportsNoConfVer(t *testing.T) {
 		t.Errorf("an operator against a provisional count = %v, want ErrStaleOperator", err)
 	}
 }
+
+// A provisional leader of a partition PD does not know has no count to
+// take but its own: it adopts that, rather than asking PD again forever.
+func TestAProvisionalLeaderOfAPartitionPDDoesNotKnowAdoptsItsOwn(t *testing.T) {
+	c := startTestPD(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores:     []*rpc.StorePb{{Id: 1, Addr: "127.0.0.1:1"}},
+		Partitions: []*rpc.PartitionMetaPb{{Id: 2, Voters: []uint64{1}, Leader: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := bootedConfig(t)
+	forgetConfVer(t, cfg.RaftDir)
+	n := openFor(t, cfg)
+	waitFor(t, "the replay and a leader", func() bool {
+		cv, err := n.ConfVer(1)
+		return err == nil && cv == 1 && n.LeaderID(1) == 1
+	})
+	if err := n.StartPDLink(ctx, c, 20*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	g, err := n.group(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the count to be adopted", func() bool { return !g.ConfVerProvisional() })
+	if got := g.ConfVer(); got != 1 {
+		t.Errorf("conf_ver = %d, want its own 1", got)
+	}
+}

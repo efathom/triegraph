@@ -85,6 +85,11 @@ type Node struct {
 	// nil means no PD, which is legal for a single-partition cluster and
 	// refused for a larger one — see commitTS.
 	pd atomic.Pointer[pd.Client]
+	// confVerDir is PD's directory as adoptConfVers last read it, and
+	// when: read at most every confVerDirEvery. StartPDLink's goroutine
+	// only, after its first call.
+	confVerDir   *pd.Directory
+	confVerDirAt time.Time
 	// tsFn, when set, stands in for PD as the timestamp source. A test
 	// seam: it lets a test count and shape allocations.
 	tsFn atomic.Pointer[func(context.Context) (uint64, error)]

@@ -188,3 +188,35 @@ func TestTheProvisionalFlagSurvivesARestart(t *testing.T) {
 		t.Errorf("after adopting and a restart: conf_ver %d, provisional %v; want 7, exact", g.ConfVer(), g.ConfVerProvisional())
 	}
 }
+
+// A provisional count is never spread: a learner a provisional leader
+// fills by a copy gets no ConfVer with it, and marks its own provisional.
+func TestALearnerFilledByAProvisionalLeaderIsProvisional(t *testing.T) {
+	net := newMemNet()
+	rig := newCopyRig()
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	leader := rig.startNodeOn(t, net, copyOpts{}, 1, []raft.Peer{{ID: 1}}, st)
+	waitFor(t, "leader elected", func() bool { return leader.g.LeaderID() == 1 })
+	propose(t, leader.g, 5)
+	forgetConfVers(t, map[uint64]*copyNode{1: leader})
+	leader = rig.startNodeOn(t, net, copyOpts{}, 1, nil, st)
+	waitFor(t, "leader elected", func() bool { return leader.g.LeaderID() == 1 })
+	if !leader.g.ConfVerProvisional() {
+		t.Fatal("the leader is not provisional")
+	}
+
+	ldb, lst := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = ldb.Close() })
+	learner := rig.startNodeOn(t, net, copyOpts{}, 2, nil, lst)
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(2)
+	if err := leader.g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner filled by a copy", func() bool {
+		return learner.g.installs.Load() > 0 && learner.g.AppliedIndex() >= leader.g.AppliedIndex()
+	})
+	if !learner.g.ConfVerProvisional() {
+		t.Errorf("the learner took conf_ver %d from a provisional leader's copy as exact", learner.g.ConfVer())
+	}
+}

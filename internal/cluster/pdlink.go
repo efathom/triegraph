@@ -367,12 +367,18 @@ func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
 	}
 }
 
+// confVerDirEvery is how often adoptConfVers may read PD's directory.
+const confVerDirEvery = 10 * time.Second
+
 // adoptConfVers gives every partition this node leads whose ConfVer is
 // provisional (see raftx.Group.ConfVerProvisional) the exact one: PD's,
-// or its own count if that is higher. A group not yet able to tell which
-// conf changes PD's count holds -- see raftx.Group.AdoptConfVer -- and any
-// that fails, is tried again on the next tick. Followers never adopt; they
-// keep the mark until they lead or a copy carries an exact count.
+// or its own count if that is higher, or its own when PD does not know the
+// partition, since there is no other count to take. A group not yet able
+// to tell which conf changes PD's count holds -- see
+// raftx.Group.AdoptConfVer -- and any that fails, is tried again on the
+// next tick, from the directory read then if it is due, else the one read
+// last (at most confVerDirEvery old). Followers never adopt; they keep the
+// mark until they lead or a copy carries an exact count.
 func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
 	var todo []uint32
 	for _, pid := range n.Partitions() {
@@ -384,26 +390,33 @@ func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
 	if len(todo) == 0 {
 		return
 	}
-	d, err := c.RefreshDirectory(ctx)
-	if err != nil {
-		log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
-		return
+	if n.confVerDir == nil || time.Since(n.confVerDirAt) >= confVerDirEvery {
+		d, err := c.RefreshDirectory(ctx)
+		if err != nil {
+			log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
+			if n.confVerDir == nil {
+				return
+			}
+		} else {
+			n.confVerDir, n.confVerDirAt = d, time.Now()
+		}
 	}
 	for _, pid := range todo {
-		p, ok := d.Partitions[pid]
 		g, err := n.group(pid)
-		if !ok || err != nil {
+		if err != nil {
 			continue
 		}
+		// Unknown to PD: 0, so the group takes its own count.
+		pdVer := n.confVerDir.Partitions[pid].ConfVer
 		before := g.ConfVer()
-		adopted, err := g.AdoptConfVer(p.ConfVer)
+		adopted, err := g.AdoptConfVer(pdVer)
 		switch {
 		case errors.Is(err, raftx.ErrAdoptLater):
 		case err != nil:
-			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, p.ConfVer, err)
+			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, pdVer, err)
 		case adopted:
 			log.Printf("cluster: node %d: partition %d's provisional conf_ver %d is now %d (PD holds %d)",
-				n.cfg.NodeID, pid, before, g.ConfVer(), p.ConfVer)
+				n.cfg.NodeID, pid, before, g.ConfVer(), pdVer)
 		}
 	}
 }

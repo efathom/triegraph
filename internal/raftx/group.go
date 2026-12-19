@@ -238,7 +238,10 @@ type Group struct {
 	// provisional mirrors the Storage's mark that confVer is a
 	// provisional count; see ConfVerProvisional.
 	provisional bool
-	failErr        error
+	// noMembershipLogged: AdoptConfVer has said once why a group with no
+	// membership stays provisional. Loop goroutine only.
+	noMembershipLogged bool
+	failErr            error
 }
 
 // request is one unit of work for the loop goroutine.
@@ -1472,7 +1475,15 @@ func (g *Group) AdoptConfVer(v uint64) (bool, error) {
 		g.mu.Lock()
 		own, cs, provisional := g.confVer, g.state, g.provisional
 		g.mu.Unlock()
-		if !provisional || cs == nil {
+		if !provisional {
+			return nil
+		}
+		if cs == nil {
+			if !g.noMembershipLogged {
+				g.noMembershipLogged = true
+				log.Printf("raftx: partition %d: conf_ver %d stays provisional: the group has no membership to "+
+					"record an adopted count with", g.cfg.PartitionID, own)
+			}
 			return nil
 		}
 		st := rn.BasicStatus()
