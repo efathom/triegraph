@@ -32,6 +32,7 @@ const (
 	tagTrunc     tag = 0x05
 	tagSnapshot  tag = 0x06
 	tagConfVer   tag = 0x07
+	tagProvConfV tag = 0x08
 )
 
 func hdr(group uint64, t tag) []byte {
@@ -77,6 +78,11 @@ func ConfStateKey(group uint64) []byte { return hdr(group, tagConfState) }
 // ConfVerKey holds the group's ConfVer and the index it was reached at,
 // 8 bytes each, big-endian: written with ConfStateKey, in one transaction.
 func ConfVerKey(group uint64) []byte { return hdr(group, tagConfVer) }
+
+// ProvisionalConfVerKey, when present, marks the group's ConfVer as a
+// provisional count: kept by a store written before the ConfVer was, and
+// not yet replaced by an exact one. See Storage.SetConfVerProvisional.
+func ProvisionalConfVerKey(group uint64) []byte { return hdr(group, tagProvConfV) }
 
 // AppliedKey holds the index this node's state machine has durably applied.
 // It is what stops a restart from re-applying entries the KV store already has.

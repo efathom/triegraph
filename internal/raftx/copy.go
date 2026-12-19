@@ -126,6 +126,7 @@ type copyBuild struct {
 	index, term uint64
 	cs          *raftpb.ConfState
 	confVer     uint64 // the group's ConfVer at index
+	stamp       bool   // confVer is exact, not provisional: the copy carries it
 	b           SnapshotBuild
 	began       time.Time
 	cancel      context.CancelFunc
@@ -249,7 +250,7 @@ func (g *Group) maybeOpenCopy() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), CopyPinFor)
-	build := &copyBuild{index: index, term: term, cs: cs, confVer: g.ConfVer(), b: b, began: now, cancel: cancel}
+	build := &copyBuild{index: index, term: term, cs: cs, confVer: g.ConfVer(), stamp: !g.ConfVerProvisional(), b: b, began: now, cancel: cancel}
 	// A new build supersedes the ready copy, which the log no longer
 	// reaches or raft would have been sent it: its pin moves here.
 	c.build, c.ready = build, nil
@@ -304,9 +305,14 @@ func (g *Group) copyBuilt(r builtCopy) {
 		// answer, and it gets it when it next asks.
 		c.want = false
 		c.backoff = 0
+		// A provisional count is never spread: the copy carries none, and
+		// the replica it fills marks its own provisional.
+		if r.build.stamp {
+			r.desc = g.withConfVer(r.desc, r.build.index, r.build.confVer)
+		}
 		c.ready = &readyCopy{
 			snap: &raftpb.Snapshot{
-				Data: g.withConfVer(r.desc, r.build.index, r.build.confVer),
+				Data: r.desc,
 				Metadata: &raftpb.SnapshotMetadata{
 					Index: proto.Uint64(r.build.index), Term: proto.Uint64(r.build.term),
 					ConfState: r.build.cs,

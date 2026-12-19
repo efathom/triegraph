@@ -43,6 +43,12 @@ type Storage interface {
 	// ConfVer reports what SetConfState last persisted, or 0 at 0.
 	ConfVer() (confVer, at uint64)
 
+	// SetConfVerProvisional durably marks the ConfVer as a provisional
+	// count, or as exact again; ConfVerProvisional reports the mark. See
+	// Group.ConfVerProvisional.
+	SetConfVerProvisional(on bool) error
+	ConfVerProvisional() bool
+
 	// SetApplied records how far the state machine has progressed, so a
 	// restart resumes instead of replaying the whole log.
 	SetApplied(index uint64) error
@@ -78,6 +84,7 @@ type memStorage struct {
 	mu                 sync.Mutex
 	cs                 *raftpb.ConfState
 	confVer, confVerAt uint64
+	provisional        bool
 	applied            uint64
 }
 
@@ -131,6 +138,19 @@ func (m *memStorage) ConfVer() (confVer, at uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.confVer, m.confVerAt
+}
+
+func (m *memStorage) SetConfVerProvisional(on bool) error {
+	m.mu.Lock()
+	m.provisional = on
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memStorage) ConfVerProvisional() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.provisional
 }
 
 func (m *memStorage) SetApplied(index uint64) error {

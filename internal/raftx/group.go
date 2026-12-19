@@ -235,10 +235,9 @@ type Group struct {
 	// counted, or the copy that carried it. A conf change at or below it
 	// is one a restart replays, already counted. Loop goroutine only.
 	confVerAt uint64
-	// noSavedConfVer is set when the group started from a store holding no
-	// ConfVer: one written before it was kept. Such a group counts from 0
-	// the conf changes it replays, and AdoptConfVer may raise it to PD's.
-	noSavedConfVer bool
+	// provisional mirrors the Storage's mark that confVer is a
+	// provisional count; see ConfVerProvisional.
+	provisional bool
 	failErr        error
 }
 
@@ -333,8 +332,17 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	g.snapIndex, _ = st.SnapshotInfo()
 	g.confVer, g.confVerAt = startConfVer(st, g.snapIndex)
+	// A group with membership and no ConfVer saved or carried was written
+	// before the ConfVer was kept: what it counts from here is a guess, and
+	// stays marked as one across restarts until something exact replaces it.
 	// A fresh group has nothing to have saved: its count starts here.
-	g.noSavedConfVer = !fresh && g.confVerAt == 0
+	g.provisional = st.ConfVerProvisional()
+	if !g.provisional && !fresh && g.confVerAt == 0 {
+		if err := st.SetConfVerProvisional(true); err != nil {
+			return nil, fmt.Errorf("raftx: partition %d: mark its conf_ver provisional: %w", cfg.PartitionID, err)
+		}
+		g.provisional = true
+	}
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -1016,10 +1024,20 @@ func (g *Group) drainReady() error {
 			// replica filled by a copy -- an empty learner, always -- would
 			// report no membership until the next conf change. raft has
 			// already switched to it (restore); Save persisted it.
-			// And the ConfVer at its index, if it carries one. One that does
-			// not -- an old copy, or a whole dump -- leaves the count as it
-			// was, as before copies carried it.
+			// And the ConfVer at its index, if it carries one: exact, so it
+			// clears a provisional mark. One that does not -- an old copy,
+			// a whole dump, or a copy from a leader whose own count is
+			// provisional -- leaves the count as it was, short of the conf
+			// changes the copy covers, so it is marked provisional. The
+			// mark goes first: killed before the count is recorded, a
+			// restart takes the count from the snapshot, which is saved.
 			confVer, carried := carriedConfVer(snap.GetData())
+			if g.ConfVerProvisional() == carried {
+				if err := g.st.SetConfVerProvisional(!carried); err != nil {
+					return fmt.Errorf("raftx: partition %d: mark the conf version of the snapshot at %d: %w",
+						g.cfg.PartitionID, idx, err)
+				}
+			}
 			if carried {
 				if err := g.st.SetConfState(cloneConfState(cs), confVer, idx); err != nil {
 					return fmt.Errorf("raftx: partition %d: persist the conf version of the snapshot at %d: %w",
@@ -1032,6 +1050,7 @@ func (g *Group) drainReady() error {
 			if carried {
 				g.confVer = confVer
 			}
+			g.provisional = !carried
 			g.mu.Unlock()
 			if fn := g.cfg.OnConfChange; fn != nil {
 				fn(cloneConfState(cs))
@@ -1416,50 +1435,67 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	return nil
 }
 
-// NeedsConfVer reports whether the group started with no saved ConfVer
-// and has not adopted one since; see AdoptConfVer.
-func (g *Group) NeedsConfVer() bool {
+// ConfVerProvisional reports whether the group's ConfVer is a provisional
+// count: its store was written before the ConfVer was kept, so it counted
+// from 0 the conf changes it replayed, or it was filled by a copy that
+// carried none. Durable, and not cleared by later conf changes: only
+// AdoptConfVer, or a copy that carries an exact count, clears it. While it
+// is set the count must not be reported or acted on as the group's epoch,
+// and copies built here carry no ConfVer.
+func (g *Group) ConfVerProvisional() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.noSavedConfVer
+	return g.provisional
 }
 
-// ErrBehindCommit refuses AdoptConfVer while the group has committed
-// entries it has not applied yet; the caller tries again later.
-var ErrBehindCommit = errors.New("raftx: committed entries are not applied yet")
+// ErrAdoptLater refuses AdoptConfVer on a replica that cannot yet tell
+// which conf changes PD's count holds: it does not lead, or leads without
+// having committed an entry in its term, or has committed entries it has
+// not applied. The caller tries again later.
+var ErrAdoptLater = errors.New("raftx: cannot adopt a conf_ver yet")
 
-// AdoptConfVer raises the group's ConfVer to v, which PD knows for it, when
-// the group started with none saved and v is higher; and reports whether
-// it did. A store written before the ConfVer was kept counts from 0 the
-// conf changes it replays, below the count PD holds from the leaders that
-// reported it. A group with a saved ConfVer keeps its own: never replaced,
-// and never lowered.
+// AdoptConfVer replaces a provisional ConfVer with max(v, the group's own
+// count), v being the one PD holds for it, and clears the mark; it reports
+// whether it did. A group whose ConfVer is not provisional keeps its own:
+// never replaced, and never lowered.
 //
-// Refused with ErrBehindCommit while the group has committed entries it
-// has not applied. A restarted group replays its committed log after it
-// starts, and PD's count already holds every conf change in it: adopted
-// before they replay, they would be counted again on top of it. Once
-// applied equals commit, the count is persisted as reached at that index,
-// so no conf change is counted twice or skipped.
+// Only a leader that has committed an entry in its term and applied
+// everything committed adopts. Its log then holds every entry any earlier
+// leader committed, and it has applied all of them, so every conf change
+// PD's count can hold is at or below its applied index, which is where
+// the adopted count is recorded as reached. A follower may be missing a
+// conf change PD counted; adopting there, it would count that change
+// again when it arrived. Followers keep the mark and adopt when they lead.
 func (g *Group) AdoptConfVer(v uint64) (bool, error) {
 	var adopted bool
 	err := g.do(func(rn *raft.RawNode) error {
 		g.mu.Lock()
-		cur, cs, unsaved := g.confVer, g.state, g.noSavedConfVer
+		own, cs, provisional := g.confVer, g.state, g.provisional
 		g.mu.Unlock()
-		if !unsaved || v <= cur || cs == nil {
+		if !provisional || cs == nil {
 			return nil
 		}
-		at := g.applied.Load()
-		if commit := rn.BasicStatus().GetCommit(); at < commit {
-			return fmt.Errorf("%w: partition %d applied %d of %d", ErrBehindCommit, g.cfg.PartitionID, at, commit)
+		st := rn.BasicStatus()
+		commit, applied := st.GetCommit(), g.applied.Load()
+		if st.RaftState != raft.StateLeader {
+			return fmt.Errorf("%w: partition %d: not the leader", ErrAdoptLater, g.cfg.PartitionID)
 		}
-		if err := g.st.SetConfState(cs, v, at); err != nil {
+		if t, err := g.st.Term(commit); err != nil || t != st.GetTerm() {
+			return fmt.Errorf("%w: partition %d: nothing committed in term %d yet", ErrAdoptLater, g.cfg.PartitionID, st.GetTerm())
+		}
+		if applied != commit {
+			return fmt.Errorf("%w: partition %d applied %d of %d", ErrAdoptLater, g.cfg.PartitionID, applied, commit)
+		}
+		v = max(v, own)
+		if err := g.st.SetConfState(cs, v, applied); err != nil {
 			return fmt.Errorf("raftx: partition %d: persist adopted conf_ver %d: %w", g.cfg.PartitionID, v, err)
 		}
-		g.confVerAt = at
+		if err := g.st.SetConfVerProvisional(false); err != nil {
+			return fmt.Errorf("raftx: partition %d: clear the provisional conf_ver mark: %w", g.cfg.PartitionID, err)
+		}
+		g.confVerAt = applied
 		g.mu.Lock()
-		g.confVer, g.noSavedConfVer = v, false
+		g.confVer, g.provisional = v, false
 		g.mu.Unlock()
 		adopted = true
 		return nil

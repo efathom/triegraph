@@ -108,7 +108,7 @@ func (n *Node) replicaRecords() (map[uint32]ReplicaRecord, error) {
 	out := map[uint32]ReplicaRecord{}
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.ReplicaStatePrefix(), func(k, v []byte) error {
-			pid := kv.RetiredPIDOf(k)
+			pid := kv.MetaPIDOf(k)
 			r, err := decodeReplicaRecord(pid, v)
 			if err != nil {
 				return err
@@ -163,7 +163,7 @@ func (n *Node) seedReplicaRecords(discovered map[uint32][]uint64) error {
 	}
 	err = n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.RetiredPrefix(), func(k, _ []byte) error {
-			recs[kv.RetiredPIDOf(k)] = ReplicaRecord{State: ReplicaTombstone}
+			recs[kv.MetaPIDOf(k)] = ReplicaRecord{State: ReplicaTombstone}
 			return nil
 		})
 	})
@@ -224,6 +224,15 @@ func (n *Node) startRecorded(discovered map[uint32][]uint64) error {
 			if _, configured := cfg.Partitions[pid]; !configured {
 				p = Partition{Voters: voters}
 			}
+		}
+		// A retired donor's record is tombstoned with its RetiredKey, in
+		// one batch; this catches one that is not, however it came about.
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			log.Printf("cluster: node %d: partition %d is recorded as %v but retired; not started",
+				cfg.NodeID, pid, r.State)
+			continue
 		}
 		if err := n.startGroup(pid, p); err != nil {
 			return err

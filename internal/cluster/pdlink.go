@@ -63,6 +63,12 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 	if err != nil {
 		return err
 	}
+	// A provisional count is no epoch to check against: refused until the
+	// group adopts an exact one.
+	if g.ConfVerProvisional() {
+		return fmt.Errorf("%w: partition %d's conf_ver is provisional until its leader adopts PD's",
+			ErrStaleOperator, pid)
+	}
 	if op.GetConfVer() != local {
 		return fmt.Errorf("%w: partition %d is at conf_ver %d, the operator carries %d",
 			ErrStaleOperator, pid, local, op.GetConfVer())
@@ -153,6 +159,12 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 				continue
 			}
 		}
+		// A provisional count is not reported: 0 is "no report" to PD,
+		// which never lowers a conf_ver.
+		confVer := g.ConfVer()
+		if g.ConfVerProvisional() {
+			confVer = 0
+		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:     pid,
 			Voters: append([]uint64(nil), g.ConfState().GetVoters()...),
@@ -160,7 +172,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			// learner exists at all: nothing else tells it.
 			Learners: append([]uint64(nil), g.ConfState().GetLearners()...),
 			Leader:   lead,
-			ConfVer:  g.ConfVer(),
+			ConfVer:  confVer,
 			RangeLo:  r.Lo,
 			RangeHi:  r.Hi,
 			// The topology index: see rangeRecord.
@@ -225,10 +237,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if err := n.registerHeldNames(ctx, c); err != nil {
 		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
 	}
-	// Before the first heartbeat: PD takes a leader's reported ConfVer as
-	// it is, and a store that kept none would report its own low count.
-	adoption := &confVerAdoption{}
-	n.adoptConfVers(ctx, c, adoption)
+	n.adoptConfVers(ctx, c)
 	// Retained, not just used for heartbeats: on a managed store every
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
@@ -260,10 +269,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
-			if !n.adoptConfVers(ctx, c, adoption) {
-				cancel()
-				continue
-			}
+			n.adoptConfVers(ctx, c)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if err != nil {
 				cancel()
@@ -361,63 +367,45 @@ func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
 	}
 }
 
-// confVerAdoption is where StartPDLink's adoption of PD's conf_vers
-// stands: whether PD's directory has been read, and the conf_ver it held
-// for each partition still waiting to adopt it.
-type confVerAdoption struct {
-	read bool
-	want map[uint32]uint64
-}
-
-// adoptConfVers gives every hosted partition whose group started with no
-// saved ConfVer the one PD's directory holds for it, when PD's is higher;
-// see raftx.Group.AdoptConfVer. PD's values are read once, before the
-// first heartbeat, which would otherwise replace them with this node's
-// own low counts. A group still applying its committed log adopts on a
-// later call, from the values read then. It reports false while PD's
-// directory has not been read, and the caller does not heartbeat yet.
-func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client, a *confVerAdoption) bool {
-	if !a.read {
-		var todo []uint32
-		for _, pid := range n.Partitions() {
-			if g, err := n.group(pid); err == nil && g.NeedsConfVer() {
-				todo = append(todo, pid)
-			}
-		}
-		if len(todo) > 0 {
-			d, err := c.RefreshDirectory(ctx)
-			if err != nil {
-				log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
-				return false
-			}
-			a.want = map[uint32]uint64{}
-			for _, pid := range todo {
-				if p, ok := d.Partitions[pid]; ok {
-					a.want[pid] = p.ConfVer
-				}
-			}
-		}
-		a.read = true
-	}
-	for pid, v := range a.want {
+// adoptConfVers gives every partition this node leads whose ConfVer is
+// provisional (see raftx.Group.ConfVerProvisional) the exact one: PD's,
+// or its own count if that is higher. A group not yet able to tell which
+// conf changes PD's count holds -- see raftx.Group.AdoptConfVer -- and any
+// that fails, is tried again on the next tick. Followers never adopt; they
+// keep the mark until they lead or a copy carries an exact count.
+func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
+	var todo []uint32
+	for _, pid := range n.Partitions() {
 		g, err := n.group(pid)
-		if err != nil {
-			delete(a.want, pid)
+		if err == nil && g.ConfVerProvisional() && g.LeaderID() == n.cfg.NodeID {
+			todo = append(todo, pid)
+		}
+	}
+	if len(todo) == 0 {
+		return
+	}
+	d, err := c.RefreshDirectory(ctx)
+	if err != nil {
+		log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
+		return
+	}
+	for _, pid := range todo {
+		p, ok := d.Partitions[pid]
+		g, err := n.group(pid)
+		if !ok || err != nil {
 			continue
 		}
-		adopted, err := g.AdoptConfVer(v)
+		before := g.ConfVer()
+		adopted, err := g.AdoptConfVer(p.ConfVer)
 		switch {
-		case errors.Is(err, raftx.ErrBehindCommit):
-			continue // still applying its log: next time
+		case errors.Is(err, raftx.ErrAdoptLater):
 		case err != nil:
-			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, v, err)
+			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, p.ConfVer, err)
 		case adopted:
-			log.Printf("cluster: node %d: partition %d had no saved conf_ver; adopted PD's %d",
-				n.cfg.NodeID, pid, v)
+			log.Printf("cluster: node %d: partition %d's provisional conf_ver %d is now %d (PD holds %d)",
+				n.cfg.NodeID, pid, before, g.ConfVer(), p.ConfVer)
 		}
-		delete(a.want, pid)
 	}
-	return true
 }
 
 // splitMissing names which half of a SPLIT operator the caller left out.

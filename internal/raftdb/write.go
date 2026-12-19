@@ -304,6 +304,34 @@ func (s *Storage) ConfVer() (confVer, at uint64) {
 	return s.confVer, s.confVerAt
 }
 
+// SetConfVerProvisional marks the group's ConfVer as a provisional count,
+// or as exact again. The mark survives restarts, and a conf change does not
+// clear it: a count that started from a guess stays a guess, however far
+// it is carried, until something exact replaces it.
+func (s *Storage) SetConfVerProvisional(on bool) error {
+	if err := s.write(func() error {
+		return s.db.Update(func(txn *badger.Txn) error {
+			if on {
+				return txn.Set(ProvisionalConfVerKey(s.group), []byte{1})
+			}
+			return txn.Delete(ProvisionalConfVerKey(s.group))
+		})
+	}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.provisional = on
+	s.mu.Unlock()
+	return nil
+}
+
+// ConfVerProvisional reports what SetConfVerProvisional last persisted.
+func (s *Storage) ConfVerProvisional() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.provisional
+}
+
 // SetApplied records how far the state machine has durably progressed, so a
 // restart resumes rather than re-applying the whole log.
 func (s *Storage) SetApplied(index uint64) error {

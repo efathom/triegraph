@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
 	"os"
@@ -304,16 +305,17 @@ func forgetConfVer(t *testing.T, raftDir string) {
 	}
 }
 
-// linkedConfVer opens cfg, links it to PD, and reports partition 1's
-// ConfVer once the link has settled -- the group needs no ConfVer any
-// more, and PD holds the one its heartbeat reported -- then again after a
-// restart.
+// linkedConfVer opens cfg, links it to PD once it leads, and reports
+// partition 1's ConfVer once the link has settled -- the count is no longer
+// provisional, and the node has heartbeated, so an adoption pass has run on
+// it as leader -- then again after a restart.
 func linkedConfVer(t *testing.T, cfg Config, c *pd.Client) (linked, restarted uint64) {
 	t.Helper()
 	n, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "leader", func() bool { return n.LeaderID(1) == 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := n.StartPDLink(ctx, c, 20*time.Millisecond); err != nil {
@@ -325,7 +327,8 @@ func linkedConfVer(t *testing.T, cfg Config, c *pd.Client) (linked, restarted ui
 	}
 	waitFor(t, "the link to settle", func() bool {
 		d, err := c.RefreshDirectory(ctx)
-		return err == nil && !g.NeedsConfVer() && d.Partitions[1].ConfVer == g.ConfVer()
+		// pdAtConfVer registered the store at another address.
+		return err == nil && !g.ConfVerProvisional() && d.Stores[1] != nil && d.Stores[1].Addr == cfg.Addr
 	})
 	linked = g.ConfVer()
 	if err := n.Close(); err != nil {
@@ -382,5 +385,32 @@ func TestASavedConfVerIsNotReplacedByPDs(t *testing.T) {
 	linked, restarted := linkedConfVer(t, cfg, c)
 	if linked != 1 || restarted != 1 {
 		t.Errorf("conf_ver linked %d, after a restart %d; want the saved 1 both times", linked, restarted)
+	}
+}
+
+// A leader whose count is provisional neither reports it nor checks an
+// operator against it: PD would take the one, and the other would pass an
+// operator computed against a count that may be wrong.
+func TestAProvisionalLeaderReportsNoConfVer(t *testing.T) {
+	cfg := bootedConfig(t)
+	forgetConfVer(t, cfg.RaftDir)
+	n := openFor(t, cfg)
+	// The bootstrap's conf change replays, counted from 0.
+	waitFor(t, "the replay and a leader", func() bool {
+		cv, err := n.ConfVer(1)
+		return err == nil && cv == 1 && n.LeaderID(1) == 1
+	})
+	for _, p := range n.heartbeatRequest().GetPartitions() {
+		if p.GetId() == 1 && p.GetConfVer() != 0 {
+			t.Errorf("a provisional leader reported conf_ver %d, want 0 (no report)", p.GetConfVer())
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := n.ApplyOperator(ctx, &rpc.Operator{
+		Kind: rpc.Operator_TRANSFER_LEADER, PartitionId: 1, Target: 1, ConfVer: 1,
+	})
+	if !errors.Is(err, ErrStaleOperator) {
+		t.Errorf("an operator against a provisional count = %v, want ErrStaleOperator", err)
 	}
 }

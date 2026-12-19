@@ -164,9 +164,9 @@ func RetiredPrefix() []byte {
 	return k
 }
 
-// RetiredPIDOf reads the partition id from a RetiredKey, an
-// InstallingKey or a ReplicaStateKey.
-func RetiredPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
+// MetaPIDOf reads the partition id from a meta record's key: a
+// RetiredKey, an InstallingKey or a ReplicaStateKey.
+func MetaPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage
 // collection has advanced.
@@ -347,7 +347,7 @@ func PartitionRangeKey(pid uint32) []byte {
 }
 
 // ReplicaStateKey is this node's replica record for pid. See
-// TagReplicaState; read its partition id back with RetiredPIDOf.
+// TagReplicaState; read its partition id back with MetaPIDOf.
 func ReplicaStateKey(pid uint32) []byte {
 	k := make([]byte, HdrLen+PIDLen)
 	putHdr(k, MetaPID, TagReplicaState)

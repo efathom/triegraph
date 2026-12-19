@@ -763,7 +763,7 @@ func (n *Node) recoverInstalls() ([]uint32, error) {
 	if err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.InstallingPrefix(), func(k, v []byte) error {
 			if len(v) > 0 {
-				torn = append(torn, kv.RetiredPIDOf(k))
+				torn = append(torn, kv.MetaPIDOf(k))
 			}
 			return nil
 		})
