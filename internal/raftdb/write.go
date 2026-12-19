@@ -263,7 +263,11 @@ func (s *Storage) ResetLog() error {
 // SetConfState persists membership as of the last applied conf change. Without
 // it a restart re-derives membership from an empty ConfState and the node
 // believes it is in a group of one.
-func (s *Storage) SetConfState(cs *raftpb.ConfState) error {
+//
+// With it, in the same transaction, go confVer, the group's count of applied
+// membership changes, and at, the index it was reached at: a restart must
+// not count again a change it replays, nor lose the count a copy carried.
+func (s *Storage) SetConfState(cs *raftpb.ConfState, confVer, at uint64) error {
 	if cs == nil {
 		return nil
 	}
@@ -271,13 +275,33 @@ func (s *Storage) SetConfState(cs *raftpb.ConfState) error {
 	if err != nil {
 		return err
 	}
-	if err := s.put(ConfStateKey(s.group), b); err != nil {
+	var v [16]byte
+	binary.BigEndian.PutUint64(v[:8], confVer)
+	binary.BigEndian.PutUint64(v[8:], at)
+	if err := s.write(func() error {
+		return s.db.Update(func(txn *badger.Txn) error {
+			if err := txn.Set(ConfStateKey(s.group), b); err != nil {
+				return err
+			}
+			return txn.Set(ConfVerKey(s.group), v[:])
+		})
+	}); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.cs = cs
+	s.confVer, s.confVerAt = confVer, at
 	s.mu.Unlock()
 	return nil
+}
+
+// ConfVer returns what SetConfState last persisted: the group's count of
+// applied membership changes and the index it was reached at. 0 at 0 when
+// none was, including in a store written before it was kept.
+func (s *Storage) ConfVer() (confVer, at uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.confVer, s.confVerAt
 }
 
 // SetApplied records how far the state machine has durably progressed, so a

@@ -35,8 +35,13 @@ type Storage interface {
 	// and refuses any other. See StartGroup.
 	ResetLog() error
 
-	// SetConfState persists membership as of the last applied conf change.
-	SetConfState(cs *raftpb.ConfState) error
+	// SetConfState persists membership as of the last applied conf change,
+	// and with it, in the same write, the group's ConfVer and the index it
+	// was reached at.
+	SetConfState(cs *raftpb.ConfState, confVer, at uint64) error
+
+	// ConfVer reports what SetConfState last persisted, or 0 at 0.
+	ConfVer() (confVer, at uint64)
 
 	// SetApplied records how far the state machine has progressed, so a
 	// restart resumes instead of replaying the whole log.
@@ -70,9 +75,10 @@ type Storage interface {
 type memStorage struct {
 	*raft.MemoryStorage
 
-	mu      sync.Mutex
-	cs      *raftpb.ConfState
-	applied uint64
+	mu                 sync.Mutex
+	cs                 *raftpb.ConfState
+	confVer, confVerAt uint64
+	applied            uint64
 }
 
 // NewMemStorage returns a volatile Storage. It is what a Group falls back to
@@ -113,11 +119,18 @@ func (m *memStorage) ResetLog() error {
 	return nil
 }
 
-func (m *memStorage) SetConfState(cs *raftpb.ConfState) error {
+func (m *memStorage) SetConfState(cs *raftpb.ConfState, confVer, at uint64) error {
 	m.mu.Lock()
 	m.cs = cs
+	m.confVer, m.confVerAt = confVer, at
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *memStorage) ConfVer() (confVer, at uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confVer, m.confVerAt
 }
 
 func (m *memStorage) SetApplied(index uint64) error {

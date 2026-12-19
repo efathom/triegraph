@@ -192,7 +192,6 @@ type copyOpts struct {
 // for a node joining an existing group.
 func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, peers []raft.Peer) *copyNode {
 	t.Helper()
-	sm := &counterSM{}
 	var st Storage
 	if o.durable {
 		db, dst := openGroupStorage(t, t.TempDir())
@@ -203,6 +202,14 @@ func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, pe
 	} else {
 		st = newGCMem(t, o.keep, o.gcEvery)
 	}
+	return r.startNodeOn(t, net, o, id, peers, st)
+}
+
+// startNodeOn is startNode on a store the caller made: one that outlives
+// the node, to restart it on.
+func (r *copyRig) startNodeOn(t *testing.T, net *memNet, o copyOpts, id uint64, peers []raft.Peer, st Storage) *copyNode {
+	t.Helper()
+	sm := &counterSM{}
 	g, err := StartGroup(GroupConfig{
 		PartitionID: 1, Self: id, Peers: peers, TickMS: cmp.Or(o.tickMS, 10), Storage: st,
 		Apply: sm.apply, Install: r.installer(sm), OpenSnapshot: r.openSnapshot(sm),
@@ -1278,5 +1285,90 @@ func TestAPeerAtTheLogsStartIsSentACopyAfterALeaderChange(t *testing.T) {
 	}
 	if n := fromStart.Load(); n > 0 {
 		t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+	}
+}
+
+// A replica filled by a copy reports the ConfVer of the leader at the
+// copy's index -- the copy carries it -- and keeps it across a restart and
+// in step through the next conf change. PD's epoch check compares it with
+// the operator's: a low one on a copy-seeded leader would refuse them all.
+func TestACopySeededReplicaHasTheLeadersConfVer(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	o := copyOpts{keep: 64, hold: time.Minute}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	nodes[4] = rig.startNodeOn(t, net, o, 4, nil, st)
+	addLearner := func(id uint64) {
+		t.Helper()
+		typ := raftpb.ConfChangeAddLearnerNode
+		if err := nodes[lead].g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the learner in membership", func() bool {
+			return slices.Contains(nodes[4].g.ConfState().GetLearners(), id)
+		})
+	}
+	sameConfVer := func(when string) {
+		t.Helper()
+		waitFor(t, "the learner to apply what the leader has", func() bool {
+			return nodes[4].g.AppliedIndex() >= leader.AppliedIndex()
+		})
+		if got, want := nodes[4].g.ConfVer(), leader.ConfVer(); got != want {
+			t.Fatalf("%s: the learner's ConfVer is %d and the leader's %d", when, got, want)
+		}
+	}
+	addLearner(4)
+	propose(t, leader, 10)
+	sameConfVer("after its copy")
+	if n := nodes[4].g.Installs(); n != 1 {
+		t.Fatalf("the learner installed %d snapshots, want 1: it must be seeded by a copy", n)
+	}
+
+	nodes[4].g.Stop()
+	nodes[4] = rig.startNodeOn(t, net, o, 4, nil, st)
+	propose(t, leader, 1)
+	sameConfVer("after a restart")
+
+	addLearner(5)
+	propose(t, leader, 1)
+	sameConfVer("after one more conf change")
+}
+
+// A restart that replays conf changes it already counted does not count
+// them again: the ConfVer is the same before and after.
+func TestARestartDoesNotCountReplayedConfChangesAgain(t *testing.T) {
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	start := func() *Group {
+		sm := &counterSM{}
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: 1, Peers: []raft.Peer{{ID: 1}}, Storage: st, Volatile: true, TickMS: 1,
+			Apply: sm.apply, Install: newCopyRig().installer(sm), OpenSnapshot: newCopyRig().openSnapshot(sm),
+			Transport: &recordingTransport{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	waitFor(t, "a leader", func() bool { return g.LeaderID() == 1 })
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(2)
+	if err := g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner in membership", func() bool { return slices.Contains(g.ConfState().GetLearners(), 2) })
+	propose(t, g, 1)
+	want := g.ConfVer()
+	g.Stop()
+
+	// Volatile with nothing applied: the whole log is replayed.
+	g = start()
+	t.Cleanup(g.Stop)
+	waitFor(t, "the log replayed", func() bool { return slices.Contains(g.ConfState().GetLearners(), 2) && g.AppliedIndex() > 2 })
+	if got := g.ConfVer(); got != want {
+		t.Fatalf("the ConfVer is %d after a restart that replayed the log, and was %d before", got, want)
 	}
 }

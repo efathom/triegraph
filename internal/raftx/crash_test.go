@@ -52,8 +52,8 @@ func (c *crashingStorage) ResetLog() error {
 	return c.write(c.Storage.ResetLog)
 }
 
-func (c *crashingStorage) SetConfState(cs *raftpb.ConfState) error {
-	return c.write(func() error { return c.Storage.SetConfState(cs) })
+func (c *crashingStorage) SetConfState(cs *raftpb.ConfState, confVer, at uint64) error {
+	return c.write(func() error { return c.Storage.SetConfState(cs, confVer, at) })
 }
 
 func (c *crashingStorage) SetApplied(i uint64) error {

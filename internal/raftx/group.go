@@ -231,7 +231,11 @@ type Group struct {
 	lead    uint64
 	state   *raftpb.ConfState
 	confVer uint64
-	failErr error
+	// confVerAt is the index confVer was reached at: the last conf change
+	// counted, or the copy that carried it. A conf change at or below it
+	// is one a restart replays, already counted. Loop goroutine only.
+	confVerAt uint64
+	failErr   error
 }
 
 // request is one unit of work for the loop goroutine.
@@ -324,6 +328,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		}
 	}
 	g.snapIndex, _ = st.SnapshotInfo()
+	g.confVer, g.confVerAt = startConfVer(cfg, st, g.snapIndex)
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -358,6 +363,30 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	go g.loop()
 	return g, nil
+}
+
+// startConfVer is the ConfVer a group starts from: the one persisted with
+// its ConfState, or the one its snapshot carries, if that is newer. The
+// snapshot's is newer after a kill between persisting a copy and recording
+// the ConfVer it carried; drainReady records it right after the install.
+//
+// A store written before the ConfVer was kept has none, and its group
+// counts from 0 the conf changes it replays, as it always has. So does a
+// group whose newest snapshot carries none: an old copy's descriptor, or
+// a whole dump.
+func startConfVer(cfg GroupConfig, st Storage, snapIndex uint64) (confVer, at uint64) {
+	confVer, at = st.ConfVer()
+	if cfg.OpenSnapshot == nil || snapIndex <= at {
+		return confVer, at // a dump is not read just to find no ConfVer
+	}
+	snap, err := st.Snapshot()
+	if err != nil {
+		return confVer, at
+	}
+	if v, ok := carriedConfVer(snap.GetData()); ok {
+		return v, snap.GetMetadata().GetIndex()
+	}
+	return confVer, at
 }
 
 // repairInterruptedBootstrap empties a log a bootstrap left without its
@@ -980,8 +1009,22 @@ func (g *Group) drainReady() error {
 			// replica filled by a copy -- an empty learner, always -- would
 			// report no membership until the next conf change. raft has
 			// already switched to it (restore); Save persisted it.
+			// And the ConfVer at its index, if it carries one. One that does
+			// not -- an old copy, or a whole dump -- leaves the count as it
+			// was, as before copies carried it.
+			confVer, carried := carriedConfVer(snap.GetData())
+			if carried {
+				if err := g.st.SetConfState(cloneConfState(cs), confVer, idx); err != nil {
+					return fmt.Errorf("raftx: partition %d: persist the conf version of the snapshot at %d: %w",
+						g.cfg.PartitionID, idx, err)
+				}
+				g.confVerAt = idx
+			}
 			g.mu.Lock()
 			g.state = cloneConfState(cs)
+			if carried {
+				g.confVer = confVer
+			}
 			g.mu.Unlock()
 			if fn := g.cfg.OnConfChange; fn != nil {
 				fn(cloneConfState(cs))
@@ -1341,17 +1384,24 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 			g.cfg.PartitionID, e.GetIndex(), err))
 	}
 	st := g.rn.ApplyConfChange(cc)
+	// A change at or below confVerAt is one a restart replays: counted
+	// already, before the restart or by the copy that covered it.
+	confVer, at := g.ConfVer(), g.confVerAt
+	if e.GetIndex() > at {
+		confVer, at = confVer+1, e.GetIndex()
+	}
 	// Persisted before it is published: a restart that reads a ConfState the
 	// log does not justify is worse than one that reads a stale one, because
 	// the stale one is re-derived by replaying the conf-change entry.
-	if err := g.st.SetConfState(st); err != nil {
+	if err := g.st.SetConfState(st, confVer, at); err != nil {
 		return fmt.Errorf("raftx: partition %d: persist conf state at index %d: %w",
 			g.cfg.PartitionID, e.GetIndex(), err)
 	}
 	g.copies.cs = cloneConfState(st)
+	g.confVerAt = at
 	g.mu.Lock()
 	g.state = st
-	g.confVer++
+	g.confVer = confVer
 	g.mu.Unlock()
 	if fn := g.cfg.OnConfChange; fn != nil {
 		fn(proto.Clone(st).(*raftpb.ConfState))
@@ -1362,6 +1412,10 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 // ConfVer counts the membership changes this group has APPLIED. It is the
 // local half of PD's epoch check: an operator carrying a different value was
 // computed against a configuration this group has moved past.
+//
+// A replica filled by a copy takes the count the copy carries, which is its
+// leader's at the copy's index, and persists it; a restart resumes it rather
+// than counting again the changes it replays.
 func (g *Group) ConfVer() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()

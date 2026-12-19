@@ -125,6 +125,7 @@ type copies struct {
 type copyBuild struct {
 	index, term uint64
 	cs          *raftpb.ConfState
+	confVer     uint64 // the group's ConfVer at index
 	b           SnapshotBuild
 	began       time.Time
 	cancel      context.CancelFunc
@@ -248,7 +249,7 @@ func (g *Group) maybeOpenCopy() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), CopyPinFor)
-	build := &copyBuild{index: index, term: term, cs: cs, b: b, began: now, cancel: cancel}
+	build := &copyBuild{index: index, term: term, cs: cs, confVer: g.ConfVer(), b: b, began: now, cancel: cancel}
 	// A new build supersedes the ready copy, which the log no longer
 	// reaches or raft would have been sent it: its pin moves here.
 	c.build, c.ready = build, nil
@@ -305,7 +306,7 @@ func (g *Group) copyBuilt(r builtCopy) {
 		c.backoff = 0
 		c.ready = &readyCopy{
 			snap: &raftpb.Snapshot{
-				Data: r.desc,
+				Data: withConfVer(r.desc, r.build.confVer),
 				Metadata: &raftpb.SnapshotMetadata{
 					Index: proto.Uint64(r.build.index), Term: proto.Uint64(r.build.term),
 					ConfState: r.build.cs,
@@ -318,6 +319,33 @@ func (g *Group) copyBuilt(r builtCopy) {
 			r.build.index, now.Sub(r.build.began).Round(time.Millisecond))
 	}
 	g.pinLog()
+}
+
+// withConfVer stamps a copy's descriptor with the group's ConfVer at its
+// index, so that the replica it fills takes it as its own (see
+// Group.ConfVer). It is stamped here, not by the state machine that built
+// the copy, because the count is the group's. Anything not a descriptor is
+// returned as it is.
+func withConfVer(desc []byte, confVer uint64) []byte {
+	d, err := snapfile.ParseDescriptor(desc)
+	if err != nil {
+		return desc
+	}
+	d.ConfVer, d.HasConfVer = confVer, true
+	return d.Marshal()
+}
+
+// carriedConfVer is the ConfVer a snapshot's payload carries, if it is a
+// copy's descriptor stamped with one.
+func carriedConfVer(data []byte) (uint64, bool) {
+	if !snapfile.IsDescriptor(data) {
+		return 0, false
+	}
+	d, err := snapfile.ParseDescriptor(data)
+	if err != nil || !d.HasConfVer {
+		return 0, false
+	}
+	return d.ConfVer, true
 }
 
 // copyFailed logs a failed build and delays the next.

@@ -31,6 +31,7 @@ const (
 	tagApplied   tag = 0x04
 	tagTrunc     tag = 0x05
 	tagSnapshot  tag = 0x06
+	tagConfVer   tag = 0x07
 )
 
 func hdr(group uint64, t tag) []byte {
@@ -72,6 +73,10 @@ func HardStateKey(group uint64) []byte { return hdr(group, tagHardState) }
 // ConfStateKey holds the marshalled raftpb.ConfState as of the last applied
 // conf change. raft needs it at restart before any entry is replayed.
 func ConfStateKey(group uint64) []byte { return hdr(group, tagConfState) }
+
+// ConfVerKey holds the group's ConfVer and the index it was reached at,
+// 8 bytes each, big-endian: written with ConfStateKey, in one transaction.
+func ConfVerKey(group uint64) []byte { return hdr(group, tagConfVer) }
 
 // AppliedKey holds the index this node's state machine has durably applied.
 // It is what stops a restart from re-applying entries the KV store already has.

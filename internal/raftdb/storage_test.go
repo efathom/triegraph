@@ -146,6 +146,44 @@ func TestTermBoundaries(t *testing.T) {
 	}
 }
 
+// The ConfVer is written with the ConfState and survives a reopen; a store
+// that never had one reads 0 at 0.
+func TestTheConfVerSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.Storage(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver, at := s.ConfVer(); ver != 0 || at != 0 {
+		t.Fatalf("a new store's ConfVer is %d at %d, want 0 at 0", ver, at)
+	}
+	if err := s.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2}}, 5, 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db2.Close() }()
+	s2, err := db2.Storage(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver, at := s2.ConfVer(); ver != 5 || at != 40 {
+		t.Fatalf("the ConfVer after reopen is %d at %d, want 5 at 40", ver, at)
+	}
+	if _, cs, _ := s2.InitialState(); len(cs.GetVoters()) != 2 {
+		t.Fatalf("the ConfState after reopen is %v, want voters 1 and 2", cs)
+	}
+}
+
 // The whole point of the package: state has to survive the process.
 func TestStateSurvivesReopen(t *testing.T) {
 	dir := t.TempDir()
@@ -205,7 +243,7 @@ func TestInitialStateAndSnapshotReturnCopies(t *testing.T) {
 	if err := s.SetHardState(&raftpb.HardState{Term: proto.Uint64(2), Vote: proto.Uint64(9), Commit: proto.Uint64(2)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2, 3}}); err != nil {
+	if err := s.SetConfState(&raftpb.ConfState{Voters: []uint64{1, 2, 3}}, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	cs := &raftpb.ConfState{Voters: []uint64{1}}
