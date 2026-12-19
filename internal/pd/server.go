@@ -227,7 +227,10 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			next.Leader = pp.GetLeader()
 			next.Voters = append([]uint64(nil), pp.GetVoters()...)
 			next.Learners = append([]uint64(nil), pp.GetLearners()...)
-			next.ConfVer = pp.GetConfVer()
+			// Never lowered: conf_ver is an epoch, and a report below
+			// PD's (or 0, no report: a leader whose count is still
+			// provisional) is not news about it.
+			next.ConfVer = max(cur.ConfVer, pp.GetConfVer())
 		} else if pp.GetLeader() != 0 && cur.Leader != pp.GetLeader() {
 			// A follower knows who leads; that much is worth taking
 			// before the leader's own heartbeat arrives.
