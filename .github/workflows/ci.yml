@@ -59,8 +59,17 @@ jobs:
       # make ci = fmt-check, vet, lint, tests + -race, and the codegen drift
       # check. One module since the M2 restructure, and the single gate: there
       # is no separate lint step to disagree with it.
+      #
+      # TRIEGRAPH_TEST_SLOW scales every test deadline (internal/testkit):
+      # a shared 2-4 core runner, under -race and running packages in
+      # parallel, is several times slower than a laptop, and a correct
+      # cluster that takes 3s where a test allowed 1s is a flake, not a bug.
+      # It lengthens waits (and test intervals timed against the work); it
+      # never loosens what a test checks.
       - name: make ci
         run: make ci
+        env:
+          TRIEGRAPH_TEST_SLOW: "3"
 
       # NFR-12 GC-pause regression gate (see docs/m0-gc-baseline.md).
       - name: GC-pause baseline (arena vs heap)
