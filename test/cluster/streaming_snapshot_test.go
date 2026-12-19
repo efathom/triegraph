@@ -17,12 +17,14 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/protobuf/proto"
 
 	"triegraph/internal/cluster"
 	"triegraph/internal/kv"
 	"triegraph/internal/raftdb"
 	"triegraph/internal/rpc"
+	"triegraph/internal/testkit"
 )
 
 // The tests in this file copy a partition of at least copyMiB between
@@ -89,25 +91,15 @@ func fillPartition(t *testing.T, c *Cluster, pid uint32, mib int) int {
 // the next leader while ctx lasts: a test that moves leadership must not
 // fail on a write that met the move.
 func retryOnLeader(ctx context.Context, c *Cluster, pid uint32, fn func(*kv.Txn) error) error {
-	for {
+	return testkit.Retry(ctx, nil, func() error {
 		l := c.Leader(pid)
-		var err error
 		if l == nil {
-			err = errors.New("no leader")
-		} else {
-			wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err = l.Write(wctx, pid, fn)
-			cancel()
-			if err == nil {
-				return nil
-			}
+			return errors.New("no leader")
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w (last: %v)", ctx.Err(), err)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
+		wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return l.Write(wctx, pid, fn)
+	})
 }
 
 // load writes small rows to pid at about perSec a second until stopped, and
@@ -217,7 +209,7 @@ func waitConverged(t *testing.T, c *Cluster, pid uint32, ids []uint64) {
 		lead = c.LeaderID(pid)
 	}
 	want := c.AppliedIndex(t, lead, pid)
-	deadline := time.Now().Add(copyWait)
+	deadline := time.Now().Add(testkit.Scale(copyWait))
 	var last string
 	for {
 		sums := map[string]bool{}
@@ -254,16 +246,10 @@ func waitConverged(t *testing.T, c *Cluster, pid uint32, ids []uint64) {
 	}
 }
 
-// waitFor polls cond every 50 ms until it holds, failing the test after d.
+// waitFor polls cond until it holds, failing the test after d, scaled.
 func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(d)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out after %v waiting for %s", d, what)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	testkit.WaitFor(t, d, cond, "%s", what)
 }
 
 // follower returns a voter of pid other than its leader and skip.
@@ -299,16 +285,9 @@ func copies(c *Cluster, ids ...uint64) cluster.CopyStats {
 const countWait = 10 * time.Second
 
 // counted reports whether cond, a check of copy counts, holds within
-// countWait. A test asserts on it rather than reading a count once.
+// countWait, scaled. A test asserts on it rather than reading a count once.
 func counted(cond func() bool) bool {
-	deadline := time.Now().Add(countWait)
-	for !cond() {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return true
+	return testkit.Within(countWait, cond)
 }
 
 // behindTheLog kills a follower of partition 1, fills the partition with
@@ -334,13 +313,47 @@ func behindTheLog(t *testing.T, c *Cluster) uint64 {
 }
 
 // halfCopied waits until node id has received at least half of a copy of
-// a copyMiB partition.
-func halfCopied(t *testing.T, c *Cluster, id uint64) {
+// a copyMiB partition, and returns that copy, named from its partial
+// file's name (partition-index-term) in the same directory listing that
+// showed it half way. Read again later, the partial may have become a
+// staged copy meanwhile on a runner that stalled (CI: "receiving 0 copies").
+func halfCopied(t *testing.T, c *Cluster, id uint64) cluster.InstalledCopy {
 	t.Helper()
+	dir := c.cfgs[id].SnapshotDir
+	if dir == "" {
+		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
+	}
+	var (
+		cp   cluster.InstalledCopy
+		held int64
+	)
 	waitFor(t, copyWait, fmt.Sprintf("node %d to receive half a copy", id), func() bool {
-		return c.CopyBytesHeld(t, id) >= copyMiB<<20/2
+		parts, err := filepath.Glob(filepath.Join(dir, "*.part"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(parts) != 1 {
+			if len(parts) > 1 {
+				t.Fatalf("node %d is receiving %d copies, want 1: %v", id, len(parts), parts)
+			}
+			if staged, _ := filepath.Glob(filepath.Join(dir, "*.staged")); len(staged) > 0 {
+				t.Fatalf("node %d holds a whole copy %v: it landed before the test saw it half way", id, staged)
+			}
+			return false
+		}
+		st, err := os.Stat(parts[0])
+		if err != nil || st.Size() < copyMiB<<20/2 {
+			return false
+		}
+		name := strings.TrimSuffix(filepath.Base(parts[0]), ".part")
+		if _, err := fmt.Sscanf(name, "%d-%d-%d", &cp.Partition, &cp.Index, &cp.Term); err != nil {
+			t.Fatalf("copy file %s: %v", parts[0], err)
+		}
+		held = st.Size()
+		return true
 	})
-	t.Logf("node %d holds %d bytes of the copy", id, c.CopyBytesHeld(t, id))
+	t.Logf("node %d holds %d bytes of copy %+v", id, held, cp)
+	return cp
 }
 
 // A follower that missed a whole partition's worth of writes, behind
@@ -372,18 +385,32 @@ func TestPDAddsAReplicaToALargePartition(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch), WithSpareNode())
 	const spare = 4
 	fillPartition(t, c, 1, copyMiB)
-	lead := c.Leader(1)
 	source := follower(t, c, 1, 0)
-	confVer, err := lead.ConfVer(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), copyWait)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(copyWait))
 	defer cancel()
-	// The operator PD's scheduler issues to replace a replica.
-	if err := lead.ApplyOperator(ctx, &rpc.Operator{
-		Kind: rpc.Operator_MOVE_REPLICA, PartitionId: 1, Source: source, Target: spare, ConfVer: confVer,
-	}); err != nil {
+	// The operator PD's scheduler issues to replace a replica, on the
+	// leader. Issued again, at the conf_ver then current, only when
+	// leadership moved under it or raft dropped a proposal for want of a
+	// leader, as PD would issue it again: the move skips a step already
+	// done. Any other error is the move's.
+	var leaderAt uint64
+	err := testkit.Retry(ctx, func(err error) bool {
+		return leaderAt == 0 || errors.Is(err, raft.ErrProposalDropped) || c.LeaderID(1) != leaderAt
+	}, func() error {
+		leaderAt = c.LeaderID(1)
+		lead := c.Node(leaderAt)
+		if lead == nil {
+			return errors.New("no leader")
+		}
+		confVer, err := lead.ConfVer(1)
+		if err != nil {
+			return err
+		}
+		return lead.ApplyOperator(ctx, &rpc.Operator{
+			Kind: rpc.Operator_MOVE_REPLICA, PartitionId: 1, Source: source, Target: spare, ConfVer: confVer,
+		})
+	})
+	if err != nil {
 		t.Fatalf("move partition 1 from %d to %d: %v", source, spare, err)
 	}
 	voters := []uint64{}
@@ -411,6 +438,17 @@ func TestPDAddsAReplicaToALargePartition(t *testing.T) {
 // entries apply than the log keeps, and the log is held at the copy's
 // index until it is installed, so the follower goes on from the log. One
 // copy is built for it, not a stream of them.
+//
+// The hold is judged by the leader's log itself: sampled while the copy
+// is in flight, it still started at or before the copy's index when the
+// leader had applied well past what the log keeps beyond it. That is what
+// a load outrunning the kept tail means, without asking the load for a
+// rate a loaded -race runner may not give (CI: a floor of 256 entries).
+//
+// One copy: the follower installs exactly one. Exactly one built, too,
+// unless leadership moved (a new leader builds its own) or the other
+// follower, stalled past the 1s hold, needed one of its own: then the
+// build count is about more than this follower, and is only logged.
 func TestACopyLandsUnderASteadyWriteLoad(t *testing.T) {
 	c := Start(t, 3, 1, WithManagedStore(), WithSnapshotSizes(copyChunk, copyBatch),
 		WithSnapshotBytesPerSec(throttle))
@@ -419,19 +457,45 @@ func TestACopyLandsUnderASteadyWriteLoad(t *testing.T) {
 	w := startLoad(t, c, 1, 200)
 
 	lead := c.LeaderID(1)
+	other := follower(t, c, 1, victim)
+	otherBefore := c.CopyStats(other).Installed
 	from := c.AppliedIndex(t, lead, 1)
 	began := time.Now()
 	c.Restart(t, victim)
+	type logMark struct{ first, applied uint64 }
+	var (
+		marks []logMark
+		moved bool
+	)
 	waitFor(t, copyWait, "the copy to be installed", func() bool {
+		if l := c.LeaderID(1); l != lead {
+			moved = moved || l != 0
+		} else {
+			marks = append(marks, logMark{c.FirstIndex(t, l, 1), c.AppliedIndex(t, l, 1)})
+		}
 		return c.Node(victim).CopyStats().Installed > 0
 	})
 	took := time.Since(began)
 	applied := c.AppliedIndex(t, c.LeaderID(1), 1) - from
 	t.Logf("the copy landed %v after the restart; %d entries applied meanwhile", took.Round(time.Millisecond), applied)
-	// The kept tail is 8 entries in the harness's fast mode. Far more must
-	// have applied, or the log never had to be held for the copy.
-	if applied < 256 {
-		t.Errorf("only %d entries applied while the copy was sent; the load did not outrun the kept tail", applied)
+	if !counted(func() bool { return len(c.Node(victim).InstalledCopiesForTest()) > 0 }) {
+		t.Fatal("the install was counted but not recorded")
+	}
+	cp := c.Node(victim).InstalledCopiesForTest()[0]
+	// The kept tail is 8 entries in the harness's fast mode; four times
+	// that past the copy is several truncation passes' worth.
+	const past = 4 * 8
+	held := false
+	for _, m := range marks {
+		if m.first <= cp.Index+1 && m.applied >= cp.Index+past {
+			held = true
+			break
+		}
+	}
+	if !held && !moved {
+		t.Errorf("the leader's log was never seen holding the copy at %d with %d entries applied past it; "+
+			"the load did not outrun the kept tail, or the log was not held (samples %+v)",
+			cp.Index, past, marks[max(0, len(marks)-5):])
 	}
 	waitFor(t, copyWait, "the follower to catch up under load", func() bool {
 		at, err := c.Node(victim).AppliedIndex(1)
@@ -442,8 +506,16 @@ func TestACopyLandsUnderASteadyWriteLoad(t *testing.T) {
 	if w.landed.Load() == 0 {
 		t.Error("no write of the load landed")
 	}
+	moved = moved || c.LeaderID(1) != lead
+	if got := c.Node(victim).InstalledCopiesForTest(); len(got) != 1 && !moved {
+		t.Errorf("the follower installed %d copies, want 1: %+v", len(got), got)
+	}
 	after := copies(c, 1, 2, 3)
-	if built := after.Built - before.Built; built != 1 {
+	built := after.Built - before.Built
+	switch otherInstalled := c.CopyStats(other).Installed - otherBefore; {
+	case moved || otherInstalled > 0:
+		t.Logf("%d copies built; leadership moved: %v, the other follower installed %d", built, moved, otherInstalled)
+	case built != 1:
 		t.Errorf("%d copies were built, want exactly 1", built)
 	}
 }
@@ -461,26 +533,28 @@ func TestTheSenderIsKilledMidTransfer(t *testing.T) {
 		WithSnapshotBytesPerSec(throttle))
 	victim := behindTheLog(t, c)
 	c.Restart(t, victim)
-	halfCopied(t, c, victim)
-	stale := copyInFlight(t, c, victim)
+	stale := halfCopied(t, c, victim)
 	sender := c.LeaderID(1)
-	c.Kill(sender)
-	waitFor(t, time.Minute, "a new leader", func() bool {
-		id := c.LeaderID(1)
-		return id != 0 && id != sender
-	})
 	others := []uint64{}
 	for _, id := range []uint64{1, 2, 3} {
 		if id != sender {
 			others = append(others, id)
 		}
 	}
+	// Summed over the survivors: whichever of them leads when the copy is
+	// sent, and leadership may move again after it.
+	sentBefore := copies(c, others...).Sent
+	c.Kill(sender)
+	waitFor(t, time.Minute, "a new leader", func() bool {
+		id := c.LeaderID(1)
+		return id != 0 && id != sender
+	})
 	waitConverged(t, c, 1, others)
 	if !counted(func() bool { return c.CopyStats(victim).Installed > 0 }) {
 		t.Error("the follower caught up without a copy")
 	}
-	if lead := c.LeaderID(1); !counted(func() bool { return c.CopyStats(lead).Sent > 0 }) {
-		t.Error("the new leader sent no copy")
+	if !counted(func() bool { return copies(c, others...).Sent > sentBefore }) {
+		t.Error("no surviving node sent a copy")
 	}
 	// The killed sender's copy can never be finished; the new leader's
 	// replaced it, and its partial must not hold the disk.
@@ -539,6 +613,7 @@ func TestTheReceiverIsKilledMidInstall(t *testing.T) {
 	case <-time.After(copyWait):
 		t.Fatalf("the install never reached batch %d", killAt)
 	}
+	lead := c.LeaderID(1)
 	c.Kill(victim)
 	// The copy was delivered before its install began; its send is counted
 	// a moment later, and must be by the time it is compared.
@@ -553,7 +628,12 @@ func TestTheReceiverIsKilledMidInstall(t *testing.T) {
 		t.Error("the restarted follower did not install the staged copy")
 	}
 	after := copies(c, 1, 2, 3)
-	if after.Built != sent.Built || after.Sent != sent.Sent {
+	// A new leader has no copy and must build one for whoever it finds
+	// behind: the claim is about the leader that sent this copy.
+	if now := c.LeaderID(1); now != lead {
+		t.Logf("leadership moved from %d to %d while the follower was down; copies %+v before, %+v after",
+			lead, now, sent, after)
+	} else if after.Built != sent.Built || after.Sent != sent.Sent {
 		t.Errorf("the leader built or sent again after the restart: %+v before, %+v after", sent, after)
 	}
 }
@@ -589,8 +669,7 @@ func TestALeaderChangeDuringATransfer(t *testing.T) {
 		}
 	})
 	c.Restart(t, victim)
-	halfCopied(t, c, victim)
-	stale := copyInFlight(t, c, victim)
+	stale := halfCopied(t, c, victim)
 	staleID.Store(fmt.Sprintf("%d-%d-%d", stale.Partition, stale.Index, stale.Term))
 	hold.Store(true)
 	old := c.Leader(1)
@@ -662,29 +741,6 @@ func copyAfter(a, b cluster.InstalledCopy) bool {
 	return a.Term > b.Term || a.Term == b.Term && a.Index > b.Index
 }
 
-// copyInFlight names the one copy node id is receiving, from its partial
-// file's name, which is the copy's id (partition-index-term).
-func copyInFlight(t *testing.T, c *Cluster, id uint64) cluster.InstalledCopy {
-	t.Helper()
-	dir := c.cfgs[id].SnapshotDir
-	if dir == "" {
-		dir = filepath.Join(c.cfgs[id].DataDir, "snapshots")
-	}
-	parts, err := filepath.Glob(filepath.Join(dir, "*.part"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(parts) != 1 {
-		t.Fatalf("node %d is receiving %d copies, want 1: %v", id, len(parts), parts)
-	}
-	var cp cluster.InstalledCopy
-	name := strings.TrimSuffix(filepath.Base(parts[0]), ".part")
-	if _, err := fmt.Sscanf(name, "%d-%d-%d", &cp.Partition, &cp.Index, &cp.Term); err != nil {
-		t.Fatalf("copy file %s: %v", parts[0], err)
-	}
-	return cp
-}
-
 // The partition splits while a copy of it is sent (Review Focus 4). The
 // copy was read before the split; the follower installs it and replays the
 // split from the log, so every replica ends with the same two ranges and
@@ -737,20 +793,13 @@ func TestASplitDuringACopy(t *testing.T) {
 // retrySplit splits pid on its leader, trying again while ctx lasts if
 // leadership is moving.
 func retrySplit(ctx context.Context, c *Cluster, pid, newPID uint32, at uint64) error {
-	for {
+	return testkit.Retry(ctx, nil, func() error {
 		l := c.Leader(pid)
-		var err error
 		if l == nil {
-			err = errors.New("no leader")
-		} else if err = l.Split(ctx, pid, newPID, at); err == nil {
-			return nil
+			return errors.New("no leader")
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w (last: %v)", ctx.Err(), err)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+		return l.Split(ctx, pid, newPID, at)
+	})
 }
 
 // A follower killed under load just after a truncation pass, and whose

@@ -9,12 +9,19 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/raftdb"
+	"triegraph/internal/testkit"
 )
 
-// writeMany puts n rows in partition 1 through node's log.
-func writeMany(t *testing.T, c *Cluster, id uint64, n int) {
+// writeMany puts n rows in partition 1 through its leader, 16 at a time.
+//
+// Each write goes to whichever node leads when it is tried, and is tried
+// again on the next leader if it meets an election (raft dropping it for
+// want of a leader, or its deadline passing mid-election): with 16 writers
+// and copies in flight on a loaded -race runner, leadership can move in
+// the middle of a batch. Setting row-i again is harmless.
+func writeMany(t *testing.T, c *Cluster, n int) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(2*time.Minute))
 	defer cancel()
 	var wg sync.WaitGroup
 	for w := 0; w < 16; w++ {
@@ -23,7 +30,7 @@ func writeMany(t *testing.T, c *Cluster, id uint64, n int) {
 			defer wg.Done()
 			for i := w; i < n; i += 16 {
 				key := kv.DataKey(1, fmt.Appendf(nil, "row-%d", i), 1)
-				if err := c.Node(id).Write(ctx, 1, func(x *kv.Txn) error { return x.Set(key, []byte("v")) }); err != nil {
+				if err := retryOnLeader(ctx, c, 1, func(x *kv.Txn) error { return x.Set(key, []byte("v")) }); err != nil {
 					t.Error(err)
 					return
 				}
@@ -45,7 +52,7 @@ func oneDown(t *testing.T) (c *Cluster, down, leader uint64) {
 	leader = c.LeaderID(1)
 	down = leader%3 + 1
 	c.Kill(down)
-	writeMany(t, c, leader, 1600)
+	writeMany(t, c, 1600)
 	time.Sleep(500 * time.Millisecond) // several GC passes
 	return c, down, leader
 }
@@ -147,7 +154,7 @@ func TestALargePartitionKeepsItsLogBoundedWhileAFollowerCatchesUp(t *testing.T) 
 		})
 	}
 	victim := behindTheLog(t, c)
-	writeMany(t, c, c.LeaderID(1), 3000)
+	writeMany(t, c, 3000)
 	logsShort("the live replicas' logs to be truncated with a follower down")
 	c.Restart(t, victim)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
@@ -155,6 +162,6 @@ func TestALargePartitionKeepsItsLogBoundedWhileAFollowerCatchesUp(t *testing.T) 
 		t.Error("the follower caught up without a copy")
 	}
 	logsShort("every log to be truncated after the catch-up")
-	writeMany(t, c, c.LeaderID(1), 100)
+	writeMany(t, c, 100)
 	waitConverged(t, c, 1, []uint64{1, 2, 3})
 }

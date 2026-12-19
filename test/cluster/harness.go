@@ -5,6 +5,7 @@ package clustertest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 
 	"triegraph/internal/cluster"
@@ -21,6 +23,7 @@ import (
 	"triegraph/internal/rpc"
 	"triegraph/internal/server"
 	"triegraph/internal/snapfile"
+	"triegraph/internal/testkit"
 	"triegraph/internal/txn"
 )
 
@@ -399,17 +402,13 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 		if o.ranges != nil {
 			r = o.ranges[i]
 		}
-		leader := c.Leader(pid)
-		if leader == nil {
-			c.WaitForLeader(t, pid)
-			leader = c.Leader(pid)
-		}
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := leader.SetRange(sctx, pid, r); err != nil {
-			cancel()
+		if err := c.OnLeader(t, pid, func(leader *cluster.Node) error {
+			sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return leader.SetRange(sctx, pid, r)
+		}); err != nil {
 			t.Fatalf("set range for partition %d: %v", pid, err)
 		}
-		cancel()
 		Eventually(t, fmt.Sprintf("partition %d's range to replicate", pid), func() bool {
 			for _, n := range c.Nodes() {
 				if !slices.Contains(n.Partitions(), pid) {
@@ -727,16 +726,37 @@ func (c *Cluster) AppliedIndex(t *testing.T, id uint64, pid uint32) uint64 {
 
 // Eventually polls cond until it holds or the deadline passes. Elections and
 // replication are asynchronous; a fixed sleep is either flaky or slow.
+//
+// The deadline is a scaled 20s: with the harness's 8-entry log and 1s hold,
+// a follower a loaded runner stalls is caught up by a file copy, not from
+// the log, and that is the wait every catch-up here may include.
 func Eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
+	testkit.WaitFor(t, 20*time.Second, cond, "%s", what)
+}
+
+// OnLeader runs fn on the node leading pid, again on whichever node then
+// leads while no node knows a leader or raft dropped the proposal for want
+// of one: a dropped proposal was never in the log, so running fn again
+// cannot apply it twice. Any other error is fn's and is returned. It gives
+// up after a scaled 30s.
+//
+// Leader reads one node's belief, which can be stale or empty for an
+// election's length; a single write through it then fails or panics.
+func (c *Cluster) OnLeader(t *testing.T, pid uint32, fn func(*cluster.Node) error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(30*time.Second))
+	defer cancel()
+	errNoLeader := errors.New("no node knows a leader")
+	return testkit.Retry(ctx, func(err error) bool {
+		return errors.Is(err, errNoLeader) || errors.Is(err, raft.ErrProposalDropped)
+	}, func() error {
+		l := c.Leader(pid)
+		if l == nil {
+			return fmt.Errorf("partition %d: %w", pid, errNoLeader)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
+		return fn(l)
+	})
 }
 
 // SplitPartition cuts a partition on whichever node leads it and waits for
