@@ -839,12 +839,29 @@ func (n *Node) retireDonor(from uint32) error {
 // donor sealed for pid needs to be unsealed once pid is gone (see
 // recoverSeal). Zero -- never sealed here, or not caught up to the seal,
 // or a tombstone written before this was recorded -- attests nothing.
+//
+// On a node that keeps replica records, pid's record becomes a tombstone
+// in the same batch, synced, at the ConfVer of pid's group if it is still
+// running here, and 0 if it is not (a leftover donor dropped at Open).
 func (n *Node) markRetired(pid uint32, throughSeal uint64) error {
 	var v []byte
 	if throughSeal > 0 {
 		v = binary.BigEndian.AppendUint64(nil, throughSeal)
 	}
-	return n.data.SetAuto(kv.RetiredKey(pid), v)
+	if !n.cfg.keepsRecords() {
+		return n.data.SetAuto(kv.RetiredKey(pid), v)
+	}
+	var confVer uint64
+	if g, err := n.group(pid); err == nil {
+		confVer = g.ConfVer()
+	}
+	if err := n.writeMeta([]kv.Op{
+		{Key: kv.RetiredKey(pid), Val: v},
+		replicaOp(pid, ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}),
+	}); err != nil {
+		return err
+	}
+	return n.data.Sync()
 }
 
 // retiredThroughSeal reports whether this node's tombstone for pid attests

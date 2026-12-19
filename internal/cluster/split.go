@@ -176,11 +176,17 @@ func (n *Node) applySplit(pid uint32, index uint64, c *rpc.SplitCommand) error {
 		// ids; its catalog must name them. The names are the command's, not
 		// this replica's own catalog. In the same batch as the range
 		// record, so a replay that finds the record also finds the names.
-		if err := n.applyOps(pid, c.GetStoreTs(), append([]kv.Op{
+		claim := append([]kv.Op{
 			rangeOp(newPID, kv.VIDRange{Lo: splitAt, Hi: r.Hi}, index),
 			appliedOp(newPID, 0, childL),
 			idBase,
-		}, n.carriedOps(newPID, c.GetNames())...)); err != nil {
+		}, n.carriedOps(newPID, c.GetNames())...)
+		// This node's record of the child, with its range record: a
+		// replay that finds the one finds the other.
+		if n.cfg.keepsRecords() {
+			claim = append(claim, replicaOp(newPID, ReplicaRecord{State: ReplicaNormal}))
+		}
+		if err := n.applyOps(pid, c.GetStoreTs(), claim); err != nil {
 			return fmt.Errorf("cluster: split %d: claim new range: %w", pid, err)
 		}
 		// A catalog handle opened before the names landed has not seen them.

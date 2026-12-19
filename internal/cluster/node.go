@@ -269,68 +269,12 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return fail(err)
 	}
-	for pid, p := range cfg.Partitions {
-		if !cfg.Hosts(pid) {
-			continue
-		}
-		// A partition this node merged away is not resurrected from the
-		// static config: surviving replicas still lead that group id at a
-		// high index, and a fresh bootstrap here would collide and panic
-		// etcd/raft. See retireDonor.
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, p); err != nil {
+	if cfg.keepsRecords() {
+		if err := n.startFromRecords(torn); err != nil {
 			return fail(err)
 		}
-	}
-
-	// Learners start with NO peer list, so they do not bootstrap
-	// themselves into a configuration. etcd/raft has no learner form of
-	// raft.Peer, so a node that bootstraps with a peer list is a voter
-	// whatever the directory says; a learner's membership arrives as the
-	// ConfChangeAddLearnerNode the leader replicates.
-	for pid := range cfg.Partitions {
-		if !cfg.HostsAsLearner(pid) || cfg.Hosts(pid) {
-			continue
-		}
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, Partition{}); err != nil {
-			return fail(err)
-		}
-	}
-
-	// Partitions created by a split are not in the static config; their
-	// range record is the evidence they exist.
-	discovered, err := n.discoverPartitions(torn)
-	if err != nil {
+	} else if err := n.startFromConfig(torn); err != nil {
 		return fail(err)
-	}
-	// A donor this replica merged away but had not yet retired when it
-	// last stopped: its group is not restarted (no range record), so it
-	// can serve no laggard from here, and its rows and log are dead
-	// weight. Drop them now.
-	if err := n.dropLeftoverDonors(); err != nil {
-		return fail(err)
-	}
-	for pid, voters := range discovered {
-		if _, ok := cfg.Partitions[pid]; ok {
-			continue
-		}
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
-			return fail(err)
-		}
 	}
 
 	n.loops.Add(1)
@@ -355,6 +299,100 @@ func Open(cfg Config) (*Node, error) {
 		n.data.Janitor(n.gcOff)
 	}()
 	return n, nil
+}
+
+// startFromRecords starts a node that keeps replica records: from its
+// records, written first from what it hosts if it has none yet.
+func (n *Node) startFromRecords(torn []uint32) error {
+	discovered, err := n.discoverPartitions(torn)
+	if err != nil {
+		return err
+	}
+	recs, err := n.replicaRecords()
+	if err != nil {
+		return err
+	}
+	if len(recs) == 0 {
+		if err := n.seedReplicaRecords(discovered); err != nil {
+			return err
+		}
+	}
+	// As below, and before anything starts: a leftover donor is
+	// tombstoned here, so it is not started.
+	if err := n.dropLeftoverDonors(); err != nil {
+		return err
+	}
+	return n.startRecorded(discovered)
+}
+
+// startFromConfig starts a node with no PD from its static config, and
+// the split children its range records show.
+func (n *Node) startFromConfig(torn []uint32) error {
+	for pid, p := range n.cfg.Partitions {
+		if !n.cfg.Hosts(pid) {
+			continue
+		}
+		// A partition this node merged away is not resurrected from the
+		// static config: surviving replicas still lead that group id at a
+		// high index, and a fresh bootstrap here would collide and panic
+		// etcd/raft. See retireDonor.
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, p); err != nil {
+			return err
+		}
+	}
+
+	// Learners start with NO peer list, so they do not bootstrap
+	// themselves into a configuration. etcd/raft has no learner form of
+	// raft.Peer, so a node that bootstraps with a peer list is a voter
+	// whatever the directory says; a learner's membership arrives as the
+	// ConfChangeAddLearnerNode the leader replicates.
+	for pid := range n.cfg.Partitions {
+		if !n.cfg.HostsAsLearner(pid) || n.cfg.Hosts(pid) {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{}); err != nil {
+			return err
+		}
+	}
+
+	// Partitions created by a split are not in the static config; their
+	// range record is the evidence they exist.
+	discovered, err := n.discoverPartitions(torn)
+	if err != nil {
+		return err
+	}
+	// A donor this replica merged away but had not yet retired when it
+	// last stopped: its group is not restarted (no range record), so it
+	// can serve no laggard from here, and its rows and log are dead
+	// weight. Drop them now.
+	if err := n.dropLeftoverDonors(); err != nil {
+		return err
+	}
+	for pid, voters := range discovered {
+		if _, ok := n.cfg.Partitions[pid]; ok {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // runLogGC truncates the raft logs until Close. See raftdb.RunGC.

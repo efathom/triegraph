@@ -92,6 +92,13 @@ const (
 	// reason: an install drops the partition's own prefix. The value is
 	// one byte while the install runs and empty once it is done.
 	TagInstalling Tag = 0x14
+
+	// TagReplicaState is this node's record of a partition replica it
+	// holds: normal, placeholder or tombstone (see cluster.ReplicaRecord).
+	// The records are the node's topology: Open starts what they name.
+	// Under the RESERVED meta partition, as TagRetired is and for the same
+	// reason: a tombstone must outlive the drop of the partition's prefix.
+	TagReplicaState Tag = 0x15
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -151,8 +158,8 @@ func RetiredPrefix() []byte {
 	return k
 }
 
-// RetiredPIDOf reads the partition id from a RetiredKey or an
-// InstallingKey.
+// RetiredPIDOf reads the partition id from a RetiredKey, an
+// InstallingKey or a ReplicaStateKey.
 func RetiredPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage
@@ -330,5 +337,21 @@ func PartitionPrefix(pid uint32) []byte {
 func PartitionRangeKey(pid uint32) []byte {
 	k := make([]byte, HdrLen)
 	putHdr(k, pid, TagPartitionRange)
+	return k
+}
+
+// ReplicaStateKey is this node's replica record for pid. See
+// TagReplicaState; read its partition id back with RetiredPIDOf.
+func ReplicaStateKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagReplicaState)
+	binary.BigEndian.PutUint32(k[HdrLen:], pid)
+	return k
+}
+
+// ReplicaStatePrefix is the scan prefix for every ReplicaStateKey.
+func ReplicaStatePrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagReplicaState)
 	return k
 }
