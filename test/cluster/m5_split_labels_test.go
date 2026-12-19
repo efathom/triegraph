@@ -337,6 +337,18 @@ func queryRetrying(t *testing.T, c *Cluster, p *PDCluster, q string) [][]any {
 	}
 }
 
+// waitLabelVisible waits until node id's own replica of pid holds n
+// vertices with label. A write returns once its proposer has applied it,
+// and an unmanaged query reads the local replica at latest with nothing to
+// settle, so a scan on a follower can run before the follower applies.
+func waitLabelVisible(t *testing.T, c *Cluster, id uint64, pid uint32, label uint16, n int) {
+	t.Helper()
+	Eventually(t, fmt.Sprintf("node %d sees partition %d's %d vertices", id, pid, n), func() bool {
+		vs, err := c.Node(id).LabelVertices(0, pid, label)
+		return err == nil && len(vs) == n
+	})
+}
+
 // The same stale-directory short read, through Distributed.Run: the
 // non-transactional engine (unmanaged Bolt, and internal callers on a
 // managed store). A split PD has not heard of yet, then a label scan.
@@ -376,6 +388,7 @@ func testDistributedRunAfterAnUnreportedSplit(t *testing.T, managed bool) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitLabelVisible(t, c, 1, 1, label, n)
 	// The directory is cached now, from before the split.
 	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
 		t.Fatalf("before the split the scan found %d vertices, want %d", len(rows), n)
@@ -433,6 +446,7 @@ func TestM5AnUnmanagedRunRefusesASplitDuringTheQuery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitLabelVisible(t, c, 1, 1, label, n)
 	// Caches the directory and proves the query runs clean without a split.
 	if rows := queryRetrying(t, c, p, "MATCH (a:Account) RETURN a"); len(rows) != n {
 		t.Fatalf("before the split the scan found %d vertices, want %d", len(rows), n)
