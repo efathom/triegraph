@@ -1100,6 +1100,12 @@ func TestAPeerAtTheLogsStartIsSentACopy(t *testing.T) {
 		})
 		releaseBuild()
 		waitCaughtUp(t, nodes, lead, 4)
+		// The copy carries the membership: the learner knows it is one
+		// without having applied the conf change that made it so.
+		if cs := nodes[4].g.ConfState(); !slices.Equal(cs.GetLearners(), []uint64{4}) ||
+			!slices.Equal(sorted(cs.GetVoters()), []uint64{1, 2, 3}) {
+			t.Fatalf("the learner's membership after its copy is %v, want voters 1-3 and learner 4", cs)
+		}
 		if !was.heldOn(leader) {
 			return true
 		}

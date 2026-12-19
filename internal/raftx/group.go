@@ -147,7 +147,8 @@ type GroupConfig struct {
 	ResendAfter time.Duration
 
 	// OnConfChange, if set, sees the configuration each applied
-	// membership change produces (a clone). It runs on the apply
+	// membership change produces (a clone), and the one an installed
+	// snapshot carries. It runs on the apply
 	// goroutine after the change is persisted: quick, and no calls back
 	// into the group.
 	OnConfChange func(*raftpb.ConfState)
@@ -972,7 +973,19 @@ func (g *Group) drainReady() error {
 			}
 			g.installs.Add(1)
 			g.snapIndex = idx
-			g.copies.cs = cloneConfState(snap.GetMetadata().GetConfState())
+			cs := snap.GetMetadata().GetConfState()
+			g.copies.cs = cloneConfState(cs)
+			// The snapshot carries the membership as of its index, and the
+			// conf changes before it are never applied here: without this a
+			// replica filled by a copy -- an empty learner, always -- would
+			// report no membership until the next conf change. raft has
+			// already switched to it (restore); Save persisted it.
+			g.mu.Lock()
+			g.state = cloneConfState(cs)
+			g.mu.Unlock()
+			if fn := g.cfg.OnConfChange; fn != nil {
+				fn(cloneConfState(cs))
+			}
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
