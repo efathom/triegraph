@@ -1147,3 +1147,39 @@ func TestARestartBeforeTheFirstApplyStillApplies(t *testing.T) {
 		t.Fatalf("the restarted group applied %d commands, want the 20 written", sm.n)
 	}
 }
+
+// A group that cannot build a copy on demand keeps catching a peer at
+// Next 1 up from the log: it has no copy to send instead, and floored it
+// would strand the peer for good.
+func TestWithoutCopiesAPeerAtTheLogsStartIsCaughtUpFromTheLog(t *testing.T) {
+	net := newMemNet()
+	start := func(id uint64, peers []raft.Peer) (*Group, *counterSM) {
+		sm := &counterSM{}
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: id, Peers: peers, TickMS: 1,
+			Apply: sm.apply, Transport: &memEnd{net: net, self: id},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(g.Stop)
+		net.set(func() { net.groups[id] = g })
+		return g, sm
+	}
+	leader, lsm := start(1, []raft.Peer{{ID: 1}})
+	waitFor(t, "a leader", func() bool { return leader.LeaderID() == 1 })
+	propose(t, leader, 20)
+	learner, sm := start(2, nil)
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(2)
+	if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	propose(t, leader, 1)
+	waitFor(t, "the learner to apply the log", func() bool {
+		return learner.AppliedIndex() >= leader.AppliedIndex()
+	})
+	if _, n := counterAt(sm); n != 21 {
+		_, ln := counterAt(lsm)
+		t.Fatalf("the learner applied %d commands and the leader %d, want 21", n, ln)
+	}
+}

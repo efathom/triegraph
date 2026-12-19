@@ -1232,14 +1232,16 @@ func (g *Group) pinLog() {
 // built at the applied index, at least 1, so it covers where the log
 // starts. The floor waits for the first apply: a group restarted with
 // nothing applied replays its log from index 1, and raft reads what it
-// applies through here.
+// applies through here. Only a group that builds copies on demand
+// (OpenSnapshot) has one: any other has no copy to send instead of the
+// log, and a peer at Next 1 would be stranded for good.
 type sendable struct {
 	Storage
 	g *Group
 }
 
 // logFloor is the lowest first index raft is shown once anything is
-// applied.
+// applied, by a group that builds copies on demand.
 const logFloor = 2
 
 // raftFirstIndex is where raft sees the log start (sendable.FirstIndex).
@@ -1252,7 +1254,7 @@ func (g *Group) raftFirstIndex() (uint64, error) {
 
 func (s sendable) FirstIndex() (uint64, error) {
 	first, err := s.Storage.FirstIndex()
-	if err != nil || s.g.applied.Load() == 0 {
+	if err != nil || s.g.cfg.OpenSnapshot == nil || s.g.applied.Load() == 0 {
 		return first, err
 	}
 	return max(first, logFloor), nil
