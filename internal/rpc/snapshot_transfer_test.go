@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"triegraph/internal/raftx"
 	"triegraph/internal/snapfile"
+	"triegraph/internal/testkit"
 )
 
 // wait is how long a test waits for something that must happen. It is
@@ -32,13 +34,14 @@ func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
 }
 
 // recvBefore is recvWithin with a shorter limit, for a step a regression
-// would otherwise only fail after the full wait.
+// would otherwise only fail after the full wait. The limit is scaled by
+// testkit.Slow.
 func recvBefore[T any](t *testing.T, limit time.Duration, ch <-chan T, what string) T {
 	t.Helper()
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(limit):
+	case <-time.After(testkit.Scale(limit)):
 		t.Fatalf("timed out waiting for %s", what)
 		panic("unreachable")
 	}
@@ -683,10 +686,21 @@ func TestRaftTrafficFlowsDuringATransfer(t *testing.T) {
 func TestTransferMemoryIsBounded(t *testing.T) {
 	const mib = 1 << 20
 	r := newRig(t, TransportOptions{}, 0)
+	// The live heap, as the last GC marked it, not HeapInuse: on a starved
+	// runner the collector lags allocation, and the garbage a transfer
+	// leaves between cycles counted as growth (CI: "heap grew by 40 MiB").
+	// What a transfer holds on to is live, and a 256 MiB send triggers many
+	// cycles, so a buffer that grows with the copy is still seen.
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	live := func() uint64 {
+		metrics.Read(sample)
+		if sample[0].Value.Kind() != metrics.KindUint64 {
+			t.Fatalf("runtime metric %s is unsupported", sample[0].Name)
+		}
+		return sample[0].Value.Uint64()
+	}
 	runtime.GC()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	base := ms.HeapInuse
+	base := live()
 
 	var peak atomic.Uint64
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -699,10 +713,9 @@ func TestTransferMemoryIsBounded(t *testing.T) {
 			case <-stop:
 				return
 			case <-tick.C:
-				var m runtime.MemStats
-				runtime.ReadMemStats(&m)
-				if m.HeapInuse > peak.Load() {
-					peak.Store(m.HeapInuse)
+				metrics.Read(sample)
+				if v := sample[0].Value.Uint64(); v > peak.Load() {
+					peak.Store(v)
 				}
 			}
 		}
@@ -713,7 +726,7 @@ func TestTransferMemoryIsBounded(t *testing.T) {
 	<-done
 
 	if p := peak.Load(); p > base && p-base > 32*mib {
-		t.Errorf("heap grew by %d MiB sending a 256 MiB copy, want under 32", (p-base)/mib)
+		t.Errorf("live heap grew by %d MiB sending a 256 MiB copy, want under 32", (p-base)/mib)
 	}
 }
 
@@ -734,10 +747,14 @@ func contextWithCancel(t *testing.T) context.Context {
 	return ctx
 }
 
-// shortStall makes a stalled transfer give up in a fraction of a second.
+// shortStall makes a stalled transfer give up in a fraction of a second,
+// scaled for the runner. It stays in force for the transfers a test then
+// needs to succeed, so a gap between chunks or progress replies longer
+// than it on a loaded -race runner would fail those as stalls; changing it
+// back mid-test would race the transfers still reading it.
 func shortStall(t *testing.T) {
 	old := SnapshotStallTimeout
-	SnapshotStallTimeout = 300 * time.Millisecond
+	SnapshotStallTimeout = testkit.Scale(300 * time.Millisecond)
 	t.Cleanup(func() { SnapshotStallTimeout = old })
 }
 
@@ -747,15 +764,10 @@ func until(t *testing.T, what string, cond func() bool) {
 	untilWithin(t, wait, what, cond)
 }
 
+// untilWithin is until with its own limit, scaled by testkit.Slow.
 func untilWithin(t *testing.T, limit time.Duration, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(limit)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testkit.WaitFor(t, limit, cond, "%s", what)
 }
 
 // A sender that begins a copy and then goes silent must not hold a receive
@@ -885,7 +897,10 @@ func TestClosingTheTransportFailsEveryTransfer(t *testing.T) {
 func TestASlowVerifyIsNotAStall(t *testing.T) {
 	smallChunks(t)
 	old := SnapshotStallTimeout
-	SnapshotStallTimeout = 600 * time.Millisecond
+	// Scaled: the receiver's progress replies come every third of it, and
+	// on a loaded runner one late by more than the rest is a stall. The
+	// verify still takes three times the timeout, which is the claim.
+	SnapshotStallTimeout = testkit.Scale(600 * time.Millisecond)
 	t.Cleanup(func() { SnapshotStallTimeout = old })
 	r := newRig(t, TransportOptions{}, 0)
 	r.rcv.finishTook = 3 * SnapshotStallTimeout
