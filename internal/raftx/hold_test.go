@@ -13,6 +13,11 @@ import (
 // to 16 entries behind what it applied, none with a snapshot that bounds
 // the truncation. Each builds a copy when a follower needs one, and rig
 // counts them.
+//
+// TickMS is 10, not 1: these tests are about one leader's hold and GC, and
+// a 10-20ms election timeout let a loaded -race runner elect anew in the
+// middle of them. A new leader has no Match for the slow follower and
+// builds it a copy.
 func holdTrio(t *testing.T, net *memNet, hold time.Duration) (map[uint64]*Group, *Group, *copyRig) {
 	t.Helper()
 	net.groups = map[uint64]*Group{}
@@ -25,7 +30,7 @@ func holdTrio(t *testing.T, net *memNet, hold time.Duration) (map[uint64]*Group,
 		go db.RunGC(stop, raftdb.GCConfig{Interval: 5 * time.Millisecond, KeepEntries: 16})
 		t.Cleanup(func() { close(stop); _ = db.Close() })
 		g, err := StartGroup(GroupConfig{
-			PartitionID: 1, Self: id, Peers: peers, TickMS: 1, Storage: st,
+			PartitionID: 1, Self: id, Peers: peers, TickMS: 10, Storage: st,
 			Apply: sm.apply, Install: rig.installer(sm), OpenSnapshot: rig.openSnapshot(sm),
 			HoldLaggingFor: hold,
 			Transport:      &memEnd{net: net, self: id},
@@ -65,32 +70,46 @@ func holdNet() *memNet {
 // that would have to build a copy for it: when it speeds up again, the log
 // still holds what it needs, and no copy is built.
 func TestASlowFollowerStillHoldsTheLog(t *testing.T) {
-	net := holdNet()
-	groups, leader, rig := holdTrio(t, net, time.Minute)
-	slow := follower(groups, leader)
-	propose(t, leader, 50)
-	net.set(func() { net.dropApp[slow] = true })
-	propose(t, leader, 400)
-	time.Sleep(100 * time.Millisecond) // several GC passes
-	net.set(func() { net.dropApp[slow] = false })
-	waitFor(t, "the slow follower to catch up", func() bool {
-		return groups[slow].AppliedIndex() >= leader.AppliedIndex()
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		net := holdNet()
+		groups, leader, rig := holdTrio(t, net, time.Minute)
+		was := leadershipOf(t, leader)
+		slow := follower(groups, leader)
+		propose(t, leader, 50)
+		net.set(func() { net.dropApp[slow] = true })
+		propose(t, leader, 400)
+		time.Sleep(100 * time.Millisecond) // several GC passes
+		net.set(func() { net.dropApp[slow] = false })
+		waitFor(t, "the slow follower to catch up", func() bool {
+			return groups[slow].AppliedIndex() >= leader.AppliedIndex()
+		})
+		if !was.heldOn(leader) {
+			return true
+		}
+		if n := rig.openCount(); n != 0 {
+			t.Fatalf("%d copies built for a follower the log still held", n)
+		}
+		return false
 	})
-	if n := rig.openCount(); n != 0 {
-		t.Fatalf("%d copies built for a follower the log still held", n)
-	}
 }
 
 // One that stops answering pins the log only for HoldLaggingFor.
+//
+// Judged on one leader: a leader that steps down drops its pins, and its
+// log is truncated however long the hold.
 func TestAGoneFollowerPinsTheLogForAWhileOnly(t *testing.T) {
-	net := holdNet()
-	groups, leader, _ := holdTrio(t, net, 300*time.Millisecond)
-	gone := follower(groups, leader)
-	propose(t, leader, 50)
-	net.set(func() { net.isolated[gone] = true })
-	propose(t, leader, 400)
-	waitFor(t, "the leader's log to be truncated", func() bool {
-		return leader.st.(interface{ LogSize() uint64 }).LogSize() < 100
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		net := holdNet()
+		groups, leader, _ := holdTrio(t, net, 300*time.Millisecond)
+		was := leadershipOf(t, leader)
+		gone := follower(groups, leader)
+		propose(t, leader, 50)
+		net.set(func() { net.isolated[gone] = true })
+		propose(t, leader, 400)
+		waitFor(t, "the leader's log to be truncated", func() bool {
+			return leader.st.(interface{ LogSize() uint64 }).LogSize() < 100
+		})
+		return !was.heldOn(leader)
 	})
 }
 
@@ -99,15 +118,19 @@ func TestAGoneFollowerPinsTheLogForAWhileOnly(t *testing.T) {
 // HoldLaggingFor. A group building copies catches it up with one, and then
 // truncates as before.
 func TestAStrandedFollowerDoesNotPinTheLog(t *testing.T) {
-	net := holdNet()
-	groups, leader, _ := holdTrio(t, net, 300*time.Millisecond)
-	gone := follower(groups, leader)
-	size := func() uint64 { return leader.st.(interface{ LogSize() uint64 }).LogSize() }
-	propose(t, leader, 50)
-	net.set(func() { net.isolated[gone] = true })
-	propose(t, leader, 400)
-	waitFor(t, "the leader's log to be truncated", func() bool { return size() < 100 })
-	net.set(func() { net.isolated[gone] = false })
-	propose(t, leader, 600)
-	waitFor(t, "the leader's log to be truncated with the stranded follower back", func() bool { return size() < 100 })
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		net := holdNet()
+		groups, leader, _ := holdTrio(t, net, 300*time.Millisecond)
+		was := leadershipOf(t, leader)
+		gone := follower(groups, leader)
+		size := func() uint64 { return leader.st.(interface{ LogSize() uint64 }).LogSize() }
+		propose(t, leader, 50)
+		net.set(func() { net.isolated[gone] = true })
+		propose(t, leader, 400)
+		waitFor(t, "the leader's log to be truncated", func() bool { return size() < 100 })
+		net.set(func() { net.isolated[gone] = false })
+		propose(t, leader, 600)
+		waitFor(t, "the leader's log to be truncated with the stranded follower back", func() bool { return size() < 100 })
+		return !was.heldOn(leader)
+	})
 }

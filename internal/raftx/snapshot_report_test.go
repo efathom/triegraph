@@ -10,6 +10,8 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+
+	"triegraph/internal/testkit"
 )
 
 // memNet delivers messages between in-process groups, asynchronously (a
@@ -190,7 +192,7 @@ func startLagging(t *testing.T, net *memNet) (map[uint64]*Group, *Group) {
 func propose(t *testing.T, leader *Group, n int) {
 	t.Helper()
 	want := leader.AppliedIndex() + uint64(n)
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testkit.Scale(20 * time.Second))
 	for left := n; ; {
 		for i := 0; i < left; i++ {
 			// Dropped: no leader to forward to, mid-election. Proposed
@@ -219,7 +221,7 @@ func propose(t *testing.T, leader *Group, n int) {
 func awaitCaughtUp(t *testing.T, net *memNet, groups map[uint64]*Group, leader *Group) {
 	t.Helper()
 	for round := 0; round < 2; round++ {
-		deadline := time.Now().Add(20 * time.Second)
+		deadline := time.Now().Add(testkit.Scale(20 * time.Second))
 		for groups[3].AppliedIndex() < leader.AppliedIndex() {
 			if time.Now().After(deadline) {
 				_ = leader.do(func(rn *raft.RawNode) error {

@@ -18,6 +18,7 @@ import (
 
 	"triegraph/internal/raftdb"
 	"triegraph/internal/snapfile"
+	"triegraph/internal/testkit"
 )
 
 // copyArgs is one OpenSnapshot call.
@@ -266,7 +267,7 @@ func cutOffPastTheLog(t *testing.T, net *memNet, nodes map[uint64]*copyNode, lea
 	// Its own log, read each time: messages already on their way when it
 	// was cut off still land.
 	last := func() uint64 { l, _ := nodes[id].st.LastIndex(); return l }
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testkit.Scale(20 * time.Second))
 	for firstIndex(nodes[lead].st) <= last()+1 {
 		if time.Now().After(deadline) {
 			t.Fatalf("the leader's log still starts at %d with node %d's ending at %d", firstIndex(nodes[lead].st), id, last())
@@ -281,7 +282,7 @@ func cutOffPastTheLog(t *testing.T, net *memNet, nodes map[uint64]*copyNode, lea
 func waitCaughtUp(t *testing.T, nodes map[uint64]*copyNode, lead, id uint64) {
 	t.Helper()
 	for round := 0; round < 2; round++ {
-		deadline := time.Now().Add(20 * time.Second)
+		deadline := time.Now().Add(testkit.Scale(20 * time.Second))
 		for nodes[id].g.AppliedIndex() < nodes[lead].g.AppliedIndex() {
 			if time.Now().After(deadline) {
 				_ = nodes[lead].g.do(func(rn *raft.RawNode) error {
@@ -301,7 +302,7 @@ func waitCaughtUp(t *testing.T, nodes map[uint64]*copyNode, lead, id uint64) {
 	// entries still applying -- the writer's last batch, cut off when it was
 	// stopped, commits over several Readys on a synced store -- and the
 	// leader, a message ahead, had counted one more (CI, PR #66).
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testkit.Scale(20 * time.Second))
 	for {
 		ai, a := counterAt(nodes[id].sm)
 		bi, b := counterAt(nodes[lead].sm)
@@ -328,28 +329,43 @@ func counterAt(sm *counterSM) (index, n uint64) {
 // No follower behind the log means no copy is ever built, however much is
 // written: copies are on demand. A follower cut off past the log gets
 // exactly one, and is caught up by it.
+//
+// Exactly one from one leader: a new leader starts with no copy and builds
+// its own, so a run in which leadership moved is run again. The hold is
+// scaled: a follower that a loaded runner stalls past it is rightly given a
+// copy, and that is not the one this counts.
 func TestALeaderBuildsACopyOnlyWhenAFollowerNeedsOne(t *testing.T) {
-	rig, net := newCopyRig(), newMemNet()
-	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 64, hold: time.Second})
-	propose(t, nodes[lead].g, 20000)
-	for id := range nodes {
-		waitFor(t, "every follower to apply the writes", func() bool {
-			return nodes[id].g.AppliedIndex() >= nodes[lead].g.AppliedIndex()
-		})
-	}
-	if n := rig.openCount(); n != 0 {
-		t.Fatalf("%d copies opened with no follower behind", n)
-	}
-	if first := firstIndex(nodes[lead].st); first < 10000 {
-		t.Fatalf("the leader's log starts at %d after 20000 entries: the GC never ran", first)
-	}
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 64, hold: testkit.Scale(time.Second)})
+		was := leadershipOf(t, nodes[lead].g)
+		propose(t, nodes[lead].g, 20000)
+		for id := range nodes {
+			waitFor(t, "every follower to apply the writes", func() bool {
+				return nodes[id].g.AppliedIndex() >= nodes[lead].g.AppliedIndex()
+			})
+		}
+		if !was.heldOn(nodes[lead].g) {
+			return true
+		}
+		if n := rig.openCount(); n != 0 {
+			t.Fatalf("%d copies opened with no follower behind", n)
+		}
+		if first := firstIndex(nodes[lead].st); first < 10000 {
+			t.Fatalf("the leader's log starts at %d after 20000 entries: the GC never ran", first)
+		}
 
-	lag := otherThan(nodes, lead)
-	cutOffPastTheLog(t, net, nodes, lead, lag)
-	waitCaughtUp(t, nodes, lead, lag)
-	if n := rig.openCount(); n != 1 {
-		t.Fatalf("%d copies opened for one follower behind the log, want 1", n)
-	}
+		lag := otherThan(nodes, lead)
+		cutOffPastTheLog(t, net, nodes, lead, lag)
+		waitCaughtUp(t, nodes, lead, lag)
+		if !was.heldOn(nodes[lead].g) {
+			return true
+		}
+		if n := rig.openCount(); n != 1 {
+			t.Fatalf("%d copies opened for one follower behind the log, want 1", n)
+		}
+		return false
+	})
 }
 
 // A copy carries the term of its index and the membership in force at it,
@@ -376,10 +392,28 @@ func TestTheCopyCarriesTheTermAndConfStateOfItsIndex(t *testing.T) {
 
 	nodes[4] = rig.startNode(t, net, o, 4, nil)
 	waitCaughtUp(t, nodes, lead, 4)
-	if rig.openCount() == 0 {
-		t.Fatal("the new learner was caught up without a copy")
+	snap, err := nodes[4].st.Snapshot()
+	if err != nil {
+		t.Fatal(err)
 	}
-	got := rig.open(0)
+	md := snap.GetMetadata()
+	// The copy the learner installed: not always the first opened. A leader
+	// change, or the log moving past a first copy before it was sent,
+	// opens another, and comparing the learner's with the first then
+	// compares two copies.
+	var (
+		got   copyArgs
+		found bool
+	)
+	for i := range rig.openCount() {
+		if o := rig.open(i); o.index == md.GetIndex() {
+			got, found = o, true
+		}
+	}
+	if !found {
+		t.Fatalf("the learner installed a snapshot at %d, and no copy was opened there (%d opened)",
+			md.GetIndex(), rig.openCount())
+	}
 	if got.index < 60 {
 		t.Errorf("the copy is at %d, want the leader's applied index, at least 60", got.index)
 	}
@@ -387,11 +421,6 @@ func TestTheCopyCarriesTheTermAndConfStateOfItsIndex(t *testing.T) {
 	if err != nil {
 		term = 0 // compacted since; compare with the snapshot the learner holds
 	}
-	snap, err := nodes[4].st.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	md := snap.GetMetadata()
 	if md.GetIndex() != got.index || md.GetTerm() != got.term || (term != 0 && term != got.term) {
 		t.Errorf("the copy was opened at (%d, %d), the leader's log has term %d there, and the learner "+
 			"installed a snapshot at (%d, %d)", got.index, got.term, term, md.GetIndex(), md.GetTerm())
@@ -409,7 +438,8 @@ func sorted(s []uint64) []uint64 {
 	return s
 }
 
-// writer proposes to g as fast as it applies until stopped.
+// writer proposes to g as fast as it applies until stopped. Stopping it
+// again returns what the first stop did.
 func writer(g *Group) (stop func() error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
@@ -428,7 +458,8 @@ func writer(g *Group) (stop func() error) {
 			}
 		}
 	}()
-	return func() error { cancel(); return <-errc }
+	// Once: a test may stop it, and stop it again on its way out.
+	return sync.OnceValue(func() error { cancel(); return <-errc })
 }
 
 // A copy being built, and then being installed, pins the leader's log at
@@ -525,40 +556,53 @@ func TestABuildingCopyPinsTheLog(t *testing.T) {
 }
 
 // A copy that never finishes holds the log for CopyPinFor and no longer.
+//
+// The pin is the leader's, and one that steps down drops it: the tick is
+// long enough that the write load does not cost the leader its quorum, and
+// a run in which leadership moved anyway is run again.
 func TestTheCopyPinLiftsAfterCopyPinFor(t *testing.T) {
 	old := CopyPinFor
 	CopyPinFor = 200 * time.Millisecond
 	t.Cleanup(func() { CopyPinFor = old })
-	rig, net := newCopyRig(), newMemNet()
-	rig.write = func(_ context.Context, abort <-chan struct{}) error {
-		<-abort // past its deadline too: it never finishes
-		return errors.New("aborted")
-	}
-	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond})
-	leader := nodes[lead].g
-	propose(t, leader, 50)
-	lag := otherThan(nodes, lead)
-	cutOffPastTheLog(t, net, nodes, lead, lag)
-	waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
-	stopWriting := writer(leader)
-	opened := rig.open(0)
-	deadline := time.Now().Add(20 * time.Second)
-	for firstIndex(nodes[lead].st) <= opened.index+1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the log still starts at %d, pinned by the copy at %d", firstIndex(nodes[lead].st), opened.index)
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		rig.write = func(_ context.Context, abort <-chan struct{}) error {
+			<-abort // past its deadline too: it never finishes
+			return errors.New("aborted")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if held := time.Since(opened.at); held < CopyPinFor {
-		t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
-	}
-	if err := stopWriting(); err != nil {
-		t.Fatal(err)
-	}
-	leader.Stop()
-	if rig.aborts.Load() != 1 {
-		t.Fatalf("%d builds were aborted when the leader stopped, want 1", rig.aborts.Load())
-	}
+		nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, tickMS: 50})
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		propose(t, leader, 50)
+		lag := otherThan(nodes, lead)
+		cutOffPastTheLog(t, net, nodes, lead, lag)
+		waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
+		stopWriting := writer(leader)
+		defer func() { _ = stopWriting() }()
+		opened := rig.open(0)
+		deadline := time.Now().Add(testkit.Scale(20 * time.Second))
+		for firstIndex(nodes[lead].st) <= opened.index+1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("the log still starts at %d, pinned by the copy at %d", firstIndex(nodes[lead].st), opened.index)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		held := time.Since(opened.at)
+		if !was.heldOn(leader) {
+			return true
+		}
+		if held < CopyPinFor {
+			t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
+		}
+		if err := stopWriting(); err != nil {
+			t.Fatal(err)
+		}
+		leader.Stop()
+		if rig.aborts.Load() != 1 {
+			t.Fatalf("%d builds were aborted when the leader stopped, want 1", rig.aborts.Load())
+		}
+		return false
+	})
 }
 
 // storedGroup is a raftdb store for group 1 holding a snapshot at index 10
@@ -760,29 +804,38 @@ func TestAFollowerThatAlwaysFailsDoesNotPinTheLogForever(t *testing.T) {
 	old := CopyPinFor
 	CopyPinFor = 300 * time.Millisecond
 	t.Cleanup(func() { CopyPinFor = old })
-	rig, net := newCopyRig(), newMemNet()
-	net.dropSnaps = map[uint64]int{}
-	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 50 * time.Millisecond})
-	leader := nodes[lead].g
-	propose(t, leader, 50)
-	lag := otherThan(nodes, lead)
-	net.set(func() { net.dropSnaps[lag] = 1 << 30 })
-	cutOffPastTheLog(t, net, nodes, lead, lag)
-	stopWriting := writer(leader)
-	defer func() { _ = stopWriting() }()
-	waitFor(t, "a copy to be sent and to fail", func() bool { return net.dropped.Load() > 0 })
-	n := rig.open(0).index
-	deadline := time.Now().Add(20 * time.Second)
-	for firstIndex(nodes[lead].st) <= n+1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the log still starts at %d, held at the copy at %d by a follower that fails every send (%d sends failed)",
-				firstIndex(nodes[lead].st), n, net.dropped.Load())
+	// The pin is the leader's: see TestTheCopyPinLiftsAfterCopyPinFor.
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		net.dropSnaps = map[uint64]int{}
+		nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 50 * time.Millisecond, tickMS: 50})
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		propose(t, leader, 50)
+		lag := otherThan(nodes, lead)
+		net.set(func() { net.dropSnaps[lag] = 1 << 30 })
+		cutOffPastTheLog(t, net, nodes, lead, lag)
+		stopWriting := writer(leader)
+		defer func() { _ = stopWriting() }()
+		waitFor(t, "a copy to be sent and to fail", func() bool { return net.dropped.Load() > 0 })
+		n := rig.open(0).index
+		deadline := time.Now().Add(testkit.Scale(20 * time.Second))
+		for firstIndex(nodes[lead].st) <= n+1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("the log still starts at %d, held at the copy at %d by a follower that fails every send (%d sends failed)",
+					firstIndex(nodes[lead].st), n, net.dropped.Load())
+			}
+			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if held := time.Since(rig.open(0).at); held < CopyPinFor {
-		t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
-	}
+		held := time.Since(rig.open(0).at)
+		if !was.heldOn(leader) {
+			return true
+		}
+		if held < CopyPinFor {
+			t.Fatalf("the log moved past the copy after %v, before CopyPinFor (%v)", held, CopyPinFor)
+		}
+		return false
+	})
 }
 
 // A follower that fails every copy does not cost a build every
@@ -791,47 +844,61 @@ func TestAFollowerThatAlwaysFailsDoesNotPinTheLogForever(t *testing.T) {
 // is sent after a backoff still pins the log for CopyPinFor.
 func TestAnAlwaysFailingFollowerBacksOffItsBuilds(t *testing.T) {
 	old := CopyPinFor
-	CopyPinFor = 300 * time.Millisecond
+	// Scaled: the builds are counted over a window of CopyPinFor, and a
+	// runner that stalls for a good part of one shifts them out of it.
+	CopyPinFor = testkit.Scale(300 * time.Millisecond)
 	t.Cleanup(func() { CopyPinFor = old })
-	rig, net := newCopyRig(), newMemNet()
-	net.dropSnaps = map[uint64]int{}
-	nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond})
-	leader := nodes[lead].g
-	propose(t, leader, 50)
-	lag := otherThan(nodes, lead)
-	net.set(func() { net.dropSnaps[lag] = 1 << 30 })
-	cutOffPastTheLog(t, net, nodes, lead, lag)
-	stopWriting := writer(leader)
-	defer func() { _ = stopWriting() }()
-	waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
-	start := rig.open(0).at
-	end := start.Add(6 * CopyPinFor)
-	for time.Now().Before(end) {
-		// Each copy pins while its time runs: sampled well inside it, the
-		// log has not moved past it.
-		first := firstIndex(nodes[lead].st)
-		now := time.Now()
+	// The pins and the backoff are the leader's, and a new leader builds at
+	// once: see TestTheCopyPinLiftsAfterCopyPinFor.
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		net.dropSnaps = map[uint64]int{}
+		nodes, lead := rig.copyTrio(t, net, copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond, tickMS: 50})
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		propose(t, leader, 50)
+		lag := otherThan(nodes, lead)
+		net.set(func() { net.dropSnaps[lag] = 1 << 30 })
+		cutOffPastTheLog(t, net, nodes, lead, lag)
+		stopWriting := writer(leader)
+		defer func() { _ = stopWriting() }()
+		waitFor(t, "a copy to be opened", func() bool { return rig.openCount() > 0 })
+		start := rig.open(0).at
+		end := start.Add(6 * CopyPinFor)
+		for time.Now().Before(end) {
+			// Each copy pins while its time runs: sampled well inside it, the
+			// log has not moved past it.
+			first := firstIndex(nodes[lead].st)
+			now := time.Now()
+			for i := range rig.openCount() {
+				o := rig.open(i)
+				if now.Sub(o.at) < CopyPinFor*7/10 && first > o.index+1 {
+					if !was.heldOn(leader) {
+						return true
+					}
+					t.Fatalf("the log starts at %d, past copy %d at %d, %v after it was opened",
+						first, i, o.index, now.Sub(o.at))
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !was.heldOn(leader) {
+			return true
+		}
+		builds := 0
 		for i := range rig.openCount() {
-			o := rig.open(i)
-			if now.Sub(o.at) < CopyPinFor*7/10 && first > o.index+1 {
-				t.Fatalf("the log starts at %d, past copy %d at %d, %v after it was opened",
-					first, i, o.index, now.Sub(o.at))
+			if rig.open(i).at.Before(end) {
+				builds++
 			}
 		}
-		time.Sleep(time.Millisecond)
-	}
-	builds := 0
-	for i := range rig.openCount() {
-		if rig.open(i).at.Before(end) {
-			builds++
+		if builds > 3 {
+			t.Fatalf("%d copies built over 6×CopyPinFor for a follower that fails every one, want at most 3", builds)
 		}
-	}
-	if builds > 3 {
-		t.Fatalf("%d copies built over 6×CopyPinFor for a follower that fails every one, want at most 3", builds)
-	}
-	if builds < 2 {
-		t.Fatalf("%d copies built over 6×CopyPinFor: the follower was never tried again", builds)
-	}
+		if builds < 2 {
+			t.Fatalf("%d copies built over 6×CopyPinFor: the follower was never tried again", builds)
+		}
+		return false
+	})
 }
 
 // A follower that fails its copies until one expires, and then recovers,
@@ -854,17 +921,25 @@ func TestAFollowerThatRecoversAfterBackoffCatchesUp(t *testing.T) {
 	expired := rig.open(0).at.Add(CopyPinFor + 50*time.Millisecond)
 	waitFor(t, "the copy's time to run out", func() bool { return time.Now().After(expired) })
 	net.set(func() { net.dropSnaps[lag] = 0 })
-	recovered := time.Now()
-	deadline := recovered.Add(20 * time.Second)
-	for nodes[lag].g.Installs() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the recovered follower installed nothing in 20s (%d copies built)", rig.openCount())
+	waitFor(t, "the recovered follower to install a copy", func() bool { return nodes[lag].g.Installs() > 0 })
+	installed := time.Now()
+	// Judged when the leader decided to build again, not when the copy
+	// landed: the build, send and install that follow take what a loaded
+	// runner gives them (CI: installed 1.1s after the follower recovered).
+	// The backoff began when the first copy's time ran out and lasts one
+	// CopyPinFor; the build after it waits only for the next probe. The
+	// bug is a backoff far longer than that, up to copyRetryMax.
+	backoffEnd := rig.open(0).at.Add(2 * CopyPinFor)
+	if rig.openCount() < 2 {
+		// The log still reached back to the first copy, and it was sent
+		// again once the backoff ended: no build to judge, so the install.
+		if limit := backoffEnd.Add(testkit.Scale(3 * CopyPinFor)); installed.After(limit) {
+			t.Fatalf("the first copy, sent again, was installed %v after the backoff ended, want within %v",
+				installed.Sub(backoffEnd), limit.Sub(backoffEnd))
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if took := time.Since(recovered); took > 3*CopyPinFor {
-		t.Fatalf("the recovered follower installed a copy %v after it recovered, want within 3×CopyPinFor (%v)",
-			took, 3*CopyPinFor)
+	} else if next, limit := rig.open(1).at, backoffEnd.Add(testkit.Scale(CopyPinFor)); next.After(limit) {
+		t.Fatalf("the copy after the backoff was opened %v after the backoff ended, want within %v",
+			next.Sub(backoffEnd), limit.Sub(backoffEnd))
 	}
 	if err := stopWriting(); err != nil {
 		t.Fatal(err)
