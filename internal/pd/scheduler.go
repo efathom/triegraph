@@ -167,6 +167,9 @@ type Scheduler struct {
 	// and when: it is not moved back there for MoveBackHold. Leader-only
 	// memory, like pending.
 	movedOff map[uint32]movedOff
+	// ended is, per partition, a move this leader ended whose replicated
+	// record may still stand (see resumeMovesLocked).
+	ended map[uint32]Move
 }
 
 // PromoteLag is how far, in log entries, a filled learner's match index
@@ -248,7 +251,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
-		movedOff: map[uint32]movedOff{},
+		movedOff: map[uint32]movedOff{}, ended: map[uint32]Move{},
 	}
 }
 
@@ -264,6 +267,7 @@ func (s *Scheduler) Lead(term uint64) {
 		clear(s.pending)
 		clear(s.progress)
 		clear(s.movedOff)
+		clear(s.ended)
 	}
 }
 
@@ -631,6 +635,7 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			delete(s.pending, pid)
 		}
 	}
+	s.resumeMovesLocked(d, now)
 	for pid := range s.progress {
 		if _, ok := d.Partitions[pid]; !ok {
 			delete(s.progress, pid)
@@ -855,14 +860,23 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	ownStep := p.ConfVer == a.confVer+1 && !a.learner && p.HasLearner(a.target)
 	switch {
 	case p.HasVoter(a.target):
-		delete(s.pending, p.ID)
-		if a.source != 0 && s.healthyLocked(d, p, now) < len(p.Voters) {
+		if a.source == 0 || !p.HasVoter(a.source) {
+			s.endAddLocked(p.ID)
+			return nil, false
+		}
+		if s.healthyLocked(d, p, now) < len(p.Voters) {
 			// A voter stopped serving during the move. The excess is
 			// trimmed by health instead (pickVictimLocked), so the one
 			// removed is the one not serving, never a source that is.
+			s.endAddLocked(p.ID)
 			return nil, false
 		}
-		return s.vacateLocked(p, a), false
+		// A move lasts until its source is gone, not merely ordered out:
+		// a removal lost with a PD leader, or aged out, is ordered again,
+		// by this leader or from the record by the next.
+		a.confVer, a.learner = p.ConfVer, false
+		s.pending[p.ID] = a
+		return s.vacateLocked(p, a), true
 	case now.Sub(a.started) >= s.cfg.AddTimeout:
 		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
 			p.ID, a.target, s.cfg.AddTimeout)
@@ -925,7 +939,7 @@ func targetLive(d *Directory, target uint64, now time.Time, cfg Timeouts) bool {
 // filled it serves reads, as the analytics learner it may have been.
 // Caller holds mu.
 func (s *Scheduler) abandonAddLocked(d *Directory, p PartitionMeta, a addIntent, now time.Time, timedOut bool) *rpc.Operator {
-	delete(s.pending, p.ID)
+	s.endAddLocked(p.ID)
 	if s.avoid[p.ID] == nil {
 		s.avoid[p.ID] = map[uint64]avoidance{}
 	}

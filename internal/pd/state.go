@@ -112,6 +112,16 @@ func (s *State) Apply(index uint64, data []byte) error {
 			st.LastHeartbeat.UnixMilli() == r.GetLastHeartbeatMs() {
 			st.Explicit = StoreTombstone
 		}
+	case *rpc.PdCommand_PutMove:
+		m := moveFromPb(c.PutMove)
+		s.dir.Moves[m.Partition] = m
+	case *rpc.PdCommand_ClearMove:
+		// Only while the record is still that move: a clear decided on an
+		// older one must not forget a newer.
+		m := moveFromPb(c.ClearMove)
+		if s.dir.Moves[m.Partition] == m {
+			delete(s.dir.Moves, m.Partition)
+		}
 	case *rpc.PdCommand_RegisterName:
 		r := c.RegisterName
 		if err := validRegistration(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
@@ -271,7 +281,12 @@ func (s *State) SnapshotAt() (uint64, []byte, error) {
 	for pid := range s.retired {
 		retired = append(retired, pid)
 	}
+	moves := make([]*rpc.Move, 0, len(s.dir.Moves))
+	for _, m := range s.dir.Moves {
+		moves = append(moves, moveToPb(m))
+	}
 	b, err := proto.Marshal(&rpc.PdSnapshot{
+		Moves:     moves,
 		Directory: snap,
 		Watermark: s.watermark,
 		Applied:   s.applied,
@@ -303,6 +318,9 @@ func (s *State) Restore(data []byte) error {
 			StoppedReplicas: append([]uint64(nil), p.GetStoppedReplicas()...),
 		}
 	}
+	for _, m := range snap.GetMoves() {
+		dir.Moves[m.GetPartitionId()] = moveFromPb(m)
+	}
 	dir.NextPID = snap.GetNextPid() + 1
 	retired := map[uint32]struct{}{}
 	for _, pid := range snap.GetRetired() {
@@ -322,6 +340,25 @@ func (s *State) Restore(data []byte) error {
 }
 
 // --- command encoders ---------------------------------------------------
+
+// EncodePutMove records a rebalance move as it starts.
+func EncodePutMove(m Move) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutMove{PutMove: moveToPb(m)}})
+}
+
+// EncodeClearMove forgets a rebalance move, if it is still the one
+// recorded for its partition.
+func EncodeClearMove(m Move) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_ClearMove{ClearMove: moveToPb(m)}})
+}
+
+func moveToPb(m Move) *rpc.Move {
+	return &rpc.Move{PartitionId: m.Partition, Source: m.Source, Target: m.Target}
+}
+
+func moveFromPb(m *rpc.Move) Move {
+	return Move{Partition: m.GetPartitionId(), Source: m.GetSource(), Target: m.GetTarget()}
+}
 
 func EncodePutStore(s *Store) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutStore{PutStore: storeToPb(s)}})

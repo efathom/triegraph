@@ -2,6 +2,8 @@ package pd
 
 import (
 	"cmp"
+	"log"
+	"maps"
 	"slices"
 	"time"
 
@@ -106,8 +108,8 @@ func (s *Scheduler) planReplicaBalanceLocked(d *Directory, now time.Time, budget
 			sub(a.source, sizeOf(d, p))
 		}
 	}
-	// A move whose target votes has left pending, and its source's
-	// removal is in flight; it counts until the source is gone.
+	// A removal in flight for a partition with no move under way -- an
+	// excess voter trimmed -- counts as one until its store is gone.
 	for pid, f := range s.inflight {
 		if _, ok := s.pending[pid]; ok || f.op.GetPartitionId() != pid {
 			continue
@@ -309,4 +311,64 @@ func (s *Scheduler) transferOffLocked(d *Directory, p PartitionMeta, src uint64,
 		Kind: rpc.Operator_TRANSFER_LEADER, PartitionId: p.ID,
 		Target: to, ConfVer: p.ConfVer,
 	}
+}
+
+// MoveRecords is what PD's replicated move records must become to match
+// the moves under way (see Directory.Moves): put, the moves this leader
+// runs that d does not record, and clear, the records of moves that are
+// not under way -- finished, abandoned, or of a partition merged away.
+// The heartbeat proposes them before the operators it hands out leave
+// PD, so a move is recorded before its first step can run.
+func (s *Scheduler) MoveRecords(d *Directory) (put, clear []Move) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pid := range slices.Sorted(maps.Keys(s.pending)) {
+		a := s.pending[pid]
+		if m := (Move{Partition: pid, Source: a.source, Target: a.target}); a.source != 0 && d.Moves[pid] != m {
+			put = append(put, m)
+		}
+	}
+	for _, pid := range slices.Sorted(maps.Keys(d.Moves)) {
+		m := d.Moves[pid]
+		if a, ok := s.pending[pid]; !ok || a.source != m.Source || a.target != m.Target {
+			clear = append(clear, m)
+		}
+	}
+	return put, clear
+}
+
+// resumeMovesLocked carries on the moves d records that this leader has
+// no intent for: a move an earlier PD leader started. Its steps are
+// derived from the directory like any add's (addStepLocked), so it goes on
+// from wherever it is, and its source is removed once its target votes. A
+// move this leader ended itself is not taken up again while its record
+// waits to be cleared. Caller holds mu.
+func (s *Scheduler) resumeMovesLocked(d *Directory, now time.Time) {
+	for pid, m := range s.ended {
+		if d.Moves[pid] != m {
+			delete(s.ended, pid)
+		}
+	}
+	for _, pid := range slices.Sorted(maps.Keys(d.Moves)) {
+		m := d.Moves[pid]
+		p, ok := d.Partitions[pid]
+		if _, adding := s.pending[pid]; !ok || adding || s.ended[pid] == m {
+			continue
+		}
+		log.Printf("pd: partition %d: carrying on the move of its replica on store %d to store %d", pid, m.Source, m.Target)
+		s.pending[pid] = addIntent{
+			target: m.Target, source: m.Source, started: now,
+			confVer: p.ConfVer, learner: p.HasLearner(m.Target),
+		}
+		s.movedOff[pid] = movedOff{store: m.Source, at: now}
+	}
+}
+
+// endAddLocked ends p's add sequence. A move's end is remembered until its
+// record is cleared, so it is not resumed meanwhile. Caller holds mu.
+func (s *Scheduler) endAddLocked(pid uint32) {
+	if a, ok := s.pending[pid]; ok && a.source != 0 {
+		s.ended[pid] = Move{Partition: pid, Source: a.source, Target: a.target}
+	}
+	delete(s.pending, pid)
 }

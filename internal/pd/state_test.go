@@ -286,3 +286,47 @@ func TestAHeartbeatBeforeTheRetirementKeepsTheStore(t *testing.T) {
 		t.Errorf("a drained store is %v after a retirement, want offline", got)
 	}
 }
+
+// A rebalance move is recorded as it starts and forgotten when it ends; a
+// clear for another move of the same partition leaves the record alone,
+// and the record survives a snapshot.
+func TestAMoveIsRecordedUntilItIsCleared(t *testing.T) {
+	s := NewState()
+	var index uint64
+	apply := func(b []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		index++
+		if err := s.Apply(index, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := Move{Partition: 7, Source: 1, Target: 4}
+	apply(EncodePutMove(m))
+	if got := s.Directory().Moves[7]; got != m {
+		t.Fatalf("Moves[7] = %+v, want %+v", got, m)
+	}
+	apply(EncodeClearMove(Move{Partition: 7, Source: 1, Target: 5}))
+	if got := s.Directory().Moves[7]; got != m {
+		t.Fatalf("a clear of another move dropped the record: %+v", got)
+	}
+
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewState()
+	if err := restored.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Directory().Moves[7]; got != m {
+		t.Fatalf("restored Moves[7] = %+v, want %+v", got, m)
+	}
+
+	apply(EncodeClearMove(m))
+	if _, ok := s.Directory().Moves[7]; ok {
+		t.Fatal("the move's own clear left its record")
+	}
+}

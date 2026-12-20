@@ -24,96 +24,155 @@ var (
 	rebalanceRaftStore = raftdb.Sizes{BlockCacheSize: 8 << 20, MemTableSize: 16 << 20, NumMemtables: 2}
 )
 
+const (
+	rebalanceParts     = 8
+	rebalancePartBytes = 8 << 20
+	rebalanceJoiner    = uint64(4)
+)
+
 // A node added empty to a loaded cluster, with nothing in any node's
 // configuration naming it, is given replicas by PD's rebalancing until it
 // holds its share of the data; and every replica moved holds the rows its
 // partition's other replicas do.
 func TestAnEmptyNodeFillsUp(t *testing.T) {
-	const (
-		parts     = 8
-		partBytes = 8 << 20
-		joiner    = uint64(4)
-		heartbeat = 200 * time.Millisecond
-	)
+	p, c := loadedForRebalance(t, 1)
+	openUnconfigured(t, c, rebalanceJoiner)
+	waitRebalanced(t, p, c)
+}
+
+// A rebalance move under way when PD's leader dies is carried on by the
+// next one from its replicated record: the target votes, the source is
+// gone, and no learner is left behind.
+func TestAMoveSurvivesAPDLeaderChange(t *testing.T) {
+	p, c := loadedForRebalance(t, 3)
+	openUnconfigured(t, c, rebalanceJoiner)
+
+	var moving pd.Move
+	testkit.WaitFor(t, time.Minute, func() bool {
+		lead := p.LeaderID()
+		if lead == 0 {
+			return false
+		}
+		for _, m := range p.Node(lead).State().Directory().Moves {
+			moving = m
+			return true
+		}
+		return false
+	}, "PD to record a move")
+	dead := p.LeaderID()
+	t.Logf("killing PD leader %d while partition %d moves from store %d to store %d",
+		dead, moving.Partition, moving.Source, moving.Target)
+	p.Kill(dead)
+	testkit.WaitFor(t, time.Minute, func() bool {
+		lead := p.LeaderID()
+		return lead != 0 && lead != dead
+	}, "PD to elect a new leader")
+
+	d := waitRebalanced(t, p, c)
+	part := d.Partitions[moving.Partition]
+	if !part.HasVoter(moving.Target) || part.HasVoter(moving.Source) {
+		t.Errorf("partition %d ended with voters %v; the move from %d to %d did not finish",
+			moving.Partition, part.Voters, moving.Source, moving.Target)
+	}
+	if ms := p.Node(p.LeaderID()).State().Directory().Moves; len(ms) != 0 {
+		t.Errorf("moves still recorded after balancing: %v", ms)
+	}
+}
+
+// loadedForRebalance starts a PD of pdNodes nodes and three stores holding
+// rebalanceParts partitions of about rebalancePartBytes each, and waits
+// until PD sees most of that data.
+func loadedForRebalance(t *testing.T, pdNodes int) (*PDCluster, *Cluster) {
+	t.Helper()
 	// Sizing is off, or PD would merge the small partitions. Rebalancing is
 	// left as PD has it by default.
-	p := StartPD(t, 1, func(cfg *pd.Config) {
+	p := StartPD(t, pdNodes, func(cfg *pd.Config) {
 		cfg.Sizing.NoSplit, cfg.Sizing.NoMerge = true, true
 	})
 	{
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if _, err := p.Client().Bootstrap(ctx, bootstrapFor(parts)); err != nil {
+		if _, err := p.Client().Bootstrap(ctx, bootstrapFor(rebalanceParts)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	c := Start(t, 3, parts, WithPD(p), WithHeartbeat(heartbeat),
+	c := Start(t, 3, rebalanceParts, WithPD(p), WithHeartbeat(200*time.Millisecond),
 		WithDataStore(rebalanceStore, rebalanceRaftStore))
 	for i, pid := range c.Partitions() {
-		fillShard(t, c, pid, ShardBounds(i, parts), partBytes)
-	}
-
-	// What PD sees: each store's score, from the leaders' reports.
-	directory := func() *pd.Directory {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		d, err := p.Client().RefreshDirectory(ctx)
-		if err != nil {
-			return nil
-		}
-		return d
-	}
-	scoresOf := func(d *pd.Directory) map[uint64]uint64 {
-		out := map[uint64]uint64{}
-		for _, part := range d.Partitions {
-			var b uint64
-			if st, ok := d.Stores[part.Leader]; ok {
-				b = st.PartitionBytes[part.ID]
-			}
-			for _, v := range part.Voters {
-				out[v] += b
-			}
-		}
-		return out
+		fillShard(t, c, pid, ShardBounds(i, rebalanceParts), rebalancePartBytes)
 	}
 	// Most of the data is flushed and reported before the new node comes:
 	// the loaded stores' scores are what it is balanced against.
 	testkit.WaitFor(t, time.Minute, func() bool {
-		d := directory()
+		d := pdDirectory(p)
+		return d != nil && storeScores(d)[1] >= rebalanceParts*rebalancePartBytes/2
+	}, "PD to see store 1 hold at least half of the %d MiB written", rebalanceParts*rebalancePartBytes>>20)
+	return p, c
+}
+
+// pdDirectory is PD's directory as its leader has it now, not the
+// client's copy, which may be up to its TTL old; nil if PD cannot answer.
+func pdDirectory(p *PDCluster) *pd.Directory {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	d, err := p.Client().RefreshDirectory(ctx)
+	if err != nil {
+		return nil
+	}
+	return d
+}
+
+// storeScores is each store's score as PD computes it: the leader-reported
+// bytes of the partitions it votes in.
+func storeScores(d *pd.Directory) map[uint64]uint64 {
+	out := map[uint64]uint64{}
+	for _, part := range d.Partitions {
+		var b uint64
+		if st, ok := d.Stores[part.Leader]; ok {
+			b = st.PartitionBytes[part.ID]
+		}
+		for _, v := range part.Voters {
+			out[v] += b
+		}
+	}
+	return out
+}
+
+// waitRebalanced waits until the joiner's score is within
+// ReplicaImbalance of the mean with every partition at three voters and
+// no learner, then checks every partition's voters hold the same rows. It
+// returns the directory it settled on.
+func waitRebalanced(t *testing.T, p *PDCluster, c *Cluster) *pd.Directory {
+	t.Helper()
+	var (
+		last    map[uint64]uint64
+		settled *pd.Directory
+	)
+	ok := testkit.Within(3*time.Minute, func() bool {
+		d := pdDirectory(p)
 		if d == nil {
 			return false
 		}
-		return scoresOf(d)[1] >= parts*partBytes/2
-	}, "PD to see store 1 hold at least half of the %d MiB written", parts*partBytes>>20)
-
-	openUnconfigured(t, c, joiner)
-
-	var last map[uint64]uint64
-	settled := testkit.Within(3*time.Minute, func() bool {
-		d := directory()
-		if d == nil {
-			return false
-		}
-		last = scoresOf(d)
+		last = storeScores(d)
 		var sum uint64
-		for id := uint64(1); id <= joiner; id++ {
+		for id := uint64(1); id <= rebalanceJoiner; id++ {
 			sum += last[id]
 		}
-		mean := float64(sum) / float64(joiner)
-		if f := float64(last[joiner]); f < mean*(1-pd.DefaultReplicaImbalance) || f > mean*(1+pd.DefaultReplicaImbalance) {
+		mean := float64(sum) / float64(rebalanceJoiner)
+		if f := float64(last[rebalanceJoiner]); f < mean*(1-pd.DefaultReplicaImbalance) || f > mean*(1+pd.DefaultReplicaImbalance) {
 			return false
 		}
-		// Settled: every partition at three voters and nothing being added.
 		for _, part := range d.Partitions {
 			if len(part.Voters) != 3 || len(part.Learners) != 0 {
 				return false
 			}
 		}
+		settled = d
 		return true
 	})
-	if !settled {
+	if !ok {
 		t.Fatalf("store %d's score did not come within %.0f%% of the mean, settled; last scores %v",
-			joiner, pd.DefaultReplicaImbalance*100, last)
+			rebalanceJoiner, pd.DefaultReplicaImbalance*100, last)
 	}
 	t.Logf("scores: %v", last)
 
@@ -133,6 +192,7 @@ func TestAnEmptyNodeFillsUp(t *testing.T) {
 			return d, err
 		}, "partition %d's rows on voters %v", pid, vs)
 	}
+	return settled
 }
 
 // fillShard writes about size bytes of incompressible vertex properties

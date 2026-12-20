@@ -515,3 +515,77 @@ func TestAFullTargetIsAbandonedForAnother(t *testing.T) {
 	}
 	t.Fatalf("no move began on store 5 (abandoned: %v); pending %+v", removed, s.pending)
 }
+
+// record does what PD's heartbeat does after each plan: it writes the
+// scheduler's move records into the replicated directory.
+func (c *cluster) record() {
+	puts, clears := c.s.MoveRecords(c.d)
+	for _, m := range puts {
+		c.d.Moves[m.Partition] = m
+	}
+	for _, m := range clears {
+		if c.d.Moves[m.Partition] == m {
+			delete(c.d.Moves, m.Partition)
+		}
+	}
+}
+
+// A move survives a PD leader change at any step: the new leader carries
+// it on from the replicated record, source included, to the end -- the
+// target votes, the source is gone, and no learner is left behind.
+func TestAMoveSurvivesAPDLeaderChange(t *testing.T) {
+	// The leader changes after each step in turn: after the placeholder,
+	// after the learner, and after the promotion.
+	for change := 1; change <= 3; change++ {
+		now := time.UnixMilli(1_800_000_000_000)
+		parts := map[uint32][]uint64{}
+		sizes := map[uint32]uint64{}
+		for pid := uint32(1); pid <= 6; pid++ {
+			parts[pid] = []uint64{2, 1, 3}
+			sizes[pid] = uint64(pid) * 100 * mib
+		}
+		d := balanceDir(now, []uint64{1, 2, 3, 4}, parts, sizes)
+		c := &cluster{s: balancer(SchedulerConfig{}), d: d}
+		c.s.Lead(1)
+		ops := c.tick(now)
+		c.record()
+		if len(ops) != 1 || ops[0].GetPartitionId() != 6 || ops[0].GetTarget() != 4 {
+			t.Fatalf("ops = %v, want the move of partition 6 to store 4", ops)
+		}
+		if got := d.Moves[6]; got != (Move{Partition: 6, Source: 1, Target: 4}) {
+			t.Fatalf("Moves[6] = %+v, want the move from 1 to 4 recorded", got)
+		}
+		for step := 1; step <= change; step++ {
+			for _, op := range ops {
+				c.apply(op)
+			}
+			now = now.Add(time.Second)
+			ops = c.tick(now)
+			c.record()
+		}
+		// A new leader: what the old one had issued is lost with it, and
+		// it plans afresh -- a new scheduler, as a failover builds one.
+		c.s = balancer(SchedulerConfig{})
+		c.s.Lead(2)
+		c.s.ObserveProgress(6, 100, map[uint64]uint64{4: 100})
+		for range 30 {
+			now = now.Add(time.Second)
+			ops = c.tick(now)
+			c.record()
+			for _, op := range ops {
+				if op.GetKind() == rpc.Operator_CREATE_REPLICA && op.GetPartitionId() != 6 {
+					continue // a later move; the one under test is done
+				}
+				c.apply(op)
+			}
+		}
+		p := d.Partitions[6]
+		if !p.HasVoter(4) || p.HasVoter(1) || len(p.Voters) != 3 || len(p.Learners) != 0 {
+			t.Errorf("leader change after step %d: partition 6 voters %v, learners %v; want 4 in, 1 out, no learner",
+				change, p.Voters, p.Learners)
+		}
+		if _, ok := d.Moves[6]; ok {
+			t.Errorf("leader change after step %d: the finished move is still recorded", change)
+		}
+	}
+}

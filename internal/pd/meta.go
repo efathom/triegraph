@@ -9,6 +9,7 @@ package pd
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -238,11 +239,23 @@ func (p PartitionMeta) clone() PartitionMeta {
 	return c
 }
 
+// Move is a rebalance move under way: Partition's replica on Source is
+// being replaced by one on Target (see Scheduler.planReplicaBalanceLocked).
+type Move struct {
+	Partition      uint32
+	Source, Target uint64
+}
+
 // Directory is PD's whole world: which stores exist and where each partition
 // lives.
 type Directory struct {
 	Stores     map[uint64]*Store
 	Partitions map[uint32]PartitionMeta
+	// Moves is every rebalance move under way, by partition. Replicated,
+	// so a new PD leader carries each on with its source (see
+	// Scheduler.resumeMovesLocked); the add's steps are not, being derived
+	// from the directory.
+	Moves map[uint32]Move
 	// NextPID is the id the allocator would hand out next. The scheduler
 	// reads it to name a split's new partition.
 	NextPID uint32
@@ -252,6 +265,7 @@ func NewDirectory() *Directory {
 	return &Directory{
 		Stores:     map[uint64]*Store{},
 		Partitions: map[uint32]PartitionMeta{},
+		Moves:      map[uint32]Move{},
 	}
 }
 
@@ -262,7 +276,11 @@ func (d *Directory) Clone() *Directory {
 	c := &Directory{
 		Stores:     make(map[uint64]*Store, len(d.Stores)),
 		Partitions: make(map[uint32]PartitionMeta, len(d.Partitions)),
+		Moves:      maps.Clone(d.Moves),
 		NextPID:    d.NextPID,
+	}
+	if c.Moves == nil {
+		c.Moves = map[uint32]Move{}
 	}
 	for id, s := range d.Stores {
 		c.Stores[id] = s.clone()

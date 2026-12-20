@@ -391,6 +391,30 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		d = s.n.State().Directory() // the plan must see the tombstones
 	}
 	ops := s.n.operatorsFor(sp.GetId(), term, d)
+	// A rebalance move is recorded before any of its operators leave PD,
+	// and forgotten once it ends: the record is how a new leader carries
+	// it on, source included (see Scheduler.MoveRecords). Heartbeats are
+	// handled one at a time from partMu on, so no other heartbeat hands
+	// out a move's step before its record is committed.
+	puts, clears := s.n.sched.MoveRecords(d)
+	for _, m := range puts {
+		b, err := EncodePutMove(m)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
+	for _, m := range clears {
+		b, err := EncodeClearMove(m)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue
 	// the same id for a different split.

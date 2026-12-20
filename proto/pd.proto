@@ -40,7 +40,22 @@ message PdCommand {
     // retire_store is the scheduler's retirement of a store down for
     // good. Unlike remove_store it is conditional: see RetireStore.
     RetireStore retire_store = 9;
+    // put_move records a rebalance move as it starts, and clear_move
+    // forgets it once it has finished or been abandoned. The record is how
+    // a new PD leader carries a move on, its source included, instead of
+    // leaving a half-added replica behind. clear_move is conditional: it
+    // forgets the record only while it is still that move.
+    Move put_move = 10;
+    Move clear_move = 11;
   }
+}
+
+// Move is a rebalance move: partition_id's replica on source is being
+// replaced by one on target.
+message Move {
+  uint32 partition_id = 1;
+  uint64 source = 2;
+  uint64 target = 3;
 }
 
 // RetireStore tombstones store id, but only if PD still holds what the
@@ -346,6 +361,8 @@ message PdSnapshot {
   // names is the catalog name registry. A restored PD without it would
   // hand a known name a new id, or a new name a known one.
   repeated Name names = 6;
+  // moves is every rebalance move under way (see PdCommand.put_move).
+  repeated Move moves = 7;
 }
 
 message GetDirectoryRequest {}
