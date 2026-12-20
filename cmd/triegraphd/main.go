@@ -258,8 +258,8 @@ func runCluster(opts clusterOptions) int {
 		}
 	}
 	sort.Slice(hosted, func(i, j int) bool { return hosted[i] < hosted[j] })
-	log.Printf("triegraphd: node %d listening on %s, hosting partitions %v",
-		cfg.NodeID, cfg.Addr, hosted)
+	log.Printf("triegraphd: node %d listening on %s (advertised as %s), hosting partitions %v",
+		cfg.NodeID, cfg.Addr, cfg.Advertise(), hosted)
 
 	// The Bolt surface needs PD. Not as a convenience — routing IS the
 	// directory: without it nothing can say which partition owns a vertex,
@@ -441,6 +441,11 @@ func parsePDAddrs(list string) (map[uint64]string, error) {
 func bootstrapFromConfig(cfg cluster.Config) *rpc.BootstrapRequest {
 	req := &rpc.BootstrapRequest{}
 	for id, addr := range cfg.Peers {
+		// This node's own entry is the address others are to dial it at,
+		// which its heartbeats report too (cluster.Config.AdvertiseAddr).
+		if id == cfg.NodeID && cfg.AdvertiseAddr != "" {
+			addr = cfg.AdvertiseAddr
+		}
 		req.Stores = append(req.Stores, &rpc.StorePb{Id: id, Addr: addr})
 	}
 	for pid, p := range cfg.Partitions {

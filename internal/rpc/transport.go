@@ -54,8 +54,14 @@ type Transport struct {
 	reg  *Registry
 	opts TransportOptions
 
-	queues map[uint64]chan *queued
-	stop   chan struct{}
+	// queues holds one queue per peer: the seed's from the start, and a
+	// peer resolved later (Registry.ResolveAsync) from its first message
+	// after. qmu guards it, since send runs on every group's loop, and
+	// qclosed keeps a sender from starting once Close is waiting on them.
+	qmu     sync.RWMutex
+	queues  map[uint64]chan *queued
+	qclosed bool
+	stop    chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -132,12 +138,46 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 	// is check this and park.
 	t.paused.Store(paused)
 	for _, id := range reg.IDs() {
-		q := make(chan *queued, opts.QueueDepth)
-		t.queues[id] = q
-		t.wg.Add(1)
-		go t.sendLoop(id, q)
+		t.startPeerLocked(id)
 	}
 	return t
+}
+
+// startPeerLocked makes a peer's queue and starts its sender. The caller
+// holds qmu for writing (or is the constructor, before anything can run).
+func (t *Transport) startPeerLocked(id uint64) chan *queued {
+	q := make(chan *queued, t.opts.QueueDepth)
+	t.queues[id] = q
+	t.wg.Add(1)
+	go t.sendLoop(id, q)
+	return q
+}
+
+// queue returns a peer's queue, starting one for a peer the registry has
+// resolved since the transport started. A peer it has no address for gets
+// none: a lookup is started in the background instead, and the caller
+// drops the message for raft to resend. Never blocks on the network: send
+// runs on a group's loop.
+func (t *Transport) queue(to uint64) (chan *queued, bool) {
+	t.qmu.RLock()
+	q, ok := t.queues[to]
+	t.qmu.RUnlock()
+	if ok {
+		return q, true
+	}
+	if !t.reg.Known(to) {
+		t.reg.ResolveAsync(to)
+		return nil, false
+	}
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	if q, ok := t.queues[to]; ok {
+		return q, true
+	}
+	if t.qclosed {
+		return nil, false
+	}
+	return t.startPeerLocked(to), true
 }
 
 // ForGroup returns the raftx.Transport for one group.
@@ -219,7 +259,7 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 			t.failed(to, []*queued{item}, false)
 			continue
 		}
-		q, ok := t.queues[to]
+		q, ok := t.queue(to)
 		if !ok {
 			// Either an unknown peer, or addressed to this node. The
 			// latter cannot happen: etcd raft never emits self-directed
@@ -231,6 +271,7 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 			// Step blocks waiting for that same goroutine.) So a
 			// missing queue means "not in the topology", and the
 			// message is dropped and counted for raft to retransmit.
+			// (An unknown peer is being looked up meanwhile: see queue.)
 			t.drop(to)
 			t.failed(to, []*queued{item}, true)
 			continue
@@ -401,6 +442,7 @@ func (s *peerStream) close() {
 // the ack reader — a peer that flaps reconnects often, and an uncancelled
 // reader would leak a goroutine on every reconnect.
 func (t *Transport) openStream(peer uint64) *peerStream {
+	// Off the raft loop: a peer forgotten below is looked up again inline.
 	p, err := t.reg.Peer(peer)
 	if err != nil {
 		return nil
@@ -409,6 +451,13 @@ func (t *Transport) openStream(peer uint64) *peerStream {
 	s, err := p.Client().Stream(ctx)
 	if err != nil {
 		cancel()
+		// A failed dial. An address PD gave is dropped, so the next
+		// attempt asks again: the node may have moved, or retired, and a
+		// retired store must not be dialled for ever on an address it
+		// gave while it was live. A configured address is kept.
+		if t.ctx.Err() == nil {
+			t.reg.Forget(peer)
+		}
 		return nil
 	}
 	ps := &peerStream{RaftTransport_StreamClient: s, cancel: cancel}
@@ -444,6 +493,9 @@ func (t *Transport) readAcks(peer uint64, s *peerStream) {
 // Close stops every sender. Idempotent.
 func (t *Transport) Close() {
 	t.closeOnce.Do(func() {
+		t.qmu.Lock()
+		t.qclosed = true
+		t.qmu.Unlock()
 		close(t.stop)
 		t.cancel() // tears down every peer stream
 		t.xferMu.Lock()
@@ -461,7 +513,11 @@ func (t *Transport) dropped() uint64 { return t.drops.Load() }
 
 // queueFor exposes a peer's queue so a test can observe what was enqueued
 // without a live peer on the other end.
-func (t *Transport) queueFor(peer uint64) chan *queued { return t.queues[peer] }
+func (t *Transport) queueFor(peer uint64) chan *queued {
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
+	return t.queues[peer]
+}
 
 // newPausedTransport builds a transport whose send loops are parked before
 // they start, so a test can fill a queue and then look at it without racing

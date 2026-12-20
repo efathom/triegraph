@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"triegraph/internal/pd"
 	"triegraph/internal/rpc"
 )
 
@@ -79,5 +80,49 @@ func TestHeartbeatReportsHostedPartitions(t *testing.T) {
 	}
 	if req.GetStore().GetAddr() == "" {
 		t.Error("the heartbeat does not carry this store's address")
+	}
+}
+
+// The node's resolver answers from PD's directory: a live store at the
+// address it heartbeats, and never a retired one, which keeps its entry.
+// One read serves every lookup inside pdResolverTTL.
+func TestThePDResolverNeverAnswersARetiredStore(t *testing.T) {
+	reads := 0
+	r := newPDResolver(func(context.Context) (*pd.Directory, error) {
+		reads++
+		d := pd.NewDirectory()
+		d.Stores[4] = &pd.Store{ID: 4, Addr: "10.0.0.4:7000"}
+		d.Stores[5] = &pd.Store{ID: 5, Addr: "10.0.0.5:7000", Explicit: pd.StoreTombstone}
+		return d, nil
+	})
+	ctx := context.Background()
+	if a, ok := r.resolve(ctx, 4); !ok || a != "10.0.0.4:7000" {
+		t.Errorf("resolve(4) = %q, %v; want 10.0.0.4:7000", a, ok)
+	}
+	if a, ok := r.resolve(ctx, 5); ok {
+		t.Errorf("resolve(5), retired = %q; want no answer", a)
+	}
+	if _, ok := r.resolve(ctx, 6); ok {
+		t.Error("resolve(6), unknown to PD, answered")
+	}
+	if reads != 1 {
+		t.Errorf("PD's directory was read %d times for three lookups, want 1", reads)
+	}
+}
+
+// The heartbeat reports the address others should dial: AdvertiseAddr when
+// set, else Addr.
+func TestTheHeartbeatReportsTheAdvertisedAddress(t *testing.T) {
+	c := Config{Addr: "0.0.0.0:7000"}
+	if got := c.Advertise(); got != "0.0.0.0:7000" {
+		t.Errorf("Advertise() with none set = %q, want Addr", got)
+	}
+	c.AdvertiseAddr = "node4.example:7000"
+	if got := c.Advertise(); got != "node4.example:7000" {
+		t.Errorf("Advertise() = %q, want AdvertiseAddr", got)
+	}
+	n := singleNode(t)
+	if got, want := n.heartbeatRequest().GetStore().GetAddr(), n.cfg.Advertise(); got != want {
+		t.Errorf("heartbeat reports %q, want %q", got, want)
 	}
 }

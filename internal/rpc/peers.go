@@ -1,10 +1,12 @@
 package rpc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -59,20 +61,35 @@ func (p *Peer) Sampling() SamplingClient { return p.sampling }
 // peer's single ClientConn like the others.
 func (p *Peer) Snapshots() SnapshotTransferClient { return p.snapshots }
 
+// ResolveTimeout bounds one lookup of an address the configuration does
+// not hold, made inline by a caller off a raft loop.
+const ResolveTimeout = 2 * time.Second
+
+// Resolver finds the address of a node the configuration does not name:
+// PD's directory, in a node linked to PD. ok false means the node is
+// unknown, or must not be dialled (a retired store).
+type Resolver func(ctx context.Context, id uint64) (addr string, ok bool)
+
 // Registry maps node ids to addresses and owns one gRPC connection per peer.
 //
-// Topology is static in plan 1: it comes from a config file and never
-// changes at runtime. Plan 2's placement driver replaces this wholesale, so
-// there is deliberately no Add/Remove here — a half-dynamic registry would
-// be harder to delete than a fixed one.
+// Addresses come from two places. The seed is the configuration's, fixed
+// for the registry's life, and always wins: a test harness that points a
+// peer at a proxy must not have PD's real address put in its place. Any
+// other id is looked up through the resolver (SetResolver) and the answer
+// kept until Forget, or a failed dial, drops it.
 type Registry struct {
 	self  uint64
-	addrs map[uint64]string
+	seed  map[uint64]string
 	extra []grpc.DialOption
 
 	mu     sync.Mutex
 	peers  map[uint64]*Peer
 	closed bool
+	// resolve is nil until SetResolver; resolved holds its answers, and
+	// resolving the ids a background lookup is out for (ResolveAsync).
+	resolve   Resolver
+	resolved  map[uint64]string
+	resolving map[uint64]bool
 }
 
 // NewRegistry builds a registry from a static topology. It does not connect:
@@ -80,15 +97,15 @@ type Registry struct {
 //
 // extra adds dial options, for a test that needs to see transport behaviour
 // the defaults would take hours to reach (a tiny flow-control window, say).
-func NewRegistry(self uint64, addrs map[uint64]string, extra ...grpc.DialOption) (*Registry, error) {
+func NewRegistry(self uint64, seed map[uint64]string, extra ...grpc.DialOption) (*Registry, error) {
 	if self == 0 {
 		return nil, errors.New("rpc: node id 0 is not a valid identity")
 	}
-	if _, ok := addrs[self]; !ok {
+	if _, ok := seed[self]; !ok {
 		return nil, fmt.Errorf("rpc: topology has no address for this node (%d)", self)
 	}
-	cp := make(map[uint64]string, len(addrs))
-	for id, a := range addrs {
+	cp := make(map[uint64]string, len(seed))
+	for id, a := range seed {
 		if id == 0 {
 			return nil, errors.New("rpc: node id 0 is not a valid identity")
 		}
@@ -97,25 +114,109 @@ func NewRegistry(self uint64, addrs map[uint64]string, extra ...grpc.DialOption)
 		}
 		cp[id] = a
 	}
-	return &Registry{self: self, addrs: cp, peers: map[uint64]*Peer{}, extra: extra}, nil
+	return &Registry{self: self, seed: cp, peers: map[uint64]*Peer{}, extra: extra,
+		resolved: map[uint64]string{}, resolving: map[uint64]bool{}}, nil
 }
 
 func (r *Registry) Self() uint64 { return r.self }
 
-// IDs lists every peer except this node, in ascending order so a caller's
-// startup is deterministic.
+// SetResolver installs where an id the seed does not hold is looked up.
+// Neither self nor a seed id is ever looked up.
+func (r *Registry) SetResolver(fn func(ctx context.Context, id uint64) (addr string, ok bool)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resolve = fn
+}
+
+// IDs lists every peer except this node -- the seed's and those resolved
+// so far -- in ascending order so a caller's startup is deterministic.
 func (r *Registry) IDs() []uint64 {
-	out := make([]uint64, 0, len(r.addrs))
-	for id := range r.addrs {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]uint64, 0, len(r.seed)+len(r.resolved))
+	for id := range r.seed {
 		if id != r.self {
 			out = append(out, id)
 		}
+	}
+	for id := range r.resolved {
+		out = append(out, id)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
 
+// Known reports, without looking anything up, whether id has an address:
+// a seed id, or one resolved and not since forgotten. Never true for self.
+func (r *Registry) Known(id uint64) bool {
+	if id == r.self {
+		return false
+	}
+	if _, ok := r.seed[id]; ok {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.resolved[id]
+	return ok
+}
+
+// ResolveAsync starts a background lookup of id unless it needs none (self,
+// a known id, no resolver) or one is already out. It never blocks: it is
+// for a caller on a raft loop, which drops the message it could not place
+// and lets raft resend it once the lookup has landed.
+func (r *Registry) ResolveAsync(id uint64) {
+	if id == r.self || r.seedHas(id) {
+		return
+	}
+	r.mu.Lock()
+	fn := r.resolve
+	_, known := r.resolved[id]
+	if fn == nil || known || r.closed || r.resolving[id] {
+		r.mu.Unlock()
+		return
+	}
+	r.resolving[id] = true
+	r.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), ResolveTimeout)
+		defer cancel()
+		addr, ok := fn(ctx, id)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.resolving, id)
+		if ok && addr != "" && !r.closed {
+			r.resolved[id] = addr
+		}
+	}()
+}
+
+func (r *Registry) seedHas(id uint64) bool {
+	_, ok := r.seed[id]
+	return ok
+}
+
+// Forget drops what was resolved for id, and its connection, so the next
+// Peer looks it up again: the node may have moved, or retired. A seed id
+// keeps its address and connection -- the configuration is not a cache.
+func (r *Registry) Forget(id uint64) {
+	if r.seedHas(id) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.resolved, id)
+	if p, ok := r.peers[id]; ok {
+		delete(r.peers, id)
+		_ = p.conn.Close()
+	}
+}
+
 // Peer returns the connection to a node, dialling on first use.
+//
+// An id the seed does not hold is looked up through the resolver inline,
+// bounded by ResolveTimeout, so Peer must not be called on a raft loop for
+// one (the transport uses Known and ResolveAsync there instead).
 //
 // The ClientConn is created once and reused. gRPC reconnects it on its own
 // with exponential backoff, so there is no retry loop here — adding one
@@ -124,19 +225,44 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 	if id == r.self {
 		return nil, fmt.Errorf("%w (%d)", ErrSelf, id)
 	}
-	addr, ok := r.addrs[id]
-	if !ok {
-		return nil, fmt.Errorf("%w: %d", ErrUnknownPeer, id)
-	}
+	addr, seeded := r.seed[id]
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil, ErrClosed
 	}
 	if p, ok := r.peers[id]; ok {
+		r.mu.Unlock()
 		return p, nil
 	}
+	if !seeded {
+		var ok bool
+		if addr, ok = r.resolved[id]; !ok {
+			fn := r.resolve
+			r.mu.Unlock()
+			if fn == nil {
+				return nil, fmt.Errorf("%w: %d", ErrUnknownPeer, id)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), ResolveTimeout)
+			addr, ok = fn(ctx, id)
+			cancel()
+			if !ok || addr == "" {
+				return nil, fmt.Errorf("%w: %d", ErrUnknownPeer, id)
+			}
+			r.mu.Lock()
+			if r.closed {
+				r.mu.Unlock()
+				return nil, ErrClosed
+			}
+			if p, ok := r.peers[id]; ok { // dialled meanwhile
+				r.mu.Unlock()
+				return p, nil
+			}
+			r.resolved[id] = addr
+		}
+	}
+	defer r.mu.Unlock()
 
 	opts := append([]grpc.DialOption{
 		// Plan 1 is single-tenant on a trusted network; mTLS is spec §11.3
@@ -148,6 +274,8 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
+		// A resolved address that cannot be dialled is looked up afresh.
+		delete(r.resolved, id)
 		return nil, fmt.Errorf("rpc: connect to node %d at %s: %w", id, addr, err)
 	}
 	p := &Peer{ID: id, Addr: addr, conn: conn,

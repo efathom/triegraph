@@ -38,6 +38,12 @@ type Config struct {
 	NodeID uint64 `json:"node_id"`
 	// Addr is this node's gRPC listen address.
 	Addr string `json:"addr"`
+	// AdvertiseAddr is the address other nodes dial this one at, which
+	// the node reports to PD in its heartbeat; empty means Addr. It is how
+	// a node no other node's configuration names is reached: their
+	// registries look it up in PD's directory. Set it when Addr is not
+	// dialable from elsewhere (a wildcard, say, or behind a NAT).
+	AdvertiseAddr string `json:"advertise_addr,omitempty"`
 	// Listener, when set, is used instead of dialling Addr — the node
 	// takes ownership and closes it. It is not serialisable and never
 	// appears in a config file.
@@ -253,6 +259,15 @@ func (c Config) soleMember() bool {
 		}
 	}
 	return true
+}
+
+// Advertise is the address this node reports to PD for others to dial:
+// AdvertiseAddr, or Addr when that is unset.
+func (c Config) Advertise() string {
+	if c.AdvertiseAddr != "" {
+		return c.AdvertiseAddr
+	}
+	return c.Addr
 }
 
 // Validate rejects topologies that would produce a node which starts and

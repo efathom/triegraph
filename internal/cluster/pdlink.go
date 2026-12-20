@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -126,7 +127,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 	req := &rpc.StoreHeartbeatRequest{
 		Store: &rpc.StorePb{
 			Id:             n.cfg.NodeID,
-			Addr:           n.cfg.Addr,
+			Addr:           n.cfg.Advertise(),
 			PartitionCount: int32(len(pids)),
 			Incarnation:    n.incarnation,
 		},
@@ -245,6 +246,11 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	} else if err != nil {
 		log.Printf("cluster: node %d: PD identity check: %v; the heartbeats will check it", n.cfg.NodeID, err)
 	}
+	// From here peers no configuration names are found in PD's directory,
+	// so a node PD placed a replica on is reached without editing every
+	// other node's configuration. Not before the identity check: a refused
+	// node reaches no one.
+	n.reg.SetResolver(newPDResolver(c.RefreshDirectory).resolve)
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -315,6 +321,48 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 		}
 	}()
 	return nil
+}
+
+// pdResolverTTL is how long the resolver serves one read of PD's directory.
+const pdResolverTTL = time.Second
+
+// pdResolver looks a peer's address up in PD's directory, which every
+// store's heartbeat keeps current (StorePb.Addr). A retired store is never
+// answered: it keeps its entry -- its id is never reused -- but must never
+// be dialled again.
+type pdResolver struct {
+	read func(context.Context) (*pd.Directory, error)
+
+	// mu is held across the read, so lookups that arrive together share
+	// one: every id the transport has not met asks within the same tick.
+	mu  sync.Mutex
+	dir *pd.Directory
+	at  time.Time
+}
+
+func newPDResolver(read func(context.Context) (*pd.Directory, error)) *pdResolver {
+	return &pdResolver{read: read}
+}
+
+// resolve is an rpc.Resolver.
+func (r *pdResolver) resolve(ctx context.Context, id uint64) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dir == nil || time.Since(r.at) >= pdResolverTTL {
+		d, err := r.read(ctx)
+		if err != nil {
+			// No stale answer: the copy held may predate the store's
+			// retirement. The caller drops what it meant to send, and
+			// raft sends again.
+			return "", false
+		}
+		r.dir, r.at = d, time.Now()
+	}
+	st, ok := r.dir.Stores[id]
+	if !ok || st.Explicit == pd.StoreTombstone || st.Addr == "" {
+		return "", false
+	}
+	return st.Addr, true
 }
 
 // PDLinked reports whether StartPDLink has linked this node to PD: whether

@@ -1,8 +1,18 @@
 package rpc
 
 import (
+	"context"
 	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/grpc"
+
+	"triegraph/internal/testkit"
 )
 
 func testRegistry(t *testing.T) *Registry {
@@ -101,5 +111,217 @@ func TestRegistryCloseIsIdempotent(t *testing.T) {
 	}
 	if _, err := r.Peer(2); err == nil {
 		t.Error("Peer succeeded after Close")
+	}
+}
+
+// fakePD is a resolver over a directory a test edits: each id's address, and
+// whether the store is retired. It counts the lookups it answers.
+type fakePD struct {
+	mu      sync.Mutex
+	addrs   map[uint64]string
+	retired map[uint64]bool
+	calls   map[uint64]int
+}
+
+func newFakePD() *fakePD {
+	return &fakePD{addrs: map[uint64]string{}, retired: map[uint64]bool{}, calls: map[uint64]int{}}
+}
+
+func (f *fakePD) set(id uint64, addr string, retired bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.addrs[id], f.retired[id] = addr, retired
+}
+
+func (f *fakePD) resolve(_ context.Context, id uint64) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[id]++
+	a, ok := f.addrs[id]
+	if !ok || f.retired[id] {
+		return "", false
+	}
+	return a, true
+}
+
+func (f *fakePD) lookups(id uint64) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[id]
+}
+
+// countingListener accepts connections, counts them and closes them: a
+// node that must never be dialled, and the proof that it was not.
+func countingListener(t *testing.T) (string, *atomic.Int64) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	var n atomic.Int64
+	go func() {
+		for {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			n.Add(1)
+			_ = c.Close()
+		}
+	}()
+	return lis.Addr().String(), &n
+}
+
+// A node no configuration names is found through the resolver (PD's
+// directory), dialled at the address it reports, and reached by the raft
+// transport. Forgotten, it is looked up again.
+func TestRegistryResolvesAnIDNotInTheSeed(t *testing.T) {
+	router := &recordingRouter{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gsrv := grpc.NewServer(ServerOptions()...)
+	RegisterRaftTransportServer(gsrv, NewServer(router))
+	go func() { _ = gsrv.Serve(lis) }()
+	t.Cleanup(gsrv.Stop)
+
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	if _, err := reg.Peer(7); !errors.Is(err, ErrUnknownPeer) {
+		t.Fatalf("Peer(7) with no resolver = %v, want ErrUnknownPeer", err)
+	}
+	// The transport starts knowing no peer at all, as a node whose config
+	// names only itself does.
+	tr := NewTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+
+	pdir := newFakePD()
+	pdir.set(7, lis.Addr().String(), false)
+	reg.SetResolver(pdir.resolve)
+
+	// raft resends every tick, so a message dropped while 7 is looked up
+	// is not lost: the next one goes.
+	g := tr.ForGroup(1)
+	testkit.WaitFor(t, 10*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(7)})
+		return router.count() > 0
+	}, "a message to node 7, known only to PD, to arrive")
+
+	p, err := reg.Peer(7)
+	if err != nil {
+		t.Fatalf("Peer(7) = %v", err)
+	}
+	if p.Addr != lis.Addr().String() {
+		t.Errorf("Peer(7).Addr = %q, want PD's %q", p.Addr, lis.Addr().String())
+	}
+	if ids := reg.IDs(); len(ids) != 1 || ids[0] != 7 {
+		t.Errorf("IDs = %v, want [7]", ids)
+	}
+
+	before := pdir.lookups(7)
+	reg.Forget(7)
+	if ids := reg.IDs(); len(ids) != 0 {
+		t.Errorf("IDs after Forget(7) = %v, want none", ids)
+	}
+	if _, err := reg.Peer(7); err != nil {
+		t.Fatalf("Peer(7) after Forget = %v", err)
+	}
+	if pdir.lookups(7) == before {
+		t.Error("Peer(7) after Forget did not ask the resolver again")
+	}
+}
+
+// A configured address is never overridden by PD's: the chaos harness
+// points peers at a link proxy, and PD knows only the real address. Nor
+// is self ever looked up or dialled.
+func TestTheSeedWinsOverTheResolver(t *testing.T) {
+	r := testRegistry(t)
+	pdir := newFakePD()
+	pdir.set(1, "127.0.0.1:9101", false)
+	pdir.set(2, "127.0.0.1:9102", false)
+	r.SetResolver(pdir.resolve)
+
+	p, err := r.Peer(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Addr != "127.0.0.1:7002" {
+		t.Errorf("Peer(2).Addr = %q, want the configured 127.0.0.1:7002", p.Addr)
+	}
+	r.Forget(2)
+	if p, err := r.Peer(2); err != nil || p.Addr != "127.0.0.1:7002" {
+		t.Errorf("Peer(2) after Forget = %v, %v; want the configured address", p, err)
+	}
+	if _, err := r.Peer(1); !errors.Is(err, ErrSelf) {
+		t.Errorf("Peer(self) = %v, want ErrSelf", err)
+	}
+	if n := pdir.lookups(1) + pdir.lookups(2); n != 0 {
+		t.Errorf("the resolver was asked %d times about a configured id", n)
+	}
+	if ids := r.IDs(); len(ids) != 2 || ids[0] != 2 || ids[1] != 3 {
+		t.Errorf("IDs = %v, want [2 3]", ids)
+	}
+}
+
+// A retired store is never dialled: not when the resolver already says it
+// is retired, and not after it retires while this node holds its address --
+// the first failed connection drops the address, and the lookup that
+// follows is refused.
+func TestATombstonedStoreIsNeverDialled(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	tr := NewTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+
+	retired, accepts := countingListener(t)
+	pdir := newFakePD()
+	pdir.set(5, retired, true)
+	reg.SetResolver(pdir.resolve)
+
+	if _, err := reg.Peer(5); !errors.Is(err, ErrUnknownPeer) {
+		t.Errorf("Peer(5), retired = %v, want ErrUnknownPeer", err)
+	}
+	g := tr.ForGroup(1)
+	before := tr.dropped()
+	g.Send([]*raftpb.Message{msg(5)})
+	testkit.WaitFor(t, 5*time.Second, func() bool { return pdir.lookups(5) >= 2 },
+		"the transport to look node 5 up")
+	g.Send([]*raftpb.Message{msg(5)})
+	if tr.dropped()-before != 2 {
+		t.Errorf("dropped %d messages to retired node 5, want 2", tr.dropped()-before)
+	}
+	if ids := reg.IDs(); len(ids) != 0 {
+		t.Errorf("IDs = %v, want none", ids)
+	}
+
+	// Node 6 is live when first looked up, at an address where nothing
+	// listens any more, and retires while this node holds that address.
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := gone.Addr().String()
+	_ = gone.Close()
+	pdir.set(6, dead, false)
+	if _, err := reg.Peer(6); err != nil {
+		t.Fatalf("Peer(6) = %v", err)
+	}
+	pdir.set(6, retired, true)
+	testkit.WaitFor(t, 10*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(6)})
+		_, err := reg.Peer(6)
+		return errors.Is(err, ErrUnknownPeer)
+	}, "node 6's address to be dropped once it retired")
+
+	if n := accepts.Load(); n != 0 {
+		t.Errorf("the retired store's address was dialled %d times", n)
 	}
 }

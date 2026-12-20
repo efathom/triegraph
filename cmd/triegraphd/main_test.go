@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"triegraph/internal/cluster"
 )
 
 // The --pd flag decides which address the client believes each PD node is
@@ -100,5 +102,19 @@ func TestAdminIsLiveBeforeReady(t *testing.T) {
 	<-done
 	if got := get("/readyz"); got != http.StatusServiceUnavailable {
 		t.Errorf("/readyz after the signal = %d, want 503", got)
+	}
+}
+
+// The bootstrap names this node at the address it advertises, as its
+// heartbeats will; other nodes keep the configuration's.
+func TestBootstrapNamesThisNodeAtItsAdvertisedAddress(t *testing.T) {
+	cfg := cluster.Config{NodeID: 1, Addr: "0.0.0.0:7001", AdvertiseAddr: "n1:7001",
+		Peers: map[uint64]string{1: "0.0.0.0:7001", 2: "n2:7001"}}
+	got := map[uint64]string{}
+	for _, s := range bootstrapFromConfig(cfg).GetStores() {
+		got[s.GetId()] = s.GetAddr()
+	}
+	if got[1] != "n1:7001" || got[2] != "n2:7001" {
+		t.Errorf("bootstrap stores = %v, want 1 at n1:7001 and 2 at n2:7001", got)
 	}
 }
