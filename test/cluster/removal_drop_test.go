@@ -14,7 +14,7 @@ import (
 
 // A replica removed from its partition is dropped: tombstoned, its group
 // gone, and a restart does not bring it back. Re-adding it takes a
-// CREATE_REPLICA above the removal's conf_ver, and the replica is then
+// CREATE_REPLICA at or above the removal's conf_ver, and the replica is then
 // filled by a copy, not by resuming its old log.
 func TestARemovedReplicaIsReAddedOnlyByACopy(t *testing.T) {
 	p := StartPD(t, 1)
@@ -61,13 +61,18 @@ func TestARemovedReplicaIsReAddedOnlyByACopy(t *testing.T) {
 		t.Fatal("a restart brought the removed replica back")
 	}
 
-	// At the removal's conf_ver, the order is stale.
-	err = c.Node(gone).ApplyOperator(ctx, createReplicaOp(t, c, pid, gone))
+	// Below the removal's conf_ver, the order was planned before it, and
+	// is stale.
+	stale := createReplicaOp(t, c, pid, gone)
+	stale.ConfVer--
+	err = c.Node(gone).ApplyOperator(ctx, stale)
 	if err == nil || !strings.Contains(err.Error(), "was removed here") {
-		t.Fatalf("CREATE_REPLICA at the removal's conf_ver: %v, want refused", err)
+		t.Fatalf("CREATE_REPLICA below the removal's conf_ver: %v, want refused", err)
 	}
-	// Another member moves the conf_ver on; then the store takes it back,
-	// empty, and a copy fills it.
+	// Another member is added by a copy first, so the copy node 3 needs is
+	// built under a configuration that includes it, not reused from that
+	// add; then the store takes the partition back, empty, and a copy
+	// fills it.
 	openUnconfigured(t, c, joiner)
 	createPlaceholder(t, c, pid, joiner)
 	c.AddLearner(t, pid, joiner)

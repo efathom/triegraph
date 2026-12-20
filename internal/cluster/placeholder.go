@@ -30,8 +30,11 @@ var ErrPlaceholder = errors.New("cluster: replica is a placeholder no copy has f
 // How the target knows the order is current. The leader checks an
 // operator against its group's conf_ver; the target has no group to check
 // against, so it checks what it holds instead:
-//   - a tombstone at or above the order's conf_ver refuses it: a stale
-//     order never brings back a replica removed here;
+//   - a tombstone above the order's conf_ver refuses it: a stale order
+//     never brings back a replica removed here. The removal raised the
+//     conf_ver to the tombstone's, so an order planned before it carries
+//     less; one at the tombstone's own was planned by a PD that had seen
+//     the removal, and is carried out (a remove-then-re-add on one store);
 //   - a partition held here, normal or placeholder, whose range overlaps
 //     the order's refuses it: the order was computed against a topology
 //     this store has moved past (or PD's has, and this store has not);
@@ -69,7 +72,7 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 		return err
 	}
 	cur, held := recs[pid]
-	if held && cur.State == ReplicaTombstone && cur.ConfVer >= op.GetConfVer() {
+	if held && cur.State == ReplicaTombstone && cur.ConfVer > op.GetConfVer() {
 		return fmt.Errorf("cluster: partition %d was removed here at conf_ver %d", pid, cur.ConfVer)
 	}
 	for other, r := range recs {

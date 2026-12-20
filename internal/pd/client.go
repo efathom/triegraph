@@ -655,3 +655,16 @@ func (c *Client) cacheName(n Name) {
 	c.nameIDs[nameKey{n.NS, n.Name}] = n.ID
 	c.idNames[idKey{n.NS, n.ID}] = n.Name
 }
+
+// CachedConfVer is pid's conf_ver in the directory this client last
+// fetched, however old: no call to PD. false when it holds none, or the
+// partition is not in it. A conf_ver only rises, so an old one is a floor.
+func (c *Client) CachedConfVer(pid uint32) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil {
+		return 0, false
+	}
+	p, ok := c.dir.Partitions[pid]
+	return p.ConfVer, ok
+}

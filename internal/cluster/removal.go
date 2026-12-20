@@ -265,6 +265,16 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		return fmt.Errorf("cluster: partition %d was re-added here at conf_ver %d; not dropped", pid, g.ConfVer())
 	}
 	tomb := ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}
+	// The group's count may be short -- a provisional one -- and a
+	// tombstone below what PD has seen would let a stale order make a
+	// placeholder here. PD's last reported conf_ver, from the cached
+	// directory (no call to PD), is a floor: it only rises. Only the
+	// stamp takes it; the re-add check above is the group's own.
+	if c := n.pd.Load(); c != nil {
+		if v, ok := c.CachedConfVer(pid); ok {
+			tomb.ConfVer = max(tomb.ConfVer, v)
+		}
+	}
 	n.placeMu.Lock()
 	if r, ok, err := n.replicaRecord(pid); err == nil && ok && r.State == ReplicaTombstone {
 		tomb.ConfVer = max(tomb.ConfVer, r.ConfVer)

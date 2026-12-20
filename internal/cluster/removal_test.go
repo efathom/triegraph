@@ -156,9 +156,8 @@ func removeReplica(t *testing.T, leader *Node, target uint64) uint64 {
 
 // A replica that applies its own removal stops, leaves a tombstone at the
 // removal's conf_ver, and drops its rows and raft log. A stale message
-// from the old leader does not bring it back, nor does a restart, nor a
-// CREATE_REPLICA at the removal's conf_ver; one above it does, as an
-// empty placeholder.
+// from the old leader does not bring it back, nor does a CREATE_REPLICA
+// below the removal's conf_ver; one at it does, as an empty placeholder.
 func TestARemovedReplicaLeavesATombstoneAndNoData(t *testing.T) {
 	nodes, _ := openGroup(t, 2)
 	lead := nodes[1].LeaderID(1)
@@ -185,14 +184,14 @@ func TestARemovedReplicaLeavesATombstoneAndNoData(t *testing.T) {
 
 	op := &rpc.Operator{
 		Kind: rpc.Operator_CREATE_REPLICA, PartitionId: 1, Target: goneID,
-		ConfVer: removedAt, RangeLo: 0, RangeHi: 1000, Voters: []uint64{lead},
+		ConfVer: removedAt - 1, RangeLo: 0, RangeHi: 1000, Voters: []uint64{lead},
 	}
 	if err := gone.createReplica(op); err == nil || !strings.Contains(err.Error(), "was removed here") {
-		t.Errorf("CREATE_REPLICA at the removal's conf_ver: %v, want refused", err)
+		t.Errorf("CREATE_REPLICA below the removal's conf_ver: %v, want refused", err)
 	}
-	op.ConfVer = removedAt + 1
+	op.ConfVer = removedAt
 	if err := gone.createReplica(op); err != nil {
-		t.Fatalf("CREATE_REPLICA above the removal's conf_ver: %v", err)
+		t.Fatalf("CREATE_REPLICA at the removal's conf_ver: %v", err)
 	}
 	wantRecord(t, gone, 1, ReplicaPlaceholder)
 	if !gone.isUnfilled(1) {
@@ -424,4 +423,22 @@ func TestARemovalReplayedAsTheGroupStartsWaitsForIt(t *testing.T) {
 		return !rows && !log
 	}, "the removed replica's rows and log to be dropped")
 	wantTombstone(t, n, 1, removedAt)
+}
+
+// A tombstone for a removal the group applied itself carries the higher
+// of the group's conf_ver and the one PD last reported for the partition:
+// the group's may be short (a provisional count), and an order below
+// what PD has seen is stale.
+func TestATombstoneTakesPDsHigherConfVer(t *testing.T) {
+	n, _, removedAt := missedNode(t, true)
+	c := startTestPD(t)
+	pdShows(t, c, &rpc.PartitionMetaPb{Id: 1, Voters: []uint64{1, 2}, Leader: 1, ConfVer: removedAt + 3})
+	n.pd.Store(c)
+	// What OnConfChange does on applying the removal at removedAt.
+	n.dropRemovedLater(1, removedAt)
+	testkit.WaitFor(t, testkit.Scale(10*time.Second), func() bool {
+		rows, log := holdsData(t, n, 1)
+		return !rows && !log
+	}, "the removed replica to be dropped")
+	wantTombstone(t, n, 1, removedAt+3)
 }

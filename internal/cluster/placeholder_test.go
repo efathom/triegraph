@@ -71,21 +71,21 @@ func TestCreateReplicaRefusesAnOverlap(t *testing.T) {
 }
 
 // A stale order cannot bring back a replica removed here: one at or below
-// the tombstone's conf_ver is refused, one above it is carried out.
+// the tombstone's conf_ver is refused, one at it is carried out.
 func TestCreateReplicaRefusesBelowATombstone(t *testing.T) {
 	n, _ := placeholderNode(t)
 	if err := n.putReplicaRecord(2, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5}); err != nil {
 		t.Fatal(err)
 	}
-	for _, cv := range []uint64{4, 5} {
-		err := n.createReplica(createOp(2, cv, 200, 300))
-		if err == nil || !strings.Contains(err.Error(), "partition 2 was removed here at conf_ver 5") {
-			t.Fatalf("CREATE_REPLICA at conf_ver %d below the tombstone: %v", cv, err)
-		}
-		wantRecord(t, n, 2, ReplicaTombstone)
+	err := n.createReplica(createOp(2, 4, 200, 300))
+	if err == nil || !strings.Contains(err.Error(), "partition 2 was removed here at conf_ver 5") {
+		t.Fatalf("CREATE_REPLICA at conf_ver 4 below the tombstone: %v", err)
 	}
-	if err := n.createReplica(createOp(2, 6, 200, 300)); err != nil {
-		t.Fatalf("CREATE_REPLICA above the tombstone: %v", err)
+	wantRecord(t, n, 2, ReplicaTombstone)
+	// At the tombstone's own conf_ver the order was planned after the
+	// removal, which raised it: PD saw the removal.
+	if err := n.createReplica(createOp(2, 5, 200, 300)); err != nil {
+		t.Fatalf("CREATE_REPLICA at the tombstone's conf_ver: %v", err)
 	}
 	wantRecord(t, n, 2, ReplicaPlaceholder)
 	if !slices.Contains(n.Partitions(), 2) {
