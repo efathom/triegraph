@@ -2,6 +2,7 @@ package pd
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -305,5 +306,39 @@ func TestAHeartbeatRecordsWhatTheStoreHolds(t *testing.T) {
 	}
 	if back := pbToStore(storeToPb(st)); !slices.Equal(back.Placeholders, []uint32{1}) || !slices.Equal(back.Filled, []uint32{2}) {
 		t.Fatalf("round trip: placeholders %v, filled %v", back.Placeholders, back.Filled)
+	}
+}
+
+// The leader's heartbeat carries its log progress to the scheduler; a
+// follower's does not.
+func TestALeaderHeartbeatReportsLearnerProgress(t *testing.T) {
+	srv := NewServer(singlePD(t))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores:     []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"}},
+		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beat := func(store uint64, commit, match uint64) {
+		t.Helper()
+		if _, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
+			Store: &rpc.StorePb{Id: store, Addr: fmt.Sprintf("s%d", store)},
+			Partitions: []*rpc.PartitionMetaPb{{
+				Id: 1, Voters: []uint64{1, 2}, Learners: []uint64{4}, Leader: 1,
+				Commit: commit, LearnerMatch: map[uint64]uint64{4: match},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beat(1, 100, 90)
+	beat(2, 999, 1) // a follower's word is not the leader's progress
+	srv.n.sched.mu.Lock()
+	pr := srv.n.sched.progress[1]
+	srv.n.sched.mu.Unlock()
+	if pr.commit != 100 || pr.match[4] != 90 {
+		t.Fatalf("progress = %+v, want commit 100 and learner 4 at 90", pr)
 	}
 }

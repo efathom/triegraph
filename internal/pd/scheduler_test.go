@@ -442,8 +442,9 @@ func TestRepairAddsLearnerFirst(t *testing.T) {
 		}
 	}
 
-	// A copy fills it.
+	// A copy fills it, and the leader reports it caught up with the log.
 	d.Stores[4].Placeholders, d.Stores[4].Filled = nil, []uint32{1}
+	s.ObserveProgress(1, 500, map[uint64]uint64{4: 500})
 	wantOp(t, tick(), rpc.Operator_ADD_REPLICA, 4, 6)
 
 	p = d.Partitions[1]
@@ -464,6 +465,8 @@ func TestAddSequenceResumesAfterPDLeaderChange(t *testing.T) {
 	d.Stores[4].Filled = []uint32{1}
 
 	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	// The leader's heartbeat, to the new PD leader: its learner's progress.
+	s.ObserveProgress(1, 500, map[uint64]uint64{4: 499})
 	wantOp(t, heartbeat(s, d, now), rpc.Operator_ADD_REPLICA, 4, 6)
 
 	// The same through a term change on one scheduler, one step earlier:
@@ -573,5 +576,62 @@ func TestAnAddThatCannotFinishOrIsNotWantedIsAbandoned(t *testing.T) {
 	d.Stores[2].LastHeartbeat = now
 	if ops := s.OperatorsFor(1, d, now); len(ops) != 1 || ops[0].GetKind() != rpc.Operator_REMOVE_LEARNER {
 		t.Fatalf("voter back: ops = %v, want the learner removed", ops)
+	}
+}
+
+// A learner is given a vote only once it is filled AND has caught up with
+// the log: its match, as the leader reports it, within PromoteLag of the
+// leader's commit. A filled learner still replaying the log behind its
+// copy would be a voter that holds less than the quorum it joins.
+func TestALaggingLearnerIsNotPromoted(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	d := repairFixture(now)
+	p := d.Partitions[1]
+	p.Learners, p.ConfVer = []uint64{4}, 6
+	d.Partitions[1] = p
+	d.Stores[4].Filled = []uint32{1}
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+
+	if ops := heartbeat(s, d, now); len(ops) != 0 {
+		t.Fatalf("ops = %v with no progress reported, want none", ops)
+	}
+	s.ObserveProgress(1, 1000, map[uint64]uint64{4: 1000 - PromoteLag - 1})
+	now = now.Add(time.Second)
+	if ops := heartbeat(s, d, now); len(ops) != 0 {
+		t.Fatalf("ops = %v for a learner %d entries behind, want none", ops, PromoteLag+1)
+	}
+	s.ObserveProgress(1, 1010, map[uint64]uint64{4: 1010 - PromoteLag})
+	now = now.Add(time.Second)
+	wantOp(t, heartbeat(s, d, now), rpc.Operator_ADD_REPLICA, 4, 6)
+}
+
+// An add PD adopted from a learner already there -- one added for
+// analytics, as like as not -- is abandoned without removing that learner
+// once it is filled: it serves reads. An unfilled one serves nothing, and
+// is removed.
+func TestAnAbandonedAddKeepsAFilledAdoptedLearner(t *testing.T) {
+	for _, filled := range []bool{true, false} {
+		now := time.UnixMilli(1_800_000_000_000)
+		d := repairFixture(now)
+		p := d.Partitions[1]
+		p.Learners, p.ConfVer = []uint64{4}, 6
+		d.Partitions[1] = p
+		if filled {
+			d.Stores[4].Filled = []uint32{1} // and never caught up
+		} else {
+			d.Stores[4].Placeholders = []uint32{1}
+		}
+		s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true, AddTimeout: time.Hour})
+		if ops := heartbeat(s, d, now); len(ops) != 0 {
+			t.Fatalf("filled %v: ops = %v, want none while it waits", filled, ops)
+		}
+		now = now.Add(61 * time.Minute)
+		var removed bool
+		for _, op := range heartbeat(s, d, now) {
+			removed = removed || op.GetKind() == rpc.Operator_REMOVE_LEARNER
+		}
+		if removed == filled {
+			t.Errorf("filled %v: learner removed on abandon = %v, want %v", filled, removed, !filled)
+		}
 	}
 }

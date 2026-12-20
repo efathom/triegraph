@@ -221,6 +221,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if err != nil {
 		return nil, toStatus(err)
 	}
+	// The scheduler's term first: a new term clears what it kept from
+	// the last, and the progress this heartbeat reports is this term's.
+	s.n.sched.Lead(term)
 	if err := s.n.readBarrier(ctx); err != nil {
 		return nil, toStatus(err)
 	}
@@ -245,6 +248,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		// gate's worker started doing both.
 		next := cur.clone()
 		if pp.GetLeader() == sp.GetId() {
+			// Its log progress too, which a promotion waits on. Kept by
+			// the scheduler, not replicated: it moves with every write.
+			s.n.sched.ObserveProgress(pp.GetId(), pp.GetCommit(), pp.GetLearnerMatch())
 			// The leader's own report is the authority on membership and
 			// epoch: its ConfState is what an operator will be checked
 			// against.

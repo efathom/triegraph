@@ -812,7 +812,13 @@ type PartitionMetaPb struct {
 	// In a store's heartbeat: this store's replica is a placeholder that no
 	// copy has filled yet (CREATE_REPLICA). It holds no data and never
 	// votes.
-	Placeholder   bool `protobuf:"varint,11,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
+	Placeholder bool `protobuf:"varint,11,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
+	// In a store's heartbeat, from the partition's leader only: its commit
+	// index and each learner's match index (store id to index). PD promotes
+	// a filled learner only once its match is within PromoteLag of the
+	// commit: caught up with the log, not just filled by a copy.
+	Commit        uint64            `protobuf:"varint,12,opt,name=commit,proto3" json:"commit,omitempty"`
+	LearnerMatch  map[uint64]uint64 `protobuf:"bytes,13,rep,name=learner_match,json=learnerMatch,proto3" json:"learner_match,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -922,6 +928,20 @@ func (x *PartitionMetaPb) GetPlaceholder() bool {
 		return x.Placeholder
 	}
 	return false
+}
+
+func (x *PartitionMetaPb) GetCommit() uint64 {
+	if x != nil {
+		return x.Commit
+	}
+	return 0
+}
+
+func (x *PartitionMetaPb) GetLearnerMatch() map[uint64]uint64 {
+	if x != nil {
+		return x.LearnerMatch
+	}
+	return nil
 }
 
 type RegisterNameRequest struct {
@@ -1911,7 +1931,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xc6\x02\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xf8\x03\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -1925,7 +1945,12 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\astopped\x18\t \x01(\bR\astopped\x12)\n" +
 	"\x10stopped_replicas\x18\n" +
 	" \x03(\x04R\x0fstoppedReplicas\x12 \n" +
-	"\vplaceholder\x18\v \x01(\bR\vplaceholder\"R\n" +
+	"\vplaceholder\x18\v \x01(\bR\vplaceholder\x12\x16\n" +
+	"\x06commit\x18\f \x01(\x04R\x06commit\x12W\n" +
+	"\rlearner_match\x18\r \x03(\v22.triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntryR\flearnerMatch\x1a?\n" +
+	"\x11LearnerMatchEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"R\n" +
 	"\x13RegisterNameRequest\x12\x0e\n" +
 	"\x02ns\x18\x01 \x01(\rR\x02ns\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x17\n" +
@@ -2027,7 +2052,7 @@ func file_proto_pd_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_pd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_proto_pd_proto_goTypes = []any{
 	(Operator_Kind)(0),              // 0: triegraph.pd.v1.Operator.Kind
 	(*PdCommand)(nil),               // 1: triegraph.pd.v1.PdCommand
@@ -2056,7 +2081,8 @@ var file_proto_pd_proto_goTypes = []any{
 	(*GetDirectoryResponse)(nil),    // 24: triegraph.pd.v1.GetDirectoryResponse
 	nil,                             // 25: triegraph.pd.v1.StorePb.LabelsEntry
 	nil,                             // 26: triegraph.pd.v1.StorePb.PartitionBytesEntry
-	nil,                             // 27: triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
+	nil,                             // 27: triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
+	nil,                             // 28: triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
 }
 var file_proto_pd_proto_depIdxs = []int32{
 	7,  // 0: triegraph.pd.v1.PdCommand.put_store:type_name -> triegraph.pd.v1.StorePb
@@ -2067,40 +2093,41 @@ var file_proto_pd_proto_depIdxs = []int32{
 	2,  // 5: triegraph.pd.v1.PdCommand.retire_store:type_name -> triegraph.pd.v1.RetireStore
 	25, // 6: triegraph.pd.v1.StorePb.labels:type_name -> triegraph.pd.v1.StorePb.LabelsEntry
 	26, // 7: triegraph.pd.v1.StorePb.partition_bytes:type_name -> triegraph.pd.v1.StorePb.PartitionBytesEntry
-	4,  // 8: triegraph.pd.v1.GetNamesResponse.names:type_name -> triegraph.pd.v1.Name
-	0,  // 9: triegraph.pd.v1.RequestOperatorRequest.kind:type_name -> triegraph.pd.v1.Operator.Kind
-	7,  // 10: triegraph.pd.v1.BootstrapRequest.stores:type_name -> triegraph.pd.v1.StorePb
-	8,  // 11: triegraph.pd.v1.BootstrapRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	7,  // 12: triegraph.pd.v1.BootstrapResponse.stores:type_name -> triegraph.pd.v1.StorePb
-	8,  // 13: triegraph.pd.v1.BootstrapResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	7,  // 14: triegraph.pd.v1.StoreHeartbeatRequest.store:type_name -> triegraph.pd.v1.StorePb
-	8,  // 15: triegraph.pd.v1.StoreHeartbeatRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	27, // 16: triegraph.pd.v1.StoreHeartbeatRequest.partition_bytes:type_name -> triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
-	21, // 17: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
-	0,  // 18: triegraph.pd.v1.Operator.kind:type_name -> triegraph.pd.v1.Operator.Kind
-	24, // 19: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
-	4,  // 20: triegraph.pd.v1.PdSnapshot.names:type_name -> triegraph.pd.v1.Name
-	7,  // 21: triegraph.pd.v1.GetDirectoryResponse.stores:type_name -> triegraph.pd.v1.StorePb
-	8,  // 22: triegraph.pd.v1.GetDirectoryResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	15, // 23: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
-	17, // 24: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
-	19, // 25: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
-	23, // 26: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
-	13, // 27: triegraph.pd.v1.Pd.RequestOperator:input_type -> triegraph.pd.v1.RequestOperatorRequest
-	9,  // 28: triegraph.pd.v1.Pd.RegisterName:input_type -> triegraph.pd.v1.RegisterNameRequest
-	11, // 29: triegraph.pd.v1.Pd.GetNames:input_type -> triegraph.pd.v1.GetNamesRequest
-	16, // 30: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
-	18, // 31: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
-	20, // 32: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
-	24, // 33: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
-	14, // 34: triegraph.pd.v1.Pd.RequestOperator:output_type -> triegraph.pd.v1.RequestOperatorResponse
-	10, // 35: triegraph.pd.v1.Pd.RegisterName:output_type -> triegraph.pd.v1.RegisterNameResponse
-	12, // 36: triegraph.pd.v1.Pd.GetNames:output_type -> triegraph.pd.v1.GetNamesResponse
-	30, // [30:37] is the sub-list for method output_type
-	23, // [23:30] is the sub-list for method input_type
-	23, // [23:23] is the sub-list for extension type_name
-	23, // [23:23] is the sub-list for extension extendee
-	0,  // [0:23] is the sub-list for field type_name
+	27, // 8: triegraph.pd.v1.PartitionMetaPb.learner_match:type_name -> triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
+	4,  // 9: triegraph.pd.v1.GetNamesResponse.names:type_name -> triegraph.pd.v1.Name
+	0,  // 10: triegraph.pd.v1.RequestOperatorRequest.kind:type_name -> triegraph.pd.v1.Operator.Kind
+	7,  // 11: triegraph.pd.v1.BootstrapRequest.stores:type_name -> triegraph.pd.v1.StorePb
+	8,  // 12: triegraph.pd.v1.BootstrapRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	7,  // 13: triegraph.pd.v1.BootstrapResponse.stores:type_name -> triegraph.pd.v1.StorePb
+	8,  // 14: triegraph.pd.v1.BootstrapResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	7,  // 15: triegraph.pd.v1.StoreHeartbeatRequest.store:type_name -> triegraph.pd.v1.StorePb
+	8,  // 16: triegraph.pd.v1.StoreHeartbeatRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	28, // 17: triegraph.pd.v1.StoreHeartbeatRequest.partition_bytes:type_name -> triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
+	21, // 18: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
+	0,  // 19: triegraph.pd.v1.Operator.kind:type_name -> triegraph.pd.v1.Operator.Kind
+	24, // 20: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
+	4,  // 21: triegraph.pd.v1.PdSnapshot.names:type_name -> triegraph.pd.v1.Name
+	7,  // 22: triegraph.pd.v1.GetDirectoryResponse.stores:type_name -> triegraph.pd.v1.StorePb
+	8,  // 23: triegraph.pd.v1.GetDirectoryResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
+	15, // 24: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
+	17, // 25: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
+	19, // 26: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
+	23, // 27: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
+	13, // 28: triegraph.pd.v1.Pd.RequestOperator:input_type -> triegraph.pd.v1.RequestOperatorRequest
+	9,  // 29: triegraph.pd.v1.Pd.RegisterName:input_type -> triegraph.pd.v1.RegisterNameRequest
+	11, // 30: triegraph.pd.v1.Pd.GetNames:input_type -> triegraph.pd.v1.GetNamesRequest
+	16, // 31: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
+	18, // 32: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
+	20, // 33: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
+	24, // 34: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
+	14, // 35: triegraph.pd.v1.Pd.RequestOperator:output_type -> triegraph.pd.v1.RequestOperatorResponse
+	10, // 36: triegraph.pd.v1.Pd.RegisterName:output_type -> triegraph.pd.v1.RegisterNameResponse
+	12, // 37: triegraph.pd.v1.Pd.GetNames:output_type -> triegraph.pd.v1.GetNamesResponse
+	31, // [31:38] is the sub-list for method output_type
+	24, // [24:31] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_proto_pd_proto_init() }
@@ -2125,7 +2152,7 @@ func file_proto_pd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_pd_proto_rawDesc), len(file_proto_pd_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   27,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

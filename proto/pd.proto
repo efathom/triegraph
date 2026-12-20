@@ -150,6 +150,12 @@ message PartitionMetaPb {
   // copy has filled yet (CREATE_REPLICA). It holds no data and never
   // votes.
   bool placeholder = 11;
+  // In a store's heartbeat, from the partition's leader only: its commit
+  // index and each learner's match index (store id to index). PD promotes
+  // a filled learner only once its match is within PromoteLag of the
+  // commit: caught up with the log, not just filled by a copy.
+  uint64 commit = 12;
+  map<uint64, uint64> learner_match = 13;
 }
 
 // ---------------------------------------------------------------------

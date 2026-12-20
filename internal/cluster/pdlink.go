@@ -172,6 +172,15 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 		if g.ConfVerProvisional() {
 			confVer = 0
 		}
+		// On the leader, its log progress: PD promotes a learner only
+		// once its match has caught up with the commit.
+		var commit uint64
+		var learnerMatch map[uint64]uint64
+		if lead == n.cfg.NodeID {
+			if c, m, ok, err := g.LearnerProgress(); err == nil && ok {
+				commit, learnerMatch = c, m
+			}
+		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:     pid,
 			Voters: append([]uint64(nil), g.ConfState().GetVoters()...),
@@ -186,7 +195,9 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			RangeIndex: rangeIndex,
 			Stopped:    stopped,
 			// An empty replica: PD knows the add's first step is done.
-			Placeholder: n.isUnfilled(pid),
+			Placeholder:  n.isUnfilled(pid),
+			Commit:       commit,
+			LearnerMatch: learnerMatch,
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -123,6 +124,31 @@ type Scheduler struct {
 	// would time out there again, and its placeholder is still listed
 	// until the store drops it.
 	avoid map[uint32]avoidance
+	// progress is each partition's log progress as its leader last
+	// reported it: the leader's commit and each learner's match. Not
+	// replicated -- it changes with every write, and replicating it would
+	// be a PD log entry per heartbeat -- so it is cleared on a term change
+	// and the next leader heartbeat fills it in. Until then nothing is
+	// promoted, which costs a heartbeat. See ObserveProgress.
+	progress map[uint32]logProgress
+}
+
+// PromoteLag is how far, in log entries, a filled learner's match index
+// may trail its leader's commit index and still be promoted to voter
+// (design §3 step 3: filled by a copy AND caught up with the log). A copy
+// is installed at an index the log has moved past by the time it lands;
+// the learner replays the rest from the log, and until it is within this
+// many entries it would join the quorum holding less than it. 64 is a few
+// heartbeats' worth of a busy partition's entries -- close enough that a
+// promotion never waits on a replica far behind, loose enough that a
+// steady write load does not hold a caught-up learner back for ever.
+const PromoteLag = 64
+
+// logProgress is a leader's report of its log: its commit index and each
+// learner's match index.
+type logProgress struct {
+	commit uint64
+	match  map[uint64]uint64
 }
 
 // addIntent is an add sequence under way: the store it adds, the store a
@@ -138,6 +164,11 @@ type addIntent struct {
 	started        time.Time
 	confVer        uint64
 	learner        bool
+	// adopted is set for an add PD took up from a learner already there
+	// (resumeTargetLocked): perhaps one added for analytics. Abandoning
+	// it removes the learner only while it is unfilled, when it serves
+	// nothing.
+	adopted bool
 }
 
 type avoidance struct {
@@ -171,6 +202,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]avoidance{},
+		progress: map[uint32]logProgress{},
 	}
 }
 
@@ -184,6 +216,7 @@ func (s *Scheduler) Lead(term uint64) {
 		s.term = term
 		clear(s.inflight)
 		clear(s.pending)
+		clear(s.progress)
 	}
 }
 
@@ -582,7 +615,10 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			if tgt == 0 {
 				continue
 			}
-			s.pending[pid] = addIntent{target: tgt, started: now, confVer: p.ConfVer, learner: p.HasLearner(tgt)}
+			s.pending[pid] = addIntent{
+				target: tgt, started: now, confVer: p.ConfVer,
+				learner: p.HasLearner(tgt), adopted: p.HasLearner(tgt),
+			}
 			if op := s.addStepLocked(d, p, tgt); op != nil {
 				budget[tgt]++
 				ops = append(ops, op)
@@ -626,10 +662,10 @@ func (s *Scheduler) healthyLocked(d *Directory, p PartitionMeta, now time.Time) 
 //     is refused until the store drops it, and sent again until then;
 //   - a placeholder on target that is not a learner: ADD_LEARNER;
 //   - a learner whose store reports p filled, by a copy, as a running
-//     replica: ADD_REPLICA, which promotes it. Filled is the caught-up
-//     signal: a copy is installed at a recent index, and the learner
-//     follows the log from there;
-//   - a learner still a placeholder: nil, waiting for the copy;
+//     replica, and whose match the leader reports within PromoteLag of
+//     its commit: ADD_REPLICA, which promotes it;
+//   - a learner still a placeholder, or filled and still catching up
+//     with the log: nil, waiting;
 //   - a voter: nil, the add is done.
 //
 // Every step carries p's conf_ver as the directory has it now. Caller
@@ -645,9 +681,9 @@ func (s *Scheduler) addStepLocked(d *Directory, p PartitionMeta, target uint64) 
 	}
 	op := &rpc.Operator{PartitionId: p.ID, Target: target, ConfVer: p.ConfVer}
 	switch learner := p.HasLearner(target); {
-	case learner && filled:
+	case learner && filled && s.caughtUpLocked(p.ID, target):
 		op.Kind = rpc.Operator_ADD_REPLICA
-	case learner && placeholder:
+	case learner && (placeholder || filled):
 		return nil
 	case placeholder:
 		op.Kind = rpc.Operator_ADD_LEARNER
@@ -686,17 +722,17 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
 			p.ID, a.target, s.cfg.AddTimeout)
 		s.avoid[p.ID] = avoidance{store: a.target, until: now.Add(s.cfg.AddTimeout)}
-		return s.abandonAddLocked(p, a), false
+		return s.abandonAddLocked(d, p, a), false
 	case p.ConfVer != a.confVer && !ownStep:
 		log.Printf("pd: partition %d: its conf_ver moved from %d to %d under the add of store %d; abandoned",
 			p.ID, a.confVer, p.ConfVer, a.target)
-		return s.abandonAddLocked(p, a), false
+		return s.abandonAddLocked(d, p, a), false
 	case !targetLive(d, a.target, now, s.cfg.Timeouts):
 		log.Printf("pd: partition %d: store %d is gone; its add is abandoned", p.ID, a.target)
-		return s.abandonAddLocked(p, a), false
+		return s.abandonAddLocked(d, p, a), false
 	case a.source == 0 && s.healthyLocked(d, p, now) >= s.cfg.Replicas:
 		log.Printf("pd: partition %d: its voters are back; the add of store %d is abandoned", p.ID, a.target)
-		return s.abandonAddLocked(p, a), false
+		return s.abandonAddLocked(d, p, a), false
 	}
 	a.confVer, a.learner = p.ConfVer, p.HasLearner(a.target)
 	s.pending[p.ID] = a
@@ -707,6 +743,27 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	return op, true
 }
 
+// ObserveProgress records a partition leader's report of its log: its
+// commit index and each learner's match index. The heartbeat calls it
+// with the leader's own entry; a promotion waits on it (PromoteLag).
+func (s *Scheduler) ObserveProgress(pid uint32, commit uint64, match map[uint64]uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.progress[pid] = logProgress{commit: commit, match: maps.Clone(match)}
+}
+
+// caughtUpLocked reports whether learner's match, as pid's leader last
+// reported it, is within PromoteLag of the leader's commit. No report is
+// not caught up. Caller holds mu.
+func (s *Scheduler) caughtUpLocked(pid uint32, learner uint64) bool {
+	pr, ok := s.progress[pid]
+	if !ok {
+		return false
+	}
+	m, ok := pr.match[learner]
+	return ok && m+PromoteLag >= pr.commit
+}
+
 // targetLive reports whether an add's target can still finish it: up, or
 // only disconnected -- a GC pause must not abandon an add.
 func targetLive(d *Directory, target uint64, now time.Time, cfg Timeouts) bool {
@@ -715,10 +772,15 @@ func targetLive(d *Directory, target uint64, now time.Time, cfg Timeouts) bool {
 }
 
 // abandonAddLocked ends p's add sequence, and returns the REMOVE_LEARNER
-// that undoes it if its learner was added. Caller holds mu.
-func (s *Scheduler) abandonAddLocked(p PartitionMeta, a addIntent) *rpc.Operator {
+// that undoes it if its learner was added. A learner the add adopted is
+// removed only while it is unfilled: once filled it serves reads, as the
+// analytics learner it may have been. Caller holds mu.
+func (s *Scheduler) abandonAddLocked(d *Directory, p PartitionMeta, a addIntent) *rpc.Operator {
 	delete(s.pending, p.ID)
 	if !p.HasLearner(a.target) {
+		return nil
+	}
+	if st, ok := d.Stores[a.target]; a.adopted && ok && slices.Contains(st.Filled, p.ID) {
 		return nil
 	}
 	return &rpc.Operator{

@@ -1548,6 +1548,33 @@ func (g *Group) Status() (lead, term uint64, err error) {
 	return l, t, nil
 }
 
+// LearnerProgress reports, on the leader, its commit index and each
+// learner's match index: how far each learner's log agrees with the
+// leader's. ok is false on a replica that does not lead.
+func (g *Group) LearnerProgress() (commit uint64, match map[uint64]uint64, ok bool, err error) {
+	err = g.do(func(rn *raft.RawNode) error {
+		st := rn.BasicStatus()
+		if st.RaftState != raft.StateLeader {
+			return nil
+		}
+		ok, commit = true, st.GetCommit()
+		rn.WithProgress(func(id uint64, typ raft.ProgressType, pr tracker.Progress) {
+			if typ != raft.ProgressTypeLearner {
+				return
+			}
+			if match == nil {
+				match = map[uint64]uint64{}
+			}
+			match[id] = pr.Match
+		})
+		return nil
+	})
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return commit, match, ok, nil
+}
+
 // LeaderID returns the current known leader (0 = unknown).
 func (g *Group) LeaderID() uint64 {
 	g.mu.Lock()
