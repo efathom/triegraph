@@ -136,7 +136,7 @@ type fakePeers struct {
 }
 
 func (f *fakePeers) Resolved() []uint64 { return f.resolved }
-func (f *fakePeers) Forget(id uint64)   { f.forgot = append(f.forgot, id) }
+func (f *fakePeers) Retire(id uint64)   { f.forgot = append(f.forgot, id) }
 
 // A refresh of PD's directory forgets, at once, every resolved peer PD now
 // says is retired or no longer knows -- and its connection with it -- rather

@@ -107,6 +107,8 @@ type Registry struct {
 	resolving map[uint64]bool
 	// backoff holds the PD-found ids whose last dial failed. See redial.
 	backoff map[uint64]*redial
+	// onRetire is told of each id Retire drops: see Transport.retire.
+	onRetire []func(uint64)
 }
 
 // NewRegistry builds a registry from a static topology. It does not connect:
@@ -222,12 +224,53 @@ func (r *Registry) Forget(id uint64) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	p := r.forgetLocked(id)
+	r.mu.Unlock()
+	closePeer(p)
+}
+
+// forgetLocked drops id's resolved address and takes its connection out,
+// for the caller to close once r.mu is released: closing a ClientConn
+// waits on its goroutines, and no lock should be held across that.
+func (r *Registry) forgetLocked(id uint64) *Peer {
 	delete(r.resolved, id)
-	if p, ok := r.peers[id]; ok {
-		delete(r.peers, id)
+	p, ok := r.peers[id]
+	if !ok {
+		return nil
+	}
+	delete(r.peers, id)
+	return p
+}
+
+func closePeer(p *Peer) {
+	if p != nil {
 		_ = p.conn.Close()
 	}
+}
+
+// Retire forgets id because PD has retired it or no longer knows it, and
+// tells every transport over this registry (onRetire), so its sender for
+// id stops instead of idling for the life of the node. A configured id is
+// left alone.
+func (r *Registry) Retire(id uint64) {
+	if id == r.self || r.seedHas(id) {
+		return
+	}
+	r.mu.Lock()
+	p := r.forgetLocked(id)
+	hooks := append([]func(uint64){}, r.onRetire...)
+	r.mu.Unlock()
+	closePeer(p)
+	for _, fn := range hooks {
+		fn(id)
+	}
+}
+
+// addRetireHook registers fn to be called with each id Retire drops.
+func (r *Registry) addRetireHook(fn func(uint64)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onRetire = append(r.onRetire, fn)
 }
 
 // DialFailed records that a connection to id could not be made: a
@@ -238,10 +281,26 @@ func (r *Registry) DialFailed(id uint64) {
 	if id == r.self || r.seedHas(id) {
 		return
 	}
-	r.Forget(id)
+	r.mu.Lock()
+	p := r.forgetLocked(id)
+	r.failedLocked(id)
+	r.mu.Unlock()
+	closePeer(p)
+}
+
+// lookupFailed backs off a PD-found id that Peer could not resolve, unless
+// it is backing off already (Peer refused it for that, and the delay must
+// not double for it). So a sender whose peer PD does not know asks again
+// on the backoff's schedule, not for every batch.
+func (r *Registry) lookupFailed(id uint64) {
+	if id == r.self || r.seedHas(id) {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.failedLocked(id)
+	if !r.backingOffLocked(id) {
+		r.failedLocked(id)
+	}
 }
 
 // DialSucceeded resets id's backoff.
@@ -328,6 +387,12 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 			if r.closed {
 				r.mu.Unlock()
 				return nil, ErrClosed
+			}
+			// A failed dial meanwhile backed the id off: the address just
+			// looked up may be the one that failed.
+			if r.backingOffLocked(id) {
+				r.mu.Unlock()
+				return nil, fmt.Errorf("%w: %d (backing off after a failed dial)", ErrUnknownPeer, id)
 			}
 			if p, ok := r.peers[id]; ok { // dialled meanwhile
 				r.mu.Unlock()

@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strconv"
 	"sync"
@@ -61,7 +62,10 @@ type Transport struct {
 	qmu     sync.RWMutex
 	queues  map[uint64]chan *queued
 	qclosed bool
-	stop    chan struct{}
+	// quits stops one peer's sender: closed by retire, when PD has retired
+	// the peer or no longer knows it. Guarded by qmu.
+	quits map[uint64]chan struct{}
+	stop  chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -127,6 +131,7 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 		reg:    reg,
 		opts:   opts,
 		queues: map[uint64]chan *queued{},
+		quits:  map[uint64]chan struct{}{},
 		stop:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -140,16 +145,35 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 	for _, id := range reg.IDs() {
 		t.startPeerLocked(id)
 	}
+	reg.addRetireHook(t.retire)
 	return t
+}
+
+// retire stops id's sender, if it has one, and removes its queue: PD has
+// retired the peer or no longer knows it, so nothing will be sent to it
+// again, and a sender left idling would live as long as the node. The
+// sender fails whatever is still queued as unreachable. A message placed
+// on the queue between its removal and the sender's last drain goes
+// unreported; it was addressed to a node raft is no longer to reach.
+func (t *Transport) retire(id uint64) {
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	quit, ok := t.quits[id]
+	if !ok {
+		return
+	}
+	delete(t.queues, id)
+	delete(t.quits, id)
+	close(quit)
 }
 
 // startPeerLocked makes a peer's queue and starts its sender. The caller
 // holds qmu for writing (or is the constructor, before anything can run).
 func (t *Transport) startPeerLocked(id uint64) chan *queued {
-	q := make(chan *queued, t.opts.QueueDepth)
-	t.queues[id] = q
+	q, quit := make(chan *queued, t.opts.QueueDepth), make(chan struct{})
+	t.queues[id], t.quits[id] = q, quit
 	t.wg.Add(1)
-	go t.sendLoop(id, q)
+	go t.sendLoop(id, q, quit)
 	return q
 }
 
@@ -340,7 +364,10 @@ func (t *Transport) sent(peer uint64, items []*queued) {
 // sendLoop owns one peer's stream. It coalesces everything queued into one
 // batch per flush, which is the point of sharing a queue across groups: a
 // node with 64 partitions sends one frame per heartbeat interval, not 64.
-func (t *Transport) sendLoop(peer uint64, q chan *queued) {
+//
+// It returns on Close, or when quit closes (retire), failing whatever is
+// still queued as unreachable.
+func (t *Transport) sendLoop(peer uint64, q chan *queued, quit chan struct{}) {
 	defer t.wg.Done()
 	var stream *peerStream
 	// held is a snapshot drained into the last batch's pass, for the next.
@@ -359,6 +386,9 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 			select {
 			case <-t.stop:
 				return
+			case <-quit:
+				t.abandon(peer, q, held)
+				return
 			case <-time.After(time.Millisecond):
 			}
 			continue
@@ -368,6 +398,9 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 		if first == nil {
 			select {
 			case <-t.stop:
+				return
+			case <-quit:
+				t.abandon(peer, q, nil)
 				return
 			case first = <-q:
 			}
@@ -420,6 +453,27 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 	}
 }
 
+// abandon fails everything left on a retired peer's queue, and held if
+// set, as unreachable: raft must not wait on a snapshot to a node it will
+// never reach.
+func (t *Transport) abandon(peer uint64, q chan *queued, held *queued) {
+	var items []*queued
+	if held != nil {
+		items = append(items, held)
+	}
+	for {
+		select {
+		case it := <-q:
+			items = append(items, it)
+			continue
+		default:
+		}
+		break
+	}
+	t.dropN(peer, uint64(len(items)))
+	t.failed(peer, items, true)
+}
+
 // peerStream is one open stream plus the cancel that ends its ack reader,
 // so a reconnect does not leak the goroutine.
 type peerStream struct {
@@ -445,6 +499,11 @@ func (t *Transport) openStream(peer uint64) *peerStream {
 	// Off the raft loop: a peer forgotten below is looked up again inline.
 	p, err := t.reg.Peer(peer)
 	if err != nil {
+		// PD does not know it (or it is backing off already): asked
+		// again on the backoff's schedule, not for every batch.
+		if errors.Is(err, ErrUnknownPeer) {
+			t.reg.lookupFailed(peer)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithCancel(t.ctx)

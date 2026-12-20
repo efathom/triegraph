@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
 
+	"triegraph/internal/raftx"
 	"triegraph/internal/testkit"
 )
 
@@ -393,5 +395,94 @@ func TestADialThatWorksResetsTheBackoff(t *testing.T) {
 	reg.DialFailed(2)
 	if d := reg.backoffDelay(2); d != 0 {
 		t.Errorf("configured peer 2 backed off by %v", d)
+	}
+}
+
+// A peer PD retires is retired in the transport too: its sender stops and
+// its queue goes, so the node's goroutines return to what they were before
+// the peer was found, and whatever was still queued for it is failed as
+// unreachable rather than left for raft to wait on.
+func TestARetiredPeersSenderStops(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	// Parked, so what is queued for 4 is still queued when it retires.
+	tr := newPausedTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+	pdir := newFakePD()
+	pdir.set(4, "127.0.0.1:1", false)
+	reg.SetResolver(pdir.resolve)
+	g, rep := tr.ForGroup(1), &recordingReporter{}
+	g.(interface{ SetReporter(raftx.Reporter) }).SetReporter(rep)
+
+	baseline := runtime.NumGoroutine()
+	testkit.WaitFor(t, 5*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(4)})
+		return tr.queueFor(4) != nil
+	}, "a sender for node 4 once it is resolved")
+	g.Send([]*raftpb.Message{msg(4), snapMsg(4)})
+	if n := len(tr.queueFor(4)); n < 2 {
+		t.Fatalf("%d messages queued for 4, want at least 2", n)
+	}
+
+	reg.Retire(4)
+	if tr.queueFor(4) != nil {
+		t.Error("node 4 still has a queue after it retired")
+	}
+	testkit.WaitFor(t, 5*time.Second, func() bool { return rep.snapshotsFailed(4) == 1 },
+		"the snapshot queued for retired node 4 to be reported failed")
+	testkit.WaitFor(t, 5*time.Second, func() bool { return runtime.NumGoroutine() <= baseline },
+		"goroutines to return to %d (now %d)", baseline, runtime.NumGoroutine())
+}
+
+// A lookup that lands after a failed dial backed the id off does not dial:
+// the address it brings may be the one that just failed.
+func TestALookupDuringABackoffDoesNotDial(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	reg.SetResolver(func(context.Context, uint64) (string, bool) {
+		reg.DialFailed(4) // another caller's dial failed meanwhile
+		return "127.0.0.1:1", true
+	})
+	if _, err := reg.Peer(4); !errors.Is(err, ErrUnknownPeer) {
+		t.Errorf("Peer(4) = %v, want ErrUnknownPeer while backing off", err)
+	}
+	if reg.Known(4) {
+		t.Error("the address looked up during the backoff was kept")
+	}
+}
+
+// A sender whose peer PD has stopped knowing asks PD on the backoff's
+// schedule, not once for every batch.
+func TestAnUnknownPeerIsLookedUpWithBackoff(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	tr := NewTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+	refusing, _ := countingListener(t)
+	pdir := newFakePD()
+	pdir.set(9, refusing, false)
+	reg.SetResolver(pdir.resolve)
+	g := tr.ForGroup(1)
+	testkit.WaitFor(t, 5*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(9)})
+		return tr.queueFor(9) != nil
+	}, "a sender for node 9")
+	pdir.set(9, refusing, true) // PD no longer answers for 9
+	before := pdir.lookups(9)
+	testkit.Within(3*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(9)})
+		return false
+	})
+	if n, limit := pdir.lookups(9)-before, int(10*testkit.Slow()); n > limit {
+		t.Errorf("looked node 9 up %d times in 3s, want at most %d", n, limit)
 	}
 }

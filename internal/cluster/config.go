@@ -43,7 +43,7 @@ type Config struct {
 	// a node no other node's configuration names is reached: their
 	// registries look it up in PD's directory. Set it when Addr is not
 	// dialable from elsewhere (a wildcard, say, or behind a NAT).
-	AdvertiseAddr string `json:"advertise_addr,omitempty"`
+	AdvertiseAddr string `json:"advertise_addr"`
 	// Listener, when set, is used instead of dialling Addr — the node
 	// takes ownership and closes it. It is not serialisable and never
 	// appears in a config file.

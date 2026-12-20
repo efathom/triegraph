@@ -280,6 +280,13 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	}
 	n.loops.Add(1)
 	n.mu.Unlock()
+	// After the heartbeat, on a context of its own: a slow directory read
+	// must never cost a heartbeat.
+	sweepPeers := func() {
+		ctx, cancel := context.WithTimeout(n.stopped, rpc.ResolveTimeout)
+		defer cancel()
+		peers.sweep(ctx, time.Now())
+	}
 	go func() {
 		defer n.loops.Done()
 		t := time.NewTicker(every)
@@ -291,7 +298,6 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
-			peers.sweep(ctx, time.Now())
 			n.adoptConfVers(ctx, c)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if errors.Is(err, pd.ErrStoreRefused) {
@@ -302,6 +308,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			if err != nil {
 				cancel()
 				log.Printf("cluster: node %d: PD heartbeat: %v", n.cfg.NodeID, err)
+				sweepPeers()
 				continue
 			}
 			// Ranges first, operators second: a SPLIT in this response
@@ -320,6 +327,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 				}
 			}
 			cancel()
+			sweepPeers()
 		}
 	}()
 	return nil
@@ -358,7 +366,7 @@ const peerSweepEvery = 10 * time.Second
 // It is what drops a retired peer promptly on a node that looks nothing up
 // -- a lookup is the only other thing that reads the directory. A node
 // whose peers are all configured has nothing to check and reads nothing.
-// The heartbeat loop calls it on every tick.
+// The heartbeat loop calls it after every heartbeat.
 func (r *pdResolver) sweep(ctx context.Context, now time.Time) {
 	if len(r.peers.Resolved()) == 0 {
 		return
@@ -377,7 +385,7 @@ func (r *pdResolver) sweep(ctx context.Context, now time.Time) {
 // resolvedPeers is what the resolver needs of the registry: rpc.Registry.
 type resolvedPeers interface {
 	Resolved() []uint64
-	Forget(id uint64)
+	Retire(id uint64)
 }
 
 // resolve is an rpc.Resolver.
@@ -408,7 +416,7 @@ func (r *pdResolver) refreshLocked(ctx context.Context) error {
 	r.dir, r.at = d, time.Now()
 	for _, p := range r.peers.Resolved() {
 		if _, ok := answer(d, p); !ok {
-			r.peers.Forget(p)
+			r.peers.Retire(p)
 		}
 	}
 	return nil
