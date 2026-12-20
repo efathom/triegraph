@@ -355,13 +355,18 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 			return err
 		}
 	}
-	if err := n.dropReplicaState(pid); err != nil {
-		return fmt.Errorf("cluster: drop removed partition %d: %w", pid, err)
-	}
+	// The donor retired in the batch is dropped whatever becomes of the
+	// acceptor's drop: its mark went with the batch, so nothing else
+	// would stop its group. Rows either leaves are dropped at the next
+	// Open (dropLeftoverRemoved), both being tombstoned.
+	stateErr := n.dropReplicaState(pid)
 	if retire {
 		if err := n.dropRetired(donor); err != nil {
-			return fmt.Errorf("cluster: drop partition %d's leftover donor %d: %w", pid, donor, err)
+			log.Printf("cluster: node %d: drop partition %d's leftover donor %d: %v", n.cfg.NodeID, pid, donor, err)
 		}
+	}
+	if stateErr != nil {
+		return fmt.Errorf("cluster: drop removed partition %d: %w", pid, stateErr)
 	}
 	n.mu.Lock()
 	delete(n.pdRemoved, pid)
@@ -417,22 +422,58 @@ func (n *Node) markStuck(acceptor, donor uint32, confVer uint64) error {
 	return n.data.Sync()
 }
 
-// marksFor are the delete ops of every leftover-donor mark naming
-// acceptor: a replica of acceptor made here again (createReplica) is not
-// the one that stopped, and the donor a mark names may yet be merged into
-// it for real.
-func (n *Node) marksFor(acceptor uint32) ([]kv.Op, error) {
+// marksAtCreate settles, for a CREATE_REPLICA of acceptor, the marks of
+// donors an earlier replica of acceptor here stopped short of absorbing.
+// cur is acceptor's record here, if held. It returns the ops for the
+// placeholder's batch and the donors they retire.
+//
+// A mark is the earlier replica's only while acceptor's record is its
+// tombstone, at or past the mark's conf_ver. Then:
+//   - PD's cached directory proves the merge (leftoverDonor): the donor
+//     is retired in the placeholder's batch, and the mark deleted;
+//   - nothing is left of the donor: the mark is deleted;
+//   - not proven: the mark is kept. A donor overlapping the order's range
+//     then refuses it (the overlap check), PD sends it again, and a
+//     check retires the donor once the directory proves the merge.
+//
+// Any other record of acceptor here is a live replica of it, which may yet
+// absorb the donor for real: the mark is moot, and deleted.
+func (n *Node) marksAtCreate(acceptor uint32, cur ReplicaRecord, held bool) ([]kv.Op, []uint32, error) {
 	marks, err := n.leftoverDonors()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var ops []kv.Op
+	var (
+		ops    []kv.Op
+		retire []uint32
+		d      *pd.Directory
+	)
+	if c := n.pd.Load(); c != nil {
+		d = c.CachedDirectory()
+	}
 	for _, m := range marks {
-		if m.acceptor == acceptor {
-			ops = append(ops, kv.Op{Key: kv.LeftoverDonorKey(m.donor), Delete: true})
+		if m.acceptor != acceptor {
+			continue
+		}
+		unmark := kv.Op{Key: kv.LeftoverDonorKey(m.donor), Delete: true}
+		if !held || cur.State != ReplicaTombstone || cur.ConfVer < m.confVer {
+			ops = append(ops, unmark)
+			continue
+		}
+		switch n.leftoverDonor(d, acceptor, m.donor, cur.ConfVer) {
+		case donorRetire:
+			ops = append(ops, n.retiredOps(m.donor, 0)...)
+			ops = append(ops, unmark)
+			retire = append(retire, m.donor)
+		case donorMoot:
+			ops = append(ops, unmark)
+		case donorUnproven:
+			log.Printf("cluster: node %d: partition %d: CREATE_REPLICA finds partition %d left by its earlier "+
+				"replica here, and PD's directory does not prove the merge yet; the donor is kept",
+				n.cfg.NodeID, acceptor, m.donor)
 		}
 	}
-	return ops, nil
+	return ops, retire, nil
 }
 
 // donorFate is what leftoverDonor decides for a donor left behind.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 
 	"go.etcd.io/raft/v3/raftpb"
 
@@ -72,6 +73,18 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 	if n.PDRefusal() != nil {
 		return fmt.Errorf("cluster: create partition %d: %w", pid, ErrRefused)
 	}
+	// A donor retired in the placeholder's batch has its group stopped
+	// and its rows dropped once placeMu is released (deferred first, so
+	// run last): an install finishing on its loop may want placeMu.
+	var retired []uint32
+	defer func() {
+		for _, q := range retired {
+			if err := n.dropRetired(q); err != nil {
+				log.Printf("cluster: node %d: drop partition %d, retired as partition %d was made here: %v",
+					n.cfg.NodeID, q, pid, err)
+			}
+		}
+	}()
 	n.placeMu.Lock()
 	defer n.placeMu.Unlock()
 	if n.dropping[pid] {
@@ -85,8 +98,16 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 	if held && cur.State == ReplicaTombstone && cur.ConfVer > op.GetConfVer() {
 		return fmt.Errorf("cluster: partition %d was removed here at conf_ver %d", pid, cur.ConfVer)
 	}
+	// Donors an earlier replica of pid here stopped short of absorbing
+	// (marks): retired with the placeholder when PD proves the merge,
+	// kept -- and, overlapping it, refusing the order below until a check
+	// retires them -- when not; see marksAtCreate.
+	markOps, retire, err := n.marksAtCreate(pid, cur, held)
+	if err != nil {
+		return err
+	}
 	for other, r := range recs {
-		if other == pid || r.State == ReplicaTombstone {
+		if other == pid || r.State == ReplicaTombstone || slices.Contains(retire, other) {
 			continue
 		}
 		have, err := n.heldRange(other, r)
@@ -150,19 +171,13 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 		}
 	}
 	rec := ReplicaRecord{State: ReplicaPlaceholder, ConfVer: op.GetConfVer(), Range: want}
-	// A mark of a donor an earlier replica of pid stopped short of
-	// absorbing goes in the same batch: this replica may absorb that
-	// donor for real, and must not find it retired (markFate).
-	unmark, err := n.marksFor(pid)
-	if err != nil {
-		return err
-	}
-	if err := n.writeMeta(append([]kv.Op{replicaOp(pid, rec)}, unmark...)); err != nil {
+	if err := n.writeMeta(append([]kv.Op{replicaOp(pid, rec)}, markOps...)); err != nil {
 		return fmt.Errorf("cluster: record partition %d: %w", pid, err)
 	}
 	if err := n.data.Sync(); err != nil {
 		return err
 	}
+	retired = retire
 	// No peers: a placeholder never bootstraps a configuration. The copy
 	// brings the partition's.
 	if err := n.startGroup(pid, Partition{}); err != nil {

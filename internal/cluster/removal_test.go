@@ -611,16 +611,65 @@ func TestAMarkForAnAcceptorHeldHereAgainKeepsTheDonor(t *testing.T) {
 	wantNoMarks(t, n)
 }
 
-// A CREATE_REPLICA that makes the acceptor here again clears the marks
-// naming it, in the placeholder's own batch.
-func TestACreateReplicaClearsTheMarksNamingIt(t *testing.T) {
-	n := donorHere(t, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5})
+// A mark whose acceptor record here is no tombstone at or past its
+// conf_ver is not the earlier replica's: a CREATE_REPLICA of the acceptor
+// clears it as moot, in the placeholder's own batch, and keeps the donor.
+func TestACreateReplicaClearsAMootMark(t *testing.T) {
+	n := donorHere(t, ReplicaRecord{State: ReplicaTombstone, ConfVer: 4})
 	if err := n.createReplica(createOp(7, 6, 0, 50)); err != nil {
 		t.Fatal(err)
 	}
 	wantRecord(t, n, 7, ReplicaPlaceholder)
 	wantNoMarks(t, n)
 	wantKept(t, n, 1)
+}
+
+// A remove-then-re-add of a stuck acceptor whose drop found the merge
+// unproven: the re-add's CREATE_REPLICA keeps the mark and is refused, the
+// donor overlapping it. Once the directory proves the merge, the next
+// check retires the donor, and the order, sent again, is carried out.
+func TestACreateReplicaWaitsForAnUnprovenLeftoverDonor(t *testing.T) {
+	n := donorHere(t, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5})
+	if err := n.createReplica(createOp(7, 6, 0, 100)); err == nil {
+		t.Fatal("CREATE_REPLICA over an unproven leftover donor was carried out")
+	}
+	wantKept(t, n, 1)
+	marks, err := n.leftoverDonors()
+	if err != nil || len(marks) != 1 {
+		t.Fatalf("marks after the refusal = %v (%v), want the one", marks, err)
+	}
+	n.retireLeftoverDonors(marks, provingDirectory())
+	wantRecord(t, n, 1, ReplicaTombstone)
+	if err := n.createReplica(createOp(7, 6, 0, 100)); err != nil {
+		t.Fatalf("CREATE_REPLICA once the donor is retired: %v", err)
+	}
+	wantRecord(t, n, 7, ReplicaPlaceholder)
+	wantNoMarks(t, n)
+}
+
+// When PD's directory already proves the merge at CREATE_REPLICA, the
+// donor is retired in the placeholder's own batch.
+func TestACreateReplicaRetiresAProvenLeftoverDonor(t *testing.T) {
+	n := donorHere(t, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5})
+	c := startTestPD(t)
+	pdShows(t, c, &rpc.PartitionMetaPb{Id: 7, Voters: []uint64{2, 3}, Leader: 2, ConfVer: 6,
+		RangeLo: 0, RangeHi: ^uint64(0)})
+	n.pd.Store(c)
+	if err := n.createReplica(createOp(7, 6, 0, 100)); err != nil {
+		t.Fatal(err)
+	}
+	wantRecord(t, n, 7, ReplicaPlaceholder)
+	wantRecord(t, n, 1, ReplicaTombstone)
+	if retired, err := n.isRetired(1); err != nil || !retired {
+		t.Errorf("the donor is not retired (%v, %v)", retired, err)
+	}
+	if n.Hosts(1) {
+		t.Error("the donor's group still runs")
+	}
+	if rows, log := holdsData(t, n, 1); rows || log {
+		t.Errorf("the donor left rows (%v) or a raft log (%v)", rows, log)
+	}
+	wantNoMarks(t, n)
 }
 
 // An acceptor replica that stops short of absorbing its donor marks the
