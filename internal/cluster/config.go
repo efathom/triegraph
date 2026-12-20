@@ -163,6 +163,11 @@ type Config struct {
 	// error refuses the copy, and its sender retries later. It exists for
 	// tests that order two copies' arrival; production never sets it.
 	ReceiveCopyHook func(pid uint32, id string) error `json:"-"`
+	// IdentityWriteHook, when set, is called between the two writes of a
+	// new store identity (see loadIdentity). An error ends the open there,
+	// as a crash between the writes would. It exists for tests of that
+	// crash; production never sets it.
+	IdentityWriteHook func() error `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the

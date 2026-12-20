@@ -44,9 +44,10 @@ func decodeIdentity(where string, v []byte) (storeIdentity, error) {
 //   - only the raft store has it, the raft store holds nothing else and
 //     the data store holds nothing at all: a first open cut short between
 //     the two writes, before any group ran, so finish by writing it to the
-//     data store;
-//   - only the raft store has it otherwise: the data directory was lost,
-//     so refuse;
+//     data store; and if the data store holds anything, it is not that
+//     store's data directory, so refuse;
+//   - only the raft store has it, and it holds raft state: the data
+//     directory was lost, so refuse;
 //   - both have it, and they differ: two nodes' directories, so refuse.
 //
 // The order of the two first writes is chosen so that a crash between
@@ -112,7 +113,11 @@ func (n *Node) loadIdentity() (uint64, error) {
 			return 0, err
 		}
 		if !empty {
-			return 0, lostData
+			// Not a lost data directory: this one holds data, under no
+			// identity, beside a raft directory that never ran a group.
+			return 0, fmt.Errorf("cluster: data directory does not belong to the raft directory's store %d "+
+				"(it holds data, and that raft directory has never run); "+
+				"restore the matching directory, or give this node a new id", self)
 		}
 		return rafts.incarnation, n.putDataIdentity(rafts)
 	}
@@ -131,8 +136,8 @@ func (n *Node) loadIdentity() (uint64, error) {
 	if err := first(id); err != nil {
 		return 0, err
 	}
-	if identityHook != nil {
-		if err := identityHook(); err != nil {
+	if hook := n.cfg.IdentityWriteHook; hook != nil {
+		if err := hook(); err != nil {
 			return 0, err
 		}
 	}
@@ -193,8 +198,3 @@ func (n *Node) putDataIdentity(id storeIdentity) error {
 	}
 	return nil
 }
-
-// identityHook, when set, runs after the first of the two writes of a new
-// identity, and an error from it ends the open there. Test-only: it is how
-// a test stands in for a crash between the writes.
-var identityHook func() error

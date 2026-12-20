@@ -250,12 +250,11 @@ func TestARefusalStopsTheNodeAndCloseStillReturns(t *testing.T) {
 	}
 }
 
-// cutShort makes the next first write of a store identity stop after its
-// first store's write, as a crash there would, until the test ends.
-func cutShort(t *testing.T) {
-	t.Helper()
-	identityHook = func() error { return errors.New("cluster: cut short for the test") }
-	t.Cleanup(func() { identityHook = nil })
+// cutShort is cfg with a first write of the store identity stopped after
+// its first store's write, as a crash there would.
+func cutShort(cfg Config) Config {
+	cfg.IdentityWriteHook = func() error { return errors.New("cluster: cut short for the test") }
+	return cfg
 }
 
 // forgetDataIdentity removes the identity from a closed node's
@@ -281,12 +280,10 @@ func forgetDataIdentity(t *testing.T, dir string) {
 func TestAnIdentityWriteCutShortIsFinished(t *testing.T) {
 	t.Run("on a new node", func(t *testing.T) {
 		cfg := recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}})
-		cutShort(t)
-		if n, err := Open(cfg); err == nil {
+		if n, err := Open(cutShort(cfg)); err == nil {
 			_ = n.Close()
 			t.Fatal("the cut-short open succeeded")
 		}
-		identityHook = nil
 		n := openFor(t, cfg)
 		inc := n.heartbeatRequest().GetStore().GetIncarnation()
 		if err := n.Close(); err != nil {
@@ -300,12 +297,10 @@ func TestAnIdentityWriteCutShortIsFinished(t *testing.T) {
 		cfg := bootedConfig(t)
 		setRaftIdentity(t, cfg.RaftDir, 0, 0)
 		forgetDataIdentity(t, cfg.DataDir)
-		cutShort(t)
-		if n, err := Open(cfg); err == nil {
+		if n, err := Open(cutShort(cfg)); err == nil {
 			_ = n.Close()
 			t.Fatal("the cut-short open succeeded")
 		}
-		identityHook = nil
 		n := openFor(t, cfg)
 		waitFor(t, "the upgraded node to lead", func() bool { return n.LeaderID(1) == 1 })
 	})
@@ -322,6 +317,6 @@ func TestAnIdentityWriteCutShortIsFinished(t *testing.T) {
 			t.Fatal(err)
 		}
 		setRaftIdentity(t, cfg.RaftDir, 1, 0x77)
-		openRefused(t, cfg, "cluster: data directory was re-created under store 1")
+		openRefused(t, cfg, "cluster: data directory does not belong to the raft directory's store 1")
 	})
 }
