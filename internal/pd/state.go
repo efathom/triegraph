@@ -361,6 +361,8 @@ func storeToPb(s *Store) *rpc.StorePb {
 		ExplicitState:   int32(s.Explicit),
 		PartitionBytes:  s.PartitionBytes,
 		Incarnation:     s.Incarnation,
+		Placeholders:    s.Placeholders,
+		Filled:          s.Filled,
 	}
 }
 
@@ -374,6 +376,8 @@ func pbToStore(p *rpc.StorePb) *Store {
 		Explicit:       StoreState(p.GetExplicitState()),
 		PartitionBytes: p.GetPartitionBytes(),
 		Incarnation:    p.GetIncarnation(),
+		Placeholders:   p.GetPlaceholders(),
+		Filled:         p.GetFilled(),
 	}
 }
 

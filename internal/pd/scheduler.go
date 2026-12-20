@@ -3,6 +3,7 @@ package pd
 import (
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"sync"
@@ -53,6 +54,11 @@ type SchedulerConfig struct {
 	// retires it as StoreTombstone, for good: its id is never accepted
 	// again. 0 takes 30 minutes.
 	StoreRetireAfter time.Duration
+	// AddTimeout is how long an add sequence -- placeholder, learner,
+	// copy, vote -- may take before PD abandons it: its learner is
+	// removed, and the partition is planned again elsewhere. 0 takes 20
+	// minutes.
+	AddTimeout time.Duration
 }
 
 func (c SchedulerConfig) withDefaults() SchedulerConfig {
@@ -76,6 +82,9 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	}
 	if c.StoreRetireAfter == 0 {
 		c.StoreRetireAfter = 30 * time.Minute
+	}
+	if c.AddTimeout == 0 {
+		c.AddTimeout = 20 * time.Minute
 	}
 	return c
 }
@@ -103,6 +112,37 @@ type Scheduler struct {
 	// when it first ran in it. See RetireDue.
 	retireTerm  uint64
 	retireSince time.Time
+	// pending is the add sequence each partition is running: one at a
+	// time, and the next step is always derived from the directory (see
+	// addStepLocked). Leader-only memory, so it is cleared on a term
+	// change and rebuilt from the placeholders and learners the stores
+	// report (see resumeTargetLocked).
+	pending map[uint32]addIntent
+	// avoid is the store an abandoned add was on, per partition, and
+	// until when it is not taken up again: an add that timed out there
+	// would time out there again, and its placeholder is still listed
+	// until the store drops it.
+	avoid map[uint32]avoidance
+}
+
+// addIntent is an add sequence under way: the store it adds, the store a
+// move vacates (0 for a repair, whose victim pickVictimLocked chooses),
+// and when it started.
+//
+// confVer is the partition's conf_ver as the sequence last saw it, and
+// learner whether target was a learner then. A conf_ver one past confVer
+// that made target a learner is the sequence's own step, whichever PD
+// leader issued it; any other move is someone else's, and abandons it.
+type addIntent struct {
+	target, source uint64
+	started        time.Time
+	confVer        uint64
+	learner        bool
+}
+
+type avoidance struct {
+	store uint64
+	until time.Time
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -128,7 +168,10 @@ type inflightOp struct {
 }
 
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
-	return &Scheduler{cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{}}
+	return &Scheduler{
+		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
+		pending: map[uint32]addIntent{}, avoid: map[uint32]avoidance{},
+	}
 }
 
 // Lead says which term this node plans in. Operators issued in an earlier
@@ -140,6 +183,7 @@ func (s *Scheduler) Lead(term uint64) {
 	if s.term != term {
 		s.term = term
 		clear(s.inflight)
+		clear(s.pending)
 	}
 }
 
@@ -337,6 +381,8 @@ func operatorDone(op *rpc.Operator, d *Directory) bool {
 		return op.GetKind() != rpc.Operator_SPLIT
 	}
 	switch op.GetKind() {
+	case rpc.Operator_CREATE_REPLICA:
+		return createDone(op, p, d) || p.ConfVer != op.GetConfVer()
 	case rpc.Operator_ADD_REPLICA:
 		return p.HasVoter(op.GetTarget()) || p.ConfVer != op.GetConfVer()
 	case rpc.Operator_REMOVE_REPLICA:
@@ -358,6 +404,26 @@ func operatorDone(op *rpc.Operator, d *Directory) bool {
 		return !donor
 	}
 	return true // an operator kind nothing can observe must not pin a slot
+}
+
+// createDone reports whether the target of a CREATE_REPLICA holds the
+// replica it ordered: its heartbeat reports the partition as a
+// placeholder, or as a filled replica of a member.
+//
+// Not merely listed. A store can list the partition with an old replica,
+// removed or stale and not yet dropped, and the order is refused there
+// until it is (cluster.ErrReplicaToReplace); taking the listing for the
+// placeholder would make that old replica the learner.
+func createDone(op *rpc.Operator, p PartitionMeta, d *Directory) bool {
+	st, ok := d.Stores[op.GetTarget()]
+	if !ok {
+		return false
+	}
+	if slices.Contains(st.Placeholders, p.ID) {
+		return true
+	}
+	member := p.HasVoter(op.GetTarget()) || p.HasLearner(op.GetTarget())
+	return member && slices.Contains(st.Filled, p.ID)
 }
 
 // OperatorsFor returns the operators addressed to one store.
@@ -384,7 +450,13 @@ func (s *Scheduler) OperatorsFor(store uint64, d *Directory, now time.Time) []*r
 	defer s.mu.Unlock()
 	var out []*rpc.Operator
 	for pid, f := range s.inflight {
-		if f.delivered || executorFor(f.op, d) != store {
+		// A CREATE_REPLICA goes with every heartbeat of its target until
+		// the target reports it done: it is idempotent, and is refused
+		// while an old replica waits to be dropped, which the next one
+		// may find done. Plan retired it already if the conf_ver it
+		// carries has moved, so the one sent is never stale.
+		again := f.op.GetKind() == rpc.Operator_CREATE_REPLICA
+		if (f.delivered && !again) || executorFor(f.op, d) != store {
 			continue
 		}
 		f.delivered = true
@@ -399,11 +471,15 @@ func (s *Scheduler) OperatorsFor(store uint64, d *Directory, now time.Time) []*r
 //
 // The leader when the directory knows it, otherwise the lowest voter —
 // deterministically, so two heartbeats arriving in either order agree about
-// who was asked.
+// who was asked. A CREATE_REPLICA alone is run by its target: it makes the
+// target's placeholder, and proposes nothing.
 func executorFor(op *rpc.Operator, d *Directory) uint64 {
 	p, ok := d.Partitions[op.GetPartitionId()]
 	if !ok {
 		return 0
+	}
+	if op.GetKind() == rpc.Operator_CREATE_REPLICA {
+		return op.GetTarget()
 	}
 	if p.Leader != 0 && p.HasVoter(p.Leader) {
 		return p.Leader
@@ -466,31 +542,51 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 
 func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget map[uint64]int) []*rpc.Operator {
 	var ops []*rpc.Operator
+	for pid := range s.pending {
+		if _, ok := d.Partitions[pid]; !ok {
+			delete(s.pending, pid) // merged away
+		}
+	}
+	for pid, a := range s.avoid {
+		if !now.Before(a.until) {
+			delete(s.avoid, pid)
+		}
+	}
 	for _, pid := range sortedPartitions(d) {
 		if _, busy := s.inflight[pid]; busy {
 			continue
 		}
 		p := d.Partitions[pid]
-		healthy := 0
-		for _, v := range p.Voters {
-			if slices.Contains(p.StoppedReplicas, v) {
-				continue // its store is up; the replica is not
+		if _, adding := s.pending[pid]; adding {
+			op, running := s.advanceAddLocked(d, p, now, budget)
+			if op != nil {
+				budget[op.GetTarget()]++
+				ops = append(ops, op)
 			}
-			if st, ok := d.Stores[v]; ok && actionable(st.StateAt(now, s.cfg.Timeouts)) == liveVoter {
-				healthy++
+			if running || op != nil {
+				continue
 			}
+			// Finished or abandoned with nothing to undo: the partition
+			// is planned afresh below.
 		}
+		healthy := s.healthyLocked(d, p, now)
 		switch {
 		case healthy < s.cfg.Replicas:
-			tgt := s.pickTargetLocked(d, p, now, budget)
+			// Every add is a sequence (see addStepLocked), one per
+			// partition. An add a previous leader started is carried on
+			// rather than a second begun beside it.
+			tgt := s.resumeTargetLocked(d, p, now, budget)
+			if tgt == 0 {
+				tgt = s.pickTargetLocked(d, p, now, budget)
+			}
 			if tgt == 0 {
 				continue
 			}
-			budget[tgt]++
-			ops = append(ops, &rpc.Operator{
-				Kind: rpc.Operator_ADD_REPLICA, PartitionId: pid,
-				Target: tgt, ConfVer: p.ConfVer,
-			})
+			s.pending[pid] = addIntent{target: tgt, started: now, confVer: p.ConfVer, learner: p.HasLearner(tgt)}
+			if op := s.addStepLocked(d, p, tgt); op != nil {
+				budget[tgt]++
+				ops = append(ops, op)
+			}
 		case len(p.Voters) > s.cfg.Replicas:
 			victim := s.pickVictimLocked(d, p, now)
 			if victim == 0 {
@@ -504,6 +600,187 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 		}
 	}
 	return ops
+}
+
+// healthyLocked counts p's voters that are serving: a voter whose store
+// is up (or only disconnected) and whose replica is not stopped.
+func (s *Scheduler) healthyLocked(d *Directory, p PartitionMeta, now time.Time) int {
+	healthy := 0
+	for _, v := range p.Voters {
+		if slices.Contains(p.StoppedReplicas, v) {
+			continue // its store is up; the replica is not
+		}
+		if st, ok := d.Stores[v]; ok && actionable(st.StateAt(now, s.cfg.Timeouts)) == liveVoter {
+			healthy++
+		}
+	}
+	return healthy
+}
+
+// addStepLocked is the next step of adding target to p, derived from the
+// directory alone, so a PD that has just taken over derives the same one:
+//
+//   - target holds no replica of p -- not a placeholder, and not a filled
+//     member -- CREATE_REPLICA, carrying p's range and voters, run by the
+//     target. An old replica the store still lists is not one: the order
+//     is refused until the store drops it, and sent again until then;
+//   - a placeholder on target that is not a learner: ADD_LEARNER;
+//   - a learner whose store reports p filled, by a copy, as a running
+//     replica: ADD_REPLICA, which promotes it. Filled is the caught-up
+//     signal: a copy is installed at a recent index, and the learner
+//     follows the log from there;
+//   - a learner still a placeholder: nil, waiting for the copy;
+//   - a voter: nil, the add is done.
+//
+// Every step carries p's conf_ver as the directory has it now. Caller
+// holds mu.
+func (s *Scheduler) addStepLocked(d *Directory, p PartitionMeta, target uint64) *rpc.Operator {
+	if p.HasVoter(target) {
+		return nil
+	}
+	var placeholder, filled bool
+	if st, ok := d.Stores[target]; ok {
+		placeholder = slices.Contains(st.Placeholders, p.ID)
+		filled = slices.Contains(st.Filled, p.ID)
+	}
+	op := &rpc.Operator{PartitionId: p.ID, Target: target, ConfVer: p.ConfVer}
+	switch learner := p.HasLearner(target); {
+	case learner && filled:
+		op.Kind = rpc.Operator_ADD_REPLICA
+	case learner && placeholder:
+		return nil
+	case placeholder:
+		op.Kind = rpc.Operator_ADD_LEARNER
+	default:
+		// No replica at all, or a learner whose store holds none: the
+		// leader's copy needs a placeholder to land in.
+		op.Kind = rpc.Operator_CREATE_REPLICA
+		op.RangeLo, op.RangeHi = p.Range.Lo, p.Range.Hi
+		op.Voters = append([]uint64(nil), p.Voters...)
+	}
+	return op
+}
+
+// advanceAddLocked moves p's add sequence on. It returns the operator to
+// issue, if any, and whether the sequence is still running. Caller holds
+// mu, and p has no operator in flight.
+//
+// The sequence is abandoned when it has run for AddTimeout; when p's
+// conf_ver has moved by anything but its own step, because an order
+// carrying the old conf_ver is refused, and could be refused for good (a
+// tombstone's stamp can pass it), so nothing is sent at it again; when its
+// target is down, or retired or drained, so it cannot finish; and, for a
+// repair, when p has its voters back, so it is not wanted. Abandoning removes
+// the learner if one was added. A placeholder that never became one is
+// left to its store, which drops it once p's conf_ver passes the one it
+// was ordered at (cluster's checkPlaceholder): PD has no order that drops
+// a placeholder.
+func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) (*rpc.Operator, bool) {
+	a := s.pending[p.ID]
+	ownStep := p.ConfVer == a.confVer+1 && !a.learner && p.HasLearner(a.target)
+	switch {
+	case p.HasVoter(a.target):
+		delete(s.pending, p.ID)
+		return s.vacateLocked(p, a), false
+	case now.Sub(a.started) >= s.cfg.AddTimeout:
+		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
+			p.ID, a.target, s.cfg.AddTimeout)
+		s.avoid[p.ID] = avoidance{store: a.target, until: now.Add(s.cfg.AddTimeout)}
+		return s.abandonAddLocked(p, a), false
+	case p.ConfVer != a.confVer && !ownStep:
+		log.Printf("pd: partition %d: its conf_ver moved from %d to %d under the add of store %d; abandoned",
+			p.ID, a.confVer, p.ConfVer, a.target)
+		return s.abandonAddLocked(p, a), false
+	case !targetLive(d, a.target, now, s.cfg.Timeouts):
+		log.Printf("pd: partition %d: store %d is gone; its add is abandoned", p.ID, a.target)
+		return s.abandonAddLocked(p, a), false
+	case a.source == 0 && s.healthyLocked(d, p, now) >= s.cfg.Replicas:
+		log.Printf("pd: partition %d: its voters are back; the add of store %d is abandoned", p.ID, a.target)
+		return s.abandonAddLocked(p, a), false
+	}
+	a.confVer, a.learner = p.ConfVer, p.HasLearner(a.target)
+	s.pending[p.ID] = a
+	op := s.addStepLocked(d, p, a.target)
+	if op != nil && budget[a.target] >= s.cfg.MaxOpsPerStore {
+		op = nil // its turn comes
+	}
+	return op, true
+}
+
+// targetLive reports whether an add's target can still finish it: up, or
+// only disconnected -- a GC pause must not abandon an add.
+func targetLive(d *Directory, target uint64, now time.Time, cfg Timeouts) bool {
+	st, ok := d.Stores[target]
+	return ok && actionable(st.StateAt(now, cfg)) == liveVoter
+}
+
+// abandonAddLocked ends p's add sequence, and returns the REMOVE_LEARNER
+// that undoes it if its learner was added. Caller holds mu.
+func (s *Scheduler) abandonAddLocked(p PartitionMeta, a addIntent) *rpc.Operator {
+	delete(s.pending, p.ID)
+	if !p.HasLearner(a.target) {
+		return nil
+	}
+	return &rpc.Operator{
+		Kind: rpc.Operator_REMOVE_LEARNER, PartitionId: p.ID,
+		Target: a.target, ConfVer: p.ConfVer,
+	}
+}
+
+// vacateLocked is a finished move's last step: its source removed, or,
+// when the source leads, MOVE_REPLICA, which hands leadership to the new
+// voter first. A repair has no source; pickVictimLocked chooses what goes.
+func (s *Scheduler) vacateLocked(p PartitionMeta, a addIntent) *rpc.Operator {
+	if a.source == 0 || !p.HasVoter(a.source) {
+		return nil
+	}
+	op := &rpc.Operator{
+		Kind: rpc.Operator_REMOVE_REPLICA, PartitionId: p.ID,
+		Target: a.source, ConfVer: p.ConfVer,
+	}
+	if p.Leader == a.source {
+		op.Kind, op.Source, op.Target = rpc.Operator_MOVE_REPLICA, a.source, a.target
+	}
+	return op
+}
+
+// resumeTargetLocked finds an add of p already under way, for a leader
+// with no record of it: a learner that is no voter, or a placeholder of p,
+// on an Up store. The furthest along is taken -- a filled learner, then
+// any learner, then a placeholder -- so the sequence goes on from where
+// it is. 0 for none. Caller holds mu.
+//
+// A learner added for analytics is indistinguishable here from one an
+// add left: under-replicated, PD promotes it. Durability outranks the
+// analytics capacity it gave.
+func (s *Scheduler) resumeTargetLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) uint64 {
+	var best uint64
+	bestRank := 0
+	for _, id := range sortedStores(d) {
+		st := d.Stores[id]
+		if p.HasVoter(id) || st.StateAt(now, s.cfg.Timeouts) != StoreUp ||
+			budget[id] >= s.cfg.MaxOpsPerStore || s.avoided(p.ID, id) {
+			continue
+		}
+		rank := 0
+		switch learner := p.HasLearner(id); {
+		case learner && slices.Contains(st.Filled, p.ID):
+			rank = 3
+		case learner:
+			rank = 2
+		case slices.Contains(st.Placeholders, p.ID):
+			rank = 1
+		}
+		if rank > bestRank {
+			best, bestRank = id, rank
+		}
+	}
+	return best
+}
+
+func (s *Scheduler) avoided(pid uint32, store uint64) bool {
+	a, ok := s.avoid[pid]
+	return ok && a.store == store
 }
 
 // voterHealth classifies a store for placement purposes.
@@ -538,7 +815,7 @@ func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Tim
 		if st.StateAt(now, s.cfg.Timeouts) != StoreUp {
 			continue
 		}
-		if p.HasVoter(id) {
+		if p.HasVoter(id) || s.avoided(p.ID, id) {
 			continue
 		}
 		if budget[id] >= s.cfg.MaxOpsPerStore {

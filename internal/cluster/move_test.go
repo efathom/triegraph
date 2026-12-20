@@ -96,3 +96,19 @@ func TestMoveReplicaValidatesItsArguments(t *testing.T) {
 		}
 	}
 }
+
+// A move only vacates its source: the target is added by PD's add
+// sequence, learner first, and must already be a voter. A move that would
+// add it would add an empty voter.
+func TestMoveReplicaRequiresAVoterTarget(t *testing.T) {
+	n := singleNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := n.moveReplica(ctx, 1, 1, 2)
+	if err == nil || err.Error() != "cluster: move partition 1: target 2 is not a voter yet" {
+		t.Fatalf("move onto a non-voter = %v, want it refused", err)
+	}
+	if voters, _ := n.Voters(1); len(voters) != 1 {
+		t.Fatalf("voters after the refused move = %v, want the one it had", voters)
+	}
+}

@@ -253,12 +253,13 @@ func TestAnIdentityOnlyHeartbeatPlansNothing(t *testing.T) {
 	defer cancel()
 	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
 		Stores: []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"}, {Id: 3, Addr: "s3"}},
-		// Two voters where the policy wants three: there is a repair to plan.
+		// Two voters where the policy wants three: there is a repair to
+		// plan, and its first step, CREATE_REPLICA, is store 3's to run.
 		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	only := &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 1, Addr: "s1", Incarnation: 5}, IdentityOnly: true}
+	only := &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 3, Addr: "s3", Incarnation: 5}, IdentityOnly: true}
 	resp, err := srv.StoreHeartbeat(ctx, only)
 	if err != nil {
 		t.Fatal(err)
@@ -266,18 +267,43 @@ func TestAnIdentityOnlyHeartbeatPlansNothing(t *testing.T) {
 	if len(resp.GetOperators()) != 0 {
 		t.Errorf("an identity-only heartbeat handed out %v", resp.GetOperators())
 	}
-	if got := srv.n.State().Directory().Stores[1].Incarnation; got != 5 {
+	if got := srv.n.State().Directory().Stores[3].Incarnation; got != 5 {
 		t.Errorf("incarnation after an identity-only heartbeat = %d, want 5", got)
 	}
 	only.Store.Incarnation = 6
 	if _, err := srv.StoreHeartbeat(ctx, only); status.Code(err) != codes.PermissionDenied {
 		t.Errorf("an identity-only heartbeat with another incarnation = %v, want PermissionDenied", err)
 	}
-	resp, err = srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 1, Addr: "s1", Incarnation: 5}})
+	resp, err = srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 3, Addr: "s3", Incarnation: 5}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(resp.GetOperators()) == 0 {
 		t.Error("the full heartbeat after it got no operator: the identity-only one used it up")
+	}
+}
+
+// A heartbeat's entries say what the store holds of each partition: a
+// placeholder, a replica running with data, or a stopped one, which is
+// neither. The add sequence is judged on these, so they are replicated
+// with the store, and a PD that takes over has them.
+func TestAHeartbeatRecordsWhatTheStoreHolds(t *testing.T) {
+	srv := NewServer(singlePD(t))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if _, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
+		Store: &rpc.StorePb{Id: 4, Addr: "s4"},
+		Partitions: []*rpc.PartitionMetaPb{
+			{Id: 1, Placeholder: true}, {Id: 2}, {Id: 3, Stopped: true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st := srv.n.State().Directory().Stores[4]
+	if !slices.Equal(st.Placeholders, []uint32{1}) || !slices.Equal(st.Filled, []uint32{2}) {
+		t.Fatalf("placeholders %v, filled %v; want [1] and [2]", st.Placeholders, st.Filled)
+	}
+	if back := pbToStore(storeToPb(st)); !slices.Equal(back.Placeholders, []uint32{1}) || !slices.Equal(back.Filled, []uint32{2}) {
+		t.Fatalf("round trip: placeholders %v, filled %v", back.Placeholders, back.Filled)
 	}
 }

@@ -639,7 +639,14 @@ type StorePb struct {
 	// an id and refuses a heartbeat that carries another: an empty data
 	// directory under an id that held replicas would lose the votes raft
 	// recorded under it. 0 means a store from before the token existed.
-	Incarnation   uint64 `protobuf:"fixed64,12,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Incarnation uint64 `protobuf:"fixed64,12,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	// placeholders are the partitions this store's last heartbeat reported
+	// as placeholders no copy has filled yet, and filled those it reported
+	// running with data, from the heartbeat's own entries. PD's add sequence
+	// reads them: a CREATE_REPLICA is done when its placeholder is reported,
+	// and a learner is promoted only once its replica is filled.
+	Placeholders  []uint32 `protobuf:"varint,13,rep,packed,name=placeholders,proto3" json:"placeholders,omitempty"`
+	Filled        []uint32 `protobuf:"varint,14,rep,packed,name=filled,proto3" json:"filled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -756,6 +763,20 @@ func (x *StorePb) GetIncarnation() uint64 {
 		return x.Incarnation
 	}
 	return 0
+}
+
+func (x *StorePb) GetPlaceholders() []uint32 {
+	if x != nil {
+		return x.Placeholders
+	}
+	return nil
+}
+
+func (x *StorePb) GetFilled() []uint32 {
+	if x != nil {
+		return x.Filled
+	}
+	return nil
 }
 
 type PartitionMetaPb struct {
@@ -1868,7 +1889,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\n" +
 	"ApplyMerge\x12\x19\n" +
 	"\binto_pid\x18\x01 \x01(\rR\aintoPid\x12\x19\n" +
-	"\bfrom_pid\x18\x02 \x01(\rR\afromPid\"\xe2\x04\n" +
+	"\bfrom_pid\x18\x02 \x01(\rR\afromPid\"\x9e\x05\n" +
 	"\aStorePb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12<\n" +
@@ -1882,7 +1903,9 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x11last_heartbeat_ms\x18\t \x01(\x03R\x0flastHeartbeatMs\x12%\n" +
 	"\x0eexplicit_state\x18\n" +
 	" \x01(\x05R\rexplicitState\x12 \n" +
-	"\vincarnation\x18\f \x01(\x06R\vincarnation\x1a9\n" +
+	"\vincarnation\x18\f \x01(\x06R\vincarnation\x12\"\n" +
+	"\fplaceholders\x18\r \x03(\rR\fplaceholders\x12\x16\n" +
+	"\x06filled\x18\x0e \x03(\rR\x06filled\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +

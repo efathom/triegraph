@@ -200,6 +200,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if pb := req.GetPartitionBytes(); len(pb) > 0 {
 		st.PartitionBytes = pb
 	}
+	// What the store holds of each partition, from its own entries and
+	// nothing else: the add sequence's steps are judged on them.
+	st.Placeholders, st.Filled = heldReplicas(req.GetPartitions())
 	b, err := EncodePutStore(st)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -533,4 +536,19 @@ func (s *Server) GetNames(ctx context.Context, _ *rpc.GetNamesRequest) (*rpc.Get
 		return nil, toStatus(err)
 	}
 	return &rpc.GetNamesResponse{Names: namesToPb(s.n.State().Names())}, nil
+}
+
+// heldReplicas sorts a heartbeat's entries into the partitions the store
+// holds as placeholders and those it holds running with data. A stopped
+// replica is neither: it is not the new replica an add is waiting for.
+func heldReplicas(parts []*rpc.PartitionMetaPb) (placeholders, filled []uint32) {
+	for _, pp := range parts {
+		switch {
+		case pp.GetPlaceholder():
+			placeholders = append(placeholders, pp.GetId())
+		case !pp.GetStopped():
+			filled = append(filled, pp.GetId())
+		}
+	}
+	return placeholders, filled
 }

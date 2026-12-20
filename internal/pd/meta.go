@@ -9,6 +9,7 @@ package pd
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"triegraph/internal/kv"
@@ -98,6 +99,16 @@ type Store struct {
 	// the first it sees and refuses any other (see admitStore): a store
 	// whose directory was wiped must join under a new id.
 	Incarnation uint64
+
+	// Placeholders are the partitions this store's last heartbeat reported
+	// with placeholder: true -- empty replicas a CREATE_REPLICA made that
+	// no copy has filled yet -- and Filled those it reported running with
+	// data. A partition the store holds stopped is in neither. The add
+	// sequence reads both (see Scheduler.addStepLocked): a replica the
+	// store merely lists may be an old one waiting to be dropped, and
+	// neither step may take it for the new one.
+	Placeholders []uint32
+	Filled       []uint32
 }
 
 // ErrStoreRefused means PD will not take a store's word under the id it
@@ -157,6 +168,8 @@ func (s *Store) clone() *Store {
 			c.PartitionBytes[k] = v
 		}
 	}
+	c.Placeholders = slices.Clone(s.Placeholders)
+	c.Filled = slices.Clone(s.Filled)
 	if s.Labels != nil {
 		c.Labels = make(map[string]string, len(s.Labels))
 		for k, v := range s.Labels {

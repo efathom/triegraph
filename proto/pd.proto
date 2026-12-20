@@ -108,6 +108,13 @@ message StorePb {
   // directory under an id that held replicas would lose the votes raft
   // recorded under it. 0 means a store from before the token existed.
   fixed64 incarnation = 12;
+  // placeholders are the partitions this store's last heartbeat reported
+  // as placeholders no copy has filled yet, and filled those it reported
+  // running with data, from the heartbeat's own entries. PD's add sequence
+  // reads them: a CREATE_REPLICA is done when its placeholder is reported,
+  // and a learner is promoted only once its replica is filled.
+  repeated uint32 placeholders = 13;
+  repeated uint32 filled = 14;
 }
 
 message PartitionMetaPb {

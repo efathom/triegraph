@@ -20,9 +20,11 @@ func TestLearnersDoNotCountTowardReplicaHealth(t *testing.T) {
 	p.Learners = []uint64{3}
 	d.Partitions[1] = p
 
+	// The add's first step, on the learner's store: it holds no replica
+	// PD has heard of, so the leader's copy needs a placeholder there.
 	ops := s.Plan(d, now)
-	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_ADD_REPLICA {
-		t.Fatalf("ops = %v, want one ADD_REPLICA: two voters and a learner is "+
+	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_CREATE_REPLICA {
+		t.Fatalf("ops = %v, want one CREATE_REPLICA: two voters and a learner is "+
 			"still one voter short", kinds(ops))
 	}
 }

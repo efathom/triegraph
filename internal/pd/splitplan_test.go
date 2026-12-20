@@ -144,8 +144,8 @@ func TestReplicaCorrectnessOutranksSplitting(t *testing.T) {
 	d.Stores[3] = &Store{ID: 3, Addr: "c", LastHeartbeat: now, Available: 500 * gib}
 
 	ops := s.Plan(d, now)
-	if len(ops) == 0 || ops[0].GetKind() != rpc.Operator_ADD_REPLICA {
-		t.Errorf("first op = %v, want ADD_REPLICA before any split", kinds(ops))
+	if len(ops) == 0 || ops[0].GetKind() != rpc.Operator_CREATE_REPLICA {
+		t.Errorf("first op = %v, want an add's CREATE_REPLICA before any split", kinds(ops))
 	}
 }
 
