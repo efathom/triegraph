@@ -13,7 +13,9 @@ import (
 )
 
 // modeConfig is a one-node config over dataDir hosting parts partitions,
-// its store mode left to the default unless the caller sets one.
+// its store mode left to the default unless the caller sets one. Its raft
+// directory is dataDir's sibling, the same each time: a reopen with a new
+// one is a lost raft directory, which the node refuses.
 func modeConfig(t *testing.T, dataDir string, parts int) Config {
 	t.Helper()
 	ps := map[uint32]Partition{}
@@ -22,7 +24,7 @@ func modeConfig(t *testing.T, dataDir string, parts int) Config {
 	}
 	return Config{
 		NodeID: 1, Addr: "127.0.0.1:0", Peers: map[uint64]string{1: "127.0.0.1:0"},
-		Partitions: ps, RaftDir: t.TempDir(), DataDir: dataDir, TickMS: 5,
+		Partitions: ps, RaftDir: dataDir + ".raft", DataDir: dataDir, TickMS: 5,
 	}
 }
 

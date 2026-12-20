@@ -1390,8 +1390,13 @@ type StoreHeartbeatRequest struct {
 	// numbers are used: every replica reports its own, and a follower mid
 	// snapshot-install would otherwise look like a partition that shrank.
 	PartitionBytes map[uint32]uint64 `protobuf:"bytes,3,rep,name=partition_bytes,json=partitionBytes,proto3" json:"partition_bytes,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// identity_only asks PD only to judge and record the store's identity:
+	// the partitions are not read and nothing is planned, so no operator is
+	// handed out. A store sends one as it links, to learn before it serves
+	// anything whether PD refuses it (see cluster.Node.StartPDLink).
+	IdentityOnly  bool `protobuf:"varint,4,opt,name=identity_only,json=identityOnly,proto3" json:"identity_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StoreHeartbeatRequest) Reset() {
@@ -1443,6 +1448,13 @@ func (x *StoreHeartbeatRequest) GetPartitionBytes() map[uint32]uint64 {
 		return x.PartitionBytes
 	}
 	return nil
+}
+
+func (x *StoreHeartbeatRequest) GetIdentityOnly() bool {
+	if x != nil {
+		return x.IdentityOnly
+	}
+	return false
 }
 
 type StoreHeartbeatResponse struct {
@@ -1873,13 +1885,14 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05count\x18\x01 \x01(\rR\x05count\"9\n" +
 	"\vTsoResponse\x12\x14\n" +
 	"\x05first\x18\x01 \x01(\x04R\x05first\x12\x14\n" +
-	"\x05count\x18\x02 \x01(\rR\x05count\"\xb1\x02\n" +
+	"\x05count\x18\x02 \x01(\rR\x05count\"\xd6\x02\n" +
 	"\x15StoreHeartbeatRequest\x12.\n" +
 	"\x05store\x18\x01 \x01(\v2\x18.triegraph.pd.v1.StorePbR\x05store\x12@\n" +
 	"\n" +
 	"partitions\x18\x02 \x03(\v2 .triegraph.pd.v1.PartitionMetaPbR\n" +
 	"partitions\x12c\n" +
-	"\x0fpartition_bytes\x18\x03 \x03(\v2:.triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntryR\x0epartitionBytes\x1aA\n" +
+	"\x0fpartition_bytes\x18\x03 \x03(\v2:.triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntryR\x0epartitionBytes\x12#\n" +
+	"\ridentity_only\x18\x04 \x01(\bR\fidentityOnly\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"Q\n" +

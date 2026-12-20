@@ -368,7 +368,24 @@ func runCluster(opts clusterOptions) int {
 		log.Printf("triegraphd: signalled while starting; shutting down")
 		return 0
 	}
-	return adm.serveUntilSignal(sctx, bsrv)
+	// PD refusing this store later (its id retired, say) has stopped its
+	// groups already; the daemon then shuts down as on a signal, and exits
+	// with an error, so a supervisor does not take it for a clean stop.
+	rctx, rstop := context.WithCancel(sctx)
+	defer rstop()
+	go func() {
+		select {
+		case <-node.PDRefused():
+			rstop()
+		case <-rctx.Done():
+		}
+	}()
+	code := adm.serveUntilSignal(rctx, bsrv)
+	if err := node.PDRefusal(); err != nil {
+		log.Printf("triegraphd: PD refused this store: %v", err)
+		return 1
+	}
+	return code
 }
 
 // parsePDAddrs turns the --pd flag into the id-to-address map the client

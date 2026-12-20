@@ -127,8 +127,8 @@ func TestAWipedStoreUnderItsOldIDIsRefused(t *testing.T) {
 	want := "pd: store 4 was re-created with an empty data directory; give it a new id"
 	for _, inc := range []uint64{b, 0} {
 		err := heartbeatAs(ctx, srv, 4, inc)
-		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
-			t.Errorf("a heartbeat from store 4 with incarnation %#x = %v, want FailedPrecondition %q", inc, err, want)
+		if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), want) {
+			t.Errorf("a heartbeat from store 4 with incarnation %#x = %v, want PermissionDenied %q", inc, err, want)
 		}
 	}
 	if err := heartbeatAs(ctx, srv, 4, a); err != nil {
@@ -150,8 +150,8 @@ func TestAStoreFromBeforeIncarnationsAdoptsItsFirst(t *testing.T) {
 			t.Fatalf("heartbeat with incarnation %d: %v", inc, err)
 		}
 	}
-	if err := heartbeatAs(ctx, srv, 4, 8); status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("a second incarnation after the first = %v, want FailedPrecondition", err)
+	if err := heartbeatAs(ctx, srv, 4, 8); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("a second incarnation after the first = %v, want PermissionDenied", err)
 	}
 }
 
@@ -200,8 +200,8 @@ func TestADeadStoreIsRetired(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := heartbeatAs(ctx, srv, 4, 104)
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Errorf("a heartbeat from retired store 4 = %v, want FailedPrecondition", err)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("a heartbeat from retired store 4 = %v, want PermissionDenied", err)
 	}
 	if got := state(4); got != StoreTombstone {
 		t.Errorf("store 4 is %v after its refused heartbeat, want tombstone", got)
@@ -241,5 +241,43 @@ func TestANewPDLeaderRetiresNoStoreForItsOwnAbsence(t *testing.T) {
 	}
 	if got := s.RetireDue(d, later, 8); len(got) != 0 {
 		t.Errorf("a new term retired %v at once", got)
+	}
+}
+
+// An identity-only heartbeat judges and records the store, and nothing
+// else: it hands out no operator, so the one PD has for the store is still
+// there for its next full heartbeat.
+func TestAnIdentityOnlyHeartbeatPlansNothing(t *testing.T) {
+	srv := NewServer(singlePD(t))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores: []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"}, {Id: 3, Addr: "s3"}},
+		// Two voters where the policy wants three: there is a repair to plan.
+		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	only := &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 1, Addr: "s1", Incarnation: 5}, IdentityOnly: true}
+	resp, err := srv.StoreHeartbeat(ctx, only)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetOperators()) != 0 {
+		t.Errorf("an identity-only heartbeat handed out %v", resp.GetOperators())
+	}
+	if got := srv.n.State().Directory().Stores[1].Incarnation; got != 5 {
+		t.Errorf("incarnation after an identity-only heartbeat = %d, want 5", got)
+	}
+	only.Store.Incarnation = 6
+	if _, err := srv.StoreHeartbeat(ctx, only); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("an identity-only heartbeat with another incarnation = %v, want PermissionDenied", err)
+	}
+	resp, err = srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 1, Addr: "s1", Incarnation: 5}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetOperators()) == 0 {
+		t.Error("the full heartbeat after it got no operator: the identity-only one used it up")
 	}
 }

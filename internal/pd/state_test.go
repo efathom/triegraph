@@ -177,7 +177,7 @@ func TestRemoveStore(t *testing.T) {
 // just as the one that took it did.
 func TestARestoredPDKeepsStoreIdentities(t *testing.T) {
 	s := NewState()
-	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xA1})
+	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xA1, LastHeartbeat: time.UnixMilli(7_000)})
 	_ = s.Apply(1, b)
 	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", Incarnation: 0xB2})
 	_ = s.Apply(2, b)
@@ -203,6 +203,11 @@ func TestARestoredPDKeepsStoreIdentities(t *testing.T) {
 	}
 	if got := restored.Directory().Stores[4].Incarnation; got != 0xA1 {
 		t.Errorf("restored incarnation = %#x, want 0xa1", got)
+	}
+	// The last heartbeat too: RetireStore is conditional on it, and a
+	// restored PD that lost it would retire nothing, or the wrong store.
+	if got := restored.Directory().Stores[4].LastHeartbeat; !got.Equal(time.UnixMilli(7_000)) {
+		t.Errorf("restored last heartbeat = %v, want %v", got, time.UnixMilli(7_000))
 	}
 }
 

@@ -89,6 +89,12 @@ func (s *Server) requireLeader() error {
 
 // Bootstrap seeds the directory. Idempotent: a retried startup returns the
 // existing directory rather than an error.
+//
+// A store id the request names that PD has already retired is refused
+// with PermissionDenied (the apply rejects the put; see admitStore), and
+// the bootstrap with it: retired ids are never taken back, by a bootstrap or
+// by anything else. Only a directory with no partitions bootstraps at all,
+// so this needs a store retired before the first partition existed.
 func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc.BootstrapResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
@@ -183,7 +189,8 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	// checks again (putStoreLocked), against the replicated state; this
 	// check is also the one that refuses a store that sends no
 	// incarnation once PD holds one.
-	if err := admitStore(s.n.State().Directory().Stores[sp.GetId()], sp.GetId(), sp.GetIncarnation(), true); err != nil {
+	cur, _ := s.n.State().Store(sp.GetId())
+	if err := admitStore(cur, sp.GetId(), sp.GetIncarnation(), true); err != nil {
 		return nil, toStatus(err)
 	}
 	// PD stamps the heartbeat with ITS clock. A store's own clock is not
@@ -199,6 +206,11 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	}
 	if err := s.n.Propose(ctx, b); err != nil {
 		return nil, toStatus(err)
+	}
+	if req.GetIdentityOnly() {
+		// Judged and recorded; the partitions are not read and nothing is
+		// planned, so no operator is handed out and lost.
+		return &rpc.StoreHeartbeatResponse{}, nil
 	}
 	// From here the directory is read to decide what to write to it, so this
 	// node must lead and have applied what earlier leaders committed.
@@ -344,6 +356,7 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	// already sees them gone. Any heartbeat does it: the dead store sends
 	// none of its own.
 	d := s.n.State().Directory()
+	retired := false
 	for _, id := range s.n.sched.RetireDue(d, s.n.now(), term) {
 		// Conditional on the heartbeat this decision saw: one from the
 		// store applied before this does undoes it (see RetireStore).
@@ -354,12 +367,16 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		if err := s.n.Propose(ctx, b); err != nil {
 			return nil, toStatus(err)
 		}
-		if st, ok := s.n.State().Directory().Stores[id]; ok && st.Explicit == StoreTombstone {
+		retired = true
+		if st, ok := s.n.State().Store(id); ok && st.Explicit == StoreTombstone {
 			log.Printf("pd: store %d has been down for longer than %v; retired, and its id is never reused",
 				id, s.n.sched.cfg.StoreRetireAfter)
 		}
 	}
-	ops := s.n.operatorsFor(sp.GetId(), term)
+	if retired {
+		d = s.n.State().Directory() // the plan must see the tombstones
+	}
+	ops := s.n.operatorsFor(sp.GetId(), term, d)
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue
 	// the same id for a different split.
@@ -439,11 +456,14 @@ func directoryToResponse(d *Directory) *rpc.GetDirectoryResponse {
 func toStatus(err error) error {
 	switch {
 	case errors.Is(err, ErrStoreRefused):
+		// Its own code, not ErrNotLeader's FailedPrecondition: every PD
+		// gives the same answer, so a client must stop on it rather than
+		// try the next PD (see Client.callLeader).
 		var r *storeRefused
 		if errors.As(err, &r) {
-			return status.Error(codes.FailedPrecondition, r.msg)
+			return status.Error(codes.PermissionDenied, r.msg)
 		}
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, ErrNotLeader):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

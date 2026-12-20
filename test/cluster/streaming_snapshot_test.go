@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	badger "github.com/dgraph-io/badger/v4"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/protobuf/proto"
 
@@ -989,6 +990,9 @@ func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
 		t.Fatalf("the dump is %d bytes, more than the old release could have written", len(dump))
 	}
 	writeLegacyRecord(t, cfg.RaftDir, 1, at, dump)
+	// The last release kept no store identity; this one's, left in the
+	// raft directory, would have the node refuse the empty data directory.
+	forgetRaftIdentity(t, cfg.RaftDir)
 	// The data store is gone: everything the partition holds on this node
 	// must come out of the old-format record, and nothing else could
 	// supply it, since the log is cut at the record.
@@ -1043,6 +1047,22 @@ func legacyDump(t *testing.T, dir string, pid uint32) []byte {
 // writeLegacyRecord records a whole dump as group's raftdb snapshot at
 // index and truncates the log to it, as the old release's periodic
 // snapshot did.
+// forgetRaftIdentity removes the store identity from a stopped node's raft
+// store, as a raft store written before identities existed has none.
+func forgetRaftIdentity(t *testing.T, dir string) {
+	t.Helper()
+	db, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(txn *badger.Txn) error { return txn.Delete(raftdb.IdentityKey()) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeLegacyRecord(t *testing.T, dir string, group, index uint64, dump []byte) {
 	t.Helper()
 	db, err := raftdb.Open(dir)

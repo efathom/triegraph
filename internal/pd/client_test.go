@@ -2,6 +2,7 @@ package pd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -393,5 +394,29 @@ func TestDirectoryIsServedStaleWhilePDIsBrieflyUnreachable(t *testing.T) {
 	}
 	if len(d.Partitions) == 0 {
 		t.Error("the fallback returned an empty directory")
+	}
+}
+
+// A refused store is refused by every PD alike, so the client answers with
+// the refusal at once rather than sweeping the other PDs, whose errors would
+// bury it.
+func TestTheClientReturnsAStoreRefusalAtOnce(t *testing.T) {
+	n := singlePD(t)
+	srv := NewServer(n)
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if err := heartbeatAs(ctx, srv, 4, 1); err != nil {
+		t.Fatal(err)
+	}
+	// PD 1 is tried first; PD 2 is nobody.
+	c, err := NewClient(map[uint64]string{1: n.cfg.Addr, 2: freeAddr(t)}, ClientOptions{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	_, err = c.Heartbeat(ctx, &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 4, Addr: "s", Incarnation: 2}})
+	want := "pd: store 4 was re-created with an empty data directory; give it a new id"
+	if !errors.Is(err, ErrStoreRefused) || err.Error() != want {
+		t.Errorf("err = %v, want ErrStoreRefused %q", err, want)
 	}
 }

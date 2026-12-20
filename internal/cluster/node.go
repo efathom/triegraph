@@ -43,6 +43,11 @@ type Node struct {
 	// incarnation is the token this data directory was created with; see
 	// loadIdentity. Every heartbeat carries it.
 	incarnation uint64
+	// refused is closed, with refusal set, when PD refuses this store;
+	// see refuse.
+	refused    chan struct{}
+	refusal    error
+	refuseOnce sync.Once
 
 	// snaps holds the partition copies this node builds and receives, in
 	// snapDir.
@@ -187,6 +192,7 @@ func Open(cfg Config) (*Node, error) {
 		locks:     newLockIndex(),
 		published: map[uint32]uint64{},
 		gcOff:     make(chan struct{}),
+		refused:   make(chan struct{}),
 	}
 	n.stopped, n.stop = context.WithCancel(context.Background())
 

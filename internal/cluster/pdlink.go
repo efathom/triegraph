@@ -231,6 +231,20 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 		return ErrClosing
 	default:
 	}
+	// PD judges this store's identity before the node links at all: a
+	// refused store (a retired id, or a directory PD does not know under
+	// this id) stops here, its groups with it, rather than vote and serve
+	// under an id whose votes it has lost. Identity only: nothing is
+	// planned, so no operator is handed out before the loop can run it.
+	// PD unreachable is not a refusal; the loop's heartbeats judge it then.
+	idReq := n.heartbeatRequest()
+	idReq.IdentityOnly = true
+	if _, err := c.Heartbeat(ctx, idReq); errors.Is(err, pd.ErrStoreRefused) {
+		n.refuse(err)
+		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
+	} else if err != nil {
+		log.Printf("cluster: node %d: PD identity check: %v; the heartbeats will check it", n.cfg.NodeID, err)
+	}
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -272,6 +286,11 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			ctx, cancel := context.WithTimeout(n.stopped, every)
 			n.adoptConfVers(ctx, c)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
+			if errors.Is(err, pd.ErrStoreRefused) {
+				cancel()
+				n.refuse(err)
+				return
+			}
 			if err != nil {
 				cancel()
 				log.Printf("cluster: node %d: PD heartbeat: %v", n.cfg.NodeID, err)

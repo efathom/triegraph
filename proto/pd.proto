@@ -250,6 +250,11 @@ message StoreHeartbeatRequest {
   // numbers are used: every replica reports its own, and a follower mid
   // snapshot-install would otherwise look like a partition that shrank.
   map<uint32, uint64> partition_bytes = 3;
+  // identity_only asks PD only to judge and record the store's identity:
+  // the partitions are not read and nothing is planned, so no operator is
+  // handed out. A store sends one as it links, to learn before it serves
+  // anything whether PD refuses it (see cluster.Node.StartPDLink).
+  bool identity_only = 4;
 }
 
 message StoreHeartbeatResponse {

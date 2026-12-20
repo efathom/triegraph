@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -385,6 +387,9 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 			c.setLeader(id)
 			return id, nil
 		}
+		if r := asRefusal(err); r != nil {
+			return 0, r
+		}
 		lastErr = err
 		// A redirect names the node that can answer; jump straight there
 		// rather than continuing the sweep.
@@ -398,6 +403,9 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 						c.setLeader(hinted)
 						return hinted, nil
 					}
+					if r := asRefusal(err); r != nil {
+						return 0, r
+					}
 					lastErr = err
 				}
 			}
@@ -407,6 +415,18 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 		}
 	}
 	return 0, fmt.Errorf("pd: no PD could serve the request: %w", lastErr)
+}
+
+// asRefusal is a PD's refusal of a store (codes.PermissionDenied, see
+// toStatus) as an ErrStoreRefused carrying PD's message, or nil for any
+// other error. Every PD answers a refused store the same way, so the
+// caller gets it at once: sweeping on would only bury it under the other
+// PDs' redirects.
+func asRefusal(err error) error {
+	if st, ok := status.FromError(err); ok && st.Code() == codes.PermissionDenied {
+		return &storeRefused{st.Message()}
+	}
+	return nil
 }
 
 // tryOrder puts the remembered leader first.

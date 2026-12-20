@@ -464,9 +464,9 @@ func (n *Node) now() time.Time { return time.UnixMilli(n.cfg.Clock.NowMilli()) }
 
 // operatorsFor returns the operators the scheduler wants this store to run,
 // for a leader in term.
-func (n *Node) operatorsFor(store, term uint64) []*rpc.Operator {
+func (n *Node) operatorsFor(store, term uint64, d *Directory) []*rpc.Operator {
 	n.sched.Lead(term)
-	return n.sched.OperatorsFor(store, n.st.Directory(), n.now())
+	return n.sched.OperatorsFor(store, d, n.now())
 }
 
 // stepDownForTest makes this node report a different leader. Test-only.

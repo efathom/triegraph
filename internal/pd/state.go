@@ -140,6 +140,10 @@ func (s *State) Apply(index uint64, data []byte) error {
 // state keeps the recorded one: a bootstrap's seed, or a store from
 // before incarnations, does not erase PD's record of the token, and a
 // heartbeat does not undo an operator's drain.
+//
+// Which means no put can CLEAR an explicit state: 0 reads as "unset",
+// and an unset state keeps the recorded one. Undraining a store will need
+// its own command, not a put.
 func (s *State) putStoreLocked(p *rpc.StorePb) error {
 	next := pbToStore(p)
 	if cur, ok := s.dir.Stores[next.ID]; ok {
@@ -201,6 +205,18 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	if next.ID > s.nextPID {
 		s.nextPID = next.ID
 	}
+}
+
+// Store returns a copy of one store's record, without copying the whole
+// directory to find it.
+func (s *State) Store(id uint64) (*Store, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.dir.Stores[id]
+	if !ok {
+		return nil, false
+	}
+	return st.clone(), true
 }
 
 // NextPartitionID is the next id PD would allocate.

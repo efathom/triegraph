@@ -33,7 +33,17 @@ const (
 	tagSnapshot  tag = 0x06
 	tagConfVer   tag = 0x07
 	tagProvConfV tag = 0x08
+	tagIdentity  tag = 0x09
 )
+
+// identityGroup is the reserved group the node identity is kept under:
+// no partition (a uint32 id) and not PD's group 0.
+const identityGroup = ^uint64(0)
+
+// IdentityKey holds the node's store identity, the same record the data
+// store keeps (see cluster.Node.loadIdentity). It is node-wide, not a
+// group's, so it is never raft state.
+func IdentityKey() []byte { return hdr(identityGroup, tagIdentity) }
 
 func hdr(group uint64, t tag) []byte {
 	k := make([]byte, hdrLen, EntryKeyLen)
