@@ -1,0 +1,246 @@
+package cluster
+
+import (
+	"errors"
+	"fmt"
+	"log"
+
+	"go.etcd.io/raft/v3/raftpb"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
+)
+
+// A placeholder is an empty replica PD ordered onto this store
+// (CREATE_REPLICA): the first step of every add, before the leader adds it
+// as a learner. It is filled only by a copy of the partition, never by
+// replaying the log, and until then it holds no data -- so it never votes,
+// never campaigns, and can be dropped at any time (dropPlaceholder), which
+// is the cleanup for every abandoned add. Spec §2 of the replica repair
+// design.
+
+// ErrPlaceholder refuses what an unfilled placeholder must not do.
+var ErrPlaceholder = errors.New("cluster: replica is a placeholder no copy has filled")
+
+// createReplica carries out PD's CREATE_REPLICA on its target: this store.
+// It records a placeholder, synced, and starts the partition's group with
+// no peers and no data.
+//
+// How the target knows the order is current. The leader checks an
+// operator against its group's conf_ver; the target has no group to check
+// against, so it checks what it holds instead:
+//   - a tombstone at or above the order's conf_ver refuses it: a stale
+//     order never brings back a replica removed here;
+//   - a partition held here, normal or placeholder, whose range overlaps
+//     the order's refuses it: the order was computed against a topology
+//     this store has moved past (or PD's has, and this store has not);
+//   - a record of the partition itself makes it a no-op, so PD may repeat
+//     the order until the heartbeat reports the placeholder.
+//
+// What gets past these checks yet is stale anyway costs one empty replica
+// that holds no data and takes no part in elections, which PD drops when
+// its sequence is abandoned. The step that changes the group -- the
+// learner add -- is the leader's, and is checked by conf_ver there.
+func (n *Node) createReplica(op *rpc.Operator) error {
+	pid := op.GetPartitionId()
+	want := kv.VIDRange{Lo: op.GetRangeLo(), Hi: op.GetRangeHi()}
+	switch {
+	case !n.cfg.keepsRecords():
+		return fmt.Errorf("cluster: node %d keeps no replica records, so it cannot hold a placeholder for partition %d",
+			n.cfg.NodeID, pid)
+	case op.GetTarget() != n.cfg.NodeID:
+		return fmt.Errorf("cluster: CREATE_REPLICA of partition %d targets node %d, not this node (%d)",
+			pid, op.GetTarget(), n.cfg.NodeID)
+	case want.Empty():
+		return fmt.Errorf("cluster: CREATE_REPLICA of partition %d names no range", pid)
+	}
+	// Before anything is written: a refused store creates nothing.
+	if n.PDRefusal() != nil {
+		return fmt.Errorf("cluster: create partition %d: %w", pid, ErrRefused)
+	}
+	n.placeMu.Lock()
+	defer n.placeMu.Unlock()
+	if n.dropping[pid] {
+		return fmt.Errorf("cluster: partition %d's placeholder is being dropped here", pid)
+	}
+	recs, err := n.replicaRecords()
+	if err != nil {
+		return err
+	}
+	cur, held := recs[pid]
+	if held && cur.State == ReplicaTombstone && cur.ConfVer >= op.GetConfVer() {
+		return fmt.Errorf("cluster: partition %d was removed here at conf_ver %d", pid, cur.ConfVer)
+	}
+	for other, r := range recs {
+		if other == pid || r.State == ReplicaTombstone {
+			continue
+		}
+		have, err := n.heldRange(other, r)
+		if err != nil {
+			return err
+		}
+		if have.Lo < want.Hi && want.Lo < have.Hi {
+			err := fmt.Errorf("cluster: partition %d overlaps partition %d held here", pid, other)
+			log.Printf("cluster: node %d: CREATE_REPLICA refused: %v ([%d,%d) against [%d,%d))",
+				n.cfg.NodeID, err, want.Lo, want.Hi, have.Lo, have.Hi)
+			return err
+		}
+	}
+	if held && cur.State != ReplicaTombstone {
+		return nil // made already: the order is repeated until PD hears of it
+	}
+	// Ids are never reused, so a partition merged away here is never
+	// created again: an order for one is not PD's.
+	if retired, err := n.isRetired(pid); err != nil {
+		return err
+	} else if retired {
+		return fmt.Errorf("cluster: partition %d was merged away here", pid)
+	}
+	if _, err := n.group(pid); err == nil {
+		return fmt.Errorf("cluster: partition %d runs here with no replica record", pid)
+	}
+	if held {
+		// A replica removed here may have left its log and rows: the
+		// placeholder starts from nothing.
+		if err := n.dropReplicaState(pid); err != nil {
+			return fmt.Errorf("cluster: create partition %d over its tombstone: %w", pid, err)
+		}
+	}
+	rec := ReplicaRecord{State: ReplicaPlaceholder, ConfVer: op.GetConfVer(), Range: want}
+	if err := n.putReplicaRecord(pid, rec); err != nil {
+		return err
+	}
+	// No peers: a placeholder never bootstraps a configuration. The copy
+	// brings the partition's.
+	if err := n.startGroup(pid, Partition{}); err != nil {
+		return err
+	}
+	log.Printf("cluster: node %d: partition %d: placeholder created at conf_ver %d over [%d,%d) (voters %v); "+
+		"a copy fills it", n.cfg.NodeID, pid, rec.ConfVer, want.Lo, want.Hi, op.GetVoters())
+	return nil
+}
+
+// heldRange is the range a partition held here covers: a placeholder's
+// from its record, any other's from its range record, which with none is
+// the whole keyspace (see Range).
+func (n *Node) heldRange(pid uint32, r ReplicaRecord) (kv.VIDRange, error) {
+	if r.State == ReplicaPlaceholder && !r.Range.Empty() {
+		return r.Range, nil
+	}
+	return n.Range(pid)
+}
+
+// dropPlaceholder stops a placeholder's group and deletes its raft log and
+// its record. It refuses a replica that is not a placeholder: a copy has
+// filled it, or it was never one, and it holds data.
+//
+// The record goes last: a crash midway leaves a placeholder that the next
+// start runs, empty, and that can be dropped again.
+func (n *Node) dropPlaceholder(pid uint32) error {
+	n.placeMu.Lock()
+	r, ok, err := n.replicaRecord(pid)
+	if err == nil && (!ok || r.State != ReplicaPlaceholder) {
+		err = fmt.Errorf("cluster: partition %d is no placeholder here (record %+v, present %v)", pid, r, ok)
+	}
+	if err == nil && n.dropping[pid] {
+		err = fmt.Errorf("cluster: partition %d's placeholder is being dropped already", pid)
+	}
+	if err != nil {
+		n.placeMu.Unlock()
+		return err
+	}
+	// From here an install that finishes is refused (fill), so the
+	// record stays a placeholder's. placeMu is not held while the group
+	// stops: the group's loop may be waiting for it, in fill.
+	n.dropping[pid] = true
+	n.placeMu.Unlock()
+	defer func() {
+		n.placeMu.Lock()
+		delete(n.dropping, pid)
+		n.placeMu.Unlock()
+	}()
+
+	n.stopGroup(pid)
+	if err := n.dropReplicaState(pid); err != nil {
+		return fmt.Errorf("cluster: drop placeholder %d: %w", pid, err)
+	}
+	if err := n.writeMeta([]kv.Op{{Key: kv.ReplicaStateKey(pid), Delete: true}}); err != nil {
+		return fmt.Errorf("cluster: drop placeholder %d's record: %w", pid, err)
+	}
+	if err := n.data.Sync(); err != nil {
+		return fmt.Errorf("cluster: drop placeholder %d's record: %w", pid, err)
+	}
+	log.Printf("cluster: node %d: partition %d: placeholder dropped", n.cfg.NodeID, pid)
+	return nil
+}
+
+// dropReplicaState deletes what this node holds of pid: its rows, what is
+// cached of them, and its raft log. pid's group is not running.
+func (n *Node) dropReplicaState(pid uint32) error {
+	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
+		return fmt.Errorf("drop rows: %w", err)
+	}
+	n.forgetNewestTS(pid)
+	n.locks.forget(pid)
+	if err := n.raft.DropGroup(uint64(pid)); err != nil {
+		return fmt.Errorf("drop raft log: %w", err)
+	}
+	return nil
+}
+
+// installDoneOps is the write that completes pid's install: the install
+// marker cleared and, if pid is a placeholder, its record made normal --
+// one batch, which finishInstall syncs. filled reports the second; the
+// caller then calls filled. Refused for a placeholder being dropped.
+func (n *Node) installDoneOps(pid uint32) (ops []kv.Op, filled bool, err error) {
+	ops = []kv.Op{{Key: kv.InstallingKey(pid), Val: nil}}
+	if !n.cfg.keepsRecords() {
+		return ops, false, nil
+	}
+	n.placeMu.Lock()
+	defer n.placeMu.Unlock()
+	r, ok, err := n.replicaRecord(pid)
+	if err != nil || !ok || r.State != ReplicaPlaceholder {
+		return ops, false, err
+	}
+	if n.dropping[pid] {
+		return nil, false, fmt.Errorf("cluster: partition %d: %w being dropped", pid, ErrPlaceholder)
+	}
+	return append(ops, replicaOp(pid, ReplicaRecord{State: ReplicaNormal, ConfVer: r.ConfVer})), true, nil
+}
+
+// filled marks pid's placeholder filled, once its record says so durably:
+// from here it votes.
+func (n *Node) filled(pid uint32) {
+	n.mu.Lock()
+	delete(n.unfilled, pid)
+	n.mu.Unlock()
+	log.Printf("cluster: node %d: partition %d: a copy filled the placeholder; it is a replica like any other",
+		n.cfg.NodeID, pid)
+}
+
+// isUnfilled reports whether pid runs here as a placeholder no copy has
+// filled.
+func (n *Node) isUnfilled(pid uint32) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.unfilled[pid]
+}
+
+// electionMessage reports whether t asks a replica to take part in an
+// election: to vote, or to stand.
+func electionMessage(t raftpb.MessageType) bool {
+	return t == raftpb.MessageType_MsgVote || t == raftpb.MessageType_MsgPreVote ||
+		t == raftpb.MessageType_MsgTimeoutNow
+}
+
+// IsPlaceholder reports whether pid runs here as a placeholder no copy has
+// filled yet.
+func (n *Node) IsPlaceholder(pid uint32) bool { return n.isUnfilled(pid) }
+
+// ReplicaStateForTest reads pid's replica record: its state, and whether
+// there is one.
+func (n *Node) ReplicaStateForTest(pid uint32) (ReplicaState, bool, error) {
+	r, ok, err := n.replicaRecord(pid)
+	return r.State, ok, err
+}

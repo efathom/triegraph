@@ -349,6 +349,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			SnapshotBytesPerSec: o.snapshotBytesPerSec,
 			DataStore:           o.dataStore,
 			RaftStore:           o.raftStore,
+			// A node that links to PD keeps replica records, as
+			// triegraphd's does: they, not the config, say what it hosts.
+			LinksPD: o.pd != nil,
 		}
 		if o.snapshotEntries != 0 {
 			// Copies as often as the old periodic snapshots: a log kept
@@ -556,6 +559,10 @@ func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
 func (c *Cluster) AttachPD(t *testing.T, p *PDCluster) {
 	t.Helper()
 	c.pd = p // and every node opened from here on
+	for id, cfg := range c.cfgs {
+		cfg.LinksPD = true // from each node's next start
+		c.cfgs[id] = cfg
+	}
 	for id, n := range c.nodes {
 		if err := linkPD(n, p); err != nil {
 			t.Fatalf("link node %d to PD: %v", id, err)
@@ -776,7 +783,9 @@ func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
 	// hosts nothing (WithNonHostingNode) never does.
 	Eventually(t, fmt.Sprintf("every replica to host partition %d", newPID), func() bool {
 		for _, n := range c.Nodes() {
-			if !slices.Contains(n.Partitions(), pid) {
+			// A placeholder is in no configuration yet: the split is
+			// not sent it.
+			if !slices.Contains(n.Partitions(), pid) || n.IsPlaceholder(pid) {
 				continue
 			}
 			r, err := n.Range(newPID)

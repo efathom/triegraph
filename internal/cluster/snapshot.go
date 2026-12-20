@@ -552,8 +552,8 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	defer func() { _ = f.Close() }()
 	began := time.Now()
 
-	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
-		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	if err := n.markInstalling(pid); err != nil {
+		return err
 	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
@@ -706,7 +706,14 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 	if err := n.data.ApplyVersionedOps([]kv.Op{idx}); err != nil {
 		return fmt.Errorf("cluster: partition %d: install: record applied: %w", pid, err)
 	}
-	if err := n.data.SetAuto(kv.InstallingKey(pid), nil); err != nil {
+	// The marker cleared and, for a placeholder, its record made normal,
+	// in one write: a crash leaves the install to redo and the
+	// placeholder, or neither.
+	done, filled, err := n.installDoneOps(pid)
+	if err != nil {
+		return err
+	}
+	if err := n.writeMeta(done); err != nil {
 		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
 	}
 	// Durable before the caller lets go of what it installed from: the
@@ -714,6 +721,9 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 	// record's dump, is the only other copy.
 	if err := n.data.Sync(); err != nil {
 		return fmt.Errorf("cluster: partition %d: install: sync: %w", pid, err)
+	}
+	if filled {
+		n.filled(pid)
 	}
 	if managed {
 		// Set, not merely forgotten, once the rows are in: the install runs
@@ -724,6 +734,17 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 		n.setNewestTS(pid, newest)
 	}
 	return n.installed(pid, top)
+}
+
+// markInstalling marks pid's install under way. At writeMeta's version,
+// as its clearing is (installDoneOps): a mark at the auto counter would
+// land below a clear written above a split's PD timestamp, and stay
+// hidden under it.
+func (n *Node) markInstalling(pid uint32) error {
+	if err := n.writeMeta([]kv.Op{{Key: kv.InstallingKey(pid), Val: []byte{1}}}); err != nil {
+		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	}
+	return nil
 }
 
 // installLegacy installs an old-format snapshot, a whole dump held in
@@ -738,8 +759,8 @@ func (n *Node) installLegacy(pid uint32, index uint64, data []byte) error {
 	}
 	// Dropped only once the payload has been read and checked in full, so
 	// every refusal above leaves this replica's state as it was.
-	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
-		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	if err := n.markInstalling(pid); err != nil {
+		return err
 	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)

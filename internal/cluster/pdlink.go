@@ -55,6 +55,11 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 	if op.GetKind() == rpc.Operator_NOOP {
 		return nil
 	}
+	// Carried out by its target, which has no group to check a conf_ver
+	// against: createReplica checks what this store holds instead.
+	if op.GetKind() == rpc.Operator_CREATE_REPLICA {
+		return n.createReplica(op)
+	}
 	pid := op.GetPartitionId()
 	g, err := n.group(pid)
 	if err != nil {
@@ -180,6 +185,8 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			// The topology index: see rangeRecord.
 			RangeIndex: rangeIndex,
 			Stopped:    stopped,
+			// An empty replica: PD knows the add's first step is done.
+			Placeholder: n.isUnfilled(pid),
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz

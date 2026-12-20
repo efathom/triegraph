@@ -139,6 +139,10 @@ message PartitionMetaPb {
   // stopped. The scheduler counts them as lost, so the partition gets a
   // replacement and the stopped replica is the one removed.
   repeated uint64 stopped_replicas = 10;
+  // In a store's heartbeat: this store's replica is a placeholder that no
+  // copy has filled yet (CREATE_REPLICA). It holds no data and never
+  // votes.
+  bool placeholder = 11;
 }
 
 // ---------------------------------------------------------------------
@@ -285,6 +289,11 @@ message Operator {
     // partition without touching the voters that serve OLTP.
     ADD_LEARNER = 7;
     REMOVE_LEARNER = 8;
+    // CREATE_REPLICA is carried out by the TARGET store, not the leader:
+    // it records an empty placeholder replica and starts its group with no
+    // peers and no data. Only a copy fills it, and until then it never
+    // votes and never campaigns. The first step of every add.
+    CREATE_REPLICA = 9;
   }
   Kind kind = 1;
   uint32 partition_id = 2;
@@ -300,6 +309,13 @@ message Operator {
   uint64 source = 6;
   // new_partition_id is the id PD allocated for a SPLIT.
   uint32 new_partition_id = 7;
+  // range_lo and range_hi are the partition's range, [range_lo, range_hi),
+  // for CREATE_REPLICA: the target refuses a placeholder that overlaps a
+  // partition it already holds.
+  uint64 range_lo = 8;
+  uint64 range_hi = 9;
+  // voters are the partition's voters when PD issued CREATE_REPLICA.
+  repeated uint64 voters = 10;
 }
 
 // PdSnapshot is the state machine's whole state, for Raft snapshot install.

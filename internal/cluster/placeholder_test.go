@@ -1,0 +1,198 @@
+package cluster
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.etcd.io/raft/v3/raftpb"
+
+	"triegraph/internal/kv"
+	"triegraph/internal/rpc"
+)
+
+// createOp is PD's CREATE_REPLICA of pid on node 1, over [lo, hi).
+func createOp(pid uint32, confVer, lo, hi uint64) *rpc.Operator {
+	return &rpc.Operator{
+		Kind: rpc.Operator_CREATE_REPLICA, PartitionId: pid, Target: 1,
+		ConfVer: confVer, RangeLo: lo, RangeHi: hi, Voters: []uint64{2, 3, 4},
+	}
+}
+
+// placeholderNode is node 1 hosting partition 1 over [0, 100), keeping
+// records.
+func placeholderNode(t *testing.T) (*Node, Config) {
+	t.Helper()
+	cfg := recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}})
+	n := openFor(t, cfg)
+	if err := n.data.ApplyOps([]kv.Op{rangeOp(1, kv.VIDRange{Lo: 0, Hi: 100}, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	return n, cfg
+}
+
+// wantNoRecord fails if pid has a record or a running group.
+func wantNoRecord(t *testing.T, n *Node, pid uint32) {
+	t.Helper()
+	if r, ok, err := n.replicaRecord(pid); err != nil || ok {
+		t.Errorf("partition %d has record %+v (%v), want none", pid, r, err)
+	}
+	if slices.Contains(n.Partitions(), pid) {
+		t.Errorf("partition %d runs here, want not", pid)
+	}
+}
+
+// A placeholder whose range overlaps a partition this store holds, as a
+// normal replica or as another placeholder, is refused and not created.
+func TestCreateReplicaRefusesAnOverlap(t *testing.T) {
+	n, _ := placeholderNode(t)
+	err := n.createReplica(createOp(2, 1, 50, 150))
+	if err == nil || !strings.Contains(err.Error(), "partition 2 overlaps partition 1 held here") {
+		t.Fatalf("CREATE_REPLICA over partition 1's range: %v", err)
+	}
+	wantNoRecord(t, n, 2)
+
+	if err := n.createReplica(createOp(3, 1, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	err = n.createReplica(createOp(4, 1, 250, 350))
+	if err == nil || !strings.Contains(err.Error(), "partition 4 overlaps partition 3 held here") {
+		t.Fatalf("CREATE_REPLICA over placeholder 3's range: %v", err)
+	}
+	wantNoRecord(t, n, 4)
+	// Adjacent is not overlapping.
+	if err := n.createReplica(createOp(5, 1, 300, 400)); err != nil {
+		t.Errorf("CREATE_REPLICA next to placeholder 3: %v", err)
+	}
+}
+
+// A stale order cannot bring back a replica removed here: one at or below
+// the tombstone's conf_ver is refused, one above it is carried out.
+func TestCreateReplicaRefusesBelowATombstone(t *testing.T) {
+	n, _ := placeholderNode(t)
+	if err := n.putReplicaRecord(2, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5}); err != nil {
+		t.Fatal(err)
+	}
+	for _, cv := range []uint64{4, 5} {
+		err := n.createReplica(createOp(2, cv, 200, 300))
+		if err == nil || !strings.Contains(err.Error(), "partition 2 was removed here at conf_ver 5") {
+			t.Fatalf("CREATE_REPLICA at conf_ver %d below the tombstone: %v", cv, err)
+		}
+		wantRecord(t, n, 2, ReplicaTombstone)
+	}
+	if err := n.createReplica(createOp(2, 6, 200, 300)); err != nil {
+		t.Fatalf("CREATE_REPLICA above the tombstone: %v", err)
+	}
+	wantRecord(t, n, 2, ReplicaPlaceholder)
+	if !slices.Contains(n.Partitions(), 2) {
+		t.Error("partition 2's placeholder does not run")
+	}
+}
+
+// A repeated order is a no-op: the placeholder, and its record, stay as
+// the first one made them.
+func TestCreateReplicaIsIdempotent(t *testing.T) {
+	n, _ := placeholderNode(t)
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	g, err := n.group(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.createReplica(createOp(2, 4, 200, 300)); err != nil {
+		t.Fatalf("repeated CREATE_REPLICA: %v", err)
+	}
+	r, _, err := n.replicaRecord(2)
+	if err != nil || r.State != ReplicaPlaceholder || r.ConfVer != 3 {
+		t.Errorf("record after the repeat = %+v (%v), want the first placeholder at conf_ver 3", r, err)
+	}
+	if again, err := n.group(2); err != nil || again != g {
+		t.Errorf("the repeat replaced the group (%v)", err)
+	}
+	// A normal replica is held already: nothing to do either.
+	if err := n.createReplica(createOp(1, 9, 0, 100)); err != nil {
+		t.Errorf("CREATE_REPLICA of a partition held: %v", err)
+	}
+	wantRecord(t, n, 1, ReplicaNormal)
+}
+
+// A placeholder is kept by its record: a restart starts it again, still
+// empty, and the heartbeat says so.
+func TestAPlaceholderSurvivesARestart(t *testing.T) {
+	n, cfg := placeholderNode(t)
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n = openFor(t, cfg)
+	wantRecord(t, n, 2, ReplicaPlaceholder)
+	if !slices.Contains(n.Partitions(), 2) {
+		t.Fatal("the placeholder was not started again")
+	}
+	got := map[uint32]bool{}
+	for _, p := range n.heartbeatRequest().GetPartitions() {
+		got[p.GetId()] = p.GetPlaceholder()
+	}
+	if want := map[uint32]bool{1: false, 2: true}; !maps.Equal(got, want) {
+		t.Errorf("heartbeat placeholders = %v, want %v", got, want)
+	}
+}
+
+// A placeholder holds no data, so it must never help elect anyone: a vote
+// asked of it is dropped, unanswered, and it is never made to campaign.
+func TestAPlaceholderNeverVotes(t *testing.T) {
+	n, _ := placeholderNode(t)
+	if err := n.ApplyOperator(context.Background(), createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []raftpb.MessageType{
+		raftpb.MessageType_MsgPreVote, raftpb.MessageType_MsgVote, raftpb.MessageType_MsgTimeoutNow,
+	} {
+		from, to, term, idx, logTerm := uint64(2), uint64(1), uint64(5), uint64(1000), uint64(4)
+		if err := n.Deliver(2, &raftpb.Message{
+			Type: &typ, From: &from, To: &to, Term: &term, Index: &idx, LogTerm: &logTerm,
+		}); err != nil {
+			t.Fatalf("deliver %v: %v", typ, err)
+		}
+	}
+	g, err := n.group(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, term, err := g.Status(); err != nil || term != 0 {
+		t.Errorf("the placeholder is at term %d (%v) after a vote request at term 5: it took the request", term, err)
+	}
+	if err := n.Campaign(2); err == nil {
+		t.Error("a placeholder was made to campaign")
+	}
+}
+
+// Dropping a placeholder leaves nothing of it, and a replica that is not
+// one is never dropped this way.
+func TestDropPlaceholderLeavesNothing(t *testing.T) {
+	n, cfg := placeholderNode(t)
+	if err := n.dropPlaceholder(1); err == nil {
+		t.Error("a normal replica was dropped as a placeholder")
+	}
+	wantRecord(t, n, 1, ReplicaNormal)
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.dropPlaceholder(2); err != nil {
+		t.Fatal(err)
+	}
+	wantNoRecord(t, n, 2)
+	if n.IsPlaceholder(2) {
+		t.Error("the dropped placeholder is still marked")
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n = openFor(t, cfg)
+	wantNoRecord(t, n, 2)
+}

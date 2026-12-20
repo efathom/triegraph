@@ -30,6 +30,10 @@ const (
 type ReplicaRecord struct {
 	State   ReplicaState
 	ConfVer uint64 // at creation; for a tombstone, at removal
+	// Range is a placeholder's range, from PD's order: it holds no range
+	// record of its own until a copy brings one, and createReplica checks
+	// a new placeholder against it. Empty in every other record.
+	Range kv.VIDRange
 }
 
 // keepsRecords reports whether this node keeps replica records. A node
@@ -37,16 +41,25 @@ type ReplicaRecord struct {
 func (c Config) keepsRecords() bool { return len(c.PD) > 0 || c.LinksPD }
 
 // encodeReplicaRecord is the record's value: the state byte, then the
-// ConfVer, big-endian.
+// ConfVer, big-endian, then -- only when it is not empty -- the range's
+// bounds, big-endian.
 func encodeReplicaRecord(r ReplicaRecord) []byte {
-	return binary.BigEndian.AppendUint64([]byte{byte(r.State)}, r.ConfVer)
+	b := binary.BigEndian.AppendUint64([]byte{byte(r.State)}, r.ConfVer)
+	if !r.Range.Empty() {
+		b = binary.BigEndian.AppendUint64(b, r.Range.Lo)
+		b = binary.BigEndian.AppendUint64(b, r.Range.Hi)
+	}
+	return b
 }
 
 func decodeReplicaRecord(pid uint32, v []byte) (ReplicaRecord, error) {
-	if len(v) != 9 {
-		return ReplicaRecord{}, fmt.Errorf("cluster: partition %d's replica record is %d bytes, want 9", pid, len(v))
+	if len(v) != 9 && len(v) != 25 {
+		return ReplicaRecord{}, fmt.Errorf("cluster: partition %d's replica record is %d bytes, want 9 or 25", pid, len(v))
 	}
-	r := ReplicaRecord{State: ReplicaState(v[0]), ConfVer: binary.BigEndian.Uint64(v[1:])}
+	r := ReplicaRecord{State: ReplicaState(v[0]), ConfVer: binary.BigEndian.Uint64(v[1:9])}
+	if len(v) == 25 {
+		r.Range = kv.VIDRange{Lo: binary.BigEndian.Uint64(v[9:17]), Hi: binary.BigEndian.Uint64(v[17:25])}
+	}
 	if r.State < ReplicaNormal || r.State > ReplicaTombstone {
 		return ReplicaRecord{}, fmt.Errorf("cluster: partition %d's replica record has unknown state %d", pid, v[0])
 	}

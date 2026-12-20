@@ -41,6 +41,11 @@ const (
 	// partition without touching the voters that serve OLTP.
 	Operator_ADD_LEARNER    Operator_Kind = 7
 	Operator_REMOVE_LEARNER Operator_Kind = 8
+	// CREATE_REPLICA is carried out by the TARGET store, not the leader:
+	// it records an empty placeholder replica and starts its group with no
+	// peers and no data. Only a copy fills it, and until then it never
+	// votes and never campaigns. The first step of every add.
+	Operator_CREATE_REPLICA Operator_Kind = 9
 )
 
 // Enum value maps for Operator_Kind.
@@ -55,6 +60,7 @@ var (
 		6: "MOVE_REPLICA",
 		7: "ADD_LEARNER",
 		8: "REMOVE_LEARNER",
+		9: "CREATE_REPLICA",
 	}
 	Operator_Kind_value = map[string]int32{
 		"NOOP":            0,
@@ -66,6 +72,7 @@ var (
 		"MOVE_REPLICA":    6,
 		"ADD_LEARNER":     7,
 		"REMOVE_LEARNER":  8,
+		"CREATE_REPLICA":  9,
 	}
 )
 
@@ -781,8 +788,12 @@ type PartitionMetaPb struct {
 	// stopped. The scheduler counts them as lost, so the partition gets a
 	// replacement and the stopped replica is the one removed.
 	StoppedReplicas []uint64 `protobuf:"varint,10,rep,packed,name=stopped_replicas,json=stoppedReplicas,proto3" json:"stopped_replicas,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// In a store's heartbeat: this store's replica is a placeholder that no
+	// copy has filled yet (CREATE_REPLICA). It holds no data and never
+	// votes.
+	Placeholder   bool `protobuf:"varint,11,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PartitionMetaPb) Reset() {
@@ -883,6 +894,13 @@ func (x *PartitionMetaPb) GetStoppedReplicas() []uint64 {
 		return x.StoppedReplicas
 	}
 	return nil
+}
+
+func (x *PartitionMetaPb) GetPlaceholder() bool {
+	if x != nil {
+		return x.Placeholder
+	}
+	return false
 }
 
 type RegisterNameRequest struct {
@@ -1522,8 +1540,15 @@ type Operator struct {
 	Source uint64 `protobuf:"varint,6,opt,name=source,proto3" json:"source,omitempty"`
 	// new_partition_id is the id PD allocated for a SPLIT.
 	NewPartitionId uint32 `protobuf:"varint,7,opt,name=new_partition_id,json=newPartitionId,proto3" json:"new_partition_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// range_lo and range_hi are the partition's range, [range_lo, range_hi),
+	// for CREATE_REPLICA: the target refuses a placeholder that overlaps a
+	// partition it already holds.
+	RangeLo uint64 `protobuf:"varint,8,opt,name=range_lo,json=rangeLo,proto3" json:"range_lo,omitempty"`
+	RangeHi uint64 `protobuf:"varint,9,opt,name=range_hi,json=rangeHi,proto3" json:"range_hi,omitempty"`
+	// voters are the partition's voters when PD issued CREATE_REPLICA.
+	Voters        []uint64 `protobuf:"varint,10,rep,packed,name=voters,proto3" json:"voters,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Operator) Reset() {
@@ -1603,6 +1628,27 @@ func (x *Operator) GetNewPartitionId() uint32 {
 		return x.NewPartitionId
 	}
 	return 0
+}
+
+func (x *Operator) GetRangeLo() uint64 {
+	if x != nil {
+		return x.RangeLo
+	}
+	return 0
+}
+
+func (x *Operator) GetRangeHi() uint64 {
+	if x != nil {
+		return x.RangeHi
+	}
+	return 0
+}
+
+func (x *Operator) GetVoters() []uint64 {
+	if x != nil {
+		return x.Voters
+	}
+	return nil
 }
 
 // PdSnapshot is the state machine's whole state, for Raft snapshot install.
@@ -1842,7 +1888,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xa4\x02\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xc6\x02\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -1855,7 +1901,8 @@ const file_proto_pd_proto_rawDesc = "" +
 	"rangeIndex\x12\x18\n" +
 	"\astopped\x18\t \x01(\bR\astopped\x12)\n" +
 	"\x10stopped_replicas\x18\n" +
-	" \x03(\x04R\x0fstoppedReplicas\"R\n" +
+	" \x03(\x04R\x0fstoppedReplicas\x12 \n" +
+	"\vplaceholder\x18\v \x01(\bR\vplaceholder\"R\n" +
 	"\x13RegisterNameRequest\x12\x0e\n" +
 	"\x02ns\x18\x01 \x01(\rR\x02ns\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x17\n" +
@@ -1897,7 +1944,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"Q\n" +
 	"\x16StoreHeartbeatResponse\x127\n" +
-	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\x8b\x03\n" +
+	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xed\x03\n" +
 	"\bOperator\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\x12\x16\n" +
@@ -1905,7 +1952,11 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\bconf_ver\x18\x04 \x01(\x04R\aconfVer\x12\x19\n" +
 	"\bsplit_at\x18\x05 \x01(\x04R\asplitAt\x12\x16\n" +
 	"\x06source\x18\x06 \x01(\x04R\x06source\x12(\n" +
-	"\x10new_partition_id\x18\a \x01(\rR\x0enewPartitionId\"\x97\x01\n" +
+	"\x10new_partition_id\x18\a \x01(\rR\x0enewPartitionId\x12\x19\n" +
+	"\brange_lo\x18\b \x01(\x04R\arangeLo\x12\x19\n" +
+	"\brange_hi\x18\t \x01(\x04R\arangeHi\x12\x16\n" +
+	"\x06voters\x18\n" +
+	" \x03(\x04R\x06voters\"\xab\x01\n" +
 	"\x04Kind\x12\b\n" +
 	"\x04NOOP\x10\x00\x12\x0f\n" +
 	"\vADD_REPLICA\x10\x01\x12\x12\n" +
@@ -1915,7 +1966,8 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05MERGE\x10\x05\x12\x10\n" +
 	"\fMOVE_REPLICA\x10\x06\x12\x0f\n" +
 	"\vADD_LEARNER\x10\a\x12\x12\n" +
-	"\x0eREMOVE_LEARNER\x10\b\"\xeb\x01\n" +
+	"\x0eREMOVE_LEARNER\x10\b\x12\x12\n" +
+	"\x0eCREATE_REPLICA\x10\t\"\xeb\x01\n" +
 	"\n" +
 	"PdSnapshot\x12C\n" +
 	"\tdirectory\x18\x01 \x01(\v2%.triegraph.pd.v1.GetDirectoryResponseR\tdirectory\x12\x1c\n" +

@@ -76,6 +76,15 @@ type Node struct {
 	// removal. Guarded by mu.
 	pdRemoved map[uint32]bool
 	pdStrikes map[uint32]int
+	// unfilled holds the partitions running here as placeholders no copy
+	// has filled: they never vote and never campaign. Set as the group
+	// starts, cleared once the install's record is synced. Guarded by mu.
+	unfilled map[uint32]bool
+	// placeMu serialises creating and dropping placeholders, and the
+	// install that fills one. dropping holds the placeholders being
+	// dropped, whose fill is refused. Guarded by placeMu.
+	placeMu  sync.Mutex
+	dropping map[uint32]bool
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.
@@ -188,6 +197,8 @@ func Open(cfg Config) (*Node, error) {
 		writeMu:   map[uint32]*latch{},
 		pdRemoved: map[uint32]bool{},
 		pdStrikes: map[uint32]int{},
+		unfilled:  map[uint32]bool{},
+		dropping:  map[uint32]bool{},
 		newest:    map[uint32]uint64{},
 		locks:     newLockIndex(),
 		published: map[uint32]uint64{},
@@ -625,6 +636,18 @@ func isMember(cs *raftpb.ConfState, id uint64) bool {
 }
 
 func (n *Node) startGroup(pid uint32, p Partition) error {
+	// A placeholder starts with no peers, whatever the caller says, and
+	// takes no part in elections until a copy fills it.
+	var unfilled bool
+	if n.cfg.keepsRecords() {
+		r, ok, err := n.replicaRecord(pid)
+		if err != nil {
+			return err
+		}
+		if unfilled = ok && r.State == ReplicaPlaceholder; unfilled {
+			p = Partition{}
+		}
+	}
 	st, err := n.raft.Storage(uint64(pid))
 	if err != nil {
 		return err
@@ -702,7 +725,16 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrRefused)
 	default:
 	}
+	// With the group, under one lock: Deliver never sees the group
+	// without its mark. The record is read again: the group may have
+	// finished an install already -- a torn one, redone as it starts --
+	// and filled the placeholder before it was here to be unmarked. A
+	// fill after this read takes n.mu after it, and unmarks it.
 	n.groups[pid] = g
+	if unfilled {
+		r, ok, err := n.replicaRecord(pid)
+		n.unfilled[pid] = err != nil || (ok && r.State == ReplicaPlaceholder)
+	}
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()
 	}
@@ -1166,10 +1198,22 @@ func (n *Node) RaftLogForTest(pid uint32) (entries, snapIndex uint64, snapSize i
 }
 
 // Deliver routes an inbound raft message to its group (rpc.Router).
+//
+// A placeholder no copy has filled is asked nothing about elections: a
+// vote request, or a leader's handover, is dropped unanswered. It holds no
+// data, so its vote would elect a candidate whatever that candidate's log
+// holds, and it must never count toward a quorum.
 func (n *Node) Deliver(group uint64, m *raftpb.Message) error {
-	g, err := n.group(uint32(group))
-	if err != nil {
-		return err
+	pid := uint32(group)
+	n.mu.RLock()
+	g, ok := n.groups[pid]
+	unfilled := n.unfilled[pid]
+	n.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %d", ErrNotHosted, pid)
+	}
+	if unfilled && electionMessage(m.GetType()) {
+		return nil
 	}
 	return g.Step(m)
 }
@@ -1180,6 +1224,9 @@ func (n *Node) Campaign(pid uint32) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err
+	}
+	if n.isUnfilled(pid) {
+		return fmt.Errorf("cluster: campaign for partition %d: %w", pid, ErrPlaceholder)
 	}
 	return g.Campaign()
 }
