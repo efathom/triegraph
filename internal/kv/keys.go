@@ -111,6 +111,12 @@ const (
 	// once, on the directory's first open; PD refuses a heartbeat whose
 	// incarnation is not the one it recorded for the id.
 	TagStoreIdentity Tag = 0x17
+	// TagLeftoverDonor is, under the meta partition, a donor this node
+	// still holds after the acceptor replica that stopped short of
+	// absorbing it was removed here: retired once PD's directory proves
+	// the merge. Keyed by the donor; the value is the acceptor and the
+	// conf_ver it was removed at.
+	TagLeftoverDonor Tag = 0x18
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -170,8 +176,23 @@ func RetiredPrefix() []byte {
 	return k
 }
 
+// LeftoverDonorKey marks donor as left behind here. See TagLeftoverDonor.
+func LeftoverDonorKey(donor uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagLeftoverDonor)
+	binary.BigEndian.PutUint32(k[HdrLen:], donor)
+	return k
+}
+
+// LeftoverDonorPrefix is the scan prefix for every LeftoverDonorKey.
+func LeftoverDonorPrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagLeftoverDonor)
+	return k
+}
+
 // MetaPIDOf reads the partition id from a meta record's key: a
-// RetiredKey, an InstallingKey or a ReplicaStateKey.
+// RetiredKey, an InstallingKey, a ReplicaStateKey or a LeftoverDonorKey.
 func MetaPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage

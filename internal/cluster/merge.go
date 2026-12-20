@@ -548,9 +548,10 @@ func (e *donorWaitError) Unwrap() error { return e.err }
 
 // donorGroup is the group of donor from that an acceptor replica waits on
 // to reach seal, or nil when there is none to wait for: the donor was
-// retired here, holds no range record here, or has applied through seal
-// already. A donor that is behind seal and not running yet is waited for
-// until ctx ends.
+// retired here, is not held here (no replica record, or a tombstone, on a
+// node that keeps them: it will never start), holds no range record here,
+// or has applied through seal already. A donor that is behind seal and
+// not running yet is waited for until ctx ends.
 func (n *Node) donorGroup(ctx context.Context, from uint32, seal uint64) (*raftx.Group, error) {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -560,6 +561,12 @@ func (n *Node) donorGroup(ctx context.Context, from uint32, seal uint64) (*raftx
 		}
 		if retired, err := n.isRetired(from); err != nil || retired {
 			return nil, err
+		}
+		if n.cfg.keepsRecords() {
+			r, ok, err := n.replicaRecord(from)
+			if err != nil || !ok || r.State == ReplicaTombstone {
+				return nil, err
+			}
 		}
 		if has, err := n.hasRangeRecord(from); err != nil || !has {
 			return nil, err
@@ -627,7 +634,7 @@ func (n *Node) donorRetention() time.Duration {
 // this merge from local state at all. It stops its group rather than copy
 // a stale donor. PD replaces the stopped replica, or removes it and adds
 // it back here from a copy of the acceptor, which carries the merged
-// rows; dropping it retires the donor it was stuck on (stuckDonor).
+// rows; dropping it retires the donor it was stuck on (leftoverDonor).
 //
 // As applySplit: a sequence of steps keyed on state, applied index last,
 // so a SIGKILL anywhere replays to the same end. The donor's range record
@@ -687,7 +694,7 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			// absorb nothing, and silently diverge. A stopped acceptor
 			// is reported, and PD rebuilds it from a copy of the
 			// acceptor; dropping it here retires this donor with it
-			// (dropRemoved, stuckDonor).
+			// (dropRemoved, leftoverDonor).
 			var at uint64
 			if dg != nil {
 				at = dg.AppliedIndex()

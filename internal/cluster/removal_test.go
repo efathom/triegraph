@@ -442,3 +442,111 @@ func TestATombstoneTakesPDsHigherConfVer(t *testing.T) {
 	}, "the removed replica to be dropped")
 	wantTombstone(t, n, 1, removedAt+3)
 }
+
+// A donor left here by an acceptor replica that stopped short of
+// absorbing it is kept while PD's directory is older than the removal it
+// was left at, and retired at the first check after the directory proves
+// the merge: the acceptor at the removal's conf_ver or past it, covering
+// the donor's range, and the donor no longer listed.
+func TestALeftoverDonorIsRetiredOnceTheDirectoryProvesTheMerge(t *testing.T) {
+	nodes, _ := openGroup(t, 1)
+	n := nodes[1]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Partition 1 plays the donor: [50,100), left by acceptor 7 removed
+	// at conf_ver 5.
+	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 50, Hi: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.writeMeta([]kv.Op{leftoverDonorOp(1, 7, 5)}); err != nil {
+		t.Fatal(err)
+	}
+	marked := func() bool {
+		ms, err := n.leftoverDonors()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ms) == 1 && ms[0] == leftoverMark{donor: 1, acceptor: 7, confVer: 5}
+	}
+	if !marked() {
+		t.Fatal("the mark was not read back")
+	}
+
+	c := startTestPD(t)
+	acceptor := func(confVer uint64) *rpc.PartitionMetaPb {
+		return &rpc.PartitionMetaPb{Id: 7, Voters: []uint64{2, 3}, Leader: 2, ConfVer: confVer,
+			RangeLo: 0, RangeHi: ^uint64(0)}
+	}
+	// Stale: the directory has the acceptor at conf_ver 4, below the
+	// removal's.
+	pdShows(t, c, acceptor(4))
+	checkRemovalsOften(t, n, c)
+	wantKept(t, n, 1)
+	wantRecord(t, n, 1, ReplicaNormal)
+	if !marked() {
+		t.Fatal("the mark is gone while the donor is kept")
+	}
+
+	// Fresh: the acceptor's leader reports conf_ver 5.
+	if _, err := c.Heartbeat(ctx, &rpc.StoreHeartbeatRequest{
+		Store:      &rpc.StorePb{Id: 2, Addr: "127.0.0.1:2"},
+		Partitions: []*rpc.PartitionMetaPb{acceptor(5)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RefreshDirectory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n.checkRemovals(ctx, c)
+	wantRecord(t, n, 1, ReplicaTombstone)
+	if retired, err := n.isRetired(1); err != nil || !retired {
+		t.Errorf("the donor is not retired (%v, %v)", retired, err)
+	}
+	if n.Hosts(1) {
+		t.Error("the donor's group still runs")
+	}
+	if rows, log := holdsData(t, n, 1); rows || log {
+		t.Errorf("the donor left rows (%v) or a raft log (%v)", rows, log)
+	}
+	if ms, err := n.leftoverDonors(); err != nil || len(ms) != 0 {
+		t.Errorf("marks after the retirement: %v (%v), want none", ms, err)
+	}
+}
+
+// An acceptor replica waits for a donor that is not running yet only if
+// the donor will start and is behind the seal: a donor this node holds no
+// record of, or holds as a tombstone, never starts, so is not waited for.
+func TestAnAcceptorWaitsOnlyForADonorThatWillStart(t *testing.T) {
+	nodes, _ := openGroup(t, 1)
+	n := nodes[1]
+	write := func(ops ...kv.Op) {
+		t.Helper()
+		if err := n.writeMeta(ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := kv.VIDRange{Lo: 50, Hi: 100}
+	quick := func(name string, from uint32) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		start := time.Now()
+		g, err := n.donorGroup(ctx, from, 10)
+		if err != nil || g != nil || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: donorGroup = %v, %v after %v, want nothing to wait for at once", name, g, err, time.Since(start))
+		}
+	}
+	// A range record, and no replica record.
+	write(rangeOp(8, r, 1))
+	quick("no record", 8)
+	// A range record under a tombstone.
+	write(rangeOp(9, r, 1), replicaOp(9, ReplicaRecord{State: ReplicaTombstone, ConfVer: 3}))
+	quick("tombstone", 9)
+	// A normal record, a range record, behind the seal: waited for.
+	write(rangeOp(10, r, 1), replicaOp(10, ReplicaRecord{State: ReplicaNormal, ConfVer: 3}))
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if g, err := n.donorGroup(ctx, 10, 10); err == nil || g != nil {
+		t.Errorf("a donor that will start, behind the seal: donorGroup = %v, %v, want the wait to run out", g, err)
+	}
+}

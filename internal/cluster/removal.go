@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -85,13 +86,21 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 		}
 		cands = append(cands, cand{pid, g, lead, verdict, strikes})
 	}
-	if len(cands) == 0 && len(placeholders) == 0 {
+	var leftovers []leftoverMark
+	if records {
+		var err error
+		if leftovers, err = n.leftoverDonors(); err != nil {
+			log.Printf("cluster: node %d: read leftover donors: %v", n.cfg.NodeID, err)
+		}
+	}
+	if len(cands) == 0 && len(placeholders) == 0 && len(leftovers) == 0 {
 		return
 	}
 	d, err := c.Directory(ctx)
 	if err != nil {
 		return // next tick
 	}
+	n.retireLeftoverDonors(leftovers, d)
 	self := n.cfg.NodeID
 	for _, pid := range placeholders {
 		n.checkPlaceholder(pid, d)
@@ -210,8 +219,9 @@ func (n *Node) pdSaysRemoved(pid uint32) bool {
 //
 // A merge acceptor that stopped short of a merge leaves its donor here:
 // the donor is retired with it, tombstoned in the same synced batch and
-// dropped after it (stuckDonor), so the acceptor can be added back
-// here from a copy.
+// dropped after it, so the acceptor can be added back here from a copy;
+// or, while PD's directory does not prove the merge yet, marked for
+// checkRemovals to retire once it does (leftoverDonor).
 //
 // Its callers hold proof of the removal: the group applied a conf change
 // without this node (OnConfChange), or PD's directory shows the partition
@@ -276,13 +286,31 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		}
 		return fmt.Errorf("cluster: partition %d was re-added here at conf_ver %d; not dropped", pid, g.ConfVer())
 	}
-	// A donor this replica stopped short of absorbing goes with it,
-	// retired in the tombstone's own batch: see stuckDonor.
-	donor, stuck := n.stuckDonor(pid, g, confVer)
-	var donorOps []kv.Op
-	if stuck {
-		donorOps = n.retiredOps(donor, 0)
-		n.stopGroup(donor)
+	// A donor this replica stopped short of absorbing goes with it:
+	// retired in the tombstone's own batch when PD's directory proves the
+	// merge, and otherwise marked, in the same batch, for checkRemovals to
+	// retire once it does. See leftoverDonor.
+	var (
+		donorOps []kv.Op
+		retire   bool
+		donor    uint32
+	)
+	if q, stuck := stuckDonorOf(g, pid); stuck {
+		donor = q
+		var d *pd.Directory
+		if c := n.pd.Load(); c != nil {
+			d = c.CachedDirectory()
+		}
+		switch n.leftoverDonor(d, pid, donor, confVer) {
+		case donorRetire:
+			retire = true
+			donorOps = n.retiredOps(donor, 0)
+			n.stopGroup(donor)
+		case donorUnproven:
+			donorOps = []kv.Op{leftoverDonorOp(donor, pid, confVer)}
+			log.Printf("cluster: node %d: partition %d stopped short of absorbing partition %d, and PD's directory "+
+				"does not prove the merge yet; the donor is kept, and retired once it does", n.cfg.NodeID, pid, donor)
+		}
 	}
 	tomb := ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}
 	// The group's count may be short -- a provisional one -- and a
@@ -315,7 +343,7 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	if err := n.dropReplicaState(pid); err != nil {
 		return fmt.Errorf("cluster: drop removed partition %d: %w", pid, err)
 	}
-	if stuck {
+	if retire {
 		if err := n.dropRetired(donor); err != nil {
 			return fmt.Errorf("cluster: drop partition %d's leftover donor %d: %w", pid, donor, err)
 		}
@@ -330,59 +358,133 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	return nil
 }
 
-// stuckDonor reports the donor a merge acceptor's replica of pid stopped
-// short of absorbing, when this replica's group g stopped waiting for it
-// (applyMerge's donorWaitError) and the merge is proven to have
-// happened. Such a replica leaves the donor's group, range record and
-// rows behind; their range overlaps pid's, so once pid is dropped they
-// would refuse its re-add here, and nothing else retires them: the
-// donor's peers retire it after the merge.
-//
-// The proof is PD's record of pid, from the directory this node last
-// fetched, at confVer or past it. The removal being dropped came after
-// the merge in pid's log -- this replica applied everything before the
-// merge entry, and the removal raised pid's conf_ver past this replica's
-// -- so that record has pid's range after the merge. The donor's own
-// range record must lie inside it, and the directory must not list the
-// donor. Short of that nothing is retired on a guess: the merge may have
-// been rejected, and the donor may live on.
-//
-// pid's tombstone must be written first, or in one batch with the
-// donor's retirement, as dropRemoved does: a donor retired while pid
-// could still start here would have pid apply the merge from a donor
-// that is gone, and absorb nothing.
-func (n *Node) stuckDonor(pid uint32, g *raftx.Group, confVer uint64) (uint32, bool) {
+// stuckDonorOf reports the donor a merge acceptor's replica of pid
+// stopped short of absorbing: its group g stopped waiting for it
+// (applyMerge's donorWaitError). Such a replica leaves the donor's group,
+// range record and rows behind. Their range overlaps pid's, so once pid
+// is dropped they would refuse its re-add here, and nothing else retires
+// them: the donor's peers retire their own replicas after the merge.
+func stuckDonorOf(g *raftx.Group, pid uint32) (uint32, bool) {
 	var stuck *donorWaitError
 	if g == nil || !errors.As(g.Err(), &stuck) || stuck.into != pid {
 		return 0, false
 	}
-	q := stuck.from
-	c := n.pd.Load()
-	if c == nil {
-		return 0, false
+	return stuck.from, true
+}
+
+// donorFate is what leftoverDonor decides for a donor left behind.
+type donorFate int
+
+const (
+	// donorUnproven: the donor is held here and the merge is not proven
+	// yet; it is kept, and asked about again.
+	donorUnproven donorFate = iota
+	// donorRetire: the merge is proven; the donor is retired.
+	donorRetire
+	// donorMoot: nothing of the donor is left here to retire.
+	donorMoot
+)
+
+// leftoverDonor decides the fate of donor, left here by acceptor's
+// replica, removed at confVer, which stopped short of absorbing it.
+//
+// The proof is PD's record of acceptor in d at confVer or past it. The
+// removal came after the merge in acceptor's log -- the replica applied
+// everything before the merge entry, and the removal raised the conf_ver
+// past the replica's -- so that record has acceptor's range after the
+// merge. The donor's own range record must lie inside it, and d must not
+// list the donor. Short of that nothing is retired on a guess: the
+// directory may be older than the merge's record in it, or the merge may
+// have been rejected and the donor live on.
+//
+// acceptor's tombstone must be written before the donor is retired, or in
+// one batch with it, as dropRemoved does: a donor retired while acceptor
+// could still start here would have it apply the merge from a donor that
+// is gone, and absorb nothing.
+func (n *Node) leftoverDonor(d *pd.Directory, acceptor, donor uint32, confVer uint64) donorFate {
+	if r, ok, err := n.replicaRecord(donor); err == nil && (!ok || r.State != ReplicaNormal) {
+		return donorMoot
 	}
-	d := c.CachedDirectory()
+	if has, err := n.hasRangeRecord(donor); err == nil && !has {
+		return donorMoot
+	}
 	if d == nil {
-		return 0, false
+		return donorUnproven
 	}
-	p, ok := d.Partitions[pid]
-	if _, listed := d.Partitions[q]; !ok || listed || p.ConfVer < confVer || p.Range.Empty() {
-		return 0, false
+	p, ok := d.Partitions[acceptor]
+	if _, listed := d.Partitions[donor]; !ok || listed || p.ConfVer < confVer || p.Range.Empty() {
+		return donorUnproven
 	}
-	if r, ok, err := n.replicaRecord(q); err != nil || !ok || r.State != ReplicaNormal {
-		return 0, false
-	}
-	if has, err := n.hasRangeRecord(q); err != nil || !has {
-		return 0, false
-	}
-	qr, err := n.Range(q)
+	qr, err := n.Range(donor)
 	if err != nil || qr.Empty() || qr.Lo < p.Range.Lo || qr.Hi > p.Range.Hi {
-		return 0, false
+		return donorUnproven
 	}
 	log.Printf("cluster: node %d: partition %d stopped short of absorbing partition %d, whose range [%d,%d) "+
-		"is inside its range [%d,%d) in PD's directory at conf_ver %d; the donor is retired with it",
-		n.cfg.NodeID, pid, q, qr.Lo, qr.Hi, p.Range.Lo, p.Range.Hi, p.ConfVer)
-	return q, true
+		"is inside its range [%d,%d) in PD's directory at conf_ver %d; the donor is retired",
+		n.cfg.NodeID, acceptor, donor, qr.Lo, qr.Hi, p.Range.Lo, p.Range.Hi, p.ConfVer)
+	return donorRetire
+}
+
+// leftoverDonorOp marks donor as left here by acceptor, removed at
+// confVer. See kv.TagLeftoverDonor.
+func leftoverDonorOp(donor, acceptor uint32, confVer uint64) kv.Op {
+	v := binary.BigEndian.AppendUint32(nil, acceptor)
+	return kv.Op{Key: kv.LeftoverDonorKey(donor), Val: binary.BigEndian.AppendUint64(v, confVer)}
+}
+
+// leftoverMark is one donor dropRemoved left behind unproven.
+type leftoverMark struct {
+	donor, acceptor uint32
+	confVer         uint64
+}
+
+// leftoverDonors reads every donor dropRemoved left behind unproven.
+func (n *Node) leftoverDonors() ([]leftoverMark, error) {
+	var out []leftoverMark
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(kv.LeftoverDonorPrefix(), func(k, v []byte) error {
+			if len(v) != 12 {
+				return fmt.Errorf("cluster: leftover donor %d's mark is %d bytes, want 12", kv.MetaPIDOf(k), len(v))
+			}
+			out = append(out, leftoverMark{
+				donor: kv.MetaPIDOf(k), acceptor: binary.BigEndian.Uint32(v),
+				confVer: binary.BigEndian.Uint64(v[4:]),
+			})
+			return nil
+		})
+	})
+	return out, err
+}
+
+// retireLeftoverDonors asks again, of PD's directory d, about each donor
+// dropRemoved left behind unproven: one now proven is retired, and its
+// mark goes in the same synced batch; one no longer held here loses its
+// mark; any other is asked about at the next check.
+func (n *Node) retireLeftoverDonors(marks []leftoverMark, d *pd.Directory) {
+	for _, m := range marks {
+		var ops []kv.Op
+		switch n.leftoverDonor(d, m.acceptor, m.donor, m.confVer) {
+		case donorUnproven:
+			continue
+		case donorRetire:
+			ops = n.retiredOps(m.donor, 0)
+			n.stopGroup(m.donor)
+		}
+		ops = append(ops, kv.Op{Key: kv.LeftoverDonorKey(m.donor), Delete: true})
+		n.placeMu.Lock()
+		err := n.writeMeta(ops)
+		if err == nil {
+			err = n.data.Sync()
+		}
+		n.placeMu.Unlock()
+		if err == nil && len(ops) > 1 {
+			err = n.dropRetired(m.donor)
+		}
+		if err != nil {
+			log.Printf("cluster: node %d: retire partition %d, left by partition %d: %v",
+				n.cfg.NodeID, m.donor, m.acceptor, err)
+		}
+	}
 }
 
 // dropRemovedLater runs dropRemoved off the group's apply loop, which
