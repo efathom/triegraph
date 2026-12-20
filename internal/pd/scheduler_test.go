@@ -671,3 +671,37 @@ func TestAnAbandonedAddKeepsAFilledAdoptedLearner(t *testing.T) {
 		}
 	}
 }
+
+// Two adds abandoned on one partition, on two stores, keep both stores
+// avoided while each lists its placeholder: the second does not free the
+// first. The third add goes to a third store.
+func TestTwoAbandonedStoresAreBothAvoided(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	d := repairFixture(now)
+	d.Stores[5] = &Store{ID: 5, LastHeartbeat: now, Available: 40}
+	d.Stores[6] = &Store{ID: 6, LastHeartbeat: now, Available: 30}
+	setLearners := func(learners []uint64, confVer uint64) {
+		p := d.Partitions[1]
+		p.Learners, p.ConfVer = learners, confVer
+		d.Partitions[1] = p
+	}
+	tick := func() []*rpc.Operator {
+		now = now.Add(time.Second)
+		return heartbeat(s, d, now)
+	}
+	// abandon runs an add on store id from conf_ver v up to its learner,
+	// moves the conf_ver by two under it, and lets the removal land.
+	abandon := func(id, v uint64) {
+		t.Helper()
+		wantOp(t, tick(), rpc.Operator_CREATE_REPLICA, id, v)
+		d.Stores[id].Placeholders = []uint32{1}
+		wantOp(t, tick(), rpc.Operator_ADD_LEARNER, id, v)
+		setLearners([]uint64{id}, v+2)
+		wantOp(t, tick(), rpc.Operator_REMOVE_LEARNER, id, v+2)
+		setLearners(nil, v+3) // the placeholder stays listed
+	}
+	abandon(4, 5)
+	abandon(5, 8)
+	wantOp(t, tick(), rpc.Operator_CREATE_REPLICA, 6, 11)
+}
