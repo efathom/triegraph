@@ -47,3 +47,53 @@ func TestLoadConfigValidates(t *testing.T) {
 		t.Error("a missing file was accepted")
 	}
 }
+
+// The rebalancing knobs: absent, the scheduler's defaults; set, taken; and
+// a replica_imbalance of 0 switches rebalancing off.
+func TestLoadConfigRebalanceKnobs(t *testing.T) {
+	load := func(extra string) Config {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "pd.json")
+		body := `{"node_id":1,"addr":"a","peers":{"1":"a"},"raft_dir":"/r"` + extra + `}`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	if got := load("").Sizing; got.ReplicaImbalance != 0 || got.NoRebalance || got.MaxMovesPerStore != 0 || got.MaxMoves != 0 {
+		t.Errorf("absent: Sizing = %+v, want the defaults", got)
+	}
+	got := load(`,"replica_imbalance":0.3,"max_moves_per_store":2,"max_moves":4`).Sizing
+	if got.ReplicaImbalance != 0.3 || got.NoRebalance || got.MaxMovesPerStore != 2 || got.MaxMoves != 4 {
+		t.Errorf("set: Sizing = %+v", got)
+	}
+	if got := load(`,"replica_imbalance":0`).Sizing; !got.NoRebalance {
+		t.Errorf("replica_imbalance 0: Sizing = %+v, want rebalancing off", got)
+	}
+	p := filepath.Join(t.TempDir(), "pd.json")
+	if err := os.WriteFile(p, []byte(`{"node_id":1,"addr":"a","peers":{"1":"a"},"raft_dir":"/r","replica_imbalance":-1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(p); err == nil {
+		t.Error("a negative replica_imbalance was accepted")
+	}
+}
+
+// The scheduler a node opens with rebalances by default, at
+// DefaultReplicaImbalance, and not at all when switched off.
+func TestSizingRebalanceDefaults(t *testing.T) {
+	if got := (SizingConfig{}).scheduler().ReplicaImbalance; got != DefaultReplicaImbalance {
+		t.Errorf("default ReplicaImbalance = %v, want %v", got, DefaultReplicaImbalance)
+	}
+	if got := (SizingConfig{ReplicaImbalance: 0.5, NoRebalance: true}).scheduler().ReplicaImbalance; got != 0 {
+		t.Errorf("NoRebalance: ReplicaImbalance = %v, want 0", got)
+	}
+	got := (SizingConfig{ReplicaImbalance: 0.5, MaxMovesPerStore: 3, MaxMoves: 6}).scheduler()
+	if got.ReplicaImbalance != 0.5 || got.MaxMovesPerStore != 3 || got.MaxMoves != 6 {
+		t.Errorf("set: %+v", got)
+	}
+}

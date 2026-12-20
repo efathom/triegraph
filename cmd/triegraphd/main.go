@@ -475,6 +475,24 @@ func runPD(cfgPath, httpAddr string, pprof bool) int {
 	}()
 	log.Printf("triegraphd: PD node %d listening on %s (peers %v)",
 		cfg.NodeID, cfg.Addr, cfg.Peers)
+	// Rebalancing is on unless the config says otherwise (replica_imbalance
+	// 0); an operator reading the log should not have to know that.
+	if cfg.Sizing.NoRebalance {
+		log.Printf("triegraphd: PD replica rebalancing is off (replica_imbalance 0)")
+	} else {
+		imbalance, perStore, moves := cfg.Sizing.ReplicaImbalance, cfg.Sizing.MaxMovesPerStore, cfg.Sizing.MaxMoves
+		if imbalance == 0 {
+			imbalance = pd.DefaultReplicaImbalance
+		}
+		if perStore == 0 {
+			perStore = pd.DefaultMaxMovesPerStore
+		}
+		if moves == 0 {
+			moves = pd.DefaultMaxMoves
+		}
+		log.Printf("triegraphd: PD moves replicas when a store is over %.0f%% from the mean, "+
+			"%d moves at a time per store and %d in all", imbalance*100, perStore, moves)
+	}
 	return serveUntilSignal(httpAddr, pprof)
 }
 

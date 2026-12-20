@@ -38,6 +38,13 @@ func LoadConfig(path string) (Config, error) {
 		// How long a store stays down before its id is retired for
 		// good, as a duration ("30m"); absent takes 30 minutes.
 		StoreRetireAfter string `json:"store_retire_after"`
+		// Rebalancing (design §6): how far from the mean a store's data
+		// may be before replicas move, absent 0.2 and 0 OFF; and
+		// the moves under way at once per store and in all, absent 1
+		// and 2.
+		ReplicaImbalance *float64 `json:"replica_imbalance"`
+		MaxMovesPerStore int      `json:"max_moves_per_store"`
+		MaxMoves         int      `json:"max_moves"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("pd: parse %s: %w", path, err)
@@ -47,6 +54,10 @@ func LoadConfig(path string) (Config, error) {
 		RaftDir: raw.RaftDir, TickMS: raw.TickMS,
 	}
 	cfg.Sizing.Replicas = raw.Replicas
+	if raw.ReplicaImbalance != nil {
+		cfg.Sizing.ReplicaImbalance, cfg.Sizing.NoRebalance = *raw.ReplicaImbalance, *raw.ReplicaImbalance == 0
+	}
+	cfg.Sizing.MaxMovesPerStore, cfg.Sizing.MaxMoves = raw.MaxMovesPerStore, raw.MaxMoves
 	if raw.SplitSize != nil {
 		cfg.Sizing.SplitSize, cfg.Sizing.NoSplit = *raw.SplitSize, *raw.SplitSize == 0
 	}

@@ -15,6 +15,7 @@ import (
 	"triegraph/internal/pd"
 	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
 // ErrStaleOperator means PD computed an operator against a membership this
@@ -136,6 +137,12 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			PartitionCount: int32(len(pids)),
 			Incarnation:    n.incarnation,
 		},
+	}
+	// The disk copies land on: PD places no replica on a store without
+	// room for its copy. A store that cannot read it reports none, which
+	// PD takes for "unknown", not "full".
+	if capacity, free, err := snapfile.DiskBytes(n.snapDir); err == nil {
+		req.Store.Capacity, req.Store.Available = capacity, free
 	}
 	req.PartitionBytes = map[uint32]uint64{}
 	leaders := 0

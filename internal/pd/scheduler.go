@@ -60,7 +60,26 @@ type SchedulerConfig struct {
 	// removed, and the partition is planned again elsewhere. 0 takes 20
 	// minutes.
 	AddTimeout time.Duration
+	// ReplicaImbalance is how far, as a fraction of the mean store score
+	// -- the bytes of the partitions a store votes in -- a store may be
+	// above or below it before PD moves a replica (design §6). 0 switches rebalancing
+	// off, as LeaderImbalance's 0 does leader balancing; an operator's
+	// config takes DefaultReplicaImbalance when it names none (see
+	// SizingConfig).
+	ReplicaImbalance float64
+	// MaxMovesPerStore caps the rebalance moves under way that any one
+	// store is the source or target of, and MaxMoves those across the
+	// cluster. 0 takes DefaultMaxMovesPerStore and DefaultMaxMoves.
+	MaxMovesPerStore int
+	MaxMoves         int
 }
+
+// The rebalancing knobs' starting values (design §6).
+const (
+	DefaultReplicaImbalance = 0.2
+	DefaultMaxMovesPerStore = 1
+	DefaultMaxMoves         = 2
+)
 
 func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	if c.Replicas == 0 {
@@ -86,6 +105,12 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	}
 	if c.AddTimeout == 0 {
 		c.AddTimeout = 20 * time.Minute
+	}
+	if c.MaxMovesPerStore == 0 {
+		c.MaxMovesPerStore = DefaultMaxMovesPerStore
+	}
+	if c.MaxMoves == 0 {
+		c.MaxMoves = DefaultMaxMoves
 	}
 	return c
 }
@@ -138,6 +163,10 @@ type Scheduler struct {
 	// replica was last found unsafe to remove (see removeStoppedLocked),
 	// so that is logged once rather than with every heartbeat.
 	quorumHeld map[uint32]uint64
+	// movedOff is, per partition, the store a rebalance last moved it off
+	// and when: it is not moved back there for MoveBackHold. Leader-only
+	// memory, like pending.
+	movedOff map[uint32]movedOff
 }
 
 // PromoteLag is how far, in log entries, a filled learner's match index
@@ -219,6 +248,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
+		movedOff: map[uint32]movedOff{},
 	}
 }
 
@@ -233,6 +263,7 @@ func (s *Scheduler) Lead(term uint64) {
 		clear(s.inflight)
 		clear(s.pending)
 		clear(s.progress)
+		clear(s.movedOff)
 	}
 }
 
@@ -581,6 +612,9 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 		ops = append(ops, s.planMergeLocked(d)...)
 	}
 	if len(ops) == 0 {
+		ops = append(ops, s.planReplicaBalanceLocked(d, now, budget)...)
+	}
+	if len(ops) == 0 {
 		ops = append(ops, s.planLeaderBalanceLocked(d, now, budget)...)
 	}
 	for _, op := range ops {
@@ -621,7 +655,19 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			delete(s.avoid, pid)
 		}
 	}
-	for _, pid := range sortedPartitions(d) {
+	// Rebalance moves go last: what restores a replica takes the budget
+	// before what only tidies.
+	pids := sortedPartitions(d)
+	slices.SortStableFunc(pids, func(a, b uint32) int {
+		move := func(pid uint32) int {
+			if s.pending[pid].source != 0 {
+				return 1
+			}
+			return 0
+		}
+		return move(a) - move(b)
+	})
+	for _, pid := range pids {
 		if _, busy := s.inflight[pid]; busy {
 			continue
 		}
@@ -810,6 +856,12 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	switch {
 	case p.HasVoter(a.target):
 		delete(s.pending, p.ID)
+		if a.source != 0 && s.healthyLocked(d, p, now) < len(p.Voters) {
+			// A voter stopped serving during the move. The excess is
+			// trimmed by health instead (pickVictimLocked), so the one
+			// removed is the one not serving, never a source that is.
+			return nil, false
+		}
 		return s.vacateLocked(p, a), false
 	case now.Sub(a.started) >= s.cfg.AddTimeout:
 		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
@@ -829,7 +881,11 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	a.confVer, a.learner = p.ConfVer, p.HasLearner(a.target)
 	s.pending[p.ID] = a
 	op := s.addStepLocked(d, p, a.target)
-	if op != nil && budget[a.target] >= s.cfg.MaxOpsPerStore {
+	limit := s.cfg.MaxOpsPerStore
+	if a.source != 0 {
+		limit-- // a move never takes a store's last slot: a repair may need it
+	}
+	if op != nil && budget[a.target] >= limit {
 		op = nil // its turn comes
 	}
 	return op, true

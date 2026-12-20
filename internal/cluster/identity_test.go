@@ -320,3 +320,13 @@ func TestAnIdentityWriteCutShortIsFinished(t *testing.T) {
 		openRefused(t, cfg, "cluster: data directory does not belong to the raft directory's store 1")
 	})
 }
+
+// Every heartbeat carries the space of the disk copies land on: PD moves
+// no replica onto a store without room for it.
+func TestAHeartbeatReportsDiskSpace(t *testing.T) {
+	n := openFor(t, recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}}))
+	st := n.heartbeatRequest().GetStore()
+	if st.GetCapacity() == 0 || st.GetAvailable() == 0 || st.GetAvailable() > st.GetCapacity() {
+		t.Errorf("heartbeat capacity %d, available %d", st.GetCapacity(), st.GetAvailable())
+	}
+}
