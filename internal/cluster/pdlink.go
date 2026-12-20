@@ -390,15 +390,24 @@ func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
 	if len(todo) == 0 {
 		return
 	}
-	if n.confVerDir == nil || time.Since(n.confVerDirAt) >= confVerDirEvery {
+	// refresh reads PD's directory, at most once a call, failed or not;
+	// read reports that it succeeded in this call.
+	read, tried := false, false
+	refresh := func() {
+		if tried {
+			return
+		}
+		tried = true
 		d, err := c.RefreshDirectory(ctx)
 		if err != nil {
 			log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
-			if n.confVerDir == nil {
-				return
-			}
-		} else {
-			n.confVerDir, n.confVerDirAt = d, time.Now()
+			return
+		}
+		n.confVerDir, n.confVerDirAt, read = d, time.Now(), true
+	}
+	if n.confVerDir == nil || time.Since(n.confVerDirAt) >= confVerDirEvery {
+		if refresh(); n.confVerDir == nil {
+			return
 		}
 	}
 	for _, pid := range todo {
@@ -406,8 +415,17 @@ func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
 		if err != nil {
 			continue
 		}
-		// Unknown to PD: 0, so the group takes its own count.
-		pdVer := n.confVerDir.Partitions[pid].ConfVer
+		// Unknown is final only as PD's answer in this call: a cached
+		// directory may predate PD learning of the partition. Asked now
+		// and still unknown, the group takes its own count (PD's 0).
+		p, known := n.confVerDir.Partitions[pid]
+		if !known && !read {
+			if refresh(); !read {
+				continue // PD did not answer: a later tick
+			}
+			p = n.confVerDir.Partitions[pid]
+		}
+		pdVer := p.ConfVer
 		before := g.ConfVer()
 		adopted, err := g.AdoptConfVer(pdVer)
 		switch {

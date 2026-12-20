@@ -446,3 +446,32 @@ func TestAProvisionalLeaderOfAPartitionPDDoesNotKnowAdoptsItsOwn(t *testing.T) {
 		t.Errorf("conf_ver = %d, want its own 1", got)
 	}
 }
+
+// "PD does not know this partition" is final only when PD said so this
+// tick: a cached directory that lacks it may predate PD learning of it.
+func TestACachedUnknownIsCheckedWithPDBeforeAdoptingOwn(t *testing.T) {
+	c := startTestPD(t)
+	pdAtConfVer(t, c, 5)
+	cfg := bootedConfig(t)
+	forgetConfVer(t, cfg.RaftDir)
+	n := openFor(t, cfg)
+	waitFor(t, "the replay and a leader", func() bool {
+		cv, err := n.ConfVer(1)
+		return err == nil && cv == 1 && n.LeaderID(1) == 1
+	})
+	g, err := n.group(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Read moments ago, before PD knew partition 1.
+	n.confVerDir, n.confVerDirAt = pd.NewDirectory(), time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	waitFor(t, "the count to be adopted", func() bool {
+		n.adoptConfVers(ctx, c)
+		return !g.ConfVerProvisional()
+	})
+	if got := g.ConfVer(); got != 5 {
+		t.Errorf("conf_ver = %d, want PD's 5", got)
+	}
+}
