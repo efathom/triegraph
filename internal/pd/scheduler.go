@@ -119,11 +119,14 @@ type Scheduler struct {
 	// change and rebuilt from the placeholders and learners the stores
 	// report (see resumeTargetLocked).
 	pending map[uint32]addIntent
-	// avoid is the store an abandoned add was on, per partition, and
-	// until when it is not taken up again: an add that timed out there
-	// would time out there again, and its placeholder is still listed
-	// until the store drops it.
-	avoid map[uint32]avoidance
+	// avoid holds, per partition, the stores an abandoned add was on and
+	// how long each is not taken up again. Any abandon avoids its store
+	// while the store still lists the partition's placeholder, for at most
+	// AddTimeout: taken up again, the add would race the store's drop of
+	// that placeholder (cluster's checkPlaceholder). One abandoned for its
+	// timeout is avoided for the whole AddTimeout, listed or not: an add
+	// that timed out there would time out there again.
+	avoid map[uint32]map[uint64]avoidance
 	// progress is each partition's log progress as its leader last
 	// reported it: the leader's commit and each learner's match. Not
 	// replicated -- it changes with every write, and replicating it would
@@ -172,8 +175,10 @@ type addIntent struct {
 }
 
 type avoidance struct {
-	store uint64
 	until time.Time
+	// whileListed ends the avoidance early, once the store no longer
+	// lists the partition as a placeholder.
+	whileListed bool
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -201,7 +206,7 @@ type inflightOp struct {
 func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
-		pending: map[uint32]addIntent{}, avoid: map[uint32]avoidance{},
+		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{},
 	}
 }
@@ -575,13 +580,28 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 
 func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget map[uint64]int) []*rpc.Operator {
 	var ops []*rpc.Operator
+	// What is kept per partition goes with a partition merged away.
 	for pid := range s.pending {
 		if _, ok := d.Partitions[pid]; !ok {
-			delete(s.pending, pid) // merged away
+			delete(s.pending, pid)
 		}
 	}
-	for pid, a := range s.avoid {
-		if !now.Before(a.until) {
+	for pid := range s.progress {
+		if _, ok := d.Partitions[pid]; !ok {
+			delete(s.progress, pid)
+		}
+	}
+	for pid, stores := range s.avoid {
+		if _, ok := d.Partitions[pid]; !ok {
+			delete(s.avoid, pid)
+			continue
+		}
+		for store := range stores {
+			if !s.avoidedLocked(d, pid, store, now) {
+				delete(stores, store)
+			}
+		}
+		if len(stores) == 0 {
 			delete(s.avoid, pid)
 		}
 	}
@@ -721,18 +741,17 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	case now.Sub(a.started) >= s.cfg.AddTimeout:
 		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
 			p.ID, a.target, s.cfg.AddTimeout)
-		s.avoid[p.ID] = avoidance{store: a.target, until: now.Add(s.cfg.AddTimeout)}
-		return s.abandonAddLocked(d, p, a), false
+		return s.abandonAddLocked(d, p, a, now, true), false
 	case p.ConfVer != a.confVer && !ownStep:
 		log.Printf("pd: partition %d: its conf_ver moved from %d to %d under the add of store %d; abandoned",
 			p.ID, a.confVer, p.ConfVer, a.target)
-		return s.abandonAddLocked(d, p, a), false
+		return s.abandonAddLocked(d, p, a, now, false), false
 	case !targetLive(d, a.target, now, s.cfg.Timeouts):
 		log.Printf("pd: partition %d: store %d is gone; its add is abandoned", p.ID, a.target)
-		return s.abandonAddLocked(d, p, a), false
+		return s.abandonAddLocked(d, p, a, now, false), false
 	case a.source == 0 && s.healthyLocked(d, p, now) >= s.cfg.Replicas:
 		log.Printf("pd: partition %d: its voters are back; the add of store %d is abandoned", p.ID, a.target)
-		return s.abandonAddLocked(d, p, a), false
+		return s.abandonAddLocked(d, p, a, now, false), false
 	}
 	a.confVer, a.learner = p.ConfVer, p.HasLearner(a.target)
 	s.pending[p.ID] = a
@@ -771,12 +790,17 @@ func targetLive(d *Directory, target uint64, now time.Time, cfg Timeouts) bool {
 	return ok && actionable(st.StateAt(now, cfg)) == liveVoter
 }
 
-// abandonAddLocked ends p's add sequence, and returns the REMOVE_LEARNER
-// that undoes it if its learner was added. A learner the add adopted is
-// removed only while it is unfilled: once filled it serves reads, as the
-// analytics learner it may have been. Caller holds mu.
-func (s *Scheduler) abandonAddLocked(d *Directory, p PartitionMeta, a addIntent) *rpc.Operator {
+// abandonAddLocked ends p's add sequence, avoids its target (see avoid),
+// and returns the REMOVE_LEARNER that undoes it if its learner was added.
+// A learner the add adopted is removed only while it is unfilled: once
+// filled it serves reads, as the analytics learner it may have been.
+// Caller holds mu.
+func (s *Scheduler) abandonAddLocked(d *Directory, p PartitionMeta, a addIntent, now time.Time, timedOut bool) *rpc.Operator {
 	delete(s.pending, p.ID)
+	if s.avoid[p.ID] == nil {
+		s.avoid[p.ID] = map[uint64]avoidance{}
+	}
+	s.avoid[p.ID][a.target] = avoidance{until: now.Add(s.cfg.AddTimeout), whileListed: !timedOut}
 	if !p.HasLearner(a.target) {
 		return nil
 	}
@@ -821,7 +845,7 @@ func (s *Scheduler) resumeTargetLocked(d *Directory, p PartitionMeta, now time.T
 	for _, id := range sortedStores(d) {
 		st := d.Stores[id]
 		if p.HasVoter(id) || st.StateAt(now, s.cfg.Timeouts) != StoreUp ||
-			budget[id] >= s.cfg.MaxOpsPerStore || s.avoided(p.ID, id) {
+			budget[id] >= s.cfg.MaxOpsPerStore || s.avoidedLocked(d, p.ID, id, now) {
 			continue
 		}
 		rank := 0
@@ -840,9 +864,18 @@ func (s *Scheduler) resumeTargetLocked(d *Directory, p PartitionMeta, now time.T
 	return best
 }
 
-func (s *Scheduler) avoided(pid uint32, store uint64) bool {
-	a, ok := s.avoid[pid]
-	return ok && a.store == store
+// avoidedLocked reports whether an abandoned add still keeps store from
+// being taken up for pid. Caller holds mu.
+func (s *Scheduler) avoidedLocked(d *Directory, pid uint32, store uint64, now time.Time) bool {
+	a, ok := s.avoid[pid][store]
+	if !ok || !now.Before(a.until) {
+		return false
+	}
+	if !a.whileListed {
+		return true
+	}
+	st, ok := d.Stores[store]
+	return ok && slices.Contains(st.Placeholders, pid)
 }
 
 // voterHealth classifies a store for placement purposes.
@@ -877,7 +910,7 @@ func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Tim
 		if st.StateAt(now, s.cfg.Timeouts) != StoreUp {
 			continue
 		}
-		if p.HasVoter(id) || s.avoided(p.ID, id) {
+		if p.HasVoter(id) || s.avoidedLocked(d, p.ID, id, now) {
 			continue
 		}
 		if budget[id] >= s.cfg.MaxOpsPerStore {

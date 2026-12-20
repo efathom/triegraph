@@ -531,19 +531,55 @@ func TestAnAddWhoseConfVerMovesIsPlannedAgain(t *testing.T) {
 	wantOp(t, heartbeat(s, d, now), rpc.Operator_CREATE_REPLICA, 4, 5)
 	d.Stores[4].Placeholders = []uint32{1}
 	wantOp(t, heartbeat(s, d, now), rpc.Operator_ADD_LEARNER, 4, 5)
-	// The learner lands, and so does a learner nobody here asked for.
+	// The learner lands, and the partition's membership moves once more
+	// by something this add did not do.
 	p := d.Partitions[1]
-	p.Learners, p.ConfVer = []uint64{4, 5}, 7
+	p.Learners, p.ConfVer = []uint64{4}, 7
 	d.Partitions[1] = p
 	now = now.Add(time.Second)
 	wantOp(t, heartbeat(s, d, now), rpc.Operator_REMOVE_LEARNER, 4, 7)
+
+	// The learner goes; store 4 still lists its placeholder until it drops
+	// it. The add is planned again on store 5, at the conf_ver now, not
+	// taken up again on store 4, racing that drop.
+	p = d.Partitions[1]
+	p.Learners, p.ConfVer = nil, 8
+	d.Partitions[1] = p
+	now = now.Add(time.Second)
+	wantOp(t, heartbeat(s, d, now), rpc.Operator_CREATE_REPLICA, 5, 8)
 	for range 3 {
 		now = now.Add(time.Second)
 		for _, op := range heartbeat(s, d, now) {
-			if op.GetConfVer() != d.Partitions[1].ConfVer {
-				t.Fatalf("%v carries conf_ver %d; the partition is at %d", op, op.GetConfVer(), d.Partitions[1].ConfVer)
+			if op.GetConfVer() != d.Partitions[1].ConfVer || op.GetTarget() == 4 {
+				t.Fatalf("%v: want nothing on store 4, at conf_ver %d", op, d.Partitions[1].ConfVer)
 			}
 		}
+	}
+}
+
+// A move's add ends by vacating its source: REMOVE_REPLICA, or, when the
+// source leads, MOVE_REPLICA, which hands leadership to the new voter
+// before removing it.
+func TestAFinishedMoveVacatesItsSource(t *testing.T) {
+	for _, leader := range []uint64{1, 3} {
+		now := time.UnixMilli(1_800_000_000_000)
+		d := repairFixture(now)
+		d.Stores[2].LastHeartbeat = now
+		d.Partitions[1] = PartitionMeta{
+			ID: 1, Voters: []uint64{1, 2, 3, 4}, Leader: leader, ConfVer: 9,
+			Range: kv.VIDRange{Lo: 10, Hi: 90},
+		}
+		s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+		s.pending[1] = addIntent{target: 4, source: 3, started: now, confVer: 8}
+		ops := s.Plan(d, now)
+		if leader == 3 {
+			if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_MOVE_REPLICA ||
+				ops[0].GetSource() != 3 || ops[0].GetTarget() != 4 || ops[0].GetConfVer() != 9 {
+				t.Fatalf("source leads: ops = %v, want MOVE_REPLICA 3 -> 4 at 9", ops)
+			}
+			continue
+		}
+		wantOp(t, ops, rpc.Operator_REMOVE_REPLICA, 3, 9)
 	}
 }
 

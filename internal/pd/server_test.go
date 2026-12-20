@@ -309,36 +309,52 @@ func TestAHeartbeatRecordsWhatTheStoreHolds(t *testing.T) {
 	}
 }
 
-// The leader's heartbeat carries its log progress to the scheduler; a
-// follower's does not.
+// The leader's heartbeat carries its log progress to the scheduler: only
+// the replica the directory has as leader, at the directory's conf_ver or
+// past it. A follower's word, or a deposed leader's that still believes
+// it leads, does not overwrite it.
 func TestALeaderHeartbeatReportsLearnerProgress(t *testing.T) {
 	srv := NewServer(singlePD(t))
 	ctx, cancel := pdTestCtx(t)
 	defer cancel()
 	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
 		Stores:     []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"}},
-		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1}},
+		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1, ConfVer: 3}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	beat := func(store uint64, commit, match uint64) {
+	beat := func(store, leader, confVer, commit, match uint64) {
 		t.Helper()
 		if _, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
 			Store: &rpc.StorePb{Id: store, Addr: fmt.Sprintf("s%d", store)},
 			Partitions: []*rpc.PartitionMetaPb{{
-				Id: 1, Voters: []uint64{1, 2}, Learners: []uint64{4}, Leader: 1,
+				Id: 1, Voters: []uint64{1, 2}, Learners: []uint64{4}, Leader: leader, ConfVer: confVer,
 				Commit: commit, LearnerMatch: map[uint64]uint64{4: match},
 			}},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	beat(1, 100, 90)
-	beat(2, 999, 1) // a follower's word is not the leader's progress
-	srv.n.sched.mu.Lock()
-	pr := srv.n.sched.progress[1]
-	srv.n.sched.mu.Unlock()
-	if pr.commit != 100 || pr.match[4] != 90 {
-		t.Fatalf("progress = %+v, want commit 100 and learner 4 at 90", pr)
+	want := func(commit, match uint64) {
+		t.Helper()
+		srv.n.sched.mu.Lock()
+		pr := srv.n.sched.progress[1]
+		srv.n.sched.mu.Unlock()
+		if pr.commit != commit || pr.match[4] != match {
+			t.Fatalf("progress = %+v, want commit %d and learner 4 at %d", pr, commit, match)
+		}
 	}
+	beat(1, 1, 3, 100, 90)
+	want(100, 90)
+	beat(2, 1, 3, 999, 1) // a follower's
+	want(100, 90)
+	beat(1, 1, 2, 999, 1) // below the directory's conf_ver
+	want(100, 90)
+	// Leadership moves to 2. Its first report names it leader in the
+	// directory; from then on its progress is taken, and 1's is not.
+	beat(2, 2, 4, 200, 150)
+	beat(2, 2, 4, 210, 160)
+	want(210, 160)
+	beat(1, 1, 4, 999, 1) // deposed, and does not know it yet
+	want(210, 160)
 }

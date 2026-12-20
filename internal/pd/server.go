@@ -247,10 +247,15 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		// because no harness both heartbeated and routed until the chaos
 		// gate's worker started doing both.
 		next := cur.clone()
-		if pp.GetLeader() == sp.GetId() {
-			// Its log progress too, which a promotion waits on. Kept by
+		if pp.GetLeader() == sp.GetId() && cur.Leader == sp.GetId() && pp.GetConfVer() >= cur.ConfVer {
+			// Its log progress, which a promotion waits on: only from the
+			// replica the directory already has as leader, at its
+			// conf_ver or past it, so a deposed leader that still
+			// believes it leads cannot overwrite the real one's. Kept by
 			// the scheduler, not replicated: it moves with every write.
 			s.n.sched.ObserveProgress(pp.GetId(), pp.GetCommit(), pp.GetLearnerMatch())
+		}
+		if pp.GetLeader() == sp.GetId() {
 			// The leader's own report is the authority on membership and
 			// epoch: its ConfState is what an operator will be checked
 			// against.
