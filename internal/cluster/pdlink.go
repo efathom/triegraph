@@ -250,7 +250,8 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	// so a node PD placed a replica on is reached without editing every
 	// other node's configuration. Not before the identity check: a refused
 	// node reaches no one.
-	n.reg.SetResolver(newPDResolver(n.reg, c.RefreshDirectory).resolve)
+	peers := newPDResolver(n.reg, c.RefreshDirectory)
+	n.reg.SetResolver(peers.resolve)
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -290,6 +291,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
+			peers.sweep(ctx, time.Now())
 			n.adoptConfVers(ctx, c)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
 			if errors.Is(err, pd.ErrStoreRefused) {
@@ -339,10 +341,37 @@ type pdResolver struct {
 	mu  sync.Mutex
 	dir *pd.Directory
 	at  time.Time
+	// swept is when sweep last read the directory.
+	swept time.Time
 }
 
 func newPDResolver(peers resolvedPeers, read func(context.Context) (*pd.Directory, error)) *pdResolver {
 	return &pdResolver{peers: peers, read: read}
+}
+
+// peerSweepEvery is how often the heartbeat loop checks the peers PD gave
+// against PD's directory (sweep).
+const peerSweepEvery = 10 * time.Second
+
+// sweep re-reads PD's directory, at most every peerSweepEvery, and forgets
+// every resolved peer PD has retired or no longer knows (see refreshLocked).
+// It is what drops a retired peer promptly on a node that looks nothing up
+// -- a lookup is the only other thing that reads the directory. A node
+// whose peers are all configured has nothing to check and reads nothing.
+// The heartbeat loop calls it on every tick.
+func (r *pdResolver) sweep(ctx context.Context, now time.Time) {
+	if len(r.peers.Resolved()) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.swept.IsZero() && now.Sub(r.swept) < peerSweepEvery {
+		return
+	}
+	r.swept = now
+	if err := r.refreshLocked(ctx); err != nil {
+		log.Printf("cluster: check peers against PD's directory: %v", err)
+	}
 }
 
 // resolvedPeers is what the resolver needs of the registry: rpc.Registry.
@@ -356,25 +385,33 @@ func (r *pdResolver) resolve(ctx context.Context, id uint64) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dir == nil || time.Since(r.at) >= pdResolverTTL {
-		d, err := r.read(ctx)
-		if err != nil {
+		if err := r.refreshLocked(ctx); err != nil {
 			// No stale answer: the copy held may predate the store's
 			// retirement. The caller drops what it meant to send, and
 			// raft sends again.
 			return "", false
 		}
-		r.dir, r.at = d, time.Now()
-		// A peer resolved earlier that PD has since retired, or no longer
-		// knows, is dropped now with its connection, not when that
-		// connection next fails: a retired store must not be talked to.
-		// Configured peers are never in Resolved.
-		for _, p := range r.peers.Resolved() {
-			if _, ok := answer(d, p); !ok {
-				r.peers.Forget(p)
-			}
-		}
 	}
 	return answer(r.dir, id)
+}
+
+// refreshLocked reads PD's directory into the cache, and drops every peer
+// resolved earlier that PD has since retired, or no longer knows, with its
+// connection -- now, not when that connection next fails: a retired store
+// must not be talked to. Configured peers are never in Resolved. r.mu is
+// held.
+func (r *pdResolver) refreshLocked(ctx context.Context) error {
+	d, err := r.read(ctx)
+	if err != nil {
+		return err
+	}
+	r.dir, r.at = d, time.Now()
+	for _, p := range r.peers.Resolved() {
+		if _, ok := answer(d, p); !ok {
+			r.peers.Forget(p)
+		}
+	}
+	return nil
 }
 
 // answer is the address PD's directory gives a store others may dial: none

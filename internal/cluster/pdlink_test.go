@@ -155,3 +155,40 @@ func TestARefreshForgetsAPeerPDRetired(t *testing.T) {
 		t.Errorf("forgot %v, want [5 6]", peers.forgot)
 	}
 }
+
+// The heartbeat loop's check forgets a resolved peer PD has since retired,
+// with no lookup to prompt it: at most every peerSweepEvery, and only while
+// some peer came from PD -- a node with only configured peers reads nothing.
+func TestASweepForgetsAPeerPDRetiredSinceItWasResolved(t *testing.T) {
+	retired := false
+	reads := 0
+	peers := &fakePeers{}
+	r := newPDResolver(peers, func(context.Context) (*pd.Directory, error) {
+		reads++
+		d := pd.NewDirectory()
+		d.Stores[4] = &pd.Store{ID: 4, Addr: "10.0.0.4:7000"}
+		if retired {
+			d.Stores[4].Explicit = pd.StoreTombstone
+		}
+		return d, nil
+	})
+	ctx, now := context.Background(), time.Now()
+	r.sweep(ctx, now)
+	if reads != 0 {
+		t.Fatalf("a node with no PD-found peer read PD's directory %d times", reads)
+	}
+	peers.resolved = []uint64{4}
+	r.sweep(ctx, now)
+	if reads != 1 || len(peers.forgot) != 0 {
+		t.Fatalf("first check: %d reads, forgot %v; want 1 read, nothing forgotten", reads, peers.forgot)
+	}
+	retired = true
+	r.sweep(ctx, now.Add(peerSweepEvery/2))
+	if reads != 1 {
+		t.Errorf("checked again after %v, want at most every %v", peerSweepEvery/2, peerSweepEvery)
+	}
+	r.sweep(ctx, now.Add(peerSweepEvery))
+	if !slices.Equal(peers.forgot, []uint64{4}) {
+		t.Errorf("after PD retired 4, one check forgot %v, want [4]", peers.forgot)
+	}
+}
