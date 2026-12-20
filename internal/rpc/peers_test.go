@@ -315,13 +315,83 @@ func TestATombstonedStoreIsNeverDialled(t *testing.T) {
 		t.Fatalf("Peer(6) = %v", err)
 	}
 	pdir.set(6, retired, true)
+	looked := pdir.lookups(6)
+	// Refused by PD, not merely backed off: Peer refuses during a backoff
+	// too, without asking.
 	testkit.WaitFor(t, 10*time.Second, func() bool {
 		g.Send([]*raftpb.Message{msg(6)})
 		_, err := reg.Peer(6)
-		return errors.Is(err, ErrUnknownPeer)
+		return errors.Is(err, ErrUnknownPeer) && pdir.lookups(6) > looked
 	}, "node 6's address to be dropped once it retired")
 
 	if n := accepts.Load(); n != 0 {
 		t.Errorf("the retired store's address was dialled %d times", n)
+	}
+}
+
+// A PD-found peer that refuses connections is not redialled on every send:
+// each failed dial backs that id off, 100ms doubling to 5s, while raft's
+// messages to it are dropped.
+func TestARefusingPeerIsDialledWithBackoff(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	tr := NewTransport(reg, TransportOptions{QueueDepth: 64, BatchMax: 8})
+	t.Cleanup(tr.Close)
+
+	refusing, accepts := countingListener(t)
+	pdir := newFakePD()
+	pdir.set(8, refusing, false)
+	reg.SetResolver(pdir.resolve)
+
+	g := tr.ForGroup(1)
+	sends := 0
+	// Never true: it sends for the whole window.
+	testkit.Within(3*time.Second, func() bool {
+		g.Send([]*raftpb.Message{msg(8)})
+		sends++
+		return false
+	})
+	n := accepts.Load()
+	if n == 0 {
+		t.Fatal("the peer was never dialled")
+	}
+	// 100+200+400+800+1600ms: about six dials in 3s, whatever the send rate.
+	if limit := int64(10 * testkit.Slow()); n > limit {
+		t.Errorf("dialled %d times over %d sends in 3s, want at most %d", n, sends, limit)
+	}
+}
+
+// A dial that works resets the backoff: the next failure waits 100ms again,
+// not the doubled delay the earlier failures had reached.
+func TestADialThatWorksResetsTheBackoff(t *testing.T) {
+	reg, err := NewRegistry(1, map[uint64]string{1: "127.0.0.1:0", 2: "127.0.0.1:7002"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reg.Close() })
+	for range 4 {
+		reg.DialFailed(9)
+	}
+	if d := reg.backoffDelay(9); d != 800*time.Millisecond {
+		t.Errorf("delay after four failures = %v, want 800ms", d)
+	}
+	for range 10 {
+		reg.DialFailed(9)
+	}
+	if d := reg.backoffDelay(9); d != 5*time.Second {
+		t.Errorf("delay after many failures = %v, want the 5s cap", d)
+	}
+	reg.DialSucceeded(9)
+	reg.DialFailed(9)
+	if d := reg.backoffDelay(9); d != 100*time.Millisecond {
+		t.Errorf("delay after a success then a failure = %v, want 100ms", d)
+	}
+	// A configured peer is never backed off.
+	reg.DialFailed(2)
+	if d := reg.backoffDelay(2); d != 0 {
+		t.Errorf("configured peer 2 backed off by %v", d)
 	}
 }

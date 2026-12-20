@@ -65,6 +65,21 @@ func (p *Peer) Snapshots() SnapshotTransferClient { return p.snapshots }
 // not hold, made inline by a caller off a raft loop.
 const ResolveTimeout = 2 * time.Second
 
+// A PD-found peer whose dial failed is not dialled again for a while:
+// redialBase after the first failure, doubling to redialCap, reset by a
+// dial that works. A configured peer is left to gRPC's own backoff.
+const (
+	redialBase = 100 * time.Millisecond
+	redialCap  = 5 * time.Second
+)
+
+// redial is one id's backoff: the delay its next failure starts from, and
+// when it may next be dialled.
+type redial struct {
+	delay time.Duration
+	until time.Time
+}
+
 // Resolver finds the address of a node the configuration does not name:
 // PD's directory, in a node linked to PD. ok false means the node is
 // unknown, or must not be dialled (a retired store).
@@ -90,6 +105,8 @@ type Registry struct {
 	resolve   Resolver
 	resolved  map[uint64]string
 	resolving map[uint64]bool
+	// backoff holds the PD-found ids whose last dial failed. See redial.
+	backoff map[uint64]*redial
 }
 
 // NewRegistry builds a registry from a static topology. It does not connect:
@@ -115,7 +132,8 @@ func NewRegistry(self uint64, seed map[uint64]string, extra ...grpc.DialOption) 
 		cp[id] = a
 	}
 	return &Registry{self: self, seed: cp, peers: map[uint64]*Peer{}, extra: extra,
-		resolved: map[uint64]string{}, resolving: map[uint64]bool{}}, nil
+		resolved: map[uint64]string{}, resolving: map[uint64]bool{},
+		backoff: map[uint64]*redial{}}, nil
 }
 
 func (r *Registry) Self() uint64 { return r.self }
@@ -172,7 +190,7 @@ func (r *Registry) ResolveAsync(id uint64) {
 	r.mu.Lock()
 	fn := r.resolve
 	_, known := r.resolved[id]
-	if fn == nil || known || r.closed || r.resolving[id] {
+	if fn == nil || known || r.closed || r.resolving[id] || r.backingOffLocked(id) {
 		r.mu.Unlock()
 		return
 	}
@@ -212,6 +230,58 @@ func (r *Registry) Forget(id uint64) {
 	}
 }
 
+// DialFailed records that a connection to id could not be made: a
+// PD-found id is forgotten (Forget) and backed off, so it is neither looked
+// up nor dialled again until the backoff passes. A configured id is left
+// alone.
+func (r *Registry) DialFailed(id uint64) {
+	if id == r.self || r.seedHas(id) {
+		return
+	}
+	r.Forget(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failedLocked(id)
+}
+
+// DialSucceeded resets id's backoff.
+func (r *Registry) DialSucceeded(id uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.backoff, id)
+}
+
+func (r *Registry) failedLocked(id uint64) {
+	b, ok := r.backoff[id]
+	if !ok {
+		b = &redial{}
+		r.backoff[id] = b
+	}
+	if b.delay == 0 {
+		b.delay = redialBase
+	} else {
+		b.delay = min(2*b.delay, redialCap)
+	}
+	b.until = time.Now().Add(b.delay)
+}
+
+func (r *Registry) backingOffLocked(id uint64) bool {
+	b, ok := r.backoff[id]
+	return ok && time.Now().Before(b.until)
+}
+
+// Resolved lists the ids whose addresses came from the resolver, not the
+// configuration, in no particular order.
+func (r *Registry) Resolved() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]uint64, 0, len(r.resolved))
+	for id := range r.resolved {
+		out = append(out, id)
+	}
+	return out
+}
+
 // Peer returns the connection to a node, dialling on first use.
 //
 // An id the seed does not hold is looked up through the resolver inline,
@@ -235,6 +305,10 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 	if p, ok := r.peers[id]; ok {
 		r.mu.Unlock()
 		return p, nil
+	}
+	if !seeded && r.backingOffLocked(id) {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: %d (backing off after a failed dial)", ErrUnknownPeer, id)
 	}
 	if !seeded {
 		var ok bool
@@ -274,8 +348,12 @@ func (r *Registry) Peer(id uint64) (*Peer, error) {
 
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
-		// A resolved address that cannot be dialled is looked up afresh.
-		delete(r.resolved, id)
+		// A resolved address that cannot be dialled is looked up afresh,
+		// once the backoff allows.
+		if !seeded {
+			delete(r.resolved, id)
+			r.failedLocked(id)
+		}
 		return nil, fmt.Errorf("rpc: connect to node %d at %s: %w", id, addr, err)
 	}
 	p := &Peer{ID: id, Addr: addr, conn: conn,
@@ -307,4 +385,14 @@ func (r *Registry) Close() error {
 	}
 	r.peers = map[uint64]*Peer{}
 	return first
+}
+
+// backoffDelay is id's current backoff delay, 0 for none. A test seam.
+func (r *Registry) backoffDelay(id uint64) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b, ok := r.backoff[id]; ok {
+		return b.delay
+	}
+	return 0
 }

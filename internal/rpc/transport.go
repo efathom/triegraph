@@ -454,12 +454,15 @@ func (t *Transport) openStream(peer uint64) *peerStream {
 		// A failed dial. An address PD gave is dropped, so the next
 		// attempt asks again: the node may have moved, or retired, and a
 		// retired store must not be dialled for ever on an address it
-		// gave while it was live. A configured address is kept.
+		// gave while it was live. The id is backed off meanwhile, so a
+		// peer that refuses is not redialled on every send. A configured
+		// address is kept, and left to gRPC's own backoff.
 		if t.ctx.Err() == nil {
-			t.reg.Forget(peer)
+			t.reg.DialFailed(peer)
 		}
 		return nil
 	}
+	t.reg.DialSucceeded(peer)
 	ps := &peerStream{RaftTransport_StreamClient: s, cancel: cancel}
 	go t.readAcks(peer, ps)
 	return ps

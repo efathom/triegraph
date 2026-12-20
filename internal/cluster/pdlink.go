@@ -250,7 +250,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	// so a node PD placed a replica on is reached without editing every
 	// other node's configuration. Not before the identity check: a refused
 	// node reaches no one.
-	n.reg.SetResolver(newPDResolver(c.RefreshDirectory).resolve)
+	n.reg.SetResolver(newPDResolver(n.reg, c.RefreshDirectory).resolve)
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -331,7 +331,8 @@ const pdResolverTTL = time.Second
 // answered: it keeps its entry -- its id is never reused -- but must never
 // be dialled again.
 type pdResolver struct {
-	read func(context.Context) (*pd.Directory, error)
+	peers resolvedPeers
+	read  func(context.Context) (*pd.Directory, error)
 
 	// mu is held across the read, so lookups that arrive together share
 	// one: every id the transport has not met asks within the same tick.
@@ -340,8 +341,14 @@ type pdResolver struct {
 	at  time.Time
 }
 
-func newPDResolver(read func(context.Context) (*pd.Directory, error)) *pdResolver {
-	return &pdResolver{read: read}
+func newPDResolver(peers resolvedPeers, read func(context.Context) (*pd.Directory, error)) *pdResolver {
+	return &pdResolver{peers: peers, read: read}
+}
+
+// resolvedPeers is what the resolver needs of the registry: rpc.Registry.
+type resolvedPeers interface {
+	Resolved() []uint64
+	Forget(id uint64)
 }
 
 // resolve is an rpc.Resolver.
@@ -357,8 +364,23 @@ func (r *pdResolver) resolve(ctx context.Context, id uint64) (string, bool) {
 			return "", false
 		}
 		r.dir, r.at = d, time.Now()
+		// A peer resolved earlier that PD has since retired, or no longer
+		// knows, is dropped now with its connection, not when that
+		// connection next fails: a retired store must not be talked to.
+		// Configured peers are never in Resolved.
+		for _, p := range r.peers.Resolved() {
+			if _, ok := answer(d, p); !ok {
+				r.peers.Forget(p)
+			}
+		}
 	}
-	st, ok := r.dir.Stores[id]
+	return answer(r.dir, id)
+}
+
+// answer is the address PD's directory gives a store others may dial: none
+// for a store it does not know, or has retired.
+func answer(d *pd.Directory, id uint64) (string, bool) {
+	st, ok := d.Stores[id]
 	if !ok || st.Explicit == pd.StoreTombstone || st.Addr == "" {
 		return "", false
 	}

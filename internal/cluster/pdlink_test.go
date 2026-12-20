@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -88,7 +89,7 @@ func TestHeartbeatReportsHostedPartitions(t *testing.T) {
 // One read serves every lookup inside pdResolverTTL.
 func TestThePDResolverNeverAnswersARetiredStore(t *testing.T) {
 	reads := 0
-	r := newPDResolver(func(context.Context) (*pd.Directory, error) {
+	r := newPDResolver(&fakePeers{}, func(context.Context) (*pd.Directory, error) {
 		reads++
 		d := pd.NewDirectory()
 		d.Stores[4] = &pd.Store{ID: 4, Addr: "10.0.0.4:7000"}
@@ -124,5 +125,33 @@ func TestTheHeartbeatReportsTheAdvertisedAddress(t *testing.T) {
 	n := singleNode(t)
 	if got, want := n.heartbeatRequest().GetStore().GetAddr(), n.cfg.Advertise(); got != want {
 		t.Errorf("heartbeat reports %q, want %q", got, want)
+	}
+}
+
+// fakePeers is the registry as the resolver sees it: the ids it resolved,
+// and what it was told to forget.
+type fakePeers struct {
+	resolved []uint64
+	forgot   []uint64
+}
+
+func (f *fakePeers) Resolved() []uint64 { return f.resolved }
+func (f *fakePeers) Forget(id uint64)   { f.forgot = append(f.forgot, id) }
+
+// A refresh of PD's directory forgets, at once, every resolved peer PD now
+// says is retired or no longer knows -- and its connection with it -- rather
+// than wait for that connection to fail. A live one is kept.
+func TestARefreshForgetsAPeerPDRetired(t *testing.T) {
+	peers := &fakePeers{resolved: []uint64{4, 5, 6}}
+	r := newPDResolver(peers, func(context.Context) (*pd.Directory, error) {
+		d := pd.NewDirectory()
+		d.Stores[4] = &pd.Store{ID: 4, Addr: "10.0.0.4:7000"}
+		d.Stores[5] = &pd.Store{ID: 5, Addr: "10.0.0.5:7000", Explicit: pd.StoreTombstone}
+		return d, nil // 6 is gone
+	})
+	r.resolve(context.Background(), 7)
+	slices.Sort(peers.forgot)
+	if !slices.Equal(peers.forgot, []uint64{5, 6}) {
+		t.Errorf("forgot %v, want [5 6]", peers.forgot)
 	}
 }
