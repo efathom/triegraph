@@ -23,6 +23,12 @@ import (
 // ErrPlaceholder refuses what an unfilled placeholder must not do.
 var ErrPlaceholder = errors.New("cluster: replica is a placeholder no copy has filled")
 
+// ErrReplicaToReplace refuses a CREATE_REPLICA over a replica of the
+// partition held here that the order would replace: stopped, out of its
+// own configuration, or behind the order's conf_ver. Retryable: once the
+// old replica is dropped the order is carried out.
+var ErrReplicaToReplace = errors.New("cluster: an old replica of the partition is held here")
+
 // createReplica carries out PD's CREATE_REPLICA on its target: this store.
 // It records a placeholder, synced, and starts the partition's group with
 // no peers and no data.
@@ -38,8 +44,12 @@ var ErrPlaceholder = errors.New("cluster: replica is a placeholder no copy has f
 //   - a partition held here, normal or placeholder, whose range overlaps
 //     the order's refuses it: the order was computed against a topology
 //     this store has moved past (or PD's has, and this store has not);
-//   - a record of the partition itself makes it a no-op, so PD may repeat
-//     the order until the heartbeat reports the placeholder.
+//   - a placeholder of the partition makes it a no-op, so PD may repeat
+//     the order until the heartbeat reports the placeholder; so does a
+//     normal replica that is a running member at or past the order's
+//     conf_ver (the order done). Any other normal replica is an old one
+//     the order would replace, and the order is refused until it is
+//     dropped (ErrReplicaToReplace).
 //
 // What gets past these checks yet is stale anyway costs one empty replica
 // that holds no data and takes no part in elections, which PD drops when
@@ -90,14 +100,37 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 			return err
 		}
 	}
-	if held && cur.State != ReplicaTombstone {
+	if held && cur.State == ReplicaPlaceholder {
 		// Made already: the order is repeated until PD hears of it. A
 		// placeholder whose group is not running -- its start failed --
 		// is started now.
-		if _, err := n.group(pid); err != nil && cur.State == ReplicaPlaceholder {
+		if _, err := n.group(pid); err != nil {
 			return n.startGroup(pid, Partition{})
 		}
 		return nil
+	}
+	if held && cur.State == ReplicaNormal {
+		// The order done -- its placeholder filled and added -- or an old
+		// replica it would replace: removed and not yet dropped (a
+		// remove-then-re-add on this store), or removed while it was down
+		// and never told. Answering for the old one would be fatal: PD
+		// would add it as the learner, then see this store listed and
+		// never drop it, and it would never be filled. Only a member
+		// running at or past the order's conf_ver is the order done.
+		g, err := n.group(pid)
+		switch {
+		case err != nil:
+			err = fmt.Errorf("%w: partition %d's group is not running", ErrReplicaToReplace, pid)
+		case !isMember(g.ConfState(), n.cfg.NodeID):
+			err = fmt.Errorf("%w: partition %d's configuration leaves this node out", ErrReplicaToReplace, pid)
+		case g.ConfVer() < op.GetConfVer():
+			err = fmt.Errorf("%w: partition %d is at conf_ver %d here, below the order's %d",
+				ErrReplicaToReplace, pid, g.ConfVer(), op.GetConfVer())
+		}
+		if err != nil {
+			log.Printf("cluster: node %d: CREATE_REPLICA refused until the old replica is dropped: %v", n.cfg.NodeID, err)
+		}
+		return err
 	}
 	// Ids are never reused, so a partition merged away here is never
 	// created again: an order for one is not PD's.

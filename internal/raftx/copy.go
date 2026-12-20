@@ -180,8 +180,7 @@ func newCopies() copies {
 }
 
 // copySnapshot is sendable.Snapshot for a group that builds copies: the
-// newest built copy, if the log still reaches back to it and it was built
-// under the current configuration; otherwise none
+// newest built copy, if the log still reaches back to it; otherwise none
 // yet, and a build is asked for. raft asks again on the follower's next
 // heartbeat response. Loop goroutine (raft calls it while stepping).
 func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
@@ -192,13 +191,6 @@ func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
 		// idle partition the log would reach back to it for ever, and
 		// every send of it fail. Forgotten well before then, it is built
 		// afresh when next needed.
-		c.ready = nil
-	}
-	if r := c.ready; r != nil && !proto.Equal(r.snap.GetMetadata().GetConfState(), c.cs) {
-		// Built under another configuration. A follower added since is
-		// not in its ConfState, and raft ignores a snapshot that leaves
-		// out its recipient -- every resend of it, for ever. Built afresh
-		// under the current one.
 		c.ready = nil
 	}
 	if r := c.ready; r != nil {
@@ -308,6 +300,14 @@ func (g *Group) copyBuilt(r builtCopy) {
 		// Aborted when it was abandoned; the result is nobody's.
 	case r.err != nil:
 		g.copyFailed(now, "build the copy at %d: %v", r.build.index, r.err)
+	case g.leftOutOfCopy(r.build.cs) != 0:
+		// A follower was added while it was built: the copy leaves it
+		// out, and raft ignores a snapshot that does. Built again under
+		// the configuration that has it; a promotion, or a removal, keeps
+		// every follower in and the copy with it.
+		log.Printf("raftx: partition %d: the copy at %d leaves out follower %d, added while it was built; "+
+			"building another", g.cfg.PartitionID, r.build.index, g.leftOutOfCopy(r.build.cs))
+		c.want = true
 	default:
 		// raft kept asking while the copy was built; the copy is the
 		// answer, and it gets it when it next asks.
@@ -396,6 +396,21 @@ func (g *Group) copiesSent(msgs []*raftpb.Message) []*raftpb.Message {
 			continue
 		}
 		to, index := m.GetTo(), m.GetSnapshot().GetMetadata().GetIndex()
+		if !inSnapshotConf(m.GetSnapshot().GetMetadata().GetConfState(), to) {
+			// Built before the follower was added. raft ignores a
+			// snapshot that leaves out its recipient -- every resend of
+			// it, for ever -- so it is not sent: the ready copy is
+			// dropped, raft is told the send failed and asks again, and
+			// a copy is built under the configuration that has it.
+			if r := c.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
+				c.ready = nil
+			}
+			c.want = true
+			log.Printf("raftx: partition %d: the copy at %d leaves out follower %d, added since; building another",
+				g.cfg.PartitionID, index, to)
+			g.ReportSnapshotFailure(to)
+			continue
+		}
 		a, ok := c.attempts[to]
 		switch {
 		case ok && a.index == index && !a.expired:
@@ -530,4 +545,24 @@ func cloneConfState(cs *raftpb.ConfState) *raftpb.ConfState {
 		return &raftpb.ConfState{}
 	}
 	return proto.Clone(cs).(*raftpb.ConfState)
+}
+
+// inSnapshotConf reports whether raft on id takes a snapshot carrying cs:
+// it restores one only if id is among its voters, learners or outgoing
+// voters.
+func inSnapshotConf(cs *raftpb.ConfState, id uint64) bool {
+	return slices.Contains(cs.GetVoters(), id) || slices.Contains(cs.GetLearners(), id) ||
+		slices.Contains(cs.GetVotersOutgoing(), id)
+}
+
+// leftOutOfCopy is a follower this group sends to that a copy carrying cs
+// would leave out, 0 for none. Loop goroutine only.
+func (g *Group) leftOutOfCopy(cs *raftpb.ConfState) uint64 {
+	var out uint64
+	g.rn.WithProgress(func(id uint64, _ raft.ProgressType, _ tracker.Progress) {
+		if out == 0 && id != g.cfg.Self && !inSnapshotConf(cs, id) {
+			out = id
+		}
+	})
+	return out
 }

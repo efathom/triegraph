@@ -734,7 +734,8 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 				}
 			case n.cfg.keepsRecords() && !emptyConf(cs):
 				// The group's count, persisted before this runs: the
-				// removal's conf_ver.
+				// removal's conf_ver. (The second value is the index it
+				// was reached at; ConfVer reads memory and cannot fail.)
 				confVer, _ := st.ConfVer()
 				n.dropRemovedLater(pid, confVer)
 			default:

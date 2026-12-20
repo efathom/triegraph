@@ -1470,29 +1470,111 @@ func TestRemovingAnEmptyLearnerReleasesItsCopyPinAtOnce(t *testing.T) {
 	})
 }
 
-// A ready copy built under another configuration is not offered: a
-// follower added since is not in its ConfState, and raft ignores a
-// snapshot that leaves out its recipient, however often it is resent.
-func TestAReadyCopyFromAnotherConfigurationIsNotOffered(t *testing.T) {
+// copyAt is a built copy of index 1 carrying cs.
+func copyAt(cs *raftpb.ConfState) *raftpb.Snapshot {
+	return &raftpb.Snapshot{
+		Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cs,
+		},
+	}
+}
+
+// snapTo is the MsgSnap raft sends follower to with snap.
+func snapTo(to uint64, snap *raftpb.Snapshot) *raftpb.Message {
+	typ := raftpb.MessageType_MsgSnap
+	return &raftpb.Message{Type: &typ, From: proto.Uint64(1), To: proto.Uint64(to), Snapshot: snap}
+}
+
+// A copy that leaves out the follower it is sent to -- built before that
+// follower was added -- is not sent: raft there would ignore it, every
+// resend, for ever. It is dropped, and another is asked for. A copy whose
+// follower was promoted since still holds it, as a learner, and is sent.
+func TestACopyThatLeavesOutItsRecipientIsNotSent(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	for _, tc := range []struct {
+		name string
+		cs   *raftpb.ConfState
+		sent bool
+	}{
+		{"added after the build", &raftpb.ConfState{Voters: []uint64{1}}, false},
+		{"promoted after the build", &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{9}}, true},
+	} {
+		if err := g.do(func(*raft.RawNode) error {
+			snap := copyAt(tc.cs)
+			g.copies.want = false
+			g.copies.ready = &readyCopy{used: time.Now(), snap: snap}
+			out := g.copiesSent([]*raftpb.Message{snapTo(9, snap)})
+			if got := len(out) == 1; got != tc.sent {
+				t.Errorf("%s: sent %v, want %v", tc.name, got, tc.sent)
+			}
+			if kept := g.copies.ready != nil; kept != tc.sent {
+				t.Errorf("%s: the ready copy kept %v, want %v", tc.name, kept, tc.sent)
+			}
+			if g.copies.want == tc.sent {
+				t.Errorf("%s: another copy asked for %v, want %v", tc.name, g.copies.want, !tc.sent)
+			}
+			delete(g.copies.attempts, 9)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A promotion, or any change that keeps every follower in, does not
+// discard the ready copy: it is still offered.
+func TestAPromotionDoesNotDiscardTheReadyCopy(t *testing.T) {
 	g := startStored(t, NewMemStorage(), 0, &installs{})
 	if err := g.do(func(*raft.RawNode) error {
 		old := cloneConfState(g.copies.cs)
-		old.Learners = nil
-		g.copies.cs.Learners = append(g.copies.cs.Learners, 9)
-		g.copies.ready = &readyCopy{used: time.Now(), sent: true, snap: &raftpb.Snapshot{
-			Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
-			Metadata: &raftpb.SnapshotMetadata{
-				Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: old,
-			},
-		}}
-		if snap, err := g.copySnapshot(); err == nil || snap != nil {
-			t.Errorf("a copy that leaves out learner 9 was offered (%v)", err)
-		}
-		if g.copies.ready != nil {
-			t.Error("the copy from the old configuration was kept")
+		old.Learners = append(old.Learners, 9)
+		g.copies.cs.Voters = append(g.copies.cs.Voters, 9)
+		g.copies.ready = &readyCopy{used: time.Now(), sent: true, snap: copyAt(old)}
+		if snap, err := g.copySnapshot(); err != nil || snap == nil {
+			t.Errorf("the copy from before learner 9's promotion was not offered: %v", err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A build finished after a follower was added leaves that follower out:
+// it is not made the ready copy (raft asks again, and another is built).
+// One that holds every follower is.
+func TestABuildThatLeavesOutAFollowerAddedMeanwhileIsDropped(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	for _, tc := range []struct {
+		name string
+		cs   *raftpb.ConfState
+		kept bool
+	}{
+		{"follower added during the build", &raftpb.ConfState{Voters: []uint64{1}}, false},
+		{"follower in the build", &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{9}}, true},
+	} {
+		if err := g.do(func(rn *raft.RawNode) error {
+			if tc.name == "follower added during the build" {
+				// The store holds no configuration: this node joins it,
+				// then learner 9.
+				for _, cc := range []struct {
+					typ raftpb.ConfChangeType
+					id  uint64
+				}{{raftpb.ConfChangeType_ConfChangeAddNode, 1}, {raftpb.ConfChangeType_ConfChangeAddLearnerNode, 9}} {
+					rn.ApplyConfChange(&raftpb.ConfChange{Type: &cc.typ, NodeId: &cc.id})
+				}
+			}
+			done := make(chan struct{})
+			close(done)
+			b := &copyBuild{index: 1, term: 1, cs: tc.cs, began: time.Now()}
+			g.copies.build, g.copies.buildDone, g.copies.ready, g.copies.want = b, done, nil, false
+			g.copyBuilt(builtCopy{build: b, desc: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal()})
+			if kept := g.copies.ready != nil; kept != tc.kept {
+				t.Errorf("%s: made the ready copy %v, want %v", tc.name, kept, tc.kept)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

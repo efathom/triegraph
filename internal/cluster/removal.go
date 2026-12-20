@@ -239,6 +239,12 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		err = fmt.Errorf("cluster: partition %d was created here at conf_ver %d, after its removal at %d; not dropped",
 			pid, r.ConfVer, confVer)
 	case n.dropping[pid]:
+		// A nested drop: OnConfChange's and checkRemovals' at once, or
+		// one from a removal replayed as the re-add check below restarts
+		// the group. It is refused and logged, not waited for; the drop
+		// under way finishes the job, or, if it restarts the group
+		// instead, a removal still standing is a group out of its own
+		// configuration, which the next checkRemovals pass drops.
 		err = fmt.Errorf("cluster: partition %d is being dropped already", pid)
 	}
 	if err != nil {

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -114,9 +115,11 @@ func TestCreateReplicaIsIdempotent(t *testing.T) {
 	if again, err := n.group(2); err != nil || again != g {
 		t.Errorf("the repeat replaced the group (%v)", err)
 	}
-	// A normal replica is held already: nothing to do either.
-	if err := n.createReplica(createOp(1, 9, 0, 100)); err != nil {
-		t.Errorf("CREATE_REPLICA of a partition held: %v", err)
+	// A normal replica held below the order's conf_ver is an old one the
+	// order would replace, not the order done: refused, and kept
+	// (TestCreateReplicaRefusesOverAReplicaItWouldReplace has the no-op).
+	if err := n.createReplica(createOp(1, 9, 0, 100)); !errors.Is(err, ErrReplicaToReplace) {
+		t.Errorf("CREATE_REPLICA of a partition held below the order: %v, want ErrReplicaToReplace", err)
 	}
 	wantRecord(t, n, 1, ReplicaNormal)
 }
@@ -277,4 +280,41 @@ func TestCreateReplicaStartsAPlaceholderThatIsNotRunning(t *testing.T) {
 		t.Error("the repeated order did not start the placeholder")
 	}
 	wantRecord(t, n, 2, ReplicaPlaceholder)
+}
+
+// A normal replica held here that the order would replace -- its group
+// stopped, or behind the order's conf_ver (removed while it was down) --
+// does not answer for the placeholder: the order is refused, to be
+// retried once the old replica is dropped. A filled replica that is a
+// member at or past the order's conf_ver is the order done: a no-op.
+func TestCreateReplicaRefusesOverAReplicaItWouldReplace(t *testing.T) {
+	t.Run("stopped", func(t *testing.T) {
+		n, _ := placeholderNode(t)
+		n.stopGroup(1)
+		err := n.createReplica(createOp(1, 2, 0, 100))
+		if !errors.Is(err, ErrReplicaToReplace) {
+			t.Fatalf("CREATE_REPLICA over a stopped replica: %v, want ErrReplicaToReplace", err)
+		}
+		wantRecord(t, n, 1, ReplicaNormal)
+	})
+	t.Run("behind the order", func(t *testing.T) {
+		n, _, removedAt := missedNode(t, true)
+		op := createOp(1, removedAt, 0, 100)
+		op.Target = 3
+		if err := n.createReplica(op); !errors.Is(err, ErrReplicaToReplace) {
+			t.Fatalf("CREATE_REPLICA at %d over a replica at %d: %v, want ErrReplicaToReplace", removedAt, removedAt-1, err)
+		}
+		wantKept(t, n, 1)
+	})
+	t.Run("a repeat after the fill", func(t *testing.T) {
+		n, _ := placeholderNode(t)
+		waitFor(t, "leader", func() bool { _ = n.Campaign(1); return n.LeaderID(1) == 1 })
+		cv, err := n.ConfVer(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.createReplica(createOp(1, cv, 0, 100)); err != nil {
+			t.Fatalf("a repeated CREATE_REPLICA at %d over the member it made: %v", cv, err)
+		}
+	})
 }
