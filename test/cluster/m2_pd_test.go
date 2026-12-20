@@ -2,6 +2,7 @@ package clustertest
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -141,6 +142,11 @@ func TestDirectorySurvivesPDFailover(t *testing.T) {
 // GATE (d): PD notices an under-replicated partition and says what to do
 // about it. This is the difference between a metadata store and a control
 // plane.
+//
+// What it says is the add sequence every replica takes: an empty
+// placeholder on the target, a learner, and a vote once the learner is
+// filled and has caught up with the log. The heartbeats here are the
+// stores' reports of each step done.
 func TestPDSchedulesRepairForUnderReplication(t *testing.T) {
 	c := StartPD(t, 1)
 	ctx, cancel := pdCtx(t)
@@ -157,30 +163,75 @@ func TestPDSchedulesRepairForUnderReplication(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var ops []*rpc.Operator
-	Eventually(t, "PD to schedule a repair", func() bool {
-		for _, id := range []uint64{1, 2, 3, 4} {
-			got, err := c.Client().Heartbeat(ctx, &rpc.StoreHeartbeatRequest{
-				Store: &rpc.StorePb{Id: id, Addr: "s"},
-			})
-			if err != nil {
-				return false
+	// reports is what each store says it holds of partition 1.
+	reports := map[uint64]*rpc.PartitionMetaPb{}
+	beat := func(id uint64) []*rpc.Operator {
+		req := &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: id, Addr: fmt.Sprintf("s%d", id)}}
+		if r, ok := reports[id]; ok {
+			req.Partitions = []*rpc.PartitionMetaPb{r}
+		}
+		got, err := c.Client().Heartbeat(ctx, req)
+		if err != nil {
+			return nil
+		}
+		return got
+	}
+	// next heartbeats every store until PD hands one an operator.
+	next := func(what string) *rpc.Operator {
+		t.Helper()
+		var op *rpc.Operator
+		Eventually(t, what, func() bool {
+			for _, id := range []uint64{1, 2, 3, 4} {
+				if got := beat(id); len(got) > 0 {
+					op = got[0]
+					return true
+				}
 			}
-			if len(got) > 0 {
-				ops = got
-				return true
+			return false
+		})
+		return op
+	}
+
+	create := next("PD to schedule a repair")
+	if create.GetKind() != rpc.Operator_CREATE_REPLICA {
+		t.Fatalf("PD scheduled %v, want CREATE_REPLICA: every add starts with a placeholder", create.GetKind())
+	}
+	tgt := create.GetTarget()
+	if tgt != 3 && tgt != 4 {
+		t.Fatalf("target %d already holds a replica", tgt)
+	}
+	if create.GetConfVer() == 0 {
+		t.Error("the operator carries no epoch, so a store cannot detect it as stale")
+	}
+	cv := create.GetConfVer()
+
+	// The target made its placeholder; store 1 leads.
+	reports[tgt] = &rpc.PartitionMetaPb{Id: 1, Placeholder: true}
+	reports[1] = &rpc.PartitionMetaPb{Id: 1, Voters: []uint64{1, 2}, Leader: 1, ConfVer: cv}
+	learner := next("PD to make the placeholder a learner")
+	if learner.GetKind() != rpc.Operator_ADD_LEARNER || learner.GetTarget() != tgt || learner.GetConfVer() != cv {
+		t.Fatalf("after the placeholder PD scheduled %v, want ADD_LEARNER of %d at %d", learner, tgt, cv)
+	}
+
+	// The learner is added, and a copy fills it -- but it is far behind
+	// the leader's log, so it gets no vote yet.
+	reports[1] = &rpc.PartitionMetaPb{
+		Id: 1, Voters: []uint64{1, 2}, Learners: []uint64{tgt}, Leader: 1, ConfVer: cv + 1,
+		Commit: 10_000, LearnerMatch: map[uint64]uint64{tgt: 100},
+	}
+	reports[tgt] = &rpc.PartitionMetaPb{Id: 1, Voters: []uint64{1, 2}, Learners: []uint64{tgt}, Leader: 1, ConfVer: cv + 1}
+	for range 3 {
+		for _, id := range []uint64{1, 2, 3, 4} {
+			if got := beat(id); len(got) > 0 {
+				t.Fatalf("PD scheduled %v for a learner 9900 entries behind, want nothing yet", got)
 			}
 		}
-		return false
-	})
+	}
 
-	if ops[0].GetKind() != rpc.Operator_ADD_REPLICA {
-		t.Fatalf("PD scheduled %v, want ADD_REPLICA", ops[0].GetKind())
-	}
-	if tgt := ops[0].GetTarget(); tgt != 3 && tgt != 4 {
-		t.Errorf("target %d already holds a replica", tgt)
-	}
-	if ops[0].GetConfVer() == 0 {
-		t.Error("the operator carries no epoch, so a store cannot detect it as stale")
+	// It catches up: now it is promoted.
+	reports[1].LearnerMatch = map[uint64]uint64{tgt: 10_000}
+	vote := next("PD to promote the caught-up learner")
+	if vote.GetKind() != rpc.Operator_ADD_REPLICA || vote.GetTarget() != tgt || vote.GetConfVer() != cv+1 {
+		t.Fatalf("after catching up PD scheduled %v, want ADD_REPLICA of %d at %d", vote, tgt, cv+1)
 	}
 }
