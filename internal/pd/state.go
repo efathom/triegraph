@@ -68,7 +68,9 @@ func (s *State) Apply(index uint64, data []byte) error {
 
 	switch c := cmd.GetCmd().(type) {
 	case *rpc.PdCommand_PutStore:
-		s.putStoreLocked(c.PutStore)
+		if err := s.putStoreLocked(c.PutStore); err != nil {
+			return raftx.Reject(err)
+		}
 	case *rpc.PdCommand_PutPartition:
 		s.putPartitionLocked(c.PutPartition)
 	case *rpc.PdCommand_SetWatermark:
@@ -91,7 +93,14 @@ func (s *State) Apply(index uint64, data []byte) error {
 			return raftx.Reject(err)
 		}
 	case *rpc.PdCommand_RemoveStore:
-		delete(s.dir.Stores, c.RemoveStore)
+		// Retired, not forgotten: a forgotten id would be taken again by
+		// the next heartbeat that named it. Idempotent.
+		st, ok := s.dir.Stores[c.RemoveStore]
+		if !ok {
+			st = &Store{ID: c.RemoveStore}
+			s.dir.Stores[st.ID] = st
+		}
+		st.Explicit = StoreTombstone
 	case *rpc.PdCommand_RegisterName:
 		r := c.RegisterName
 		if err := validRegistration(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
@@ -111,8 +120,30 @@ func (s *State) Apply(index uint64, data []byte) error {
 	return nil
 }
 
-func (s *State) putStoreLocked(p *rpc.StorePb) {
-	s.dir.Stores[p.GetId()] = pbToStore(p)
+// putStoreLocked writes a store's record, refusing one admitStore does.
+//
+// The check runs here, on the replicated state, and not only in the
+// heartbeat handler: two heartbeats with different incarnations can both
+// pass a handler's check of a directory that has neither yet, and only
+// the apply orders them. A put carrying no incarnation or no explicit
+// state keeps the recorded one: a bootstrap's seed, or a store from
+// before incarnations, does not erase PD's record of the token, and a
+// heartbeat does not undo an operator's drain.
+func (s *State) putStoreLocked(p *rpc.StorePb) error {
+	next := pbToStore(p)
+	if cur, ok := s.dir.Stores[next.ID]; ok {
+		if err := admitStore(cur, next.ID, next.Incarnation, false); err != nil {
+			return err
+		}
+		if next.Incarnation == 0 {
+			next.Incarnation = cur.Incarnation
+		}
+		if next.Explicit == 0 {
+			next.Explicit = cur.Explicit
+		}
+	}
+	s.dir.Stores[next.ID] = next
+	return nil
 }
 
 // putPartitionLocked writes a partition's placement.
@@ -294,6 +325,7 @@ func storeToPb(s *Store) *rpc.StorePb {
 		LastHeartbeatMs: s.LastHeartbeat.UnixMilli(),
 		ExplicitState:   int32(s.Explicit),
 		PartitionBytes:  s.PartitionBytes,
+		Incarnation:     s.Incarnation,
 	}
 }
 
@@ -306,6 +338,7 @@ func pbToStore(p *rpc.StorePb) *Store {
 		LastHeartbeat:  time.UnixMilli(p.GetLastHeartbeatMs()),
 		Explicit:       StoreState(p.GetExplicitState()),
 		PartitionBytes: p.GetPartitionBytes(),
+		Incarnation:    p.GetIncarnation(),
 	}
 }
 

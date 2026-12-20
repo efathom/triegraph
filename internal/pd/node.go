@@ -42,6 +42,9 @@ type Config struct {
 	// Sizing is the split/merge policy. Zero values take the spec's
 	// thresholds with both policies on.
 	Sizing SizingConfig
+	// StoreRetireAfter is how long a store stays down before PD retires
+	// its id for good. 0 takes 30 minutes; see SchedulerConfig.
+	StoreRetireAfter time.Duration
 	// Clock is PD's clock, injectable for tests.
 	Clock Clock
 	// Listener, when set, is used instead of dialling Addr — the node
@@ -130,6 +133,7 @@ func Open(cfg Config) (*Node, error) {
 		Replicas:  cfg.Sizing.Replicas,
 		SplitSize: cfg.Sizing.SplitSize, MergeSize: cfg.Sizing.MergeSize,
 		NoSplit: cfg.Sizing.NoSplit, NoMerge: cfg.Sizing.NoMerge,
+		StoreRetireAfter: cfg.StoreRetireAfter,
 	})
 
 	var err error

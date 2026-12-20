@@ -14,7 +14,8 @@ func TestLoadConfigRoundTrips(t *testing.T) {
 	  "peers": {"1":"127.0.0.1:8001","2":"127.0.0.1:8002","3":"127.0.0.1:8003"},
 	  "raft_dir": "/var/lib/triegraph/pd",
 	  "tick_ms": 100,
-	  "save_interval": "3s"
+	  "save_interval": "3s",
+	  "store_retire_after": "45m"
 	}`
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -28,6 +29,9 @@ func TestLoadConfigRoundTrips(t *testing.T) {
 	}
 	if cfg.SaveInterval.String() != "3s" {
 		t.Errorf("SaveInterval = %v, want 3s", cfg.SaveInterval)
+	}
+	if cfg.StoreRetireAfter.String() != "45m0s" {
+		t.Errorf("StoreRetireAfter = %v, want 45m", cfg.StoreRetireAfter)
 	}
 }
 

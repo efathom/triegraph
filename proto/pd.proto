@@ -89,6 +89,12 @@ message StorePb {
   int64 last_heartbeat_ms = 9;
   // explicit_state is set by an operator draining a store; 0 means unset.
   int32 explicit_state = 10;
+  // incarnation is the random token a store wrote into its data directory
+  // when the directory was created. PD records the first one it sees for
+  // an id and refuses a heartbeat that carries another: an empty data
+  // directory under an id that held replicas would lose the votes raft
+  // recorded under it. 0 means a store from before the token existed.
+  fixed64 incarnation = 12;
 }
 
 message PartitionMetaPb {

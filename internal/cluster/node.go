@@ -39,6 +39,11 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+
+	// incarnation is the token this data directory was created with; see
+	// loadIdentity. Every heartbeat carries it.
+	incarnation uint64
+
 	// snaps holds the partition copies this node builds and receives, in
 	// snapDir.
 	snaps   *snapfile.Dir
@@ -216,6 +221,12 @@ func Open(cfg Config) (*Node, error) {
 	}
 	if n.data, err = kv.Open(dataOpts); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
+	}
+	// Before anything else reads the directory: one created for another
+	// store is refused whole. And before the counter below is seeded, so
+	// it starts above the identity's version on a managed store.
+	if n.incarnation, err = n.loadIdentity(); err != nil {
+		return fail(err)
 	}
 	// Seed the fallback timestamp counter above whatever the store already
 	// holds. See the localTS field comment: starting from zero over

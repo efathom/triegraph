@@ -49,6 +49,10 @@ type SchedulerConfig struct {
 	NoSplit  bool
 	NoMerge  bool
 	Timeouts Timeouts
+	// StoreRetireAfter is how long a store stays StoreDown before PD
+	// retires it as StoreTombstone, for good: its id is never accepted
+	// again. 0 takes 30 minutes.
+	StoreRetireAfter time.Duration
 }
 
 func (c SchedulerConfig) withDefaults() SchedulerConfig {
@@ -69,6 +73,9 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	}
 	if c.MergeSize == 0 {
 		c.MergeSize = 4 << 30 // spec §13 partition.merge_size
+	}
+	if c.StoreRetireAfter == 0 {
+		c.StoreRetireAfter = 30 * time.Minute
 	}
 	return c
 }
@@ -92,6 +99,10 @@ type Scheduler struct {
 	requested []request
 	// term is the leadership inflight belongs to. See Lead.
 	term uint64
+	// retireTerm is the leadership RetireDue last ran in, and retireSince
+	// when it first ran in it. See RetireDue.
+	retireTerm  uint64
+	retireSince time.Time
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -581,7 +592,18 @@ func (s *Scheduler) planLeaderBalanceLocked(d *Directory, now time.Time, budget 
 			counts[p.Leader]++
 		}
 	}
-	mean := float64(len(d.Partitions)) / float64(len(d.Stores))
+	// A retired store stays in the directory, so its id is refused for
+	// good; it holds no share of the leaders.
+	stores := 0
+	for _, st := range d.Stores {
+		if st.Explicit != StoreTombstone {
+			stores++
+		}
+	}
+	if stores == 0 {
+		return nil
+	}
+	mean := float64(len(d.Partitions)) / float64(stores)
 	limit := mean * (1 + s.cfg.LeaderImbalance)
 
 	for _, pid := range sortedPartitions(d) {
@@ -628,5 +650,44 @@ func sortedStores(d *Directory) []uint64 {
 		out = append(out, id)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// RetireDue lists, in id order, the stores that have been StoreDown for
+// longer than StoreRetireAfter, for a leader in term. PD's leader retires
+// each through the RemoveStore command (see Server.StoreHeartbeat), after
+// which its id is refused for good and nothing places a replica on it.
+//
+// A store an operator is draining (Explicit Offline) is never Down, so
+// never retired from under the drain; one already retired is not listed
+// again.
+//
+// Silence is counted from no earlier than this leadership's first call.
+// A heartbeat's age in the directory says nothing about a store while
+// no PD was leading to hear it: after a PD outage longer than the
+// timeout, every store would look dead to the first heartbeat in, and
+// retirement cannot be undone.
+func (s *Scheduler) RetireDue(d *Directory, now time.Time, term uint64) []uint64 {
+	s.mu.Lock()
+	if s.retireTerm != term {
+		s.retireTerm, s.retireSince = term, now
+	}
+	since := s.retireSince
+	s.mu.Unlock()
+	var out []uint64
+	for _, id := range sortedStores(d) {
+		st := d.Stores[id]
+		if st.StateAt(now, s.cfg.Timeouts) != StoreDown {
+			continue
+		}
+		heard := st.LastHeartbeat
+		if since.After(heard) {
+			heard = since
+		}
+		if now.Sub(heard) < s.cfg.Timeouts.Down+s.cfg.StoreRetireAfter {
+			continue
+		}
+		out = append(out, id)
+	}
 	return out
 }

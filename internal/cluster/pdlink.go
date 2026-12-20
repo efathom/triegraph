@@ -128,6 +128,7 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			Id:             n.cfg.NodeID,
 			Addr:           n.cfg.Addr,
 			PartitionCount: int32(len(pids)),
+			Incarnation:    n.incarnation,
 		},
 	}
 	req.PartitionBytes = map[uint32]uint64{}

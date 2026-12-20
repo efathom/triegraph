@@ -92,6 +92,45 @@ type Store struct {
 	// over anything the heartbeats say — an operator draining a machine must
 	// not have it un-drained by the machine itself.
 	Explicit StoreState
+
+	// Incarnation is the token the store wrote into its data directory
+	// when the directory was created; 0 until PD has seen one. PD keeps
+	// the first it sees and refuses any other (see admitStore): a store
+	// whose directory was wiped must join under a new id.
+	Incarnation uint64
+}
+
+// ErrStoreRefused means PD will not take a store's word under the id it
+// gave: the id was retired, or its data directory is not the one PD knows.
+var ErrStoreRefused = errors.New("pd: store refused")
+
+// storeRefused is an ErrStoreRefused with the reason, which is the whole
+// message: the operator reads it in the store's log.
+type storeRefused struct{ msg string }
+
+func (e *storeRefused) Error() string        { return e.msg }
+func (e *storeRefused) Is(target error) bool { return target == ErrStoreRefused }
+
+// admitStore says whether a store reporting incarnation may speak as cur,
+// PD's record of its id (nil when PD has none).
+//
+// A retired id never comes back. An incarnation other than the recorded
+// one is a data directory created since, which has lost the votes and
+// commit state raft recorded under this id. A store sending 0 predates
+// incarnations: PD takes the first non-zero one it sees, and once it has
+// one, 0 is refused too when zeroIsMissing -- a heartbeat's 0 is a store
+// that lost its token, a bootstrap's is a seed that never had one.
+func admitStore(cur *Store, id, incarnation uint64, zeroIsMissing bool) error {
+	if cur == nil {
+		return nil
+	}
+	if cur.Explicit == StoreTombstone {
+		return &storeRefused{fmt.Sprintf("pd: store %d is retired; its id is never reused, give it a new id", id)}
+	}
+	if cur.Incarnation == 0 || incarnation == cur.Incarnation || (incarnation == 0 && !zeroIsMissing) {
+		return nil
+	}
+	return &storeRefused{fmt.Sprintf("pd: store %d was re-created with an empty data directory; give it a new id", id)}
 }
 
 // StateAt derives the store's lifecycle position at a moment in time.

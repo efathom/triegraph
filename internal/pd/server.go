@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -177,6 +178,14 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if sp.GetId() == 0 {
 		return nil, status.Error(codes.InvalidArgument, "pd: store id 0 is not valid")
 	}
+	// A retired id, or a data directory other than the one PD knows under
+	// this id, is refused before anything it says is taken. The apply
+	// checks again (putStoreLocked), against the replicated state; this
+	// check is also the one that refuses a store that sends no
+	// incarnation once PD holds one.
+	if err := admitStore(s.n.State().Directory().Stores[sp.GetId()], sp.GetId(), sp.GetIncarnation(), true); err != nil {
+		return nil, toStatus(err)
+	}
 	// PD stamps the heartbeat with ITS clock. A store's own clock is not
 	// evidence about that store's liveness.
 	st := pbToStore(sp)
@@ -331,6 +340,20 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		}
 	}
 
+	// Retire the stores down for good before planning, so the plan
+	// already sees them gone. Any heartbeat does it: the dead store sends
+	// none of its own.
+	for _, id := range s.n.sched.RetireDue(s.n.State().Directory(), s.n.now(), term) {
+		b, err := EncodeRemoveStore(id)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+		log.Printf("pd: store %d has been down for longer than %v past the down timeout; retired, and its id is never reused",
+			id, s.n.sched.cfg.StoreRetireAfter)
+	}
 	ops := s.n.operatorsFor(sp.GetId(), term)
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue
@@ -410,6 +433,12 @@ func directoryToResponse(d *Directory) *rpc.GetDirectoryResponse {
 
 func toStatus(err error) error {
 	switch {
+	case errors.Is(err, ErrStoreRefused):
+		var r *storeRefused
+		if errors.As(err, &r) {
+			return status.Error(codes.FailedPrecondition, r.msg)
+		}
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, ErrNotLeader):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

@@ -1,6 +1,7 @@
 package pd
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -153,14 +154,55 @@ func TestSnapshotRoundTrips(t *testing.T) {
 	}
 }
 
+// RemoveStore retires an id rather than forgetting it: a forgotten id
+// would be accepted again by the next heartbeat that named it.
 func TestRemoveStore(t *testing.T) {
 	s := NewState()
 	b, _ := EncodePutStore(&Store{ID: 1, Addr: "a"})
 	_ = s.Apply(1, b)
 	b, _ = EncodeRemoveStore(1)
 	_ = s.Apply(2, b)
-	if _, ok := s.Directory().Stores[1]; ok {
-		t.Error("the store survived removal")
+	_ = s.Apply(3, b) // idempotent
+	if st, ok := s.Directory().Stores[1]; !ok || st.Explicit != StoreTombstone {
+		t.Fatalf("store 1 after removal = %+v, want a tombstone", st)
+	}
+	b, _ = EncodePutStore(&Store{ID: 1, Addr: "a"})
+	if err := s.Apply(4, b); err == nil || !raftx.IsRejection(err) {
+		t.Errorf("a put of a retired store = %v, want a rejection", err)
+	}
+}
+
+// A store's incarnation and retirement are replicated state: a PD that
+// restored from a snapshot refuses a wrong incarnation and a retired id
+// just as the one that took it did.
+func TestARestoredPDKeepsStoreIdentities(t *testing.T) {
+	s := NewState()
+	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xA1})
+	_ = s.Apply(1, b)
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", Incarnation: 0xB2})
+	_ = s.Apply(2, b)
+	b, _ = EncodeRemoveStore(5)
+	_ = s.Apply(3, b)
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewState()
+	if err := restored.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xC3})
+	err = restored.Apply(4, b)
+	want := "pd: store 4 was re-created with an empty data directory; give it a new id"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("a wrong incarnation after a restore = %v, want %q", err, want)
+	}
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", Incarnation: 0xB2})
+	if err := restored.Apply(5, b); err == nil {
+		t.Error("a retired store was accepted after a restore")
+	}
+	if got := restored.Directory().Stores[4].Incarnation; got != 0xA1 {
+		t.Errorf("restored incarnation = %#x, want 0xa1", got)
 	}
 }
 

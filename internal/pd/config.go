@@ -35,6 +35,9 @@ func LoadConfig(path string) (Config, error) {
 		// takes the spec's 3. A cluster bootstrapped with more voters
 		// than this is trimmed to it.
 		Replicas int `json:"replicas"`
+		// How long a store stays down before its id is retired for
+		// good, as a duration ("30m"); absent takes 30 minutes.
+		StoreRetireAfter string `json:"store_retire_after"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("pd: parse %s: %w", path, err)
@@ -56,6 +59,13 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("pd: %s: save_interval: %w", path, err)
 		}
 		cfg.SaveInterval = d
+	}
+	if raw.StoreRetireAfter != "" {
+		d, err := time.ParseDuration(raw.StoreRetireAfter)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: store_retire_after: %w", path, err)
+		}
+		cfg.StoreRetireAfter = d
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("pd: %s: %w", path, err)

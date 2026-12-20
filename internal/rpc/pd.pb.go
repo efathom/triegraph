@@ -552,6 +552,12 @@ type StorePb struct {
 	LastHeartbeatMs int64 `protobuf:"varint,9,opt,name=last_heartbeat_ms,json=lastHeartbeatMs,proto3" json:"last_heartbeat_ms,omitempty"`
 	// explicit_state is set by an operator draining a store; 0 means unset.
 	ExplicitState int32 `protobuf:"varint,10,opt,name=explicit_state,json=explicitState,proto3" json:"explicit_state,omitempty"`
+	// incarnation is the random token a store wrote into its data directory
+	// when the directory was created. PD records the first one it sees for
+	// an id and refuses a heartbeat that carries another: an empty data
+	// directory under an id that held replicas would lose the votes raft
+	// recorded under it. 0 means a store from before the token existed.
+	Incarnation   uint64 `protobuf:"fixed64,12,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -659,6 +665,13 @@ func (x *StorePb) GetLastHeartbeatMs() int64 {
 func (x *StorePb) GetExplicitState() int32 {
 	if x != nil {
 		return x.ExplicitState
+	}
+	return 0
+}
+
+func (x *StorePb) GetIncarnation() uint64 {
+	if x != nil {
+		return x.Incarnation
 	}
 	return 0
 }
@@ -1718,7 +1731,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\n" +
 	"ApplyMerge\x12\x19\n" +
 	"\binto_pid\x18\x01 \x01(\rR\aintoPid\x12\x19\n" +
-	"\bfrom_pid\x18\x02 \x01(\rR\afromPid\"\xc0\x04\n" +
+	"\bfrom_pid\x18\x02 \x01(\rR\afromPid\"\xe2\x04\n" +
 	"\aStorePb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x12<\n" +
@@ -1731,7 +1744,8 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x0fpartition_bytes\x18\v \x03(\v2,.triegraph.pd.v1.StorePb.PartitionBytesEntryR\x0epartitionBytes\x12*\n" +
 	"\x11last_heartbeat_ms\x18\t \x01(\x03R\x0flastHeartbeatMs\x12%\n" +
 	"\x0eexplicit_state\x18\n" +
-	" \x01(\x05R\rexplicitState\x1a9\n" +
+	" \x01(\x05R\rexplicitState\x12 \n" +
+	"\vincarnation\x18\f \x01(\x06R\vincarnation\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +

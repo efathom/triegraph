@@ -105,6 +105,12 @@ const (
 	// Written once, with those records; a node whose seed held none is
 	// upgraded all the same.
 	TagReplicasSeeded Tag = 0x16
+
+	// TagStoreIdentity is, under the meta partition, the store id and
+	// random incarnation this data directory was created for. Written
+	// once, on the directory's first open; PD refuses a heartbeat whose
+	// incarnation is not the one it recorded for the id.
+	TagStoreIdentity Tag = 0x17
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -360,6 +366,14 @@ func ReplicaStateKey(pid uint32) []byte {
 func ReplicasSeededKey() []byte {
 	k := make([]byte, HdrLen)
 	putHdr(k, MetaPID, TagReplicasSeeded)
+	return k
+}
+
+// StoreIdentityKey holds this data directory's store identity. See
+// TagStoreIdentity.
+func StoreIdentityKey() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagStoreIdentity)
 	return k
 }
 

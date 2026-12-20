@@ -2,6 +2,7 @@ package pd
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -101,4 +102,144 @@ func TestGetDirectoryReturnsWhatWasBootstrapped(t *testing.T) {
 func pdTestCtx(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
 	return context.WithTimeout(context.Background(), 10*time.Second)
+}
+
+// heartbeatAs sends one bare heartbeat from store id with incarnation inc.
+func heartbeatAs(ctx context.Context, srv *Server, id, inc uint64) error {
+	_, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{
+		Store: &rpc.StorePb{Id: id, Addr: "s", Incarnation: inc},
+	})
+	return err
+}
+
+// A store whose data directory was wiped comes back with a new incarnation
+// under its old id. Its empty raftdb has lost the votes raft recorded under
+// that id, so PD must refuse it, and keep refusing a store that sends none.
+func TestAWipedStoreUnderItsOldIDIsRefused(t *testing.T) {
+	srv := NewServer(singlePD(t))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+
+	const a, b = 0xA1, 0xB2
+	if err := heartbeatAs(ctx, srv, 4, a); err != nil {
+		t.Fatal(err)
+	}
+	want := "pd: store 4 was re-created with an empty data directory; give it a new id"
+	for _, inc := range []uint64{b, 0} {
+		err := heartbeatAs(ctx, srv, 4, inc)
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), want) {
+			t.Errorf("a heartbeat from store 4 with incarnation %#x = %v, want FailedPrecondition %q", inc, err, want)
+		}
+	}
+	if err := heartbeatAs(ctx, srv, 4, a); err != nil {
+		t.Errorf("the store's own incarnation was refused: %v", err)
+	}
+	if got := srv.n.State().Directory().Stores[4].Incarnation; got != a {
+		t.Errorf("PD holds incarnation %#x for store 4, want %#x", got, a)
+	}
+}
+
+// A store registered before incarnations existed sends 0; PD takes the
+// first non-zero one it sees after that, and only then refuses others.
+func TestAStoreFromBeforeIncarnationsAdoptsItsFirst(t *testing.T) {
+	srv := NewServer(singlePD(t))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	for _, inc := range []uint64{0, 0, 7} {
+		if err := heartbeatAs(ctx, srv, 4, inc); err != nil {
+			t.Fatalf("heartbeat with incarnation %d: %v", inc, err)
+		}
+	}
+	if err := heartbeatAs(ctx, srv, 4, 8); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("a second incarnation after the first = %v, want FailedPrecondition", err)
+	}
+}
+
+// A store down for longer than StoreRetireAfter is retired, and its id is
+// refused from then on.
+func TestADeadStoreIsRetired(t *testing.T) {
+	clock := &fixedClock{}
+	clock.ms.Store(net3Epoch)
+	n := singlePDWith(t, func(c *Config) {
+		c.Clock = clock
+		c.Timeouts = Timeouts{Disconnect: 500 * time.Millisecond, Down: 2 * time.Second}
+		c.StoreRetireAfter = time.Second
+	})
+	srv := NewServer(n)
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+
+	for _, id := range []uint64{4, 5} {
+		if err := heartbeatAs(ctx, srv, id, 100+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := func(id uint64) StoreState {
+		return n.State().Directory().Stores[id].StateAt(n.now(), n.cfg.Timeouts)
+	}
+	// Down, but not for StoreRetireAfter yet: kept.
+	clock.ms.Add(2500)
+	if err := heartbeatAs(ctx, srv, 5, 105); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(4); got != StoreDown {
+		t.Fatalf("store 4 is %v half a second into Down, want down", got)
+	}
+	clock.ms.Add(1000)
+	if err := heartbeatAs(ctx, srv, 5, 105); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(4); got != StoreTombstone {
+		t.Fatalf("store 4 is %v after StoreRetireAfter, want tombstone", got)
+	}
+	if got := state(5); got != StoreUp {
+		t.Errorf("store 5, heartbeating, is %v", got)
+	}
+	// Idempotent: another pass leaves it as it is.
+	if err := heartbeatAs(ctx, srv, 5, 105); err != nil {
+		t.Fatal(err)
+	}
+	err := heartbeatAs(ctx, srv, 4, 104)
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("a heartbeat from retired store 4 = %v, want FailedPrecondition", err)
+	}
+	if got := state(4); got != StoreTombstone {
+		t.Errorf("store 4 is %v after its refused heartbeat, want tombstone", got)
+	}
+}
+
+// An operator's drain outranks the retirement timeout: a store being
+// drained is never retired from under it.
+func TestADrainingStoreIsNotRetired(t *testing.T) {
+	d := NewDirectory()
+	now := time.UnixMilli(net3Epoch)
+	d.Stores[4] = &Store{ID: 4, LastHeartbeat: now.Add(-24 * time.Hour), Explicit: StoreOffline}
+	d.Stores[5] = &Store{ID: 5, LastHeartbeat: now.Add(-24 * time.Hour)}
+	d.Stores[6] = &Store{ID: 6, LastHeartbeat: now.Add(-24 * time.Hour), Explicit: StoreTombstone}
+	d.Stores[7] = &Store{ID: 7, LastHeartbeat: now.Add(-31 * time.Minute)}
+	s := NewScheduler(SchedulerConfig{})
+	s.RetireDue(d, now.Add(-24*time.Hour), 1) // led for a day
+	if got := s.RetireDue(d, now, 1); !slices.Equal(got, []uint64{5}) {
+		t.Errorf("RetireDue = %v, want [5]: not the drained 4, the retired 6, or 7 down for a minute", got)
+	}
+}
+
+// A PD that has only just started leading has not heard from anyone yet:
+// every store's last heartbeat is as old as the PD outage, and none of
+// them is retired for it.
+func TestANewPDLeaderRetiresNoStoreForItsOwnAbsence(t *testing.T) {
+	d := NewDirectory()
+	now := time.UnixMilli(net3Epoch)
+	d.Stores[5] = &Store{ID: 5, LastHeartbeat: now.Add(-24 * time.Hour)}
+	s := NewScheduler(SchedulerConfig{})
+	if got := s.RetireDue(d, now, 7); len(got) != 0 {
+		t.Errorf("a leader of one moment retired %v", got)
+	}
+	later := now.Add(time.Hour)
+	if got := s.RetireDue(d, later, 7); !slices.Equal(got, []uint64{5}) {
+		t.Errorf("after an hour of leading, RetireDue = %v, want [5]", got)
+	}
+	if got := s.RetireDue(d, later, 8); len(got) != 0 {
+		t.Errorf("a new term retired %v at once", got)
+	}
 }
