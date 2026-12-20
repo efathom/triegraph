@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"errors"
 	"log"
 
 	"triegraph/internal/raftx"
@@ -54,3 +55,7 @@ func (n *Node) PDRefusal() error {
 		return nil
 	}
 }
+
+// ErrRefused refuses work, a group's start among it, once PD has refused
+// this store.
+var ErrRefused = errors.New("cluster: PD refused this store")

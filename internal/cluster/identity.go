@@ -34,24 +34,27 @@ func decodeIdentity(where string, v []byte) (storeIdentity, error) {
 // was applied. So:
 //
 //   - neither has it (a first open, or the upgrade from a release that
-//     kept none): draw one, and write it to the raft store, then the data
+//     kept none): draw one and write both (the order is below);
+//   - only the data store has it, and the raft store holds raft state:
+//     the upgrade from the release that kept it in the data store alone,
+//     or a write below cut short, so finish by writing it to the raft
 //     store;
-//   - only the data store has it, and the raft store holds raft state: the
-//     upgrade from the release that kept it in the data store alone, so
-//     finish by writing it to the raft store;
 //   - only the data store has it, and the raft store holds nothing: the
 //     raft directory was lost, so refuse;
-//   - only the raft store has it, and the raft store holds raft state: the
-//     data directory was lost, so refuse;
-//   - only the raft store has it, and the raft store holds nothing else: a
-//     first open cut short between the two writes, before any group ran,
-//     so finish by writing it to the data store;
+//   - only the raft store has it, the raft store holds nothing else and
+//     the data store holds nothing at all: a first open cut short between
+//     the two writes, before any group ran, so finish by writing it to the
+//     data store;
+//   - only the raft store has it otherwise: the data directory was lost,
+//     so refuse;
 //   - both have it, and they differ: two nodes' directories, so refuse.
 //
-// The raft store is written first on purpose. Written second, a first
-// open cut short between the writes would leave the data store's record
-// and an empty raft store, which is exactly a lost raft directory, and
-// the node could never open again.
+// The order of the two first writes is chosen so that a crash between
+// them lands in a case that finishes. A raft store holding raft state
+// (an upgrade) has the data store written first: a lone data store record
+// over raft state finishes. An empty one has the raft store written first:
+// a lone raft store record over empty stores finishes, where a lone data
+// store record over an empty raft store would be a lost raft directory.
 //
 // A record naming another store id is refused whichever store holds it:
 // that directory's state would speak for a store it never belonged to.
@@ -81,30 +84,36 @@ func (n *Node) loadIdentity() (uint64, error) {
 	if inRaft && rafts.id != self {
 		return 0, fmt.Errorf("cluster: raft directory belongs to store %d, config says %d", rafts.id, self)
 	}
-	held := false
-	if inData != inRaft {
-		if held, err = n.raft.HoldsRaftState(); err != nil {
-			return 0, fmt.Errorf("cluster: read the raft directory: %w", err)
-		}
-	}
-	switch {
-	case inData && inRaft:
+	if inData && inRaft {
 		if data != rafts {
 			return 0, fmt.Errorf("cluster: data directory and raft directory hold different identities "+
 				"(store %d incarnation %#x, store %d incarnation %#x); they are not one node's",
 				data.id, data.incarnation, rafts.id, rafts.incarnation)
 		}
 		return data.incarnation, nil
+	}
+	held, err := n.raft.HoldsRaftState()
+	if err != nil {
+		return 0, fmt.Errorf("cluster: read the raft directory: %w", err)
+	}
+	lostData := fmt.Errorf("cluster: data directory was re-created under store %d; "+
+		"give this node a new id, or restore the matching directory", self)
+	switch {
 	case inData && !held:
-		return 0, fmt.Errorf("cluster: raft directory was re-created under store %d; give this node a new id", self)
+		return 0, fmt.Errorf("cluster: raft directory was re-created under store %d; "+
+			"give this node a new id, or restore the matching directory", self)
 	case inData:
-		if err := n.raft.SetIdentity(data.encode()); err != nil {
-			return 0, fmt.Errorf("cluster: write the raft directory's store identity: %w", err)
-		}
-		return data.incarnation, nil
+		return data.incarnation, n.putRaftIdentity(data)
 	case inRaft && held:
-		return 0, fmt.Errorf("cluster: data directory was re-created under store %d; give this node a new id", self)
+		return 0, lostData
 	case inRaft:
+		empty, err := n.dataEmpty()
+		if err != nil {
+			return 0, err
+		}
+		if !empty {
+			return 0, lostData
+		}
 		return rafts.incarnation, n.putDataIdentity(rafts)
 	}
 	id := storeIdentity{id: self}
@@ -115,10 +124,42 @@ func (n *Node) loadIdentity() (uint64, error) {
 		}
 		id.incarnation = binary.BigEndian.Uint64(b[:])
 	}
-	if err := n.raft.SetIdentity(id.encode()); err != nil {
-		return 0, fmt.Errorf("cluster: write the raft directory's store identity: %w", err)
+	first, second := n.putRaftIdentity, n.putDataIdentity
+	if held {
+		first, second = second, first
 	}
-	return id.incarnation, n.putDataIdentity(id)
+	if err := first(id); err != nil {
+		return 0, err
+	}
+	if identityHook != nil {
+		if err := identityHook(); err != nil {
+			return 0, err
+		}
+	}
+	return id.incarnation, second(id)
+}
+
+// putRaftIdentity writes the raft store's identity record, synced.
+func (n *Node) putRaftIdentity(id storeIdentity) error {
+	if err := n.raft.SetIdentity(id.encode()); err != nil {
+		return fmt.Errorf("cluster: write the raft directory's store identity: %w", err)
+	}
+	return nil
+}
+
+// dataEmpty reports whether the data store holds no key at all.
+func (n *Node) dataEmpty() (bool, error) {
+	errFound := errors.New("found")
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(nil, func(_, _ []byte) error { return errFound })
+	})
+	if errors.Is(err, errFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cluster: read the data directory: %w", err)
+	}
+	return true, nil
 }
 
 // dataIdentity reads the data store's identity record.
@@ -152,3 +193,8 @@ func (n *Node) putDataIdentity(id storeIdentity) error {
 	}
 	return nil
 }
+
+// identityHook, when set, runs after the first of the two writes of a new
+// identity, and an error from it ends the open there. Test-only: it is how
+// a test stands in for a crash between the writes.
+var identityHook func() error

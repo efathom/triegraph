@@ -691,6 +691,15 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		n.mu.Unlock()
 		g.Stop()
 		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrClosing)
+	case <-n.refused:
+		// PD refused this store and stopGroups has taken, or is about to
+		// take, the groups it stops: one started now would vote on under
+		// an id PD no longer accepts. refuse closes refused before
+		// stopGroups takes n.mu, so a group added before this check is
+		// one stopGroups stops.
+		n.mu.Unlock()
+		g.Stop()
+		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrRefused)
 	default:
 	}
 	n.groups[pid] = g

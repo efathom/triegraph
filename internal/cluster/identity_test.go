@@ -11,6 +11,7 @@ import (
 
 	badger "github.com/dgraph-io/badger/v4"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/raftdb"
 )
@@ -230,6 +231,13 @@ func TestARefusalStopsTheNodeAndCloseStillReturns(t *testing.T) {
 		t.Fatal("PDRefused did not close after a refusal")
 	}
 	waitFor(t, "every group to stop", func() bool { return len(n.Partitions()) == 0 })
+	// Nor does one start after it: a split applying meanwhile, say.
+	if err := n.startGroup(2, Partition{Voters: []uint64{1}}); !errors.Is(err, ErrRefused) {
+		t.Errorf("a group started after the refusal: %v", err)
+	}
+	if got := n.Partitions(); len(got) != 0 {
+		t.Errorf("partitions after the refusal = %v", got)
+	}
 	done := make(chan error, 1)
 	go func() { done <- n.Close() }()
 	select {
@@ -240,4 +248,80 @@ func TestARefusalStopsTheNodeAndCloseStillReturns(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close hung after a refusal")
 	}
+}
+
+// cutShort makes the next first write of a store identity stop after its
+// first store's write, as a crash there would, until the test ends.
+func cutShort(t *testing.T) {
+	t.Helper()
+	identityHook = func() error { return errors.New("cluster: cut short for the test") }
+	t.Cleanup(func() { identityHook = nil })
+}
+
+// forgetDataIdentity removes the identity from a closed node's
+// (unmanaged) data store, as a data store written before identities has
+// none.
+func forgetDataIdentity(t *testing.T, dir string) {
+	t.Helper()
+	s, err := kv.Open(kv.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(x *kv.Txn) error { return x.Delete(kv.StoreIdentityKey()) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An identity's first write is two writes, one per store, and a crash
+// between them must leave a node that opens: whichever store is written
+// first is the one whose lone record the next open finishes from.
+func TestAnIdentityWriteCutShortIsFinished(t *testing.T) {
+	t.Run("on a new node", func(t *testing.T) {
+		cfg := recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}})
+		cutShort(t)
+		if n, err := Open(cfg); err == nil {
+			_ = n.Close()
+			t.Fatal("the cut-short open succeeded")
+		}
+		identityHook = nil
+		n := openFor(t, cfg)
+		inc := n.heartbeatRequest().GetStore().GetIncarnation()
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, ok := identityIn(t, cfg.RaftDir); !ok || got != inc {
+			t.Errorf("raft store identity %#x (present %v), want %#x", got, ok, inc)
+		}
+	})
+	t.Run("on an upgrade from a release with no identity", func(t *testing.T) {
+		cfg := bootedConfig(t)
+		setRaftIdentity(t, cfg.RaftDir, 0, 0)
+		forgetDataIdentity(t, cfg.DataDir)
+		cutShort(t)
+		if n, err := Open(cfg); err == nil {
+			_ = n.Close()
+			t.Fatal("the cut-short open succeeded")
+		}
+		identityHook = nil
+		n := openFor(t, cfg)
+		waitFor(t, "the upgraded node to lead", func() bool { return n.LeaderID(1) == 1 })
+	})
+	t.Run("a raft store holding only an identity, over a data store with data, is refused", func(t *testing.T) {
+		cfg := recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}})
+		s, err := kv.Open(kv.Options{Dir: cfg.DataDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Update(func(x *kv.Txn) error { return x.Set(kv.PartitionRangeKey(1), []byte("rows")) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		setRaftIdentity(t, cfg.RaftDir, 1, 0x77)
+		openRefused(t, cfg, "cluster: data directory was re-created under store 1")
+	})
 }
