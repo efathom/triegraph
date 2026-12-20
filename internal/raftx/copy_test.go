@@ -983,10 +983,13 @@ func TestAFollowerThatRecoversAfterBackoffCatchesUp(t *testing.T) {
 // offered as before.
 func TestAnUnusedReadyCopyIsForgottenBeforeItsFileIsSwept(t *testing.T) {
 	g := startStored(t, NewMemStorage(), 0, &installs{})
+	// Built under the group's configuration: loop goroutine only.
 	ready := func(used time.Time) *readyCopy {
 		return &readyCopy{used: used, sent: true, snap: &raftpb.Snapshot{
-			Data:     snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
-			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1)},
+			Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cloneConfState(g.copies.cs),
+			},
 		}}
 	}
 	check := func(used time.Time, offered bool) {
@@ -1465,4 +1468,31 @@ func TestRemovingAnEmptyLearnerReleasesItsCopyPinAtOnce(t *testing.T) {
 		t.Logf("released %v after the removal", time.Since(removed).Round(time.Millisecond))
 		return false
 	})
+}
+
+// A ready copy built under another configuration is not offered: a
+// follower added since is not in its ConfState, and raft ignores a
+// snapshot that leaves out its recipient, however often it is resent.
+func TestAReadyCopyFromAnotherConfigurationIsNotOffered(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	if err := g.do(func(*raft.RawNode) error {
+		old := cloneConfState(g.copies.cs)
+		old.Learners = nil
+		g.copies.cs.Learners = append(g.copies.cs.Learners, 9)
+		g.copies.ready = &readyCopy{used: time.Now(), sent: true, snap: &raftpb.Snapshot{
+			Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: old,
+			},
+		}}
+		if snap, err := g.copySnapshot(); err == nil || snap != nil {
+			t.Errorf("a copy that leaves out learner 9 was offered (%v)", err)
+		}
+		if g.copies.ready != nil {
+			t.Error("the copy from the old configuration was kept")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

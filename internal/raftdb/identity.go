@@ -52,3 +52,20 @@ func (d *DB) HoldsRaftState() (bool, error) {
 	})
 	return held, err
 }
+
+// HoldsGroup reports whether the store holds any key of group: its log,
+// its HardState, or any record of it.
+func (d *DB) HoldsGroup(group uint64) (bool, error) {
+	held := false
+	err := d.db.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = GroupPrefix(group)
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		it.Rewind()
+		held = it.Valid()
+		return nil
+	})
+	return held, err
+}

@@ -80,6 +80,11 @@ type Node struct {
 	// has filled: they never vote and never campaign. Set as the group
 	// starts, cleared once the install's record is synced. Guarded by mu.
 	unfilled map[uint32]bool
+	// removedPending holds, by partition, the conf_ver of a removal its
+	// group applied before startGroup had made it one of groups -- on a
+	// replay as it starts -- for startGroup to drop it once it has.
+	// Guarded by mu.
+	removedPending map[uint32]uint64
 	// placeMu serialises creating and dropping placeholders, and the
 	// install that fills one. dropping holds the placeholders being
 	// dropped, whose fill is refused. Guarded by placeMu.
@@ -91,6 +96,10 @@ type Node struct {
 	// installDecidedHook, when set (tests only), runs in completeInstall
 	// between deciding the install's completing write and making it.
 	installDecidedHook func(pid uint32)
+	// removalTombstonedHook, when set (tests only), runs in dropRemoved
+	// once the tombstone is synced and before the rows and log are
+	// dropped; an error it returns stops the drop there, as a crash would.
+	removalTombstonedHook func(pid uint32) error
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.
@@ -205,6 +214,8 @@ func Open(cfg Config) (*Node, error) {
 		pdStrikes: map[uint32]int{},
 		unfilled:  map[uint32]bool{},
 		dropping:  map[uint32]bool{},
+
+		removedPending: map[uint32]uint64{},
 		newest:    map[uint32]uint64{},
 		locks:     newLockIndex(),
 		published: map[uint32]uint64{},
@@ -359,6 +370,9 @@ func (n *Node) startFromRecords(torn []uint32) error {
 	// As below, and before anything starts: a leftover donor is
 	// tombstoned here, so it is not started.
 	if err := n.dropLeftoverDonors(); err != nil {
+		return err
+	}
+	if err := n.dropLeftoverRemoved(); err != nil {
 		return err
 	}
 	return n.startRecorded(discovered)
@@ -635,6 +649,13 @@ func (n *Node) RemovedFrom(pid uint32) bool {
 	return !isMember(cs, n.cfg.NodeID)
 }
 
+// emptyConf reports whether cs names no one: a learner not yet added, or
+// a placeholder no copy has filled.
+func emptyConf(cs *raftpb.ConfState) bool {
+	return len(cs.GetVoters()) == 0 && len(cs.GetVotersOutgoing()) == 0 &&
+		len(cs.GetLearners()) == 0 && len(cs.GetLearnersNext()) == 0
+}
+
 // isMember reports whether id is in cs in any role, joint halves included.
 func isMember(cs *raftpb.ConfState, id uint64) bool {
 	return contains(cs.GetVoters(), id) || contains(cs.GetVotersOutgoing(), id) ||
@@ -697,14 +718,27 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		InstallLegacy: func(i uint64, b []byte) error { return n.installLegacy(pid, i, b) },
 		CheckSnapshot: func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
-		// gets no more entries, so what it keeps for subscribers -- its
-		// delta ring -- is dead weight. The group itself stays: it holds
-		// the log and applied state a later re-add resumes from.
+		// gets no more entries. On a node that keeps replica records it
+		// is dropped: stopped, tombstoned at the removal's conf_ver, and
+		// its rows and log deleted (dropRemoved). A later re-add goes
+		// through a placeholder and a full copy, never this log. A node
+		// with no records has nothing to keep the partition down across a
+		// restart -- its config would bootstrap it again -- so it keeps
+		// the group and drops only what it holds for subscribers, its
+		// delta ring.
 		OnConfChange: func(cs *raftpb.ConfState) {
-			if !isMember(cs, n.cfg.NodeID) {
+			switch {
+			case isMember(cs, n.cfg.NodeID):
+				if n.pdSaysRemoved(pid) {
+					n.withdrawRemoval(pid) // re-added: see checkRemovals
+				}
+			case n.cfg.keepsRecords() && !emptyConf(cs):
+				// The group's count, persisted before this runs: the
+				// removal's conf_ver.
+				confVer, _ := st.ConfVer()
+				n.dropRemovedLater(pid, confVer)
+			default:
 				n.notifyDropped(pid)
-			} else if n.pdSaysRemoved(pid) {
-				n.withdrawRemoval(pid) // re-added: see checkRemovals
 			}
 		},
 	})
@@ -744,7 +778,12 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()
 	}
+	removedAt, removed := n.removedPending[pid]
+	delete(n.removedPending, pid)
 	n.mu.Unlock()
+	if removed {
+		n.dropRemovedLater(pid, removedAt)
+	}
 	return nil
 }
 

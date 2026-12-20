@@ -180,7 +180,8 @@ func newCopies() copies {
 }
 
 // copySnapshot is sendable.Snapshot for a group that builds copies: the
-// newest built copy, if the log still reaches back to it; otherwise none
+// newest built copy, if the log still reaches back to it and it was built
+// under the current configuration; otherwise none
 // yet, and a build is asked for. raft asks again on the follower's next
 // heartbeat response. Loop goroutine (raft calls it while stepping).
 func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
@@ -191,6 +192,13 @@ func (g *Group) copySnapshot() (*raftpb.Snapshot, error) {
 		// idle partition the log would reach back to it for ever, and
 		// every send of it fail. Forgotten well before then, it is built
 		// afresh when next needed.
+		c.ready = nil
+	}
+	if r := c.ready; r != nil && !proto.Equal(r.snap.GetMetadata().GetConfState(), c.cs) {
+		// Built under another configuration. A follower added since is
+		// not in its ConfState, and raft ignores a snapshot that leaves
+		// out its recipient -- every resend of it, for ever. Built afresh
+		// under the current one.
 		c.ready = nil
 	}
 	if r := c.ready; r != nil {

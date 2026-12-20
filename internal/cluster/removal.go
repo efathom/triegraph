@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"slices"
 
+	"triegraph/internal/kv"
 	"triegraph/internal/pd"
 	"triegraph/internal/raftx"
 )
@@ -22,25 +24,56 @@ const removalStrikes = 2
 //
 // checkRemovals closes that gap through PD. Only partitions whose local
 // group has no leader (or has stopped) are checked -- a member hears from its leader, a
-// removed node never does -- so a healthy node costs PD nothing. A
-// partition PD's directory places elsewhere (a leader that is not this
-// node, and a membership without it) on removalStrikes consecutive checks
-// is treated as removed: RemovedFrom reports it and the drop listeners
-// fire. The verdict is withdrawn if the group hears a leader again or PD
-// lists this node again; its ring is then reset, so a subscriber resyncs
-// rather than miss what it lost while dropped.
+// removed node never does -- so a healthy node costs PD nothing.
+//
+// On a node that keeps replica records, PD's directory showing the
+// partition at a conf_ver above the group's own, with this node in neither
+// its voters nor its learners, is proof of the removal: conf_ver only
+// rises, and PD takes it from committed conf changes. The replica is then
+// dropped (dropRemoved). Nothing weaker drops it -- the same or a lower
+// conf_ver (a PD behind the group), a partition PD does not know, PD not
+// answering, or a group whose own count is provisional and so may be
+// short. A placeholder PD's membership leaves out, at a conf_ver past the
+// one it was ordered at, is an add that was abandoned, and is dropped as
+// one (dropPlaceholder). A group that applied its own removal but whose
+// drop did not finish is dropped again here.
+//
+// Short of that proof the replica stays, and the older, softer verdict
+// applies: a partition PD's directory places elsewhere (a leader that is
+// not this node, and a membership without it) on removalStrikes
+// consecutive checks is treated as removed -- RemovedFrom reports it and
+// the drop listeners fire -- but keeps its group, rows and log. The
+// verdict is withdrawn if the group hears a leader again or PD lists this
+// node again; its ring is then reset, so a subscriber resyncs rather than
+// miss what it lost while dropped.
 func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 	type cand struct {
 		pid     uint32
+		g       *raftx.Group
 		leader  uint64
 		verdict bool
 		strikes int
 	}
-	var cands []cand
+	var (
+		cands        []cand
+		placeholders []uint32
+	)
+	records := n.cfg.keepsRecords()
 	for _, pid := range n.Partitions() {
 		g, err := n.group(pid)
-		if err != nil || !isMember(g.ConfState(), n.cfg.NodeID) {
-			continue // not running, or the removal applied here already
+		if err != nil {
+			continue // not running
+		}
+		cs := g.ConfState()
+		switch {
+		case records && n.isUnfilled(pid):
+			placeholders = append(placeholders, pid)
+			continue
+		case !isMember(cs, n.cfg.NodeID):
+			if records && !emptyConf(cs) {
+				n.dropRemovedNow(pid, g.ConfVer(), "it applied its removal")
+			}
+			continue // the removal applied here already
 		}
 		n.mu.RLock()
 		verdict, strikes := n.pdRemoved[pid], n.pdStrikes[pid]
@@ -49,9 +82,9 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 		if lead != 0 && !verdict && strikes == 0 {
 			continue
 		}
-		cands = append(cands, cand{pid, lead, verdict, strikes})
+		cands = append(cands, cand{pid, g, lead, verdict, strikes})
 	}
-	if len(cands) == 0 {
+	if len(cands) == 0 && len(placeholders) == 0 {
 		return
 	}
 	d, err := c.Directory(ctx)
@@ -59,10 +92,23 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 		return // next tick
 	}
 	self := n.cfg.NodeID
+	for _, pid := range placeholders {
+		n.checkPlaceholder(pid, d)
+	}
 	for _, cd := range cands {
 		p, ok := d.Partitions[cd.pid]
-		elsewhere := ok && p.Leader != 0 && p.Leader != self &&
-			!slices.Contains(p.Voters, self) && !slices.Contains(p.Learners, self)
+		listed := slices.Contains(p.Voters, self) || slices.Contains(p.Learners, self)
+		if records && ok && !listed && cd.leader == 0 && p.ConfVer > cd.g.ConfVer() {
+			if cd.g.ConfVerProvisional() {
+				log.Printf("cluster: node %d: partition %d: PD shows it at conf_ver %d without this node, "+
+					"but this replica's own conf_ver is provisional; not dropped", self, cd.pid, p.ConfVer)
+			} else {
+				n.dropRemovedNow(cd.pid, p.ConfVer, fmt.Sprintf("PD shows it at conf_ver %d (this replica is at %d) on %v",
+					p.ConfVer, cd.g.ConfVer(), p.Voters))
+				continue
+			}
+		}
+		elsewhere := ok && p.Leader != 0 && p.Leader != self && !listed
 		switch {
 		case cd.verdict && (cd.leader != 0 || !elsewhere):
 			n.withdrawRemoval(cd.pid)
@@ -85,6 +131,35 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 			delete(n.pdStrikes, cd.pid)
 			n.mu.Unlock()
 		}
+	}
+}
+
+// dropRemovedNow drops pid as removed at confVer, on proof of why, and
+// logs a failure: the next check tries again.
+func (n *Node) dropRemovedNow(pid uint32, confVer uint64, why string) {
+	log.Printf("cluster: node %d: partition %d: removed from it (%s); dropping this replica",
+		n.cfg.NodeID, pid, why)
+	if err := n.dropRemoved(pid, confVer); err != nil {
+		log.Printf("cluster: node %d: partition %d: drop after its removal: %v", n.cfg.NodeID, pid, err)
+	}
+}
+
+// checkPlaceholder drops placeholder pid if PD shows the partition at a
+// conf_ver past the one it was ordered at, without this node: the add it
+// was made for was abandoned, or went elsewhere.
+func (n *Node) checkPlaceholder(pid uint32, d *pd.Directory) {
+	p, ok := d.Partitions[pid]
+	if !ok || slices.Contains(p.Voters, n.cfg.NodeID) || slices.Contains(p.Learners, n.cfg.NodeID) {
+		return
+	}
+	r, held, err := n.replicaRecord(pid)
+	if err != nil || !held || r.State != ReplicaPlaceholder || p.ConfVer <= r.ConfVer {
+		return
+	}
+	log.Printf("cluster: node %d: partition %d: PD shows it at conf_ver %d without this node; "+
+		"dropping the placeholder ordered at %d", n.cfg.NodeID, pid, p.ConfVer, r.ConfVer)
+	if err := n.dropPlaceholder(pid); err != nil {
+		log.Printf("cluster: node %d: partition %d: drop placeholder: %v", n.cfg.NodeID, pid, err)
 	}
 }
 
@@ -123,4 +198,166 @@ func (n *Node) pdSaysRemoved(pid uint32) bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.pdRemoved[pid]
+}
+
+// dropRemoved drops this node's replica of pid, removed from the
+// partition at confVer: it stops the group, writes and syncs a tombstone
+// at confVer, then drops the partition's rows and raft log. The tombstone
+// goes before the wipe, so a crash midway leaves a tombstone over what is
+// left -- never started again, and dropped at the next Open
+// (dropLeftoverRemoved) -- not a replica that comes back.
+//
+// Its callers hold proof of the removal: the group applied a conf change
+// without this node (OnConfChange), or PD's directory shows the partition
+// at a conf_ver above the local one without it (checkRemovals). It
+// refuses a placeholder, which is dropped as one (dropPlaceholder), and a
+// replica created here after that removal.
+//
+// It takes the placeholder lock as dropPlaceholder does: dropping marks
+// pid while the group stops, so a CREATE_REPLICA or a second drop is
+// refused meanwhile, and placeMu is never held across the stop, so an
+// install on the group's loop can finish rather than deadlock it.
+func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
+	if !n.cfg.keepsRecords() {
+		return fmt.Errorf("cluster: node %d keeps no replica records, so it cannot tombstone partition %d",
+			n.cfg.NodeID, pid)
+	}
+	n.placeMu.Lock()
+	r, ok, err := n.replicaRecord(pid)
+	switch {
+	case err != nil:
+	case ok && r.State == ReplicaTombstone && r.ConfVer >= confVer:
+		n.placeMu.Unlock()
+		return nil // dropped already
+	case ok && r.State == ReplicaPlaceholder:
+		// It holds nothing, and raft takes no configuration into it that
+		// leaves it out: PD's view drops it (checkPlaceholder).
+		err = fmt.Errorf("cluster: partition %d is a placeholder here; it is dropped as one", pid)
+	case ok && r.State != ReplicaTombstone && r.ConfVer > confVer:
+		// Created here after that removal: the removal is not this
+		// replica's.
+		err = fmt.Errorf("cluster: partition %d was created here at conf_ver %d, after its removal at %d; not dropped",
+			pid, r.ConfVer, confVer)
+	case n.dropping[pid]:
+		err = fmt.Errorf("cluster: partition %d is being dropped already", pid)
+	}
+	if err != nil {
+		n.placeMu.Unlock()
+		return err
+	}
+	n.dropping[pid] = true
+	n.placeMu.Unlock()
+	defer func() {
+		n.placeMu.Lock()
+		delete(n.dropping, pid)
+		n.placeMu.Unlock()
+	}()
+
+	g, _ := n.group(pid)
+	n.stopGroup(pid)
+	// A group that went on, past confVer, to a configuration holding this
+	// node again was re-added before it stopped: it is a member, and is
+	// started again, not wiped.
+	if g != nil && g.ConfVer() > confVer && isMember(g.ConfState(), n.cfg.NodeID) {
+		if err := n.startGroup(pid, Partition{}); err != nil {
+			return fmt.Errorf("cluster: partition %d was re-added while it was dropped, and restarting it failed: %w", pid, err)
+		}
+		return fmt.Errorf("cluster: partition %d was re-added here at conf_ver %d; not dropped", pid, g.ConfVer())
+	}
+	tomb := ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}
+	n.placeMu.Lock()
+	if r, ok, err := n.replicaRecord(pid); err == nil && ok && r.State == ReplicaTombstone {
+		tomb.ConfVer = max(tomb.ConfVer, r.ConfVer)
+	}
+	err = n.putReplicaRecord(pid, tomb)
+	n.placeMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("cluster: tombstone removed partition %d: %w", pid, err)
+	}
+	if hook := n.removalTombstonedHook; hook != nil {
+		if err := hook(pid); err != nil {
+			return err
+		}
+	}
+	if err := n.dropReplicaState(pid); err != nil {
+		return fmt.Errorf("cluster: drop removed partition %d: %w", pid, err)
+	}
+	n.mu.Lock()
+	delete(n.pdRemoved, pid)
+	delete(n.pdStrikes, pid)
+	n.mu.Unlock()
+	n.notifyDropped(pid)
+	log.Printf("cluster: node %d: partition %d: removed from it at conf_ver %d; tombstoned, rows and raft log dropped",
+		n.cfg.NodeID, pid, tomb.ConfVer)
+	return nil
+}
+
+// dropRemovedLater runs dropRemoved off the group's apply loop, which
+// OnConfChange runs on and which the drop's stop waits for. Counted in
+// loops, so Close waits for it; not started once Close has begun, and the
+// next start's checkRemovals (or OnConfChange, on a replay) finds the
+// removal again.
+//
+// A group applying its removal as it starts -- a replay -- is not yet one
+// of groups, and a drop now would wipe the rows under it and leave it
+// running: the removal waits in removedPending, and startGroup drops it
+// once the group is there to stop.
+func (n *Node) dropRemovedLater(pid uint32, confVer uint64) {
+	n.mu.Lock()
+	select {
+	case <-n.gcOff:
+		n.mu.Unlock()
+		return
+	default:
+	}
+	if _, running := n.groups[pid]; !running {
+		n.removedPending[pid] = max(n.removedPending[pid], confVer)
+		n.mu.Unlock()
+		return
+	}
+	n.loops.Add(1)
+	n.mu.Unlock()
+	go func() {
+		defer n.loops.Done()
+		if err := n.dropRemoved(pid, confVer); err != nil {
+			log.Printf("cluster: node %d: partition %d: drop after its removal: %v", n.cfg.NodeID, pid, err)
+		}
+	}()
+}
+
+// dropLeftoverRemoved drops, at Open, the rows and raft log a tombstoned
+// partition left: a crash between dropRemoved's tombstone and its wipe
+// leaves them. Each is looked for first, so a clean store costs a seek
+// per tombstone.
+func (n *Node) dropLeftoverRemoved() error {
+	recs, err := n.replicaRecords()
+	if err != nil {
+		return err
+	}
+	for pid, r := range recs {
+		if r.State != ReplicaTombstone {
+			continue
+		}
+		var rows bool
+		if err := n.data.ViewAt(0, func(x *kv.Txn) error {
+			_, _, ok, err := x.FirstAndLastKeys(kv.PartitionPrefix(pid))
+			rows = ok
+			return err
+		}); err != nil {
+			return err
+		}
+		logHeld, err := n.raft.HoldsGroup(uint64(pid))
+		if err != nil {
+			return err
+		}
+		if !rows && !logHeld {
+			continue
+		}
+		if err := n.dropReplicaState(pid); err != nil {
+			return fmt.Errorf("cluster: drop tombstoned partition %d's leftovers: %w", pid, err)
+		}
+		log.Printf("cluster: node %d: partition %d is tombstoned at conf_ver %d; dropped the rows (%v) and raft log (%v) it left",
+			n.cfg.NodeID, pid, r.ConfVer, rows, logHeld)
+	}
+	return nil
 }

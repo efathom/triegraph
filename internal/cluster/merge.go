@@ -926,6 +926,7 @@ func (n *Node) stopGroup(pid uint32) {
 	g, ok := n.groups[pid]
 	delete(n.groups, pid)
 	delete(n.unfilled, pid)
+	delete(n.removedPending, pid)
 	n.mu.Unlock()
 	if ok {
 		g.Stop()
