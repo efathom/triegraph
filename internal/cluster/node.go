@@ -216,11 +216,11 @@ func Open(cfg Config) (*Node, error) {
 		dropping:  map[uint32]bool{},
 
 		removedPending: map[uint32]uint64{},
-		newest:    map[uint32]uint64{},
-		locks:     newLockIndex(),
-		published: map[uint32]uint64{},
-		gcOff:     make(chan struct{}),
-		refused:   make(chan struct{}),
+		newest:         map[uint32]uint64{},
+		locks:          newLockIndex(),
+		published:      map[uint32]uint64{},
+		gcOff:          make(chan struct{}),
+		refused:        make(chan struct{}),
 	}
 	n.stopped, n.stop = context.WithCancel(context.Background())
 
