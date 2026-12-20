@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -120,14 +121,58 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 	return nil
 }
 
-// heldRange is the range a partition held here covers: a placeholder's
-// from its record, any other's from its range record, which with none is
-// the whole keyspace (see Range).
+// heldRange is the range a partition held here covers, for the overlap
+// check:
+//   - a placeholder's, from its record;
+//   - any other's, from its range record: the meta its log applied
+//     (adoption, a split or a merge), which is what it serves;
+//   - a running group's with no range record, the span of the vertices it
+//     has applied, which is all it serves: such a partition has never been
+//     given a range, and taking it as the whole keyspace would refuse every
+//     order until it adopted one. Empty when it holds none.
+//   - only a partition with no running group and no range record has
+//     nothing to go by; it is taken as the whole keyspace, and logged once.
 func (n *Node) heldRange(pid uint32, r ReplicaRecord) (kv.VIDRange, error) {
 	if r.State == ReplicaPlaceholder && !r.Range.Empty() {
 		return r.Range, nil
 	}
-	return n.Range(pid)
+	if has, err := n.hasRangeRecord(pid); err != nil {
+		return kv.VIDRange{}, err
+	} else if has {
+		return n.Range(pid)
+	}
+	if _, err := n.group(pid); err == nil {
+		return n.vertexSpan(pid)
+	}
+	if _, logged := n.wholeRangeLogged.LoadOrStore(pid, true); !logged {
+		log.Printf("cluster: node %d: partition %d has no range record and no running group; "+
+			"a CREATE_REPLICA here is checked against it as the whole keyspace", n.cfg.NodeID, pid)
+	}
+	return kv.FullRange(), nil
+}
+
+// vertexSpan is [lowest, highest+1) of the vertex ids pid holds here: the
+// smallest range covering its vertices, empty if it holds none.
+func (n *Node) vertexSpan(pid uint32) (kv.VIDRange, error) {
+	var (
+		span kv.VIDRange
+		any  bool
+	)
+	prefix := kv.VertexStubKey(pid, 0)[:kv.HdrLen]
+	err := n.data.ViewAt(0, func(x *kv.Txn) error {
+		return x.ScanPrefix(prefix, func(k, _ []byte) error {
+			if len(k) != kv.StubKeyLen {
+				return nil
+			}
+			vid := binary.BigEndian.Uint64(k[kv.HdrLen:])
+			if !any {
+				span.Lo, any = vid, true
+			}
+			span.Hi = max(vid+1, vid) // keys come in vid order; the top id saturates
+			return nil
+		})
+	})
+	return span, err
 }
 
 // dropPlaceholder stops a placeholder's group and deletes its raft log and

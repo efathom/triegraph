@@ -196,3 +196,29 @@ func TestDropPlaceholderLeavesNothing(t *testing.T) {
 	n = openFor(t, cfg)
 	wantNoRecord(t, n, 2)
 }
+
+// A running partition that has never been given a range record is checked
+// by the vertices it holds, not taken as the whole keyspace: an order for
+// a disjoint range is carried out, one over its vertices refused.
+func TestCreateReplicaBesideARunningPartitionWithNoRangeRecord(t *testing.T) {
+	cfg := recordsConfig(t, map[uint32]Partition{1: {Voters: []uint64{1}}})
+	n := openFor(t, cfg)
+	var stubs []kv.Op
+	for vid := uint64(10); vid < 20; vid++ {
+		stubs = append(stubs, kv.Op{Key: kv.VertexStubKey(1, vid)})
+	}
+	if err := n.data.ApplyOps(stubs); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := n.hasRangeRecord(1); err != nil || has {
+		t.Fatalf("partition 1 has a range record (%v)", err)
+	}
+	if err := n.createReplica(createOp(2, 1, 200, 300)); err != nil {
+		t.Fatalf("CREATE_REPLICA of a range disjoint from partition 1's vertices: %v", err)
+	}
+	wantRecord(t, n, 2, ReplicaPlaceholder)
+	err := n.createReplica(createOp(3, 1, 15, 30))
+	if err == nil || !strings.Contains(err.Error(), "partition 3 overlaps partition 1 held here") {
+		t.Fatalf("CREATE_REPLICA over partition 1's vertices: %v", err)
+	}
+}

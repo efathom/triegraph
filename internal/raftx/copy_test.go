@@ -1393,3 +1393,50 @@ func TestAStampedStoredCopyRestoresTheConfVerWithoutOpenSnapshot(t *testing.T) {
 		t.Fatalf("the ConfVer is %d, want the 7 the stored copy carries", got)
 	}
 }
+
+// An empty learner -- a placeholder -- that never installs its copy holds
+// the leader's log at the copy's index, but only while it is a member:
+// removing it releases the log at once, long before CopyPinFor.
+func TestRemovingAnEmptyLearnerReleasesItsCopyPinAtOnce(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = time.Hour
+	t.Cleanup(func() { CopyPinFor = old })
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		net.dropSnaps = map[uint64]int{4: 1 << 30}
+		o := copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond}
+		nodes, lead := rig.copyTrio(t, net, o)
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		propose(t, leader, 50)
+		nodes[4] = rig.startNode(t, net, o, 4, nil)
+		add, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &add, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		stopWriting := writer(leader)
+		defer func() { _ = stopWriting() }()
+		waitFor(t, "a copy to be sent to the learner and fail", func() bool { return net.dropped.Load() > 0 })
+		n := rig.open(0).index
+		// Held: the learner may yet install it.
+		time.Sleep(testkit.Scale(300 * time.Millisecond))
+		if first := firstIndex(nodes[lead].st); first > n+1 {
+			if !was.heldOn(leader) {
+				return true
+			}
+			t.Fatalf("the log moved to %d past the learner's copy at %d while the learner was a member", first, n)
+		}
+		remove := raftpb.ConfChangeRemoveNode
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &remove, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		removed := time.Now()
+		testkit.WaitFor(t, 10*time.Second, func() bool { return firstIndex(nodes[lead].st) > n+1 },
+			"the log to move past the removed learner's copy at %d", n)
+		if !was.heldOn(leader) {
+			return true
+		}
+		t.Logf("released %v after the removal", time.Since(removed).Round(time.Millisecond))
+		return false
+	})
+}
