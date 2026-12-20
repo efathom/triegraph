@@ -56,6 +56,9 @@ func (s *Scheduler) planSplitLocked(d *Directory) []*rpc.Operator {
 // splitOpLocked builds the SPLIT for one partition, or nil when it cannot
 // be cut or PD has no id to give the new half.
 func (s *Scheduler) splitOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
+	if s.addingLocked(p.ID) {
+		return nil
+	}
 	at, ok := SplitPoint(p)
 	if !ok {
 		return nil
@@ -105,6 +108,9 @@ func (s *Scheduler) planMergeLocked(d *Directory) []*rpc.Operator {
 			continue
 		}
 		if _, busy := s.inflight[b.ID]; busy {
+			continue
+		}
+		if s.addingLocked(a.ID) || s.addingLocked(b.ID) {
 			continue
 		}
 		// An empty range is degenerate — a partition that holds nothing.

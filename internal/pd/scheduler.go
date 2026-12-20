@@ -165,7 +165,11 @@ type Scheduler struct {
 	quorumHeld map[uint32]uint64
 	// movedOff is, per partition, the store a rebalance last moved it off
 	// and when: it is not moved back there for MoveBackHold. Leader-only
-	// memory, like pending.
+	// memory, like pending, and deliberately not replicated: a new leader
+	// forgets it, and what keeps that leader from undoing a recent move is
+	// the narrowing rule (a move only ever closes the gap it moves across;
+	// see planReplicaBalanceLocked). The hold is a second guard, for sizes
+	// that shift with writes.
 	movedOff map[uint32]movedOff
 	// ended is, per partition, a move this leader ended whose replicated
 	// record may still stand (see resumeMovesLocked).
@@ -208,6 +212,10 @@ type addIntent struct {
 	// it removes the learner only while it is unfilled, when it serves
 	// nothing.
 	adopted bool
+	// voterAt is when a move's target was first seen voting with its
+	// source still in: the source's removal is ordered for AddTimeout
+	// from then, and no longer.
+	voterAt time.Time
 }
 
 // AvoidHold is the least time an abandoned add's store is avoided, listed
@@ -391,10 +399,21 @@ func (s *Scheduler) mergeOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
 	if _, busy := s.inflight[from.ID]; busy {
 		return nil
 	}
+	if s.addingLocked(into.ID) || s.addingLocked(from.ID) {
+		return nil
+	}
 	return &rpc.Operator{
 		Kind: rpc.Operator_MERGE, PartitionId: into.ID,
 		Source: uint64(from.ID), ConfVer: into.ConfVer, Target: into.Leader,
 	}
+}
+
+// addingLocked reports whether pid has an add under way, a move or a
+// repair. A split or merge then would change the partition under it: the
+// add's steps carry its conf_ver, and its copy its range. Caller holds mu.
+func (s *Scheduler) addingLocked(pid uint32) bool {
+	_, ok := s.pending[pid]
+	return ok
 }
 
 // Ack marks a partition's operator complete, freeing its slot.
@@ -590,6 +609,10 @@ func (s *Scheduler) Plan(d *Directory, now time.Time) []*rpc.Operator {
 	// older than MaxOperatorAge is presumed lost. Either way its partition
 	// becomes schedulable again here, and nowhere else.
 	s.retireLocked(d, now)
+	// Before the chain, which may stop at any step: a recorded move with
+	// no intent here is resumed whatever this plan issues, or its record
+	// would be cleared for want of one (see MoveRecords).
+	s.resumeMovesLocked(d, now)
 
 	budget := map[uint64]int{}
 	for _, f := range s.inflight {
@@ -635,7 +658,6 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			delete(s.pending, pid)
 		}
 	}
-	s.resumeMovesLocked(d, now)
 	for pid := range s.progress {
 		if _, ok := d.Partitions[pid]; !ok {
 			delete(s.progress, pid)
@@ -873,7 +895,19 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 		}
 		// A move lasts until its source is gone, not merely ordered out:
 		// a removal lost with a PD leader, or aged out, is ordered again,
-		// by this leader or from the record by the next.
+		// by this leader or from the record by the next -- for AddTimeout
+		// from when the target began to vote. A source still in after
+		// that is refusing to go, and ordering it again is not going to
+		// change that: the move ends, and the excess is trimmed by health.
+		if a.voterAt.IsZero() {
+			a.voterAt = now
+		}
+		if now.Sub(a.voterAt) >= s.cfg.AddTimeout {
+			log.Printf("pd: ERROR: partition %d: store %d has voted for %v and the move's source, store %d, "+
+				"is still a voter; the move is given up", p.ID, a.target, now.Sub(a.voterAt), a.source)
+			s.endAddLocked(p.ID)
+			return nil, false
+		}
 		a.confVer, a.learner = p.ConfVer, false
 		s.pending[p.ID] = a
 		return s.vacateLocked(p, a), true

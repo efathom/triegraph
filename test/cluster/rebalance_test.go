@@ -13,10 +13,14 @@ import (
 	"triegraph/internal/testkit"
 )
 
-// rebalanceStore is every node's data store in TestAnEmptyNodeFillsUp:
+// rebalanceStore is every node's data store in the rebalance tests:
 // 2 MiB memtables, so that a partition of a few MiB is mostly in flushed
-// tables, which is all kv.PartitionSize -- and so PD's score -- counts;
-// and small caches, so four nodes in one process stay small. The raft
+// tables, which is all kv.PartitionSize -- and so PD's score -- counts.
+// It counts only tables wholly inside the partition's prefix, which is why
+// the partitions are 8 MiB, several tables each: at 2 MiB, PD saw almost
+// none of them. The size measured also depends on which store leads, since
+// each store's tables fall differently and PD reads the leader's. The
+// caches are small, so four nodes in one process stay small. The raft
 // log's memtables are larger: its 1 MiB value threshold needs a batch,
 // 15% of one, at least that big.
 var (
@@ -73,9 +77,6 @@ func TestAMoveSurvivesAPDLeaderChange(t *testing.T) {
 	if !part.HasVoter(moving.Target) || part.HasVoter(moving.Source) {
 		t.Errorf("partition %d ended with voters %v; the move from %d to %d did not finish",
 			moving.Partition, part.Voters, moving.Source, moving.Target)
-	}
-	if ms := p.Node(p.LeaderID()).State().Directory().Moves; len(ms) != 0 {
-		t.Errorf("moves still recorded after balancing: %v", ms)
 	}
 }
 
@@ -166,6 +167,12 @@ func waitRebalanced(t *testing.T, p *PDCluster, c *Cluster) *pd.Directory {
 			if len(part.Voters) != 3 || len(part.Learners) != 0 {
 				return false
 			}
+		}
+		// Settled means no move under way either, as PD's leader records
+		// them; the client's directory does not carry the records.
+		lead := p.LeaderID()
+		if lead == 0 || len(p.Node(lead).State().Directory().Moves) != 0 {
+			return false
 		}
 		settled = d
 		return true

@@ -589,3 +589,100 @@ func TestAMoveSurvivesAPDLeaderChange(t *testing.T) {
 		}
 	}
 }
+
+// A new leader resumes a recorded move on its first plan whatever else that
+// plan issues -- a requested operator, here -- so the record is never
+// cleared for want of an intent.
+func TestARecordedMoveIsResumedWhenARequestGoesFirst(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	parts := map[uint32][]uint64{}
+	sizes := map[uint32]uint64{}
+	for pid := uint32(1); pid <= 6; pid++ {
+		parts[pid] = []uint64{2, 1, 3}
+		sizes[pid] = uint64(pid) * 100 * mib
+	}
+	d := balanceDir(now, []uint64{1, 2, 3, 4}, parts, sizes)
+	m := Move{Partition: 6, Source: 1, Target: 4}
+	d.Moves[6] = m
+	s := balancer(SchedulerConfig{})
+	if err := s.Request(rpc.Operator_MERGE, 1); err != nil {
+		t.Fatal(err)
+	}
+	ops := s.Plan(d, now)
+	if len(ops) != 1 || ops[0].GetKind() != rpc.Operator_MERGE {
+		t.Fatalf("ops = %v, want the requested MERGE alone", ops)
+	}
+	if a, ok := s.pending[6]; !ok || a.source != 1 || a.target != 4 {
+		t.Fatalf("pending[6] = %+v (%v), want the recorded move resumed", a, ok)
+	}
+	if _, clears := s.MoveRecords(d); len(clears) != 0 {
+		t.Fatalf("clears = %v; the resumed move's record must stand", clears)
+	}
+}
+
+// A source that will not leave -- its removal ordered and never done --
+// is ordered out only for AddTimeout from when the target began to vote;
+// then the move is given up and its record cleared.
+func TestASourceThatWillNotLeaveEndsTheMove(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	d := balanceDir(now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{6: {2, 1, 3, 4}}, map[uint32]uint64{6: 100 * mib})
+	m := Move{Partition: 6, Source: 1, Target: 4}
+	d.Moves[6] = m
+	s := balancer(SchedulerConfig{AddTimeout: 10 * time.Minute, MaxOperatorAge: time.Minute})
+	start := now
+	removals := 0
+	for now.Sub(start) < 15*time.Minute {
+		for _, st := range d.Stores {
+			st.LastHeartbeat = now
+		}
+		for _, op := range s.Plan(d, now) {
+			if op.GetKind() == rpc.Operator_REMOVE_REPLICA && op.GetTarget() == 1 {
+				removals++
+			}
+		}
+		if _, ok := s.pending[6]; !ok {
+			break
+		}
+		now = now.Add(10 * time.Second)
+	}
+	if _, ok := s.pending[6]; ok {
+		t.Fatalf("the move is still under way after %v", now.Sub(start))
+	}
+	if took := now.Sub(start); took < 10*time.Minute {
+		t.Fatalf("the move was given up after %v, before AddTimeout", took)
+	}
+	if removals < 2 {
+		t.Errorf("the source's removal was ordered %d times; a lost one must be ordered again", removals)
+	}
+	if _, clears := s.MoveRecords(d); !slices.Contains(clears, m) {
+		t.Errorf("clears = %v, want the given-up move's record cleared", clears)
+	}
+}
+
+// Neither a split nor a merge is planned for a partition with an add under
+// way, a move or a repair: it would change the partition under the add.
+func TestNoSplitOrMergeWhileAnAddIsUnderWay(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	for _, source := range []uint64{0, 1} {
+		d := balanceDir(now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {2, 1, 3}, 2: {2, 1, 3}},
+			map[uint32]uint64{1: 100, 2: 100})
+		d.NextPID = 10
+		// One scheduler whose threshold splits partition 1, and one whose
+		// thresholds merge 1 and 2; each with the add under way.
+		splitter := NewScheduler(SchedulerConfig{Replicas: 3, SplitSize: 50})
+		merger := NewScheduler(SchedulerConfig{Replicas: 3})
+		a := addIntent{target: 4, source: source, started: now, confVer: 1}
+		splitter.pending[1], merger.pending[1] = a, a
+		splitter.mu.Lock()
+		split := splitter.splitOpLocked(d, d.Partitions[1])
+		splitter.mu.Unlock()
+		merger.mu.Lock()
+		merge := merger.planMergeLocked(d)
+		requested := merger.mergeOpLocked(d, d.Partitions[2])
+		merger.mu.Unlock()
+		if split != nil || len(merge) != 0 || requested != nil {
+			t.Errorf("source %d: split %v, merge %v, requested merge %v for a partition with an add under way",
+				source, split, merge, requested)
+		}
+	}
+}
