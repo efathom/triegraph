@@ -5,7 +5,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
 
@@ -221,4 +223,58 @@ func TestCreateReplicaBesideARunningPartitionWithNoRangeRecord(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "partition 3 overlaps partition 1 held here") {
 		t.Fatalf("CREATE_REPLICA over partition 1's vertices: %v", err)
 	}
+}
+
+// A drop that comes while an install is filling the placeholder never
+// wipes the replica the install made: it is refused, and the replica stays
+// normal and running. The drop is started between the install's decision
+// to fill and its write.
+func TestADropCannotEraseAJustFilledReplica(t *testing.T) {
+	n, _ := placeholderNode(t)
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	dropped := make(chan error, 1)
+	var once sync.Once
+	n.installDecidedHook = func(pid uint32) {
+		once.Do(func() {
+			go func() { dropped <- n.dropPlaceholder(pid) }()
+			// Long enough for a drop that is not held off to finish.
+			select {
+			case err := <-dropped:
+				dropped <- err
+			case <-time.After(300 * time.Millisecond):
+			}
+		})
+	}
+	if err := n.finishInstall(2, 5, 0, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-dropped; err == nil {
+		t.Fatal("the drop went ahead against a replica the install had just filled")
+	}
+	wantRecord(t, n, 2, ReplicaNormal)
+	if !slices.Contains(n.Partitions(), 2) || n.IsPlaceholder(2) {
+		t.Errorf("partition 2 runs %v, placeholder %v: want running and filled",
+			slices.Contains(n.Partitions(), 2), n.IsPlaceholder(2))
+	}
+}
+
+// A repeated order for a placeholder whose group is not running starts it.
+func TestCreateReplicaStartsAPlaceholderThatIsNotRunning(t *testing.T) {
+	n, _ := placeholderNode(t)
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	n.stopGroup(2)
+	if slices.Contains(n.Partitions(), 2) {
+		t.Fatal("the placeholder still runs after its group stopped")
+	}
+	if err := n.createReplica(createOp(2, 3, 200, 300)); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(n.Partitions(), 2) || !n.IsPlaceholder(2) {
+		t.Error("the repeated order did not start the placeholder")
+	}
+	wantRecord(t, n, 2, ReplicaPlaceholder)
 }

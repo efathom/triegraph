@@ -88,6 +88,9 @@ type Node struct {
 	// wholeRangeLogged holds the partitions heldRange has logged as taken
 	// for the whole keyspace, so it says so once each.
 	wholeRangeLogged sync.Map // uint32 -> bool
+	// installDecidedHook, when set (tests only), runs in completeInstall
+	// between deciding the install's completing write and making it.
+	installDecidedHook func(pid uint32)
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.

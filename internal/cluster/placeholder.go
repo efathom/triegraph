@@ -88,7 +88,13 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 		}
 	}
 	if held && cur.State != ReplicaTombstone {
-		return nil // made already: the order is repeated until PD hears of it
+		// Made already: the order is repeated until PD hears of it. A
+		// placeholder whose group is not running -- its start failed --
+		// is started now.
+		if _, err := n.group(pid); err != nil && cur.State == ReplicaPlaceholder {
+			return n.startGroup(pid, Partition{})
+		}
+		return nil
 	}
 	// Ids are never reused, so a partition merged away here is never
 	// created again: an order for one is not PD's.
@@ -152,25 +158,23 @@ func (n *Node) heldRange(pid uint32, r ReplicaRecord) (kv.VIDRange, error) {
 }
 
 // vertexSpan is [lowest, highest+1) of the vertex ids pid holds here: the
-// smallest range covering its vertices, empty if it holds none.
+// smallest range covering its vertices, empty if it holds none. Two
+// seeks, keys only.
 func (n *Node) vertexSpan(pid uint32) (kv.VIDRange, error) {
-	var (
-		span kv.VIDRange
-		any  bool
-	)
+	var span kv.VIDRange
 	prefix := kv.VertexStubKey(pid, 0)[:kv.HdrLen]
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
-		return x.ScanPrefix(prefix, func(k, _ []byte) error {
-			if len(k) != kv.StubKeyLen {
-				return nil
-			}
-			vid := binary.BigEndian.Uint64(k[kv.HdrLen:])
-			if !any {
-				span.Lo, any = vid, true
-			}
-			span.Hi = max(vid+1, vid) // keys come in vid order; the top id saturates
-			return nil
-		})
+		first, last, ok, err := x.FirstAndLastKeys(prefix)
+		if err != nil || !ok {
+			return err
+		}
+		if len(first) != kv.StubKeyLen || len(last) != kv.StubKeyLen {
+			return fmt.Errorf("cluster: partition %d holds a vertex stub key of %d or %d bytes, want %d",
+				pid, len(first), len(last), kv.StubKeyLen)
+		}
+		hi := binary.BigEndian.Uint64(last[kv.HdrLen:])
+		span = kv.VIDRange{Lo: binary.BigEndian.Uint64(first[kv.HdrLen:]), Hi: max(hi+1, hi)} // the top id saturates
+		return nil
 	})
 	return span, err
 }
@@ -206,6 +210,23 @@ func (n *Node) dropPlaceholder(pid uint32) error {
 	}()
 
 	n.stopGroup(pid)
+	// Defence: an install the stop waited for cannot have filled it --
+	// fill refuses once dropping is set -- but if the record says
+	// otherwise, the replica holds data and is started again, not wiped.
+	n.placeMu.Lock()
+	r, ok, err = n.replicaRecord(pid)
+	n.placeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !ok || r.State != ReplicaPlaceholder {
+		if ok && r.State == ReplicaNormal {
+			if err := n.startGroup(pid, Partition{}); err != nil {
+				return fmt.Errorf("cluster: partition %d was filled while it was dropped, and restarting it failed: %w", pid, err)
+			}
+		}
+		return fmt.Errorf("cluster: partition %d is no placeholder here any more (record %+v, present %v); not dropped", pid, r, ok)
+	}
 	if err := n.dropReplicaState(pid); err != nil {
 		return fmt.Errorf("cluster: drop placeholder %d: %w", pid, err)
 	}
@@ -233,17 +254,48 @@ func (n *Node) dropReplicaState(pid uint32) error {
 	return nil
 }
 
+// completeInstall clears pid's install marker and, if pid is a
+// placeholder, makes its record normal: one write, synced, then the
+// placeholder is unmarked. Refused for a placeholder being dropped.
+//
+// placeMu is held from the decision through the sync and the unmark, so
+// dropPlaceholder either sees the record normal and refuses, or has set
+// dropping first and this refuses. dropPlaceholder never holds placeMu
+// while it waits for the group to stop, so this, on the group's loop,
+// cannot deadlock with it.
+func (n *Node) completeInstall(pid uint32) error {
+	n.placeMu.Lock()
+	defer n.placeMu.Unlock()
+	ops, filled, err := n.installDoneOps(pid)
+	if err != nil {
+		return err
+	}
+	if hook := n.installDecidedHook; hook != nil {
+		hook(pid)
+	}
+	if err := n.writeMeta(ops); err != nil {
+		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
+	}
+	// Durable before the caller lets go of what it installed from: the
+	// data store runs without fsync, and the staged file, or an old raftdb
+	// record's dump, is the only other copy.
+	if err := n.data.Sync(); err != nil {
+		return fmt.Errorf("cluster: partition %d: install: sync: %w", pid, err)
+	}
+	if filled {
+		n.filled(pid)
+	}
+	return nil
+}
+
 // installDoneOps is the write that completes pid's install: the install
-// marker cleared and, if pid is a placeholder, its record made normal --
-// one batch, which finishInstall syncs. filled reports the second; the
-// caller then calls filled. Refused for a placeholder being dropped.
+// marker cleared and, if pid is a placeholder, its record made normal.
+// filled reports the second. placeMu is held.
 func (n *Node) installDoneOps(pid uint32) (ops []kv.Op, filled bool, err error) {
 	ops = []kv.Op{{Key: kv.InstallingKey(pid), Val: nil}}
 	if !n.cfg.keepsRecords() {
 		return ops, false, nil
 	}
-	n.placeMu.Lock()
-	defer n.placeMu.Unlock()
 	r, ok, err := n.replicaRecord(pid)
 	if err != nil || !ok || r.State != ReplicaPlaceholder {
 		return ops, false, err
@@ -280,11 +332,11 @@ func electionMessage(t raftpb.MessageType) bool {
 }
 
 // IsPlaceholder reports whether pid runs here as a placeholder no copy has
-// filled yet.
+// filled yet. A test helper, for test/cluster: the node reads isUnfilled.
 func (n *Node) IsPlaceholder(pid uint32) bool { return n.isUnfilled(pid) }
 
 // ReplicaStateForTest reads pid's replica record: its state, and whether
-// there is one.
+// there is one. A test helper, for test/cluster.
 func (n *Node) ReplicaStateForTest(pid uint32) (ReplicaState, bool, error) {
 	r, ok, err := n.replicaRecord(pid)
 	return r.State, ok, err

@@ -707,23 +707,10 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 		return fmt.Errorf("cluster: partition %d: install: record applied: %w", pid, err)
 	}
 	// The marker cleared and, for a placeholder, its record made normal,
-	// in one write: a crash leaves the install to redo and the
+	// in one synced write: a crash leaves the install to redo and the
 	// placeholder, or neither.
-	done, filled, err := n.installDoneOps(pid)
-	if err != nil {
+	if err := n.completeInstall(pid); err != nil {
 		return err
-	}
-	if err := n.writeMeta(done); err != nil {
-		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
-	}
-	// Durable before the caller lets go of what it installed from: the
-	// data store runs without fsync, and the staged file, or an old raftdb
-	// record's dump, is the only other copy.
-	if err := n.data.Sync(); err != nil {
-		return fmt.Errorf("cluster: partition %d: install: sync: %w", pid, err)
-	}
-	if filled {
-		n.filled(pid)
 	}
 	if managed {
 		// Set, not merely forgotten, once the rows are in: the install runs
