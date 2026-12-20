@@ -205,7 +205,10 @@ away its raft log or hard state to ask for a copy would forget its term and
 vote, and risk voting twice in one term. Instead the node reports the
 replica as stopped to PD, and PD replaces it: it adds a replica on another
 store and then removes the stopped one. The new replica is caught up by a
-copy like any other.
+copy like any other. When there is no other store to add to, PD rebuilds
+any stopped replica in place, not only a merge acceptor's (below): it
+removes the stopped replica, if the voters left keep a live quorum, and
+adds it back on the same store from a copy.
 
 **Known gap (2026-12-14).** A store starts a partition's group only for a
 partition its configuration lists. A replica that PD adds on a store that

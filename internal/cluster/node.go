@@ -100,6 +100,10 @@ type Node struct {
 	// once the tombstone is synced and before the rows and log are
 	// dropped; an error it returns stops the drop there, as a crash would.
 	removalTombstonedHook func(pid uint32) error
+	// removalBatchHook, when set (tests only), runs in dropRemoved just
+	// before the tombstone's batch is written; an error it returns fails
+	// the batch, as a failed write would.
+	removalBatchHook func(pid uint32) error
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.

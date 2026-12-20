@@ -150,7 +150,17 @@ func (n *Node) createReplica(op *rpc.Operator) error {
 		}
 	}
 	rec := ReplicaRecord{State: ReplicaPlaceholder, ConfVer: op.GetConfVer(), Range: want}
-	if err := n.putReplicaRecord(pid, rec); err != nil {
+	// A mark of a donor an earlier replica of pid stopped short of
+	// absorbing goes in the same batch: this replica may absorb that
+	// donor for real, and must not find it retired (markFate).
+	unmark, err := n.marksFor(pid)
+	if err != nil {
+		return err
+	}
+	if err := n.writeMeta(append([]kv.Op{replicaOp(pid, rec)}, unmark...)); err != nil {
+		return fmt.Errorf("cluster: record partition %d: %w", pid, err)
+	}
+	if err := n.data.Sync(); err != nil {
 		return err
 	}
 	// No peers: a placeholder never bootstraps a configuration. The copy

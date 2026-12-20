@@ -699,6 +699,16 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 			if dg != nil {
 				at = dg.AppliedIndex()
 			}
+			// Marked durably here, not read off the stopped group when it
+			// is dropped: a restart may stop it before it reaches this
+			// entry again.
+			var confVer uint64
+			if g, gerr := n.group(pid); gerr == nil {
+				confVer = g.ConfVer()
+			}
+			if merr := n.markStuck(pid, from, confVer); merr != nil {
+				log.Printf("cluster: node %d: partition %d: mark donor %d left behind: %v", n.cfg.NodeID, pid, from, merr)
+			}
 			return &donorWaitError{into: pid, from: from, seal: s, wait: wait, at: at, err: err}
 		}
 	}

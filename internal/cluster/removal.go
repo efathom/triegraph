@@ -288,14 +288,15 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	}
 	// A donor this replica stopped short of absorbing goes with it:
 	// retired in the tombstone's own batch when PD's directory proves the
-	// merge, and otherwise marked, in the same batch, for checkRemovals to
-	// retire once it does. See leftoverDonor.
+	// merge, and otherwise left marked for checkRemovals to retire once it
+	// does. Its group is stopped only once that batch is synced. See
+	// leftoverDonor.
 	var (
 		donorOps []kv.Op
 		retire   bool
 		donor    uint32
 	)
-	if q, stuck := stuckDonorOf(g, pid); stuck {
+	if q, ok := n.stuckDonorFor(pid, g); ok {
 		donor = q
 		var d *pd.Directory
 		if c := n.pd.Load(); c != nil {
@@ -304,12 +305,13 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		switch n.leftoverDonor(d, pid, donor, confVer) {
 		case donorRetire:
 			retire = true
-			donorOps = n.retiredOps(donor, 0)
-			n.stopGroup(donor)
+			donorOps = append(n.retiredOps(donor, 0), kv.Op{Key: kv.LeftoverDonorKey(donor), Delete: true})
 		case donorUnproven:
 			donorOps = []kv.Op{leftoverDonorOp(donor, pid, confVer)}
 			log.Printf("cluster: node %d: partition %d stopped short of absorbing partition %d, and PD's directory "+
 				"does not prove the merge yet; the donor is kept, and retired once it does", n.cfg.NodeID, pid, donor)
+		case donorMoot:
+			donorOps = []kv.Op{{Key: kv.LeftoverDonorKey(donor), Delete: true}}
 		}
 	}
 	tomb := ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}
@@ -327,12 +329,25 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	if r, ok, err := n.replicaRecord(pid); err == nil && ok && r.State == ReplicaTombstone {
 		tomb.ConfVer = max(tomb.ConfVer, r.ConfVer)
 	}
-	err = n.writeMeta(append([]kv.Op{replicaOp(pid, tomb)}, donorOps...))
+	if hook := n.removalBatchHook; hook != nil {
+		err = hook(pid)
+	}
+	if err == nil {
+		err = n.writeMeta(append([]kv.Op{replicaOp(pid, tomb)}, donorOps...))
+	}
 	if err == nil {
 		err = n.data.Sync()
 	}
 	n.placeMu.Unlock()
 	if err != nil {
+		// Nothing was decided: the group runs again, so the next check
+		// finds it -- and, stuck on a donor, the donor -- again, rather
+		// than a replica no check looks at until the node restarts.
+		if g != nil {
+			if serr := n.startGroup(pid, Partition{}); serr != nil {
+				log.Printf("cluster: node %d: partition %d: restart after a failed drop: %v", n.cfg.NodeID, pid, serr)
+			}
+		}
 		return fmt.Errorf("cluster: tombstone removed partition %d: %w", pid, err)
 	}
 	if hook := n.removalTombstonedHook; hook != nil {
@@ -370,6 +385,54 @@ func stuckDonorOf(g *raftx.Group, pid uint32) (uint32, bool) {
 		return 0, false
 	}
 	return stuck.from, true
+}
+
+// stuckDonorFor is the donor pid's replica here stopped short of
+// absorbing: from the mark applyMerge left as it stopped (markStuck),
+// which survives a restart that stops the group before it reaches the
+// merge entry again, or else from g's own error.
+func (n *Node) stuckDonorFor(pid uint32, g *raftx.Group) (uint32, bool) {
+	marks, err := n.leftoverDonors()
+	if err != nil {
+		log.Printf("cluster: node %d: partition %d: read leftover donors: %v", n.cfg.NodeID, pid, err)
+	}
+	for _, m := range marks {
+		if m.acceptor == pid {
+			return m.donor, true
+		}
+	}
+	return stuckDonorOf(g, pid)
+}
+
+// markStuck records, synced, that acceptor's replica here stopped short of
+// absorbing donor at confVer. applyMerge calls it as it stops; the mark is
+// what dropRemoved and checkRemovals act on (see markFate).
+func (n *Node) markStuck(acceptor, donor uint32, confVer uint64) error {
+	if !n.cfg.keepsRecords() {
+		return nil
+	}
+	if err := n.writeMeta([]kv.Op{leftoverDonorOp(donor, acceptor, confVer)}); err != nil {
+		return err
+	}
+	return n.data.Sync()
+}
+
+// marksFor are the delete ops of every leftover-donor mark naming
+// acceptor: a replica of acceptor made here again (createReplica) is not
+// the one that stopped, and the donor a mark names may yet be merged into
+// it for real.
+func (n *Node) marksFor(acceptor uint32) ([]kv.Op, error) {
+	marks, err := n.leftoverDonors()
+	if err != nil {
+		return nil, err
+	}
+	var ops []kv.Op
+	for _, m := range marks {
+		if m.acceptor == acceptor {
+			ops = append(ops, kv.Op{Key: kv.LeftoverDonorKey(m.donor), Delete: true})
+		}
+	}
+	return ops, nil
 }
 
 // donorFate is what leftoverDonor decides for a donor left behind.
@@ -425,20 +488,21 @@ func (n *Node) leftoverDonor(d *pd.Directory, acceptor, donor uint32, confVer ui
 	return donorRetire
 }
 
-// leftoverDonorOp marks donor as left here by acceptor, removed at
-// confVer. See kv.TagLeftoverDonor.
+// leftoverDonorOp marks donor as left here by acceptor's replica, stopped
+// or removed at confVer. See kv.TagLeftoverDonor.
 func leftoverDonorOp(donor, acceptor uint32, confVer uint64) kv.Op {
 	v := binary.BigEndian.AppendUint32(nil, acceptor)
 	return kv.Op{Key: kv.LeftoverDonorKey(donor), Val: binary.BigEndian.AppendUint64(v, confVer)}
 }
 
-// leftoverMark is one donor dropRemoved left behind unproven.
+// leftoverMark is one donor an acceptor replica here stopped short of
+// absorbing.
 type leftoverMark struct {
 	donor, acceptor uint32
 	confVer         uint64
 }
 
-// leftoverDonors reads every donor dropRemoved left behind unproven.
+// leftoverDonors reads every leftover-donor mark.
 func (n *Node) leftoverDonors() ([]leftoverMark, error) {
 	var out []leftoverMark
 	err := n.data.ViewAt(0, func(x *kv.Txn) error {
@@ -456,19 +520,52 @@ func (n *Node) leftoverDonors() ([]leftoverMark, error) {
 	return out, err
 }
 
-// retireLeftoverDonors asks again, of PD's directory d, about each donor
-// dropRemoved left behind unproven: one now proven is retired, and its
-// mark goes in the same synced batch; one no longer held here loses its
-// mark; any other is asked about at the next check.
+// markFate decides a mark checkRemovals finds. It is acted on only for
+// the replica of the acceptor that stopped:
+//   - its record a tombstone at or past the mark's conf_ver: removed, so
+//     the donor's fate is leftoverDonor's, with PD's record of the
+//     acceptor needed at the tombstone's conf_ver or past it;
+//   - still running here stuck on that donor, or being dropped: kept,
+//     for its removal;
+//   - anything else -- running again, a placeholder made here since, or
+//     no record -- is a different replica of the acceptor, which may yet
+//     absorb the donor for real: the mark is moot, and the donor is kept.
+func (n *Node) markFate(m leftoverMark, d *pd.Directory) donorFate {
+	r, ok, err := n.replicaRecord(m.acceptor)
+	switch {
+	case err != nil:
+		return donorUnproven
+	case ok && r.State == ReplicaTombstone && r.ConfVer >= m.confVer:
+		return n.leftoverDonor(d, m.acceptor, m.donor, r.ConfVer)
+	case ok && r.State == ReplicaNormal:
+		g, _ := n.group(m.acceptor)
+		if q, stuck := stuckDonorOf(g, m.acceptor); stuck && q == m.donor {
+			return donorUnproven
+		}
+		n.placeMu.Lock()
+		dropping := n.dropping[m.acceptor]
+		n.placeMu.Unlock()
+		if dropping {
+			return donorUnproven // its drop decides, or leaves the mark
+		}
+	}
+	return donorMoot
+}
+
+// retireLeftoverDonors asks again, of PD's directory d, about each marked
+// donor (markFate): one now proven is retired, its mark deleted in the
+// same synced batch, and its group stopped only after that; a moot mark
+// is deleted, and its donor kept; any other is asked about at the next
+// check.
 func (n *Node) retireLeftoverDonors(marks []leftoverMark, d *pd.Directory) {
 	for _, m := range marks {
 		var ops []kv.Op
-		switch n.leftoverDonor(d, m.acceptor, m.donor, m.confVer) {
+		retire := false
+		switch n.markFate(m, d) {
 		case donorUnproven:
 			continue
 		case donorRetire:
-			ops = n.retiredOps(m.donor, 0)
-			n.stopGroup(m.donor)
+			ops, retire = n.retiredOps(m.donor, 0), true
 		}
 		ops = append(ops, kv.Op{Key: kv.LeftoverDonorKey(m.donor), Delete: true})
 		n.placeMu.Lock()
@@ -477,7 +574,7 @@ func (n *Node) retireLeftoverDonors(marks []leftoverMark, d *pd.Directory) {
 			err = n.data.Sync()
 		}
 		n.placeMu.Unlock()
-		if err == nil && len(ops) > 1 {
+		if err == nil && retire {
 			err = n.dropRetired(m.donor)
 		}
 		if err != nil {

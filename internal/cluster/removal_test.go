@@ -458,7 +458,10 @@ func TestALeftoverDonorIsRetiredOnceTheDirectoryProvesTheMerge(t *testing.T) {
 	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 50, Hi: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.writeMeta([]kv.Op{leftoverDonorOp(1, 7, 5)}); err != nil {
+	// Acceptor 7's replica here was removed at conf_ver 5.
+	if err := n.writeMeta([]kv.Op{
+		leftoverDonorOp(1, 7, 5), replicaOp(7, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5}),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	marked := func() bool {
@@ -549,4 +552,149 @@ func TestAnAcceptorWaitsOnlyForADonorThatWillStart(t *testing.T) {
 	if g, err := n.donorGroup(ctx, 10, 10); err == nil || g != nil {
 		t.Errorf("a donor that will start, behind the seal: donorGroup = %v, %v, want the wait to run out", g, err)
 	}
+}
+
+// donorHere makes partition 1 of a one-node group the donor [50,100) of a
+// merge into partition 7, marked as left behind at conf_ver 5, with
+// acceptor 7's record here as given.
+func donorHere(t *testing.T, acceptor ReplicaRecord) *Node {
+	t.Helper()
+	nodes, _ := openGroup(t, 1)
+	n := nodes[1]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := n.SetRange(ctx, 1, kv.VIDRange{Lo: 50, Hi: 100}); err != nil {
+		t.Fatal(err)
+	}
+	ops := []kv.Op{leftoverDonorOp(1, 7, 5)}
+	if acceptor.State != 0 {
+		ops = append(ops, replicaOp(7, acceptor))
+	}
+	if err := n.writeMeta(ops); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// provingDirectory is a directory that proves the merge of [50,100) into
+// partition 7 at conf_ver 6.
+func provingDirectory() *pd.Directory {
+	d := pd.NewDirectory()
+	d.Partitions[7] = pd.PartitionMeta{ID: 7, Voters: []uint64{2, 3}, Leader: 2, ConfVer: 6,
+		Range: kv.VIDRange{Lo: 0, Hi: ^uint64(0)}}
+	return d
+}
+
+func wantNoMarks(t *testing.T, n *Node) {
+	t.Helper()
+	if ms, err := n.leftoverDonors(); err != nil || len(ms) != 0 {
+		t.Errorf("marks = %v (%v), want none", ms, err)
+	}
+}
+
+// A mark is acted on only for the acceptor replica that stopped. Running
+// here again, the acceptor may yet absorb the donor for real -- a later
+// merge of it -- so even a directory that proves the merge retires
+// nothing: the mark is moot, and the donor kept.
+func TestAMarkForAnAcceptorHeldHereAgainKeepsTheDonor(t *testing.T) {
+	n := donorHere(t, ReplicaRecord{State: ReplicaNormal, ConfVer: 6})
+	marks, err := n.leftoverDonors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.retireLeftoverDonors(marks, provingDirectory())
+	wantKept(t, n, 1)
+	wantRecord(t, n, 1, ReplicaNormal)
+	if retired, err := n.isRetired(1); err != nil || retired {
+		t.Errorf("the donor is retired (%v, %v)", retired, err)
+	}
+	wantNoMarks(t, n)
+}
+
+// A CREATE_REPLICA that makes the acceptor here again clears the marks
+// naming it, in the placeholder's own batch.
+func TestACreateReplicaClearsTheMarksNamingIt(t *testing.T) {
+	n := donorHere(t, ReplicaRecord{State: ReplicaTombstone, ConfVer: 5})
+	if err := n.createReplica(createOp(7, 6, 0, 50)); err != nil {
+		t.Fatal(err)
+	}
+	wantRecord(t, n, 7, ReplicaPlaceholder)
+	wantNoMarks(t, n)
+	wantKept(t, n, 1)
+}
+
+// An acceptor replica that stops short of absorbing its donor marks the
+// donor as it stops. A drop of it whose batch fails decides nothing: the
+// acceptor runs again, the mark stays, and the donor is kept. The drop
+// done, the mark is still the donor's, and a directory proving the merge
+// retires it.
+func TestAFailedDropOfAStuckAcceptorKeepsItAndItsDonor(t *testing.T) {
+	nodes, _ := openGroup(t, 1)
+	n := nodes[1]
+	n.cfg.MergeDonorWait = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := n.Split(ctx, 1, 2, 50); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, 10*time.Second, func() bool { return n.LeaderID(2) != 0 }, "partition 2 to lead")
+	seal, err := n.SealForTest(ctx, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A seal the donor never reaches: the acceptor's wait runs out.
+	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+	_ = n.ProposeMergeForTest(pctx, 1, 2, seal+1000)
+	pcancel()
+	g, err := n.group(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, 10*time.Second, func() bool {
+		_, stuck := stuckDonorOf(g, 1)
+		return stuck
+	}, "partition 1 to stop on its donor")
+	cv := g.ConfVer()
+	wantMark := func() {
+		t.Helper()
+		ms, err := n.leftoverDonors()
+		if err != nil || len(ms) != 1 || ms[0].donor != 2 || ms[0].acceptor != 1 {
+			t.Fatalf("marks = %v (%v), want donor 2 left by partition 1", ms, err)
+		}
+	}
+	wantMark()
+
+	n.removalBatchHook = func(uint32) error { return errors.New("the batch failed") }
+	if err := n.dropRemoved(1, cv+1); err == nil {
+		t.Fatal("dropRemoved with a failed batch succeeded")
+	}
+	n.removalBatchHook = nil
+	if !n.Hosts(1) {
+		t.Error("the acceptor does not run again after the failed drop")
+	}
+	wantRecord(t, n, 1, ReplicaNormal)
+	wantKept(t, n, 2)
+	wantMark()
+
+	// No PD: nothing proves the merge, so the drop leaves the mark.
+	if err := n.dropRemoved(1, cv+1); err != nil {
+		t.Fatal(err)
+	}
+	wantTombstone(t, n, 1, cv+1)
+	wantKept(t, n, 2)
+	wantMark()
+
+	d := pd.NewDirectory()
+	d.Partitions[1] = pd.PartitionMeta{ID: 1, Voters: []uint64{2}, Leader: 2, ConfVer: cv + 1,
+		Range: kv.VIDRange{Lo: 0, Hi: ^uint64(0)}}
+	marks, err := n.leftoverDonors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.retireLeftoverDonors(marks, d)
+	wantRecord(t, n, 2, ReplicaTombstone)
+	if n.Hosts(2) {
+		t.Error("the donor's group still runs")
+	}
+	wantNoMarks(t, n)
 }
