@@ -174,11 +174,18 @@ type addIntent struct {
 	adopted bool
 }
 
+// AvoidHold is the least time an abandoned add's store is avoided, listed
+// placeholder or not: two store heartbeats (spec §6.5: every 5s). An add
+// abandoned while its CREATE_REPLICA is out sees no placeholder yet, and
+// the store's next heartbeat may list the one the order made.
+const AvoidHold = 10 * time.Second
+
 type avoidance struct {
 	until time.Time
 	// whileListed ends the avoidance early, once the store no longer
-	// lists the partition as a placeholder.
+	// lists the partition as a placeholder -- but not before hold.
 	whileListed bool
+	hold        time.Time
 }
 
 // inflightOp is an issued operator and when it was issued.
@@ -800,7 +807,9 @@ func (s *Scheduler) abandonAddLocked(d *Directory, p PartitionMeta, a addIntent,
 	if s.avoid[p.ID] == nil {
 		s.avoid[p.ID] = map[uint64]avoidance{}
 	}
-	s.avoid[p.ID][a.target] = avoidance{until: now.Add(s.cfg.AddTimeout), whileListed: !timedOut}
+	s.avoid[p.ID][a.target] = avoidance{
+		until: now.Add(s.cfg.AddTimeout), whileListed: !timedOut, hold: now.Add(AvoidHold),
+	}
 	if !p.HasLearner(a.target) {
 		return nil
 	}
@@ -871,7 +880,7 @@ func (s *Scheduler) avoidedLocked(d *Directory, pid uint32, store uint64, now ti
 	if !ok || !now.Before(a.until) {
 		return false
 	}
-	if !a.whileListed {
+	if !a.whileListed || now.Before(a.hold) {
 		return true
 	}
 	st, ok := d.Stores[store]

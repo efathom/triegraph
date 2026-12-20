@@ -212,7 +212,9 @@ func TestPlanRetiresAnOperatorTheDirectoryShowsIsDone(t *testing.T) {
 func TestPlanRetiresASupersededOperator(t *testing.T) {
 	now := time.Now()
 	s := NewScheduler(SchedulerConfig{Replicas: 3, MaxOpsPerStore: 2})
-	d := dirWith(t, now, []uint64{1, 2, 3}, map[uint32][]uint64{1: {1, 2}})
+	// Two free stores: the abandoned add's store is avoided for a while
+	// (AvoidHold), so the re-plan goes to the other.
+	d := dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {1, 2}})
 
 	if ops := s.Plan(d, now); len(ops) != 1 {
 		t.Fatalf("first pass = %v, want one operator", kinds(ops))
@@ -220,8 +222,8 @@ func TestPlanRetiresASupersededOperator(t *testing.T) {
 	// A membership change from somewhere else. The partition is still
 	// under-replicated, but the epoch the operator carries is stale.
 	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2}, Leader: 1, ConfVer: 9}
-	if ops := s.Plan(d, now); len(ops) != 1 {
-		t.Fatalf("a superseded operator kept the slot: got %v", kinds(ops))
+	if ops := s.Plan(d, now); len(ops) != 1 || ops[0].GetConfVer() != 9 {
+		t.Fatalf("a superseded operator kept the slot: got %v", ops)
 	}
 }
 
@@ -704,4 +706,33 @@ func TestTwoAbandonedStoresAreBothAvoided(t *testing.T) {
 	abandon(4, 5)
 	abandon(5, 8)
 	wantOp(t, tick(), rpc.Operator_CREATE_REPLICA, 6, 11)
+}
+
+// An add abandoned while its CREATE_REPLICA is out may see no placeholder
+// listed yet; the store's next heartbeat may list one. The store is
+// avoided for at least AvoidHold all the same, so it is not taken up again
+// just as its placeholder appears.
+func TestAStoreAbandonedBeforeItListsItsPlaceholderIsStillAvoided(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	d := repairFixture(now)
+	wantOp(t, heartbeat(s, d, now), rpc.Operator_CREATE_REPLICA, 4, 5)
+	// The conf_ver moves under the order before store 4 reports anything.
+	p := d.Partitions[1]
+	p.ConfVer = 6
+	d.Partitions[1] = p
+	now = now.Add(time.Second)
+	if ops := heartbeat(s, d, now); len(ops) != 0 {
+		t.Fatalf("ops = %v right after the abandon, want none: store 4 is avoided", ops)
+	}
+	// A heartbeat later the placeholder the order made is listed.
+	d.Stores[4].Placeholders = []uint32{1}
+	now = now.Add(time.Second)
+	if ops := heartbeat(s, d, now); len(ops) != 0 {
+		t.Fatalf("ops = %v as its placeholder appears, want none: store 4 is avoided", ops)
+	}
+	// Past the hold, with nothing listed, it may be taken again.
+	d.Stores[4].Placeholders = nil
+	now = now.Add(AvoidHold)
+	wantOp(t, heartbeat(s, d, now), rpc.Operator_CREATE_REPLICA, 4, 6)
 }
