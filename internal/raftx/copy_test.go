@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -446,12 +447,22 @@ func sorted(s []uint64) []uint64 {
 }
 
 // writer proposes to g as fast as it applies until stopped. Stopping it
-// again returns what the first stop did.
+// again returns what the first stop did. A stop waits for the writer at
+// most writerStopWait, and is an error if it has not stopped by then.
+//
+// The stop is checked every round, not only by WaitApplied: WaitApplied
+// returns at once, without looking at its context, when the index is
+// applied already -- which is every round on a group that keeps up -- so
+// a writer that relied on it never stopped (found under -race).
 func writer(g *Group) (stop func() error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
 		for {
+			if ctx.Err() != nil {
+				errc <- nil
+				return
+			}
 			want := g.AppliedIndex() + 16
 			for i := 0; i < 16; i++ {
 				if err := g.Propose([]byte{byte(i)}); err != nil {
@@ -466,8 +477,19 @@ func writer(g *Group) (stop func() error) {
 		}
 	}()
 	// Once: a test may stop it, and stop it again on its way out.
-	return sync.OnceValue(func() error { cancel(); return <-errc })
+	return sync.OnceValue(func() error {
+		cancel()
+		select {
+		case err := <-errc:
+			return err
+		case <-time.After(testkit.Scale(writerStopWait)):
+			return fmt.Errorf("the writer did not stop within %v", testkit.Scale(writerStopWait))
+		}
+	})
 }
+
+// writerStopWait bounds a writer's stop: one round of proposals.
+const writerStopWait = 20 * time.Second
 
 // A copy being built, and then being installed, pins the leader's log at
 // its index, so the follower can be caught up from the log once it has
@@ -1415,7 +1437,11 @@ func TestRemovingAnEmptyLearnerReleasesItsCopyPinAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		stopWriting := writer(leader)
-		defer func() { _ = stopWriting() }()
+		defer func() {
+			if err := stopWriting(); err != nil {
+				t.Error(err)
+			}
+		}()
 		waitFor(t, "a copy to be sent to the learner and fail", func() bool { return net.dropped.Load() > 0 })
 		n := rig.open(0).index
 		// Held: the learner may yet install it.
