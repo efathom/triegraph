@@ -329,3 +329,33 @@ func TestPlanReplacesAStoppedReplica(t *testing.T) {
 		t.Fatalf("ops = %v, want REMOVE_REPLICA of the stopped replica on store 2", ops)
 	}
 }
+
+// A retired store stays in the directory, heartbeat and free space and
+// all: no policy may place a replica or a leader on it.
+func TestNothingIsPlacedOnARetiredStore(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	d := NewDirectory()
+	for id := uint64(1); id <= 4; id++ {
+		d.Stores[id] = &Store{ID: id, LastHeartbeat: now, Available: 10}
+	}
+	d.Stores[9] = &Store{ID: 9, LastHeartbeat: now, Available: 1 << 40, Explicit: StoreTombstone}
+	// Two voters, so the replica policy adds one; and every leader on 1,
+	// so leader balance moves some.
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 9}, Leader: 1, ConfVer: 1}
+	for pid := uint32(2); pid <= 6; pid++ {
+		d.Partitions[pid] = PartitionMeta{ID: pid, Voters: []uint64{1, 2, 9}, Leader: 1, ConfVer: 1}
+	}
+	s := NewScheduler(SchedulerConfig{Replicas: 3, LeaderImbalance: 0.1, NoSplit: true, NoMerge: true})
+	var ops []*rpc.Operator
+	for i := 0; i < 10; i++ {
+		ops = append(ops, s.Plan(d, now)...)
+	}
+	if len(ops) == 0 {
+		t.Fatal("the scheduler planned nothing; the test exercises no placement")
+	}
+	for _, op := range ops {
+		if op.GetKind() != rpc.Operator_REMOVE_REPLICA && op.GetTarget() == 9 {
+			t.Errorf("%v targets retired store 9", op)
+		}
+	}
+}

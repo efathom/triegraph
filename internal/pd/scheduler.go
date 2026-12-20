@@ -654,9 +654,11 @@ func sortedStores(d *Directory) []uint64 {
 }
 
 // RetireDue lists, in id order, the stores that have been StoreDown for
-// longer than StoreRetireAfter, for a leader in term. PD's leader retires
-// each through the RemoveStore command (see Server.StoreHeartbeat), after
-// which its id is refused for good and nothing places a replica on it.
+// longer than StoreRetireAfter, for a leader in term: silent for the down
+// timeout (Timeouts.Down) and then StoreRetireAfter more. PD's leader
+// retires each through the RetireStore command (see Server.StoreHeartbeat),
+// which applies only if no heartbeat has landed since. A retired id is
+// refused for good, and nothing places a replica on it.
 //
 // A store an operator is draining (Explicit Offline) is never Down, so
 // never retired from under the drain; one already retired is not listed

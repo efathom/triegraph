@@ -37,7 +37,20 @@ message PdCommand {
     // registered keeps the existing id, so a retry or a concurrent first
     // registration can never give one name two ids.
     RegisterName register_name = 8;
+    // retire_store is the scheduler's retirement of a store down for
+    // good. Unlike remove_store it is conditional: see RetireStore.
+    RetireStore retire_store = 9;
   }
+}
+
+// RetireStore tombstones store id, but only if PD still holds what the
+// leader decided on: the apply does nothing if the store's recorded
+// last heartbeat is no longer last_heartbeat_ms (a heartbeat landed
+// between the decision and the apply, so the store is alive) or an
+// explicit state has been set since (drained, or already retired).
+message RetireStore {
+  uint64 id = 1;
+  int64 last_heartbeat_ms = 2;
 }
 
 message RegisterName {

@@ -343,16 +343,21 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	// Retire the stores down for good before planning, so the plan
 	// already sees them gone. Any heartbeat does it: the dead store sends
 	// none of its own.
-	for _, id := range s.n.sched.RetireDue(s.n.State().Directory(), s.n.now(), term) {
-		b, err := EncodeRemoveStore(id)
+	d := s.n.State().Directory()
+	for _, id := range s.n.sched.RetireDue(d, s.n.now(), term) {
+		// Conditional on the heartbeat this decision saw: one from the
+		// store applied before this does undoes it (see RetireStore).
+		b, err := EncodeRetireStore(id, d.Stores[id].LastHeartbeat)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 		if err := s.n.Propose(ctx, b); err != nil {
 			return nil, toStatus(err)
 		}
-		log.Printf("pd: store %d has been down for longer than %v past the down timeout; retired, and its id is never reused",
-			id, s.n.sched.cfg.StoreRetireAfter)
+		if st, ok := s.n.State().Directory().Stores[id]; ok && st.Explicit == StoreTombstone {
+			log.Printf("pd: store %d has been down for longer than %v; retired, and its id is never reused",
+				id, s.n.sched.cfg.StoreRetireAfter)
+		}
 	}
 	ops := s.n.operatorsFor(sp.GetId(), term)
 	// A split's new id is replicated BEFORE the operator leaves PD. If the

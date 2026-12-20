@@ -247,3 +247,37 @@ func mustMarshal(t *testing.T, m proto.Message) []byte {
 	}
 	return b
 }
+
+// A retirement is decided on the store's last heartbeat as PD saw it. A
+// heartbeat applied between that decision and the retirement's apply
+// means the store is alive: the retirement does nothing.
+func TestAHeartbeatBeforeTheRetirementKeepsTheStore(t *testing.T) {
+	s := NewState()
+	seen := time.UnixMilli(1_000)
+	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 9, LastHeartbeat: seen})
+	_ = s.Apply(1, b)
+	retire, _ := EncodeRetireStore(4, seen)
+	b, _ = EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 9, LastHeartbeat: seen.Add(time.Hour)})
+	_ = s.Apply(2, b) // the heartbeat lands first
+	if err := s.Apply(3, retire); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Directory().Stores[4].Explicit; got == StoreTombstone {
+		t.Fatal("a store that heartbeated after the decision was retired")
+	}
+	// Decided on the heartbeat PD holds, it applies, and stays applied.
+	retire, _ = EncodeRetireStore(4, seen.Add(time.Hour))
+	_ = s.Apply(4, retire)
+	_ = s.Apply(5, retire)
+	if got := s.Directory().Stores[4].Explicit; got != StoreTombstone {
+		t.Errorf("store 4 is %v after a retirement on its last heartbeat, want tombstone", got)
+	}
+	// Nor does it retire a store an operator has taken over since.
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", LastHeartbeat: seen, Explicit: StoreOffline})
+	_ = s.Apply(6, b)
+	retire, _ = EncodeRetireStore(5, seen)
+	_ = s.Apply(7, retire)
+	if got := s.Directory().Stores[5].Explicit; got != StoreOffline {
+		t.Errorf("a drained store is %v after a retirement, want offline", got)
+	}
+}

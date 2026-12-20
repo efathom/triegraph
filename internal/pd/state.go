@@ -101,6 +101,17 @@ func (s *State) Apply(index uint64, data []byte) error {
 			s.dir.Stores[st.ID] = st
 		}
 		st.Explicit = StoreTombstone
+	case *rpc.PdCommand_RetireStore:
+		// The scheduler's retirement, decided by a leader on the store's
+		// last heartbeat as it saw it. A heartbeat applied since, or an
+		// explicit state set since, means the decision no longer holds:
+		// nothing happens. The heartbeat's timestamp is the only evidence
+		// of liveness the log carries, so it is what is compared.
+		r := c.RetireStore
+		if st, ok := s.dir.Stores[r.GetId()]; ok && st.Explicit == 0 &&
+			st.LastHeartbeat.UnixMilli() == r.GetLastHeartbeatMs() {
+			st.Explicit = StoreTombstone
+		}
 	case *rpc.PdCommand_RegisterName:
 		r := c.RegisterName
 		if err := validRegistration(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
@@ -314,6 +325,14 @@ func EncodeAllocPartitionID(id uint32) ([]byte, error) {
 
 func EncodeRemoveStore(id uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RemoveStore{RemoveStore: id}})
+}
+
+// EncodeRetireStore retires store id, decided on lastHeartbeat, its last
+// heartbeat as PD saw it. See RetireStore in pd.proto.
+func EncodeRetireStore(id uint64, lastHeartbeat time.Time) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RetireStore{RetireStore: &rpc.RetireStore{
+		Id: id, LastHeartbeatMs: lastHeartbeat.UnixMilli(),
+	}}})
 }
 
 func storeToPb(s *Store) *rpc.StorePb {
