@@ -134,6 +134,10 @@ type Scheduler struct {
 	// and the next leader heartbeat fills it in. Until then nothing is
 	// promoted, which costs a heartbeat. See ObserveProgress.
 	progress map[uint32]logProgress
+	// quorumHeld is the conf_ver at which each partition's stopped
+	// replica was last found unsafe to remove (see removeStoppedLocked),
+	// so that is logged once rather than with every heartbeat.
+	quorumHeld map[uint32]uint64
 }
 
 // PromoteLag is how far, in log entries, a filled learner's match index
@@ -214,7 +218,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	return &Scheduler{
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
-		progress: map[uint32]logProgress{},
+		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
 	}
 }
 
@@ -598,6 +602,11 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			delete(s.progress, pid)
 		}
 	}
+	for pid := range s.quorumHeld {
+		if _, ok := d.Partitions[pid]; !ok {
+			delete(s.quorumHeld, pid)
+		}
+	}
 	for pid, stores := range s.avoid {
 		if _, ok := d.Partitions[pid]; !ok {
 			delete(s.avoid, pid)
@@ -640,6 +649,13 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 				tgt = s.pickTargetLocked(d, p, now, budget)
 			}
 			if tgt == 0 {
+				// No store to add to. A stopped replica is made room for
+				// on its own store: removed, and then added back there
+				// by the sequence above, at the conf_ver its removal made.
+				if op := s.removeStoppedLocked(d, p, now, budget); op != nil {
+					budget[op.GetTarget()]++
+					ops = append(ops, op)
+				}
 				continue
 			}
 			s.pending[pid] = addIntent{
@@ -663,6 +679,56 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 		}
 	}
 	return ops
+}
+
+// removeStoppedLocked is the first half of rebuilding a stopped replica
+// in place, for a partition with no free store to add to: a merge
+// acceptor stuck on its donor, say, in a cluster of as many stores as
+// replicas (design §5). It returns the REMOVE_REPLICA of a stopped voter
+// on an Up store; with the voter gone, the store is free, and the
+// next pass adds it back there by the learner-first sequence, at the
+// conf_ver the removal made, which the store's tombstone of it allows.
+// The re-add is an ordinary repair: nothing avoids the store unless an
+// add to it was abandoned.
+//
+// Never below a quorum: the removal must leave a majority of the voters
+// that remain live. When it would not, nothing is done here, and it is
+// logged once per conf_ver; a free store, when there is one, is added to
+// first instead (the caller only gets here with none). Caller holds mu.
+func (s *Scheduler) removeStoppedLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) *rpc.Operator {
+	var victim uint64
+	for _, v := range p.Voters {
+		st, ok := d.Stores[v]
+		if !slices.Contains(p.StoppedReplicas, v) || !ok || st.StateAt(now, s.cfg.Timeouts) != StoreUp ||
+			s.avoidedLocked(d, p.ID, v, now) {
+			continue
+		}
+		victim = v
+		break
+	}
+	if victim == 0 {
+		return nil
+	}
+	live := s.healthyLocked(d, p, now)
+	if quorum := (len(p.Voters)-1)/2 + 1; live < quorum {
+		if s.quorumHeld[p.ID] != p.ConfVer {
+			s.quorumHeld[p.ID] = p.ConfVer
+			log.Printf("pd: partition %d: replica on store %d is stopped and there is no free store, "+
+				"but removing it would leave %d live of %d voters, short of a quorum of %d; not removed",
+				p.ID, victim, live, len(p.Voters)-1, quorum)
+		}
+		return nil
+	}
+	delete(s.quorumHeld, p.ID)
+	if budget[victim] >= s.cfg.MaxOpsPerStore {
+		return nil
+	}
+	log.Printf("pd: partition %d: replica on store %d is stopped and there is no free store; "+
+		"removing it, to add it back there from a copy", p.ID, victim)
+	return &rpc.Operator{
+		Kind: rpc.Operator_REMOVE_REPLICA, PartitionId: p.ID,
+		Target: victim, ConfVer: p.ConfVer,
+	}
 }
 
 // healthyLocked counts p's voters that are serving: a voter whose store

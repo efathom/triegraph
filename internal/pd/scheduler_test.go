@@ -736,3 +736,68 @@ func TestAStoreAbandonedBeforeItListsItsPlaceholderIsStillAvoided(t *testing.T) 
 	now = now.Add(AvoidHold)
 	wantOp(t, heartbeat(s, d, now), rpc.Operator_CREATE_REPLICA, 4, 6)
 }
+
+// stuckFixture is partition 1 on stores 1-3 alone, led by 1 at conf_ver
+// 5, with store 2's replica stopped -- a merge acceptor stuck on its
+// donor -- and no free store to repair it onto.
+func stuckFixture(now time.Time) *Directory {
+	d := NewDirectory()
+	for id := uint64(1); id <= 3; id++ {
+		d.Stores[id] = &Store{ID: id, LastHeartbeat: now, Available: 50}
+	}
+	d.Partitions[1] = PartitionMeta{
+		ID: 1, Voters: []uint64{1, 2, 3}, Leader: 1, ConfVer: 5,
+		Range: kv.VIDRange{Lo: 10, Hi: 90}, StoppedReplicas: []uint64{2},
+	}
+	return d
+}
+
+// With no free store, a stopped replica is removed first, and then added
+// back on its own store by the sequence every add takes: the removal's
+// conf_ver is the one the re-add is planned at.
+func TestAStoppedReplicaWithNoFreeStoreIsRebuiltInPlace(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	d := stuckFixture(now)
+	wantOp(t, s.Plan(d, now), rpc.Operator_REMOVE_REPLICA, 2, 5)
+
+	// The leader applies the removal. Store 2 still lists its stopped
+	// replica until it drops it: the order is sent again until then.
+	p := d.Partitions[1]
+	p.Voters, p.StoppedReplicas, p.ConfVer = []uint64{1, 3}, nil, 6
+	d.Partitions[1] = p
+	now = now.Add(time.Second)
+	create := wantOp(t, s.Plan(d, now), rpc.Operator_CREATE_REPLICA, 2, 6)
+	if create.GetRangeLo() != 10 || create.GetRangeHi() != 90 {
+		t.Fatalf("CREATE_REPLICA = %v, want the partition's range [10,90)", create)
+	}
+	d.Stores[2].Placeholders = []uint32{1}
+	now = now.Add(time.Second)
+	wantOp(t, s.Plan(d, now), rpc.Operator_ADD_LEARNER, 2, 6)
+	p = d.Partitions[1]
+	p.Learners, p.ConfVer = []uint64{2}, 7
+	d.Partitions[1] = p
+	d.Stores[2].Placeholders, d.Stores[2].Filled = nil, []uint32{1}
+	s.ObserveProgress(1, 100, map[uint64]uint64{2: 100})
+	now = now.Add(time.Second)
+	wantOp(t, s.Plan(d, now), rpc.Operator_ADD_REPLICA, 2, 7)
+}
+
+// A stopped replica is never removed when what is left would be short of
+// a quorum of live voters: with store 3 down as well, the removal would
+// leave two voters, one of them dead. With a free store the replacement
+// is added first; with none, nothing is done.
+func TestAStoppedReplicaIsNotRemovedBelowAQuorum(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	d := stuckFixture(now)
+	d.Stores[3].LastHeartbeat = now.Add(-DefaultTimeouts().Down - time.Minute)
+	for i := range 3 {
+		if ops := s.Plan(d, now.Add(time.Duration(i)*time.Second)); len(ops) != 0 {
+			t.Fatalf("ops = %v with one live voter of three and no free store, want none", ops)
+		}
+	}
+
+	d.Stores[4] = &Store{ID: 4, LastHeartbeat: now, Available: 50}
+	wantOp(t, s.Plan(d, now), rpc.Operator_CREATE_REPLICA, 4, 5)
+}

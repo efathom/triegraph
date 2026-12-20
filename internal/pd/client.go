@@ -656,6 +656,17 @@ func (c *Client) cacheName(n Name) {
 	c.idNames[idKey{n.NS, n.ID}] = n.Name
 }
 
+// CachedDirectory is a copy of the directory this client last fetched,
+// however old: no call to PD. nil when it holds none.
+func (c *Client) CachedDirectory() *Directory {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil {
+		return nil
+	}
+	return c.dir.Clone()
+}
+
 // CachedConfVer is pid's conf_ver in the directory this client last
 // fetched, however old: no call to PD. false when it holds none, or the
 // partition is not in it. A conf_ver only rises, so an old one is a floor.

@@ -13,6 +13,7 @@ import (
 
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
 )
 
@@ -525,6 +526,55 @@ func (n *Node) requireUnsealed(pid uint32) error {
 	return nil
 }
 
+// donorWaitError is what an acceptor replica's group stops with when its
+// own copy of the donor did not apply through the merge's seal in time
+// (see applyMerge): this replica cannot apply the merge, and is rebuilt
+// from a copy of the acceptor instead.
+type donorWaitError struct {
+	into, from uint32
+	// seal is the donor's seal index, and at what the local donor had
+	// applied when the wait ended.
+	seal, at uint64
+	wait     time.Duration
+	err      error
+}
+
+func (e *donorWaitError) Error() string {
+	return fmt.Sprintf("cluster: merge %d into %d: the local copy of the donor did not reach "+
+		"its seal at %d within %s (at %d): %v", e.from, e.into, e.seal, e.wait, e.at, e.err)
+}
+
+func (e *donorWaitError) Unwrap() error { return e.err }
+
+// donorGroup is the group of donor from that an acceptor replica waits on
+// to reach seal, or nil when there is none to wait for: the donor was
+// retired here, holds no range record here, or has applied through seal
+// already. A donor that is behind seal and not running yet is waited for
+// until ctx ends.
+func (n *Node) donorGroup(ctx context.Context, from uint32, seal uint64) (*raftx.Group, error) {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if g, err := n.group(from); err == nil {
+			return g, nil
+		}
+		if retired, err := n.isRetired(from); err != nil || retired {
+			return nil, err
+		}
+		if has, err := n.hasRangeRecord(from); err != nil || !has {
+			return nil, err
+		}
+		if applied, err := n.readAppliedIndex(from); err != nil || applied >= seal {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("its group is not running: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
 // DefaultDonorRetention is Config.DonorRetention's default: how long the
 // donor's group, log and rows are KEPT on every replica after the merge,
 // so a lagging acceptor replica can still catch its own donor copy up to
@@ -541,6 +591,13 @@ const DefaultDonorRetention = 5 * time.Minute
 // a live donor leader is sub-second; 30s is generous slack for a loaded or
 // -race run.
 const mergeDonorWait = 30 * time.Second
+
+func (n *Node) mergeDonorWait() time.Duration {
+	if n.cfg.MergeDonorWait > 0 {
+		return n.cfg.MergeDonorWait
+	}
+	return mergeDonorWait
+}
 
 func (n *Node) donorRetention() time.Duration {
 	if n.cfg.DonorRetention > 0 {
@@ -564,11 +621,13 @@ func (n *Node) donorRetention() time.Duration {
 // seal that could never arrive, and stopped applying for good -- twenty-
 // five minutes of a thirty-minute run, one replica of one partition.
 //
-// The wait is bounded by the same retention. A replica that cannot bring
-// its donor up in that time has lost the donor's log -- its peers have
-// retired it -- and cannot apply this merge from local state at all. It
-// stops its group rather than copy a stale donor, and recovers when the
-// leader's next snapshot of the acceptor carries the merged rows.
+// The wait is bounded (mergeDonorWait). A replica that cannot bring its
+// donor up in that time has lost the donor's log -- its peers have retired
+// it, or moved it on so that only a copy catches it up -- and cannot apply
+// this merge from local state at all. It stops its group rather than copy
+// a stale donor. PD replaces the stopped replica, or removes it and adds
+// it back here from a copy of the acceptor, which carries the merged
+// rows; dropping it retires the donor it was stuck on (stuckDonor).
 //
 // As applySplit: a sequence of steps keyed on state, applied index last,
 // so a SIGKILL anywhere replays to the same end. The donor's range record
@@ -603,25 +662,37 @@ func (n *Node) applyMerge(pid uint32, index uint64, c *rpc.MergeCommand) error {
 	// differently here. After the seal the donor applies nothing but
 	// rejections, so every replica reads the same donor. Its group runs
 	// from its own loop, so waiting on it from this one is safe; a donor
-	// already retired here has nothing left to wait for.
+	// already retired here has nothing left to wait for. One that is not
+	// running yet -- this node is starting, and started the acceptor
+	// first -- is waited for if it has not applied through the seal: read
+	// now, its range record would be a stale one.
 	if s := c.GetSealIndex(); s > 0 && from != pid {
-		if dg, err := n.group(from); err == nil {
-			wctx, cancel := context.WithTimeout(context.Background(), mergeDonorWait)
-			err := dg.WaitApplied(wctx, s)
+		wait := n.mergeDonorWait()
+		wctx, cancel := context.WithTimeout(context.Background(), wait)
+		dg, err := n.donorGroup(wctx, from, s)
+		if err != nil && wctx.Err() == nil {
 			cancel()
-			if err != nil {
-				// Stopped rather than waited out. A donor this far behind is
-				// caught up by a copy, and that copy is built after the
-				// leader applied the merge. It still holds the donor's rows,
-				// but not its range record, which the merge deleted, so
-				// applyMerge would take the donor for already absorbed,
-				// absorb nothing, and silently diverge. A stopped acceptor
-				// is reported and repaired instead (see Known limitations
-				// in docs/snapshots.md).
-				return fmt.Errorf("cluster: merge %d into %d: the local copy of the donor did not reach "+
-					"its seal at %d within %s (at %d): %w",
-					from, pid, s, mergeDonorWait, dg.AppliedIndex(), err)
+			return err // reading this store failed: not a wait run out
+		}
+		if err == nil && dg != nil {
+			err = dg.WaitApplied(wctx, s)
+		}
+		cancel()
+		if err != nil {
+			// Stopped rather than waited out. A donor this far behind is
+			// caught up by a copy, and that copy is built after the
+			// leader applied the merge. It still holds the donor's rows,
+			// but not its range record, which the merge deleted, so
+			// applyMerge would take the donor for already absorbed,
+			// absorb nothing, and silently diverge. A stopped acceptor
+			// is reported, and PD rebuilds it from a copy of the
+			// acceptor; dropping it here retires this donor with it
+			// (dropRemoved, stuckDonor).
+			var at uint64
+			if dg != nil {
+				at = dg.AppliedIndex()
 			}
+			return &donorWaitError{into: pid, from: from, seal: s, wait: wait, at: at, err: err}
 		}
 	}
 	reportMerge := false
@@ -816,14 +887,16 @@ func (n *Node) retireDonor(from uint32) error {
 	if err := n.markRetired(from, through); err != nil {
 		return fmt.Errorf("mark retired: %w", err)
 	}
+	return n.dropRetired(from)
+}
+
+// dropRetired drops what a donor marked retired (markRetired) still
+// holds here: it stops its group and drops its rows, range record
+// included, and its raft log.
+func (n *Node) dropRetired(from uint32) error {
 	n.stopGroup(from)
-	if err := n.data.DropPrefix(kv.PartitionPrefix(from)); err != nil {
-		return fmt.Errorf("drop rows: %w", err)
-	}
-	n.forgetNewestTS(from)
-	n.locks.forget(from)
-	if err := n.raft.DropGroup(uint64(from)); err != nil {
-		return fmt.Errorf("drop raft log: %w", err)
+	if err := n.dropReplicaState(from); err != nil {
+		return err
 	}
 	n.notifyDropped(from)
 	log.Printf("cluster: node %d: retired merged-away partition %d", n.cfg.NodeID, from)
@@ -844,24 +917,34 @@ func (n *Node) retireDonor(from uint32) error {
 // in the same batch, synced, at the ConfVer of pid's group if it is still
 // running here, and 0 if it is not (a leftover donor dropped at Open).
 func (n *Node) markRetired(pid uint32, throughSeal uint64) error {
+	if !n.cfg.keepsRecords() {
+		var v []byte
+		if throughSeal > 0 {
+			v = binary.BigEndian.AppendUint64(nil, throughSeal)
+		}
+		return n.data.SetAuto(kv.RetiredKey(pid), v)
+	}
+	if err := n.writeMeta(n.retiredOps(pid, throughSeal)); err != nil {
+		return err
+	}
+	return n.data.Sync()
+}
+
+// retiredOps are markRetired's writes on a node that keeps replica
+// records, for a caller that lands them in a batch of its own.
+func (n *Node) retiredOps(pid uint32, throughSeal uint64) []kv.Op {
 	var v []byte
 	if throughSeal > 0 {
 		v = binary.BigEndian.AppendUint64(nil, throughSeal)
-	}
-	if !n.cfg.keepsRecords() {
-		return n.data.SetAuto(kv.RetiredKey(pid), v)
 	}
 	var confVer uint64
 	if g, err := n.group(pid); err == nil {
 		confVer = g.ConfVer()
 	}
-	if err := n.writeMeta([]kv.Op{
+	return []kv.Op{
 		{Key: kv.RetiredKey(pid), Val: v},
 		replicaOp(pid, ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}),
-	}); err != nil {
-		return err
 	}
-	return n.data.Sync()
 }
 
 // retiredThroughSeal reports whether this node's tombstone for pid attests

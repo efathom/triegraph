@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -207,6 +208,11 @@ func (n *Node) pdSaysRemoved(pid uint32) bool {
 // left -- never started again, and dropped at the next Open
 // (dropLeftoverRemoved) -- not a replica that comes back.
 //
+// A merge acceptor that stopped short of a merge leaves its donor here:
+// the donor is retired with it, tombstoned in the same synced batch and
+// dropped after it (stuckDonor), so the acceptor can be added back
+// here from a copy.
+//
 // Its callers hold proof of the removal: the group applied a conf change
 // without this node (OnConfChange), or PD's directory shows the partition
 // at a conf_ver above the local one without it (checkRemovals). It
@@ -270,6 +276,14 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		}
 		return fmt.Errorf("cluster: partition %d was re-added here at conf_ver %d; not dropped", pid, g.ConfVer())
 	}
+	// A donor this replica stopped short of absorbing goes with it,
+	// retired in the tombstone's own batch: see stuckDonor.
+	donor, stuck := n.stuckDonor(pid, g, confVer)
+	var donorOps []kv.Op
+	if stuck {
+		donorOps = n.retiredOps(donor, 0)
+		n.stopGroup(donor)
+	}
 	tomb := ReplicaRecord{State: ReplicaTombstone, ConfVer: confVer}
 	// The group's count may be short -- a provisional one -- and a
 	// tombstone below what PD has seen would let a stale order make a
@@ -285,7 +299,10 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	if r, ok, err := n.replicaRecord(pid); err == nil && ok && r.State == ReplicaTombstone {
 		tomb.ConfVer = max(tomb.ConfVer, r.ConfVer)
 	}
-	err = n.putReplicaRecord(pid, tomb)
+	err = n.writeMeta(append([]kv.Op{replicaOp(pid, tomb)}, donorOps...))
+	if err == nil {
+		err = n.data.Sync()
+	}
 	n.placeMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("cluster: tombstone removed partition %d: %w", pid, err)
@@ -298,6 +315,11 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	if err := n.dropReplicaState(pid); err != nil {
 		return fmt.Errorf("cluster: drop removed partition %d: %w", pid, err)
 	}
+	if stuck {
+		if err := n.dropRetired(donor); err != nil {
+			return fmt.Errorf("cluster: drop partition %d's leftover donor %d: %w", pid, donor, err)
+		}
+	}
 	n.mu.Lock()
 	delete(n.pdRemoved, pid)
 	delete(n.pdStrikes, pid)
@@ -306,6 +328,61 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 	log.Printf("cluster: node %d: partition %d: removed from it at conf_ver %d; tombstoned, rows and raft log dropped",
 		n.cfg.NodeID, pid, tomb.ConfVer)
 	return nil
+}
+
+// stuckDonor reports the donor a merge acceptor's replica of pid stopped
+// short of absorbing, when this replica's group g stopped waiting for it
+// (applyMerge's donorWaitError) and the merge is proven to have
+// happened. Such a replica leaves the donor's group, range record and
+// rows behind; their range overlaps pid's, so once pid is dropped they
+// would refuse its re-add here, and nothing else retires them: the
+// donor's peers retire it after the merge.
+//
+// The proof is PD's record of pid, from the directory this node last
+// fetched, at confVer or past it. The removal being dropped came after
+// the merge in pid's log -- this replica applied everything before the
+// merge entry, and the removal raised pid's conf_ver past this replica's
+// -- so that record has pid's range after the merge. The donor's own
+// range record must lie inside it, and the directory must not list the
+// donor. Short of that nothing is retired on a guess: the merge may have
+// been rejected, and the donor may live on.
+//
+// pid's tombstone must be written first, or in one batch with the
+// donor's retirement, as dropRemoved does: a donor retired while pid
+// could still start here would have pid apply the merge from a donor
+// that is gone, and absorb nothing.
+func (n *Node) stuckDonor(pid uint32, g *raftx.Group, confVer uint64) (uint32, bool) {
+	var stuck *donorWaitError
+	if g == nil || !errors.As(g.Err(), &stuck) || stuck.into != pid {
+		return 0, false
+	}
+	q := stuck.from
+	c := n.pd.Load()
+	if c == nil {
+		return 0, false
+	}
+	d := c.CachedDirectory()
+	if d == nil {
+		return 0, false
+	}
+	p, ok := d.Partitions[pid]
+	if _, listed := d.Partitions[q]; !ok || listed || p.ConfVer < confVer || p.Range.Empty() {
+		return 0, false
+	}
+	if r, ok, err := n.replicaRecord(q); err != nil || !ok || r.State != ReplicaNormal {
+		return 0, false
+	}
+	if has, err := n.hasRangeRecord(q); err != nil || !has {
+		return 0, false
+	}
+	qr, err := n.Range(q)
+	if err != nil || qr.Empty() || qr.Lo < p.Range.Lo || qr.Hi > p.Range.Hi {
+		return 0, false
+	}
+	log.Printf("cluster: node %d: partition %d stopped short of absorbing partition %d, whose range [%d,%d) "+
+		"is inside its range [%d,%d) in PD's directory at conf_ver %d; the donor is retired with it",
+		n.cfg.NodeID, pid, q, qr.Lo, qr.Hi, p.Range.Lo, p.Range.Hi, p.ConfVer)
+	return q, true
 }
 
 // dropRemovedLater runs dropRemoved off the group's apply loop, which

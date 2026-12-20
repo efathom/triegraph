@@ -174,6 +174,11 @@ type Config struct {
 	// as a crash between the writes would. It exists for tests of that
 	// crash; production never sets it.
 	IdentityWriteHook func() error `json:"-"`
+	// MergeDonorWait is how long an acceptor replica applying a merge
+	// waits for its own copy of the donor to reach the seal before it
+	// stops; 0 means 30 seconds (see applyMerge). It exists for tests,
+	// which stop an acceptor in seconds; production keeps the default.
+	MergeDonorWait time.Duration `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the
