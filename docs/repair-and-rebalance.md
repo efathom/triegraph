@@ -46,11 +46,15 @@ store (see "When a placeholder is dropped" below).
 
 **What counts as progress.** Until `ADD_LEARNER` is issued, the add has
 `add_timeout` from when it began to get its placeholder listed. From
-`ADD_LEARNER` on, the clock starts again whenever the learner moves: its
-store reports more copy bytes received or installed (every heartbeat
-carries the count), the store reports it filled, or the leader reports its
-match index advancing. An add whose copy is moving is never abandoned, so
-a 16 GiB partition copied at 10 MiB/s (about 27 minutes) completes.
+`ADD_LEARNER` on, the clock starts again whenever the learner gets
+further: the copy reaches a byte, or installs a batch, beyond the furthest
+any copy to it has reached (every heartbeat reports the copy and how far
+it got), the store reports it filled, or the leader reports its match
+index advancing. An add whose copy is moving forward is never abandoned,
+so a 16 GiB partition copied at 10 MiB/s (about 27 minutes) completes. A
+copy that keeps starting again from its first byte, or a new copy that
+has not yet got past where the last one did, moves bytes but makes no
+progress, and is abandoned after `add_timeout`.
 
 **How many at once.** At most 2 adds wait on any one target store
 (`MaxAddsPerStore`, matching the 2 copies a store takes in at once). When a

@@ -563,6 +563,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		haveApplied bool
 		applied     = kv.AppliedIndexKey(pid)
 		batches     int
+		installed   uint64
 		paced       time.Duration
 		pacing      = true
 	)
@@ -618,7 +619,8 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		if err := installRows(n.data, rows); err != nil {
 			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 		}
-		n.copyMoved(pid, uint64(len(b)))
+		installed += uint64(len(b))
+		n.copyReached(d, d.Size+installed)
 	}
 	if err := n.finishInstall(pid, index, newest, top); err != nil {
 		return err
@@ -870,39 +872,55 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 	if err != nil {
 		return nil, err
 	}
-	return countedStage{SnapshotStage: st, n: f.n, pid: d.Partition}, nil
+	return countedStage{SnapshotStage: st, n: f.n, d: d}, nil
 }
 
-// countedStage counts the bytes a copy's stage takes in, as copy progress.
+// countedStage marks how far a copy's stage has got, as copy progress.
 type countedStage struct {
 	rpc.SnapshotStage
-	n   *Node
-	pid uint32
+	n *Node
+	d snapfile.Descriptor
 }
 
 func (s countedStage) WriteAt(off int64, p []byte, crc uint32) error {
 	if err := s.SnapshotStage.WriteAt(off, p, crc); err != nil {
 		return err
 	}
-	s.n.copyMoved(s.pid, uint64(len(p)))
+	s.n.copyReached(s.d, uint64(off)+uint64(len(p))) //nolint:gosec // the stage refuses a negative offset
 	return nil
 }
 
-// copyMoved counts b more bytes of a copy of pid received or installed.
-func (n *Node) copyMoved(pid uint32, b uint64) {
-	n.copyMu.Lock()
-	defer n.copyMu.Unlock()
-	if n.copyProgress == nil {
-		n.copyProgress = map[uint32]uint64{}
-	}
-	n.copyProgress[pid] += b
+// copyMark is how far this node has got with a copy of a partition: which
+// copy, by its raft snapshot's index and term, and the furthest it got --
+// the furthest byte received, then, past the copy's size, the bytes
+// installed.
+type copyMark struct {
+	index, term, furthest uint64
 }
 
-// copyProgressOf is pid's copy progress: see Node.copyProgress.
-func (n *Node) copyProgressOf(pid uint32) uint64 {
+// copyReached records that this node has got to at in copy d. The mark is
+// a high-water mark for one copy: a copy started again from its first
+// byte, or an install redone, leaves it where it was. A different copy
+// starts a mark of its own.
+func (n *Node) copyReached(d snapfile.Descriptor, at uint64) {
 	n.copyMu.Lock()
 	defer n.copyMu.Unlock()
-	return n.copyProgress[pid]
+	if n.copyMarks == nil {
+		n.copyMarks = map[uint32]copyMark{}
+	}
+	m := n.copyMarks[d.Partition]
+	if m.index != d.Index || m.term != d.Term {
+		m = copyMark{index: d.Index, term: d.Term}
+	}
+	m.furthest = max(m.furthest, at)
+	n.copyMarks[d.Partition] = m
+}
+
+// copyMarkOf is pid's copy mark: see copyReached.
+func (n *Node) copyMarkOf(pid uint32) copyMark {
+	n.copyMu.Lock()
+	defer n.copyMu.Unlock()
+	return n.copyMarks[pid]
 }
 
 // Supersede deletes the partition's older copies on disk, which d replaces.

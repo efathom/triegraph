@@ -918,11 +918,18 @@ type PartitionMetaPb struct {
 	// commit: caught up with the log, not just filled by a copy.
 	Commit       uint64            `protobuf:"varint,12,opt,name=commit,proto3" json:"commit,omitempty"`
 	LearnerMatch map[uint64]uint64 `protobuf:"bytes,13,rep,name=learner_match,json=learnerMatch,proto3" json:"learner_match,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	// In a store's heartbeat: how many bytes of copies of the partition this
-	// store has received and installed since it started. It moves while a
-	// copy is arriving or being installed, which the learner's match index
-	// does not: PD never abandons an add whose copy is moving.
+	// In a store's heartbeat: the copy of the partition this store last
+	// received or installed (copy_index, copy_term: its raft snapshot), and
+	// copy_progress, the furthest it got with it: the furthest byte
+	// received, and past the copy's size, the bytes installed. A high-water
+	// mark, never lowered for one copy, so a copy redone from its first
+	// byte shows no progress until it gets further. PD restarts an add's
+	// clock only when the mark rises past the furthest it has seen for the
+	// add (see SchedulerConfig.AddTimeout). 0 for no copy since the store
+	// started.
 	CopyProgress  uint64 `protobuf:"varint,14,opt,name=copy_progress,json=copyProgress,proto3" json:"copy_progress,omitempty"`
+	CopyIndex     uint64 `protobuf:"varint,15,opt,name=copy_index,json=copyIndex,proto3" json:"copy_index,omitempty"`
+	CopyTerm      uint64 `protobuf:"varint,16,opt,name=copy_term,json=copyTerm,proto3" json:"copy_term,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1051,6 +1058,20 @@ func (x *PartitionMetaPb) GetLearnerMatch() map[uint64]uint64 {
 func (x *PartitionMetaPb) GetCopyProgress() uint64 {
 	if x != nil {
 		return x.CopyProgress
+	}
+	return 0
+}
+
+func (x *PartitionMetaPb) GetCopyIndex() uint64 {
+	if x != nil {
+		return x.CopyIndex
+	}
+	return 0
+}
+
+func (x *PartitionMetaPb) GetCopyTerm() uint64 {
+	if x != nil {
+		return x.CopyTerm
 	}
 	return 0
 }
@@ -2170,7 +2191,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x9d\x04\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xd9\x04\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -2187,7 +2208,10 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\vplaceholder\x18\v \x01(\bR\vplaceholder\x12\x16\n" +
 	"\x06commit\x18\f \x01(\x04R\x06commit\x12W\n" +
 	"\rlearner_match\x18\r \x03(\v22.triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntryR\flearnerMatch\x12#\n" +
-	"\rcopy_progress\x18\x0e \x01(\x04R\fcopyProgress\x1a?\n" +
+	"\rcopy_progress\x18\x0e \x01(\x04R\fcopyProgress\x12\x1d\n" +
+	"\n" +
+	"copy_index\x18\x0f \x01(\x04R\tcopyIndex\x12\x1b\n" +
+	"\tcopy_term\x18\x10 \x01(\x04R\bcopyTerm\x1a?\n" +
 	"\x11LearnerMatchEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"R\n" +

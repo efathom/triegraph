@@ -183,7 +183,7 @@ type Scheduler struct {
 	// copying is, per partition and store, the copy progress the store
 	// last reported (PartitionMetaPb.copy_progress): leader-only memory,
 	// like progress. See ObserveCopy.
-	copying map[uint32]map[uint64]uint64
+	copying map[uint32]map[uint64]CopyMark
 	// quorumHeld is the conf_ver at which each partition's stopped
 	// replica was last found unsafe to remove (see removeStoppedLocked),
 	// so that is logged once rather than with every heartbeat.
@@ -246,8 +246,9 @@ type addIntent struct {
 	// the learner's last progress. Zero until then. See AddTimeout.
 	learnerAt time.Time
 	// lastMatch, filled and lastCopy are the learner's progress as last
-	// seen: its match index, whether its store reported it filled, and its
-	// store's copy progress. A change in any is progress.
+	// seen: its match index, whether its store reported it filled, and the
+	// furthest any copy to it has got (CopyMark). Any of them rising is
+	// progress.
 	lastMatch uint64
 	filled    bool
 	lastCopy  uint64
@@ -294,7 +295,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
-		copying:  map[uint32]map[uint64]uint64{},
+		copying:  map[uint32]map[uint64]CopyMark{},
 		movedOff: map[uint32]movedOff{}, ended: map[uint32]Move{},
 		retireHeld: map[uint64][]uint32{},
 	}
@@ -1040,16 +1041,23 @@ func (s *Scheduler) ObserveProgress(pid uint32, commit uint64, match map[uint64]
 	s.progress[pid] = logProgress{commit: commit, match: maps.Clone(match)}
 }
 
-// ObserveCopy records a store's report of the copy bytes of pid it has
-// received and installed (PartitionMetaPb.copy_progress). A change resets
-// the clock of an add to that store (see AddTimeout).
-func (s *Scheduler) ObserveCopy(pid uint32, store uint64, progress uint64) {
+// CopyMark is a store's report of a copy of a partition: which copy, by
+// its raft snapshot's index and term, and the furthest it got with it
+// (PartitionMetaPb.copy_progress): never lowered for one copy, so work
+// redone from the first byte does not raise it.
+type CopyMark struct{ Index, Term, Furthest uint64 }
+
+// ObserveCopy records a store's copy mark for pid. It restarts the clock
+// of an add to that store only when it rises past the furthest the add has
+// seen: further with the same copy, or a new copy that has got beyond
+// where the last one got (see addClockLocked).
+func (s *Scheduler) ObserveCopy(pid uint32, store uint64, m CopyMark) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.copying[pid] == nil {
-		s.copying[pid] = map[uint64]uint64{}
+		s.copying[pid] = map[uint64]CopyMark{}
 	}
-	s.copying[pid][store] = progress
+	s.copying[pid][store] = m
 }
 
 // addClockLocked is when a's timeout is counted from (see AddTimeout),
@@ -1072,8 +1080,11 @@ func (s *Scheduler) addClockLocked(d *Directory, p PartitionMeta, a *addIntent, 
 		progressed = true
 	}
 	a.filled = filled
-	if c := s.copying[p.ID][a.target]; c != a.lastCopy {
-		a.lastCopy, progressed = c, true
+	// The add's high-water mark across its copies: a copy looping from its
+	// first byte, or a new one still short of where the last got, is
+	// bytes moving but no progress.
+	if c := s.copying[p.ID][a.target]; c.Furthest > a.lastCopy {
+		a.lastCopy, progressed = c.Furthest, true
 	}
 	if progressed {
 		a.learnerAt = now

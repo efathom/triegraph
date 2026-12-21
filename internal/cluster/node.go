@@ -60,11 +60,11 @@ type Node struct {
 	// for tests: InstalledCopiesForTest.
 	installedMu     sync.Mutex
 	installedCopies []InstalledCopy
-	// copyProgress is, per partition, the bytes of copies received and
-	// installed here since the node started: reported to PD, for which it
-	// is an add's progress while the copy moves (see copyMoved).
-	copyMu       sync.Mutex
-	copyProgress map[uint32]uint64
+	// copyMarks is, per partition, the copy last received or installed
+	// here since the node started, and the furthest it got: reported to
+	// PD, for which its rising is an add's progress (see copyReached).
+	copyMu    sync.Mutex
+	copyMarks map[uint32]copyMark
 	// placeholderSince is when each placeholder here was made, or, for one
 	// made before this start, when the node opened it. Under mu.
 	placeholderSince map[uint32]time.Time

@@ -76,7 +76,7 @@ func TestASlowButProgressingAddIsNotAbandoned(t *testing.T) {
 	// 30 minutes of copying: bytes arrive every 5 minutes.
 	for i := range 6 {
 		now = now.Add(5 * time.Minute)
-		s.ObserveCopy(1, 4, uint64(i+1)<<30)
+		s.ObserveCopy(1, 4, CopyMark{Index: 100, Term: 2, Furthest: uint64(i+1) << 30})
 		if abandoned(s, d, now) {
 			t.Fatalf("abandoned %v into a copy that is moving", now.Sub(start))
 		}
@@ -102,6 +102,48 @@ func TestASlowButProgressingAddIsNotAbandoned(t *testing.T) {
 	}
 	if !abandoned(s, d, now.Add(2*time.Minute)) {
 		t.Fatal("not abandoned AddTimeout after the last progress")
+	}
+}
+
+// A copy that keeps starting again from its first byte -- refused, cut
+// off, redone -- moves bytes but makes no progress: only its furthest byte
+// rising does. Nor does a new copy, until it gets beyond where the last
+// one got. Such an add is abandoned AddTimeout after the furthest byte
+// last rose.
+func TestACopyLoopingFromZeroIsAbandoned(t *testing.T) {
+	start := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true, AddTimeout: 10 * time.Minute})
+	d := repairFixture(start)
+	now := learnerAdded(t, s, d, start, time.Second)
+	first := CopyMark{Index: 100, Term: 2}
+	// The copy gets to 3 GiB in 6 minutes: progress.
+	for i := range 3 {
+		now = now.Add(2 * time.Minute)
+		first.Furthest = uint64(i+1) << 30
+		s.ObserveCopy(1, 4, first)
+		if abandoned(s, d, now) {
+			t.Fatalf("abandoned while the copy's furthest byte rises")
+		}
+	}
+	peak := now
+	// Then it loops: the same copy from 0 to 2 GiB, again and again, and
+	// a newer copy from 0 to 2 GiB too. Bytes move; nothing gets further.
+	for i := 0; now.Sub(peak) < 10*time.Minute-time.Minute; i++ {
+		now = now.Add(30 * time.Second)
+		c := first
+		if i%4 >= 2 {
+			c = CopyMark{Index: 200, Term: 2}
+		}
+		c.Furthest = uint64(i%2+1) << 30
+		s.ObserveCopy(1, 4, c)
+		if abandoned(s, d, now) {
+			t.Fatalf("abandoned %v after the last rise, inside AddTimeout", now.Sub(peak))
+		}
+	}
+	now = peak.Add(10*time.Minute + time.Second)
+	s.ObserveCopy(1, 4, CopyMark{Index: 200, Term: 2, Furthest: 2 << 30})
+	if !abandoned(s, d, now) {
+		t.Fatal("a looping copy was not abandoned AddTimeout after its furthest byte last rose")
 	}
 }
 
