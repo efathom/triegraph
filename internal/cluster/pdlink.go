@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"go.etcd.io/raft/v3/raftpb"
@@ -12,7 +13,9 @@ import (
 	"triegraph/internal/catalog"
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
+	"triegraph/internal/raftx"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
 // ErrStaleOperator means PD computed an operator against a membership this
@@ -53,6 +56,11 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 	if op.GetKind() == rpc.Operator_NOOP {
 		return nil
 	}
+	// Carried out by its target, which has no group to check a conf_ver
+	// against: createReplica checks what this store holds instead.
+	if op.GetKind() == rpc.Operator_CREATE_REPLICA {
+		return n.createReplica(op)
+	}
 	pid := op.GetPartitionId()
 	g, err := n.group(pid)
 	if err != nil {
@@ -61,6 +69,12 @@ func (n *Node) ApplyOperator(ctx context.Context, op *rpc.Operator) error {
 	local, err := n.confVer(pid)
 	if err != nil {
 		return err
+	}
+	// A provisional count is no epoch to check against: refused until the
+	// group adopts an exact one.
+	if g.ConfVerProvisional() {
+		return fmt.Errorf("%w: partition %d's conf_ver is provisional until its leader adopts PD's",
+			ErrStaleOperator, pid)
 	}
 	if op.GetConfVer() != local {
 		return fmt.Errorf("%w: partition %d is at conf_ver %d, the operator carries %d",
@@ -119,9 +133,16 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 	req := &rpc.StoreHeartbeatRequest{
 		Store: &rpc.StorePb{
 			Id:             n.cfg.NodeID,
-			Addr:           n.cfg.Addr,
+			Addr:           n.cfg.Advertise(),
 			PartitionCount: int32(len(pids)),
+			Incarnation:    n.incarnation,
 		},
+	}
+	// The disk copies land on: PD places no replica on a store without
+	// room for its copy. A store that cannot read it reports none, which
+	// PD takes for "unknown", not "full".
+	if capacity, free, err := snapfile.DiskBytes(n.snapDir); err == nil {
+		req.Store.Capacity, req.Store.Available = capacity, free
 	}
 	req.PartitionBytes = map[uint32]uint64{}
 	leaders := 0
@@ -152,6 +173,21 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 				continue
 			}
 		}
+		// A provisional count is not reported: 0 is "no report" to PD,
+		// which never lowers a conf_ver.
+		confVer := g.ConfVer()
+		if g.ConfVerProvisional() {
+			confVer = 0
+		}
+		// On the leader, its log progress: PD promotes a learner only
+		// once its match has caught up with the commit.
+		var commit uint64
+		var learnerMatch map[uint64]uint64
+		if lead == n.cfg.NodeID {
+			if c, m, ok, err := g.LearnerProgress(); err == nil && ok {
+				commit, learnerMatch = c, m
+			}
+		}
 		req.Partitions = append(req.Partitions, &rpc.PartitionMetaPb{
 			Id:     pid,
 			Voters: append([]uint64(nil), g.ConfState().GetVoters()...),
@@ -159,13 +195,23 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			// learner exists at all: nothing else tells it.
 			Learners: append([]uint64(nil), g.ConfState().GetLearners()...),
 			Leader:   lead,
-			ConfVer:  g.ConfVer(),
+			ConfVer:  confVer,
 			RangeLo:  r.Lo,
 			RangeHi:  r.Hi,
 			// The topology index: see rangeRecord.
 			RangeIndex: rangeIndex,
 			Stopped:    stopped,
+			// An empty replica: PD knows the add's first step is done.
+			Placeholder:  n.isUnfilled(pid),
+			Commit:       commit,
+			LearnerMatch: learnerMatch,
 		})
+		// How far the last copy got: an add's progress while its copy
+		// moves, which its match does not show.
+		if m := n.copyMarkOf(pid); m.furthest > 0 {
+			last := req.Partitions[len(req.Partitions)-1]
+			last.CopyProgress, last.CopyIndex, last.CopyTerm = m.furthest, m.index, m.term
+		}
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz
 		}
@@ -217,6 +263,26 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 		return ErrClosing
 	default:
 	}
+	// PD judges this store's identity before the node links at all: a
+	// refused store (a retired id, or a directory PD does not know under
+	// this id) stops here, its groups with it, rather than vote and serve
+	// under an id whose votes it has lost. Identity only: nothing is
+	// planned, so no operator is handed out before the loop can run it.
+	// PD unreachable is not a refusal; the loop's heartbeats judge it then.
+	idReq := n.heartbeatRequest()
+	idReq.IdentityOnly = true
+	if _, err := c.Heartbeat(ctx, idReq); errors.Is(err, pd.ErrStoreRefused) {
+		n.refuse(err)
+		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
+	} else if err != nil {
+		log.Printf("cluster: node %d: PD identity check: %v; the heartbeats will check it", n.cfg.NodeID, err)
+	}
+	// From here peers no configuration names are found in PD's directory,
+	// so a node PD placed a replica on is reached without editing every
+	// other node's configuration. Not before the identity check: a refused
+	// node reaches no one.
+	peers := newPDResolver(n.reg, c.RefreshDirectory)
+	n.reg.SetResolver(peers.resolve)
 	// Local allocation stops first, even on a single store that was
 	// allocating locally: a name allocated during the registration would
 	// be one PD has not heard of.
@@ -224,6 +290,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if err := n.registerHeldNames(ctx, c); err != nil {
 		return fmt.Errorf("cluster: node %d: link to PD: %w", n.cfg.NodeID, err)
 	}
+	n.adoptConfVers(ctx, c)
 	// Retained, not just used for heartbeats: on a managed store every
 	// write needs a timestamp that orders across partitions, and PD is
 	// the only thing that can supply one.
@@ -235,6 +302,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}
+	n.pdEvery.Store(int64(every))
 	n.mu.Lock()
 	select {
 	case <-n.gcOff:
@@ -244,6 +312,13 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	}
 	n.loops.Add(1)
 	n.mu.Unlock()
+	// After the heartbeat, on a context of its own: a slow directory read
+	// must never cost a heartbeat.
+	sweepPeers := func() {
+		ctx, cancel := context.WithTimeout(n.stopped, rpc.ResolveTimeout)
+		defer cancel()
+		peers.sweep(ctx, time.Now())
+	}
 	go func() {
 		defer n.loops.Done()
 		t := time.NewTicker(every)
@@ -255,10 +330,17 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 			case <-t.C:
 			}
 			ctx, cancel := context.WithTimeout(n.stopped, every)
+			n.adoptConfVers(ctx, c)
 			ops, err := c.Heartbeat(ctx, n.heartbeatRequest())
+			if errors.Is(err, pd.ErrStoreRefused) {
+				cancel()
+				n.refuse(err)
+				return
+			}
 			if err != nil {
 				cancel()
 				log.Printf("cluster: node %d: PD heartbeat: %v", n.cfg.NodeID, err)
+				sweepPeers()
 				continue
 			}
 			// Ranges first, operators second: a SPLIT in this response
@@ -277,9 +359,112 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 				}
 			}
 			cancel()
+			sweepPeers()
 		}
 	}()
 	return nil
+}
+
+// pdResolverTTL is how long the resolver serves one read of PD's directory.
+const pdResolverTTL = time.Second
+
+// pdResolver looks a peer's address up in PD's directory, which every
+// store's heartbeat keeps current (StorePb.Addr). A retired store is never
+// answered: it keeps its entry -- its id is never reused -- but must never
+// be dialled again.
+type pdResolver struct {
+	peers resolvedPeers
+	read  func(context.Context) (*pd.Directory, error)
+
+	// mu is held across the read, so lookups that arrive together share
+	// one: every id the transport has not met asks within the same tick.
+	mu  sync.Mutex
+	dir *pd.Directory
+	at  time.Time
+	// swept is when sweep last read the directory.
+	swept time.Time
+}
+
+func newPDResolver(peers resolvedPeers, read func(context.Context) (*pd.Directory, error)) *pdResolver {
+	return &pdResolver{peers: peers, read: read}
+}
+
+// peerSweepEvery is how often the heartbeat loop checks the peers PD gave
+// against PD's directory (sweep).
+const peerSweepEvery = 10 * time.Second
+
+// sweep re-reads PD's directory, at most every peerSweepEvery, and forgets
+// every resolved peer PD has retired or no longer knows (see refreshLocked).
+// It is what drops a retired peer promptly on a node that looks nothing up
+// -- a lookup is the only other thing that reads the directory. A node
+// whose peers are all configured has nothing to check and reads nothing.
+// The heartbeat loop calls it after every heartbeat.
+func (r *pdResolver) sweep(ctx context.Context, now time.Time) {
+	if len(r.peers.Resolved()) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.swept.IsZero() && now.Sub(r.swept) < peerSweepEvery {
+		return
+	}
+	r.swept = now
+	if err := r.refreshLocked(ctx); err != nil {
+		log.Printf("cluster: check peers against PD's directory: %v", err)
+	}
+}
+
+// resolvedPeers is what the resolver needs of the registry: rpc.Registry.
+type resolvedPeers interface {
+	Resolved() []uint64
+	Retire(id uint64)
+}
+
+// resolve is an rpc.Resolver.
+func (r *pdResolver) resolve(ctx context.Context, id uint64) (string, bool) {
+	if a, ok := peerAddrOverride(id); ok {
+		return a, true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dir == nil || time.Since(r.at) >= pdResolverTTL {
+		if err := r.refreshLocked(ctx); err != nil {
+			// No stale answer: the copy held may predate the store's
+			// retirement. The caller drops what it meant to send, and
+			// raft sends again.
+			return "", false
+		}
+	}
+	return answer(r.dir, id)
+}
+
+// refreshLocked reads PD's directory into the cache, and drops every peer
+// resolved earlier that PD has since retired, or no longer knows, with its
+// connection -- now, not when that connection next fails: a retired store
+// must not be talked to. Configured peers are never in Resolved. r.mu is
+// held.
+func (r *pdResolver) refreshLocked(ctx context.Context) error {
+	d, err := r.read(ctx)
+	if err != nil {
+		return err
+	}
+	r.dir, r.at = d, time.Now()
+	for _, p := range r.peers.Resolved() {
+		if _, ok := answer(d, p); !ok {
+			r.peers.Retire(p)
+		}
+	}
+	return nil
+}
+
+// answer is the address PD's directory gives a store others may dial: none
+// for a store it does not know, or has retired.
+func answer(d *pd.Directory, id uint64) (string, bool) {
+	st, ok := d.Stores[id]
+	if !ok || st.Explicit == pd.StoreTombstone || st.Addr == "" {
+		return "", false
+	}
+	return st.Addr, true
 }
 
 // PDLinked reports whether StartPDLink has linked this node to PD: whether
@@ -349,6 +534,78 @@ func (n *Node) adoptRanges(ctx context.Context, c *pd.Client) {
 		}
 		log.Printf("cluster: node %d: partition %d adopted range [%d,%d) from PD",
 			n.cfg.NodeID, pid, p.Range.Lo, p.Range.Hi)
+	}
+}
+
+// confVerDirEvery is how often adoptConfVers may read PD's directory.
+const confVerDirEvery = 10 * time.Second
+
+// adoptConfVers gives every partition this node leads whose ConfVer is
+// provisional (see raftx.Group.ConfVerProvisional) the exact one: PD's,
+// or its own count if that is higher, or its own when PD does not know the
+// partition, since there is no other count to take. A group not yet able
+// to tell which conf changes PD's count holds -- see
+// raftx.Group.AdoptConfVer -- and any that fails, is tried again on the
+// next tick, from the directory read then if it is due, else the one read
+// last (at most confVerDirEvery old). Followers never adopt; they keep the
+// mark until they lead or a copy carries an exact count.
+func (n *Node) adoptConfVers(ctx context.Context, c *pd.Client) {
+	var todo []uint32
+	for _, pid := range n.Partitions() {
+		g, err := n.group(pid)
+		if err == nil && g.ConfVerProvisional() && g.LeaderID() == n.cfg.NodeID {
+			todo = append(todo, pid)
+		}
+	}
+	if len(todo) == 0 {
+		return
+	}
+	// refresh reads PD's directory, at most once a call, failed or not;
+	// read reports that it succeeded in this call.
+	read, tried := false, false
+	refresh := func() {
+		if tried {
+			return
+		}
+		tried = true
+		d, err := c.RefreshDirectory(ctx)
+		if err != nil {
+			log.Printf("cluster: node %d: read PD's directory for conf_vers: %v", n.cfg.NodeID, err)
+			return
+		}
+		n.confVerDir, n.confVerDirAt, read = d, time.Now(), true
+	}
+	if n.confVerDir == nil || time.Since(n.confVerDirAt) >= confVerDirEvery {
+		if refresh(); n.confVerDir == nil {
+			return
+		}
+	}
+	for _, pid := range todo {
+		g, err := n.group(pid)
+		if err != nil {
+			continue
+		}
+		// Unknown is final only as PD's answer in this call: a cached
+		// directory may predate PD learning of the partition. Asked now
+		// and still unknown, the group takes its own count (PD's 0).
+		p, known := n.confVerDir.Partitions[pid]
+		if !known && !read {
+			if refresh(); !read {
+				continue // PD did not answer: a later tick
+			}
+			p = n.confVerDir.Partitions[pid]
+		}
+		pdVer := p.ConfVer
+		before := g.ConfVer()
+		adopted, err := g.AdoptConfVer(pdVer)
+		switch {
+		case errors.Is(err, raftx.ErrAdoptLater):
+		case err != nil:
+			log.Printf("cluster: node %d: partition %d: adopt PD's conf_ver %d: %v", n.cfg.NodeID, pid, pdVer, err)
+		case adopted:
+			log.Printf("cluster: node %d: partition %d's provisional conf_ver %d is now %d (PD holds %d)",
+				n.cfg.NodeID, pid, before, g.ConfVer(), pdVer)
+		}
 	}
 }
 

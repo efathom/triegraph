@@ -68,7 +68,9 @@ func (s *State) Apply(index uint64, data []byte) error {
 
 	switch c := cmd.GetCmd().(type) {
 	case *rpc.PdCommand_PutStore:
-		s.putStoreLocked(c.PutStore)
+		if err := s.putStoreLocked(c.PutStore); err != nil {
+			return raftx.Reject(err)
+		}
 	case *rpc.PdCommand_PutPartition:
 		s.putPartitionLocked(c.PutPartition)
 	case *rpc.PdCommand_SetWatermark:
@@ -91,7 +93,35 @@ func (s *State) Apply(index uint64, data []byte) error {
 			return raftx.Reject(err)
 		}
 	case *rpc.PdCommand_RemoveStore:
-		delete(s.dir.Stores, c.RemoveStore)
+		// Retired, not forgotten: a forgotten id would be taken again by
+		// the next heartbeat that named it. Idempotent.
+		st, ok := s.dir.Stores[c.RemoveStore]
+		if !ok {
+			st = &Store{ID: c.RemoveStore}
+			s.dir.Stores[st.ID] = st
+		}
+		st.Explicit = StoreTombstone
+	case *rpc.PdCommand_RetireStore:
+		// The scheduler's retirement, decided by a leader on the store's
+		// last heartbeat as it saw it. A heartbeat applied since, or an
+		// explicit state set since, means the decision no longer holds:
+		// nothing happens. The heartbeat's timestamp is the only evidence
+		// of liveness the log carries, so it is what is compared.
+		r := c.RetireStore
+		if st, ok := s.dir.Stores[r.GetId()]; ok && st.Explicit == 0 &&
+			st.LastHeartbeat.UnixMilli() == r.GetLastHeartbeatMs() {
+			st.Explicit = StoreTombstone
+		}
+	case *rpc.PdCommand_PutMove:
+		m := moveFromPb(c.PutMove)
+		s.dir.Moves[m.Partition] = m
+	case *rpc.PdCommand_ClearMove:
+		// Only while the record is still that move: a clear decided on an
+		// older one must not forget a newer.
+		m := moveFromPb(c.ClearMove)
+		if s.dir.Moves[m.Partition] == m {
+			delete(s.dir.Moves, m.Partition)
+		}
 	case *rpc.PdCommand_RegisterName:
 		r := c.RegisterName
 		if err := validRegistration(r.GetNs(), r.GetName(), r.GetWantId()); err != nil {
@@ -111,8 +141,34 @@ func (s *State) Apply(index uint64, data []byte) error {
 	return nil
 }
 
-func (s *State) putStoreLocked(p *rpc.StorePb) {
-	s.dir.Stores[p.GetId()] = pbToStore(p)
+// putStoreLocked writes a store's record, refusing one admitStore does.
+//
+// The check runs here, on the replicated state, and not only in the
+// heartbeat handler: two heartbeats with different incarnations can both
+// pass a handler's check of a directory that has neither yet, and only
+// the apply orders them. A put carrying no incarnation or no explicit
+// state keeps the recorded one: a bootstrap's seed, or a store from
+// before incarnations, does not erase PD's record of the token, and a
+// heartbeat does not undo an operator's drain.
+//
+// Which means no put can CLEAR an explicit state: 0 reads as "unset",
+// and an unset state keeps the recorded one. Undraining a store will need
+// its own command, not a put.
+func (s *State) putStoreLocked(p *rpc.StorePb) error {
+	next := pbToStore(p)
+	if cur, ok := s.dir.Stores[next.ID]; ok {
+		if err := admitStore(cur, next.ID, next.Incarnation, false); err != nil {
+			return err
+		}
+		if next.Incarnation == 0 {
+			next.Incarnation = cur.Incarnation
+		}
+		if next.Explicit == 0 {
+			next.Explicit = cur.Explicit
+		}
+	}
+	s.dir.Stores[next.ID] = next
+	return nil
 }
 
 // putPartitionLocked writes a partition's placement.
@@ -120,7 +176,8 @@ func (s *State) putStoreLocked(p *rpc.StorePb) {
 // The epoch is the GROUP's: the count of membership changes its Raft log
 // has applied, which the leader reports in every heartbeat and which
 // cluster.ApplyOperator checks an operator's conf_ver against. A report
-// that carries one is taken as is. PD counts for itself only when nothing
+// that carries one is taken unless it is below PD's: an epoch is never
+// lowered. PD counts for itself only when nothing
 // has reported yet -- a bootstrap -- and then moves its own count on
 // membership changes only, never on a heartbeat that merely replays the
 // current state. PD used to own the epoch outright, starting at 1 and
@@ -143,7 +200,8 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	cur, existed := s.dir.Partitions[next.ID]
 	switch {
 	case p.GetConfVer() != 0:
-		next.ConfVer = p.GetConfVer()
+		// An epoch: never lowered by a write that carries a smaller one.
+		next.ConfVer = max(p.GetConfVer(), cur.ConfVer)
 	case !existed:
 		next.ConfVer = 1
 	case slices.Equal(cur.Voters, next.Voters):
@@ -157,6 +215,18 @@ func (s *State) putPartitionLocked(p *rpc.PartitionMetaPb) {
 	if next.ID > s.nextPID {
 		s.nextPID = next.ID
 	}
+}
+
+// Store returns a copy of one store's record, without copying the whole
+// directory to find it.
+func (s *State) Store(id uint64) (*Store, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.dir.Stores[id]
+	if !ok {
+		return nil, false
+	}
+	return st.clone(), true
 }
 
 // NextPartitionID is the next id PD would allocate.
@@ -211,7 +281,12 @@ func (s *State) SnapshotAt() (uint64, []byte, error) {
 	for pid := range s.retired {
 		retired = append(retired, pid)
 	}
+	moves := make([]*rpc.Move, 0, len(s.dir.Moves))
+	for _, m := range s.dir.Moves {
+		moves = append(moves, moveToPb(m))
+	}
 	b, err := proto.Marshal(&rpc.PdSnapshot{
+		Moves:     moves,
 		Directory: snap,
 		Watermark: s.watermark,
 		Applied:   s.applied,
@@ -243,6 +318,9 @@ func (s *State) Restore(data []byte) error {
 			StoppedReplicas: append([]uint64(nil), p.GetStoppedReplicas()...),
 		}
 	}
+	for _, m := range snap.GetMoves() {
+		dir.Moves[m.GetPartitionId()] = moveFromPb(m)
+	}
 	dir.NextPID = snap.GetNextPid() + 1
 	retired := map[uint32]struct{}{}
 	for _, pid := range snap.GetRetired() {
@@ -262,6 +340,25 @@ func (s *State) Restore(data []byte) error {
 }
 
 // --- command encoders ---------------------------------------------------
+
+// EncodePutMove records a rebalance move as it starts.
+func EncodePutMove(m Move) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutMove{PutMove: moveToPb(m)}})
+}
+
+// EncodeClearMove forgets a rebalance move, if it is still the one
+// recorded for its partition.
+func EncodeClearMove(m Move) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_ClearMove{ClearMove: moveToPb(m)}})
+}
+
+func moveToPb(m Move) *rpc.Move {
+	return &rpc.Move{PartitionId: m.Partition, Source: m.Source, Target: m.Target}
+}
+
+func moveFromPb(m *rpc.Move) Move {
+	return Move{Partition: m.GetPartitionId(), Source: m.GetSource(), Target: m.GetTarget()}
+}
 
 func EncodePutStore(s *Store) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_PutStore{PutStore: storeToPb(s)}})
@@ -283,6 +380,14 @@ func EncodeRemoveStore(id uint64) ([]byte, error) {
 	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RemoveStore{RemoveStore: id}})
 }
 
+// EncodeRetireStore retires store id, decided on lastHeartbeat, its last
+// heartbeat as PD saw it. See RetireStore in pd.proto.
+func EncodeRetireStore(id uint64, lastHeartbeat time.Time) ([]byte, error) {
+	return proto.Marshal(&rpc.PdCommand{Cmd: &rpc.PdCommand_RetireStore{RetireStore: &rpc.RetireStore{
+		Id: id, LastHeartbeatMs: lastHeartbeat.UnixMilli(),
+	}}})
+}
+
 func storeToPb(s *Store) *rpc.StorePb {
 	return &rpc.StorePb{
 		Id: s.ID, Addr: s.Addr, Labels: s.Labels,
@@ -292,6 +397,9 @@ func storeToPb(s *Store) *rpc.StorePb {
 		LastHeartbeatMs: s.LastHeartbeat.UnixMilli(),
 		ExplicitState:   int32(s.Explicit),
 		PartitionBytes:  s.PartitionBytes,
+		Incarnation:     s.Incarnation,
+		Placeholders:    s.Placeholders,
+		Filled:          s.Filled,
 	}
 }
 
@@ -304,6 +412,9 @@ func pbToStore(p *rpc.StorePb) *Store {
 		LastHeartbeat:  time.UnixMilli(p.GetLastHeartbeatMs()),
 		Explicit:       StoreState(p.GetExplicitState()),
 		PartitionBytes: p.GetPartitionBytes(),
+		Incarnation:    p.GetIncarnation(),
+		Placeholders:   p.GetPlaceholders(),
+		Filled:         p.GetFilled(),
 	}
 }
 

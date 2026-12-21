@@ -32,8 +32,12 @@ type memNet struct {
 	holdFrom   map[uint64]bool // hold MsgAppResp from these nodes
 	dropApp    map[uint64]bool // drop MsgApp to these nodes: slow, not gone
 	held       []*raftpb.Message
-	dropped    atomic.Int64
-	lost       atomic.Int64
+	// sent, if set, sees every message a node hands the transport, before
+	// any is cut off, dropped or held. It runs under mu, so it must not
+	// touch the memNet (set, release, or any field).
+	sent    func(m *raftpb.Message)
+	dropped atomic.Int64
+	lost    atomic.Int64
 }
 
 type memEnd struct {
@@ -56,6 +60,9 @@ func (e *memEnd) Send(msgs []*raftpb.Message) {
 		to := m.GetTo()
 		snap := m.GetType() == raftpb.MsgSnap
 		n.mu.Lock()
+		if n.sent != nil {
+			n.sent(m)
+		}
 		g, cut := n.groups[to], n.isolated[to] || n.isolated[e.self]
 		var drop, lose bool
 		if snap && !cut {

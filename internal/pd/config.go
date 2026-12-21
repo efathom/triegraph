@@ -35,6 +35,23 @@ func LoadConfig(path string) (Config, error) {
 		// takes the spec's 3. A cluster bootstrapped with more voters
 		// than this is trimmed to it.
 		Replicas int `json:"replicas"`
+		// How long a store stays down before its id is retired for
+		// good, as a duration ("30m"); absent takes 30 minutes.
+		StoreRetireAfter string `json:"store_retire_after"`
+		// How long a store goes without a heartbeat before PD rebuilds
+		// its replicas elsewhere, as a duration; absent takes 30 minutes.
+		StoreDownAfter string `json:"store_down_after"`
+		// How long an add may go without progress -- its placeholder not
+		// made a learner, or its learner's copy and log not moving --
+		// before PD abandons it, as a duration; absent takes 20 minutes.
+		AddTimeout string `json:"add_timeout"`
+		// Rebalancing (design §6): how far from the mean a store's data
+		// may be before replicas move, absent 0.2 and 0 OFF; and
+		// the moves under way at once per store and in all, absent 1
+		// and 2.
+		ReplicaImbalance *float64 `json:"replica_imbalance"`
+		MaxMovesPerStore int      `json:"max_moves_per_store"`
+		MaxMoves         int      `json:"max_moves"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return Config{}, fmt.Errorf("pd: parse %s: %w", path, err)
@@ -44,6 +61,10 @@ func LoadConfig(path string) (Config, error) {
 		RaftDir: raw.RaftDir, TickMS: raw.TickMS,
 	}
 	cfg.Sizing.Replicas = raw.Replicas
+	if raw.ReplicaImbalance != nil {
+		cfg.Sizing.ReplicaImbalance, cfg.Sizing.NoRebalance = *raw.ReplicaImbalance, *raw.ReplicaImbalance == 0
+	}
+	cfg.Sizing.MaxMovesPerStore, cfg.Sizing.MaxMoves = raw.MaxMovesPerStore, raw.MaxMoves
 	if raw.SplitSize != nil {
 		cfg.Sizing.SplitSize, cfg.Sizing.NoSplit = *raw.SplitSize, *raw.SplitSize == 0
 	}
@@ -56,6 +77,34 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("pd: %s: save_interval: %w", path, err)
 		}
 		cfg.SaveInterval = d
+	}
+	if raw.StoreRetireAfter != "" {
+		d, err := time.ParseDuration(raw.StoreRetireAfter)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: store_retire_after: %w", path, err)
+		}
+		cfg.StoreRetireAfter = d
+	}
+	if raw.AddTimeout != "" {
+		d, err := time.ParseDuration(raw.AddTimeout)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: add_timeout: %w", path, err)
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("pd: %s: add_timeout must be positive, not %v", path, d)
+		}
+		cfg.AddTimeout = d
+	}
+	if raw.StoreDownAfter != "" {
+		d, err := time.ParseDuration(raw.StoreDownAfter)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: store_down_after: %w", path, err)
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("pd: %s: store_down_after must be positive, not %v", path, d)
+		}
+		// A store is disconnected before it is down, never after.
+		cfg.Timeouts = Timeouts{Disconnect: min(DefaultTimeouts().Disconnect, d), Down: d}
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("pd: %s: %w", path, err)

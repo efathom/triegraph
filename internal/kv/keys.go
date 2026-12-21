@@ -92,6 +92,31 @@ const (
 	// reason: an install drops the partition's own prefix. The value is
 	// one byte while the install runs and empty once it is done.
 	TagInstalling Tag = 0x14
+
+	// TagReplicaState is this node's record of a partition replica it
+	// holds: normal, placeholder or tombstone (see cluster.ReplicaRecord).
+	// The records are the node's topology: Open starts what they name.
+	// Under the RESERVED meta partition, as TagRetired is and for the same
+	// reason: a tombstone must outlive the drop of the partition's prefix.
+	TagReplicaState Tag = 0x15
+
+	// TagReplicasSeeded marks, under the meta partition, that this node
+	// has written its replica records from what it hosted at the upgrade.
+	// Written once, with those records; a node whose seed held none is
+	// upgraded all the same.
+	TagReplicasSeeded Tag = 0x16
+
+	// TagStoreIdentity is, under the meta partition, the store id and
+	// random incarnation this data directory was created for. Written
+	// once, on the directory's first open; PD refuses a heartbeat whose
+	// incarnation is not the one it recorded for the id.
+	TagStoreIdentity Tag = 0x17
+	// TagLeftoverDonor is, under the meta partition, a donor this node
+	// still holds after the acceptor replica that stopped short of
+	// absorbing it was removed here: retired once PD's directory proves
+	// the merge. Keyed by the donor; the value is the acceptor and the
+	// conf_ver it was removed at.
+	TagLeftoverDonor Tag = 0x18
 )
 
 // Merge outcome values (see TagMergeOutcome).
@@ -151,9 +176,24 @@ func RetiredPrefix() []byte {
 	return k
 }
 
-// RetiredPIDOf reads the partition id from a RetiredKey or an
-// InstallingKey.
-func RetiredPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
+// LeftoverDonorKey marks donor as left behind here. See TagLeftoverDonor.
+func LeftoverDonorKey(donor uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagLeftoverDonor)
+	binary.BigEndian.PutUint32(k[HdrLen:], donor)
+	return k
+}
+
+// LeftoverDonorPrefix is the scan prefix for every LeftoverDonorKey.
+func LeftoverDonorPrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagLeftoverDonor)
+	return k
+}
+
+// MetaPIDOf reads the partition id from a meta record's key: a
+// RetiredKey, an InstallingKey, a ReplicaStateKey or a LeftoverDonorKey.
+func MetaPIDOf(k []byte) uint32 { return binary.BigEndian.Uint32(k[HdrLen:]) }
 
 // TxnGCSafePointKey is where a partition records how far its MVCC garbage
 // collection has advanced.
@@ -330,5 +370,37 @@ func PartitionPrefix(pid uint32) []byte {
 func PartitionRangeKey(pid uint32) []byte {
 	k := make([]byte, HdrLen)
 	putHdr(k, pid, TagPartitionRange)
+	return k
+}
+
+// ReplicaStateKey is this node's replica record for pid. See
+// TagReplicaState; read its partition id back with MetaPIDOf.
+func ReplicaStateKey(pid uint32) []byte {
+	k := make([]byte, HdrLen+PIDLen)
+	putHdr(k, MetaPID, TagReplicaState)
+	binary.BigEndian.PutUint32(k[HdrLen:], pid)
+	return k
+}
+
+// ReplicasSeededKey marks that the replica records were seeded. See
+// TagReplicasSeeded.
+func ReplicasSeededKey() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagReplicasSeeded)
+	return k
+}
+
+// StoreIdentityKey holds this data directory's store identity. See
+// TagStoreIdentity.
+func StoreIdentityKey() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagStoreIdentity)
+	return k
+}
+
+// ReplicaStatePrefix is the scan prefix for every ReplicaStateKey.
+func ReplicaStatePrefix() []byte {
+	k := make([]byte, HdrLen)
+	putHdr(k, MetaPID, TagReplicaState)
 	return k
 }

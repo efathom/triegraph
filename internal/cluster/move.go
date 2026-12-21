@@ -8,15 +8,14 @@ import (
 	"go.etcd.io/raft/v3/raftpb"
 )
 
-// moveReplica relocates a partition's replica from source to target.
+// moveReplica vacates source once target holds the partition as a voter.
 //
-// Add BEFORE remove, always. Remove-then-add takes a three-voter group down
-// to two and back, and any single failure inside that window is a lost
-// quorum. Add-then-remove goes 3 -> 4 -> 3, which survives one failure
-// throughout.
-//
-// Each step is its own Raft configuration change: raft permits only one at a
-// time, so they are sequenced rather than batched.
+// It adds nothing. PD adds the target first, by the sequence every add
+// takes -- an empty placeholder, a learner, a copy, then a vote -- so the
+// group goes 3 -> 4 -> 3 and survives one failure throughout, and never
+// holds an empty replica that votes. Adding the target here, straight to
+// voter, was exactly that. A target that is not a voter yet is refused:
+// the add is not done.
 func (n *Node) moveReplica(ctx context.Context, pid uint32, source, target uint64) error {
 	if source == 0 || target == 0 || source == target {
 		return fmt.Errorf("cluster: move partition %d from %d to %d is not a move",
@@ -26,19 +25,11 @@ func (n *Node) moveReplica(ctx context.Context, pid uint32, source, target uint6
 	if err != nil {
 		return err
 	}
-
-	// 1. Add the target, and wait for it to be a voter.
 	if !contains(g.ConfState().GetVoters(), target) {
-		typ, id := raftpb.ConfChangeAddNode, target
-		if err := g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
-			return fmt.Errorf("cluster: move partition %d: add %d: %w", pid, target, err)
-		}
-		if err := n.waitForVoter(ctx, pid, target, true); err != nil {
-			return err
-		}
+		return fmt.Errorf("cluster: move partition %d: target %d is not a voter yet", pid, target)
 	}
 
-	// 2. If the source leads, hand leadership over first. Removing the
+	// 1. If the source leads, hand leadership over first. Removing the
 	//    leader works, but it forces an election the move did not need.
 	if g.LeaderID() == source {
 		if err := g.TransferLeader(target); err != nil {
@@ -46,7 +37,7 @@ func (n *Node) moveReplica(ctx context.Context, pid uint32, source, target uint6
 		}
 	}
 
-	// 3. Remove the source.
+	// 2. Remove the source.
 	typ, id := raftpb.ConfChangeRemoveNode, source
 	if err := g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
 		return fmt.Errorf("cluster: move partition %d: remove %d: %w", pid, source, err)

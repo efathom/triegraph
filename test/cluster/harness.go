@@ -37,6 +37,9 @@ type Cluster struct {
 	// member takes its catalog ids from PD and refuses new names until it
 	// links, so a node opened without the link cannot register a schema.
 	pd *PDCluster
+	// heartbeat is how often a linked node heartbeats PD; 0 is an hour.
+	// See WithHeartbeat.
+	heartbeat time.Duration
 	// copiesBefore holds each node's copy counts from its earlier runs:
 	// a node counts in memory, from zero at each start, so the harness
 	// keeps what a node had counted when it closes. See CopyStats.
@@ -60,6 +63,7 @@ type startOptions struct {
 	// node's default.
 	donorRetention time.Duration
 	pd             *PDCluster
+	heartbeat      time.Duration
 	// nonHosting is how many extra stores to bring up that host NO
 	// partition, for tests that need a coordinator which must forward every
 	// step to a holder.
@@ -170,6 +174,14 @@ func WithServices(f func(nodeID uint64) []func(*grpc.Server, *cluster.Node)) Opt
 // starting.
 func WithPD(p *PDCluster) Option {
 	return func(o *startOptions) { o.pd = p }
+}
+
+// WithHeartbeat has every node linked to PD heartbeat every d instead of
+// hourly. Hourly is the default because most tests want PD's timestamps,
+// not its scheduler: a heartbeat is when PD plans and hands out operators,
+// so with this the scheduler acts on the cluster.
+func WithHeartbeat(d time.Duration) Option {
+	return func(o *startOptions) { o.heartbeat = d }
 }
 
 // WithManagedStore opens every node's data store in Badger's managed
@@ -349,6 +361,9 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 			SnapshotBytesPerSec: o.snapshotBytesPerSec,
 			DataStore:           o.dataStore,
 			RaftStore:           o.raftStore,
+			// A node that links to PD keeps replica records, as
+			// triegraphd's does: they, not the config, say what it hosts.
+			LinksPD: o.pd != nil,
 		}
 		if o.snapshotEntries != 0 {
 			// Copies as often as the old periodic snapshots: a log kept
@@ -372,7 +387,7 @@ func Start(t *testing.T, nodes, parts int, opts ...Option) *Cluster {
 	}
 	// Linked as each node opens (see open), before any range is set: see
 	// WithPD.
-	c.pd = o.pd
+	c.pd, c.heartbeat = o.pd, o.heartbeat
 	for _, id := range ids {
 		c.open(t, id)
 	}
@@ -510,18 +525,22 @@ func (c *Cluster) open(t *testing.T, id uint64) {
 	c.cfgs[id] = cfg
 	c.nodes[id] = n
 	if c.pd != nil {
-		if err := linkPD(n, c.pd); err != nil {
+		if err := linkPD(n, c.pd, c.heartbeat); err != nil {
 			t.Fatalf("link node %d to PD: %v", id, err)
 		}
 	}
 }
 
-// linkPD links n to p, bounded: a link waits for PD indefinitely, and a
-// test whose PD never answers should fail, not hang.
-func linkPD(n *cluster.Node, p *PDCluster) error {
+// linkPD links n to p, heartbeating every every (0: hourly), bounded: a
+// link waits for PD indefinitely, and a test whose PD never answers
+// should fail, not hang.
+func linkPD(n *cluster.Node, p *PDCluster, every time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	return n.StartPDLink(ctx, p.Client(), time.Hour)
+	if every == 0 {
+		every = time.Hour
+	}
+	return n.StartPDLink(ctx, p.Client(), every)
 }
 
 // reservePort binds a loopback port and KEEPS the socket, returning both
@@ -556,8 +575,12 @@ func (c *Cluster) Node(id uint64) *cluster.Node { return c.nodes[id] }
 func (c *Cluster) AttachPD(t *testing.T, p *PDCluster) {
 	t.Helper()
 	c.pd = p // and every node opened from here on
+	for id, cfg := range c.cfgs {
+		cfg.LinksPD = true // from each node's next start
+		c.cfgs[id] = cfg
+	}
 	for id, n := range c.nodes {
-		if err := linkPD(n, p); err != nil {
+		if err := linkPD(n, p, c.heartbeat); err != nil {
 			t.Fatalf("link node %d to PD: %v", id, err)
 		}
 	}
@@ -776,7 +799,9 @@ func (c *Cluster) SplitPartition(t *testing.T, pid, newPID uint32, at uint64) {
 	// hosts nothing (WithNonHostingNode) never does.
 	Eventually(t, fmt.Sprintf("every replica to host partition %d", newPID), func() bool {
 		for _, n := range c.Nodes() {
-			if !slices.Contains(n.Partitions(), pid) {
+			// A placeholder is in no configuration yet: the split is
+			// not sent it.
+			if !slices.Contains(n.Partitions(), pid) || n.IsPlaceholder(pid) {
 				continue
 			}
 			r, err := n.Range(newPID)

@@ -9,6 +9,8 @@ package pd
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"triegraph/internal/kv"
@@ -92,6 +94,55 @@ type Store struct {
 	// over anything the heartbeats say — an operator draining a machine must
 	// not have it un-drained by the machine itself.
 	Explicit StoreState
+
+	// Incarnation is the token the store wrote into its data directory
+	// when the directory was created; 0 until PD has seen one. PD keeps
+	// the first it sees and refuses any other (see admitStore): a store
+	// whose directory was wiped must join under a new id.
+	Incarnation uint64
+
+	// Placeholders are the partitions this store's last heartbeat reported
+	// with placeholder: true -- empty replicas a CREATE_REPLICA made that
+	// no copy has filled yet -- and Filled those it reported running with
+	// data. A partition the store holds stopped is in neither. The add
+	// sequence reads both (see Scheduler.addStepLocked): a replica the
+	// store merely lists may be an old one waiting to be dropped, and
+	// neither step may take it for the new one.
+	Placeholders []uint32
+	Filled       []uint32
+}
+
+// ErrStoreRefused means PD will not take a store's word under the id it
+// gave: the id was retired, or its data directory is not the one PD knows.
+var ErrStoreRefused = errors.New("pd: store refused")
+
+// storeRefused is an ErrStoreRefused with the reason, which is the whole
+// message: the operator reads it in the store's log.
+type storeRefused struct{ msg string }
+
+func (e *storeRefused) Error() string        { return e.msg }
+func (e *storeRefused) Is(target error) bool { return target == ErrStoreRefused }
+
+// admitStore says whether a store reporting incarnation may speak as cur,
+// PD's record of its id (nil when PD has none).
+//
+// A retired id never comes back. An incarnation other than the recorded
+// one is a data directory created since, which has lost the votes and
+// commit state raft recorded under this id. A store sending 0 predates
+// incarnations: PD takes the first non-zero one it sees, and once it has
+// one, 0 is refused too when zeroIsMissing -- a heartbeat's 0 is a store
+// that lost its token, a bootstrap's is a seed that never had one.
+func admitStore(cur *Store, id, incarnation uint64, zeroIsMissing bool) error {
+	if cur == nil {
+		return nil
+	}
+	if cur.Explicit == StoreTombstone {
+		return &storeRefused{fmt.Sprintf("pd: store %d is retired; its id is never reused, give it a new id", id)}
+	}
+	if cur.Incarnation == 0 || incarnation == cur.Incarnation || (incarnation == 0 && !zeroIsMissing) {
+		return nil
+	}
+	return &storeRefused{fmt.Sprintf("pd: store %d was re-created with an empty data directory; give it a new id", id)}
 }
 
 // StateAt derives the store's lifecycle position at a moment in time.
@@ -118,6 +169,8 @@ func (s *Store) clone() *Store {
 			c.PartitionBytes[k] = v
 		}
 	}
+	c.Placeholders = slices.Clone(s.Placeholders)
+	c.Filled = slices.Clone(s.Filled)
 	if s.Labels != nil {
 		c.Labels = make(map[string]string, len(s.Labels))
 		for k, v := range s.Labels {
@@ -186,11 +239,23 @@ func (p PartitionMeta) clone() PartitionMeta {
 	return c
 }
 
+// Move is a rebalance move under way: Partition's replica on Source is
+// being replaced by one on Target (see Scheduler.planReplicaBalanceLocked).
+type Move struct {
+	Partition      uint32
+	Source, Target uint64
+}
+
 // Directory is PD's whole world: which stores exist and where each partition
 // lives.
 type Directory struct {
 	Stores     map[uint64]*Store
 	Partitions map[uint32]PartitionMeta
+	// Moves is every rebalance move under way, by partition. Replicated,
+	// so a new PD leader carries each on with its source (see
+	// Scheduler.resumeMovesLocked); the add's steps are not, being derived
+	// from the directory.
+	Moves map[uint32]Move
 	// NextPID is the id the allocator would hand out next. The scheduler
 	// reads it to name a split's new partition.
 	NextPID uint32
@@ -200,6 +265,7 @@ func NewDirectory() *Directory {
 	return &Directory{
 		Stores:     map[uint64]*Store{},
 		Partitions: map[uint32]PartitionMeta{},
+		Moves:      map[uint32]Move{},
 	}
 }
 
@@ -210,7 +276,11 @@ func (d *Directory) Clone() *Directory {
 	c := &Directory{
 		Stores:     make(map[uint64]*Store, len(d.Stores)),
 		Partitions: make(map[uint32]PartitionMeta, len(d.Partitions)),
+		Moves:      maps.Clone(d.Moves),
 		NextPID:    d.NextPID,
+	}
+	if c.Moves == nil {
+		c.Moves = map[uint32]Move{}
 	}
 	for id, s := range d.Stores {
 		c.Stores[id] = s.clone()

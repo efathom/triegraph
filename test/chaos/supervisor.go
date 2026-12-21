@@ -117,6 +117,12 @@ type Supervisor struct {
 	placement map[uint32][]uint64
 	// env adds per-node environment variables (StartDaemons' crashpoints).
 	env func(id uint64) []string
+	// gone are the nodes Replace stopped for good: never restarted, and
+	// left out of Members; joined, the nodes AddNode started. Both under
+	// mu, as are ids and specs once the cluster is up: the reaper reads
+	// specs for a log's path.
+	gone   map[uint64]bool
+	joined map[uint64]bool
 }
 
 // storageKnobs are environment variables every spawned node is given, and
@@ -252,6 +258,10 @@ func (s *Supervisor) makeSpec(t *testing.T, id uint64) NodeSpec {
 // config therefore names different addresses for the same peer.
 func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 	t.Helper()
+	if s.isJoined(id) {
+		s.writeJoinerConfig(t, id)
+		return
+	}
 	peers := map[string]string{}
 	for _, v := range voters {
 		if v == id {
@@ -297,12 +307,163 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 	}
 }
 
+// writeJoinerConfig is the config of a node that joins a running cluster:
+// it names only itself and no partition, so it finds its peers, and they
+// find it, through PD. Everything else is as every other node has it. The
+// chaos build dials the proxy's pair links instead, from the node's peer
+// address file (writePeerFiles).
+func (s *Supervisor) writeJoinerConfig(t *testing.T, id uint64) {
+	t.Helper()
+	spec := s.spec(id)
+	cfg := map[string]any{
+		"node_id":            id,
+		"addr":               spec.BindAddr,
+		"advertise_addr":     spec.BindAddr,
+		"peers":              map[string]string{strconv.FormatUint(id, 10): spec.BindAddr},
+		"partitions":         map[string]any{},
+		"raft_dir":           filepath.Join(spec.Dir, "raft"),
+		"data_dir":           filepath.Join(spec.Dir, "data"),
+		"heartbeat_interval": int64(time.Second),
+		"managed_store":      s.managed,
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.configPath(id), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *Supervisor) isJoined(id uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.joined[id]
+}
+
+// peerFile is node id's chaos peer address file
+// (TRIEGRAPH_CHAOS_PEER_ADDRS_FILE): the proxy link to dial for each peer
+// a node finds through PD. Written for every member when a node joins.
+func (s *Supervisor) peerFile(id uint64) string {
+	return filepath.Join(s.specs[id].Dir, "peer-addrs.json")
+}
+
+// writePeerFiles writes every member's peer address file: for each other
+// member, the proxy link from it to that member. A node that joined is
+// found through PD, which has one address for it; the file is what puts
+// a per-pair link, which Isolate can cut, under every direction of every
+// pair.
+func (s *Supervisor) writePeerFiles(t *testing.T) {
+	t.Helper()
+	members := s.Members()
+	for _, from := range members {
+		addrs := map[string]string{}
+		for _, to := range members {
+			if a := s.proxy.Addr(from, to); to != from && a != "" {
+				addrs[strconv.FormatUint(to, 10)] = a
+			}
+		}
+		b, err := json.Marshal(addrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Renamed into place: a node reads the file on every lookup.
+		tmp := s.peerFile(from) + ".tmp"
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, s.peerFile(from)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// spec is one node's NodeSpec, read under mu: AddNode adds to specs while
+// the reaper may be reading it.
+func (s *Supervisor) spec(id uint64) NodeSpec {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.specs[id]
+}
+
 func (s *Supervisor) configPath(id uint64) string {
 	return filepath.Join(s.specs[id].Dir, "cluster.json")
 }
 
 func (s *Supervisor) logPath(id uint64) string {
 	return filepath.Join(s.specs[id].Dir, "log.txt")
+}
+
+// AddNode starts a new node under a fresh id, one above every id this
+// supervisor has started, with an empty data directory and a config that
+// names only itself: it joins through PD, as an operator adds a node. The
+// proxy gets a link each way between it and every member, and every
+// member's peer address file names them, so the nemesis can cut it off
+// from any one node, both ways, as it can the others.
+func (s *Supervisor) AddNode(t *testing.T) uint64 {
+	t.Helper()
+	members := s.Members()
+	id := s.AllIDs()[len(s.AllIDs())-1] + 1
+	spec := s.makeSpec(t, id)
+	for _, m := range members {
+		s.proxy.AddPair(t, m, id, spec.BindAddr)
+		s.proxy.AddPair(t, id, m, s.spec(m).BindAddr)
+	}
+	s.mu.Lock()
+	s.specs[id] = spec
+	s.ids = append(s.ids, id)
+	if s.joined == nil {
+		s.joined = map[uint64]bool{}
+	}
+	s.joined[id] = true
+	s.mu.Unlock()
+	s.writePeerFiles(t)
+	s.writeJoinerConfig(t, id)
+	s.spawn(t, id)
+	return id
+}
+
+// Replace stops node old for good, as a node whose disks died: killed, its
+// raft and data directories wiped, and never started again under its id
+// (PD would refuse it: its identity is gone). A fresh node joins in its
+// place under a new id (AddNode), and the cluster must repair onto it. The
+// old node's log and operation log stay, for the verdict.
+func (s *Supervisor) Replace(t *testing.T, old uint64) (newID uint64) {
+	t.Helper()
+	s.mu.Lock()
+	if s.gone == nil {
+		s.gone = map[uint64]bool{}
+	}
+	s.gone[old] = true
+	s.mu.Unlock()
+	// Resumed first: a SIGSTOPped process takes no SIGKILL until continued.
+	s.Resume(old)
+	s.Kill(old)
+	for _, sub := range []string{"raft", "data"} {
+		if err := os.RemoveAll(filepath.Join(s.Dir(old), sub)); err != nil {
+			t.Fatalf("wipe node %d: %v", old, err)
+		}
+	}
+	return s.AddNode(t)
+}
+
+// Gone reports whether Replace stopped a node for good.
+func (s *Supervisor) Gone(id uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gone[id]
+}
+
+// Members lists the nodes that are part of the cluster, running or not:
+// every node started, less those Replace stopped for good. Ascending.
+func (s *Supervisor) Members() []uint64 {
+	var out []uint64
+	for _, id := range s.AllIDs() {
+		if !s.Gone(id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func (s *Supervisor) spawn(t *testing.T, id uint64) {
@@ -322,6 +483,9 @@ func (s *Supervisor) spawn(t *testing.T, id uint64) {
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if s.env != nil || len(storageKnobs) > 0 {
 		cmd.Env = append(os.Environ(), storageKnobs...)
+		if len(storageKnobs) > 0 && s.role != "pd" {
+			cmd.Env = append(cmd.Env, "TRIEGRAPH_CHAOS_PEER_ADDRS_FILE="+s.peerFile(id))
+		}
 		if s.env != nil {
 			cmd.Env = append(cmd.Env, s.env(id)...)
 		}
@@ -457,7 +621,9 @@ func (s *Supervisor) Alive() []uint64 {
 // AllIDs lists every node ever started, running or not. The nemesis needs
 // this to know what to bring back.
 func (s *Supervisor) AllIDs() []uint64 {
+	s.mu.Lock()
 	out := append([]uint64(nil), s.ids...)
+	s.mu.Unlock()
 	sortIDs(out)
 	return out
 }
@@ -776,6 +942,12 @@ func (s *Supervisor) writePDConfig(t *testing.T, id uint64) {
 		// its operators reach the leaders, and the seeding write races
 		// three membership changes per partition.
 		"replicas": s.storeCount,
+		// A store silent for 15 s is down and its replicas are rebuilt
+		// elsewhere, so the nemesis's replace fault is repaired within the
+		// run rather than after half an hour. A killed or paused node is
+		// back within a period, well inside it. Its id is retired only
+		// after the default half hour more: never within a run.
+		"store_down_after": "15s",
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

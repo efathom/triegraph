@@ -141,3 +141,62 @@ func TestIsolateSplitsBothWays(t *testing.T) {
 		t.Errorf("1->2 should be unaffected: %v", err)
 	}
 }
+
+// After a node joins, the proxy has a link each way between it and every
+// node, so isolating an original node cuts its round trips to the joined
+// node, both ways, and leaves the joined node's links to the others.
+func TestIsolationCoversAJoinedNodesPairs(t *testing.T) {
+	back := echoServer(t)
+	p := NewLinkProxy(t, map[uint64]string{1: back, 2: back}, []uint64{1, 2})
+	defer p.Close()
+	for _, m := range []uint64{1, 2} {
+		p.AddPair(t, m, 3, back)
+		p.AddPair(t, 3, m, back)
+	}
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}, {2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err != nil {
+			t.Fatalf("%d->%d does not forward: %v", pair[0], pair[1], err)
+		}
+	}
+
+	p.Isolate([]uint64{1}, []uint64{2, 3})
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err == nil {
+			t.Errorf("%d->%d survived isolating node 1", pair[0], pair[1])
+		}
+	}
+	for _, pair := range [][2]uint64{{2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err != nil {
+			t.Errorf("%d->%d should be unaffected: %v", pair[0], pair[1], err)
+		}
+	}
+	p.HealAll()
+
+	p.Isolate([]uint64{3}, []uint64{1, 2})
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}, {2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err == nil {
+			t.Errorf("%d->%d survived isolating node 3", pair[0], pair[1])
+		}
+	}
+	p.HealAll()
+	if _, err := dialAndEcho(t, p.Addr(3, 1), "x"); err != nil {
+		t.Errorf("3->1 stayed broken after healing: %v", err)
+	}
+}
+
+// Used counts what a link forwarded, so a run can tell that a pair's
+// traffic went through the proxy and not around it.
+func TestUsedCountsForwardedConnections(t *testing.T) {
+	back := echoServer(t)
+	p := NewLinkProxy(t, map[uint64]string{2: back}, []uint64{1, 2})
+	defer p.Close()
+	if n := p.Used(1, 2); n != 0 {
+		t.Fatalf("Used before any dial = %d", n)
+	}
+	if _, err := dialAndEcho(t, p.Addr(1, 2), "x"); err != nil {
+		t.Fatal(err)
+	}
+	if n := p.Used(1, 2); n != 1 {
+		t.Errorf("Used after one dial = %d, want 1", n)
+	}
+}

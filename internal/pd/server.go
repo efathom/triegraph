@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -88,6 +89,12 @@ func (s *Server) requireLeader() error {
 
 // Bootstrap seeds the directory. Idempotent: a retried startup returns the
 // existing directory rather than an error.
+//
+// A store id the request names that PD has already retired is refused
+// with PermissionDenied (the apply rejects the put; see admitStore), and
+// the bootstrap with it: retired ids are never taken back, by a bootstrap or
+// by anything else. Only a directory with no partitions bootstraps at all,
+// so this needs a store retired before the first partition existed.
 func (s *Server) Bootstrap(ctx context.Context, req *rpc.BootstrapRequest) (*rpc.BootstrapResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err
@@ -177,6 +184,15 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if sp.GetId() == 0 {
 		return nil, status.Error(codes.InvalidArgument, "pd: store id 0 is not valid")
 	}
+	// A retired id, or a data directory other than the one PD knows under
+	// this id, is refused before anything it says is taken. The apply
+	// checks again (putStoreLocked), against the replicated state; this
+	// check is also the one that refuses a store that sends no
+	// incarnation once PD holds one.
+	cur, _ := s.n.State().Store(sp.GetId())
+	if err := admitStore(cur, sp.GetId(), sp.GetIncarnation(), true); err != nil {
+		return nil, toStatus(err)
+	}
 	// PD stamps the heartbeat with ITS clock. A store's own clock is not
 	// evidence about that store's liveness.
 	st := pbToStore(sp)
@@ -184,6 +200,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if pb := req.GetPartitionBytes(); len(pb) > 0 {
 		st.PartitionBytes = pb
 	}
+	// What the store holds of each partition, from its own entries and
+	// nothing else: the add sequence's steps are judged on them.
+	st.Placeholders, st.Filled = heldReplicas(req.GetPartitions())
 	b, err := EncodePutStore(st)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
@@ -191,12 +210,20 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	if err := s.n.Propose(ctx, b); err != nil {
 		return nil, toStatus(err)
 	}
+	if req.GetIdentityOnly() {
+		// Judged and recorded; the partitions are not read and nothing is
+		// planned, so no operator is handed out and lost.
+		return &rpc.StoreHeartbeatResponse{}, nil
+	}
 	// From here the directory is read to decide what to write to it, so this
 	// node must lead and have applied what earlier leaders committed.
 	term, err := s.n.leading()
 	if err != nil {
 		return nil, toStatus(err)
 	}
+	// The scheduler's term first: a new term clears what it kept from
+	// the last, and the progress this heartbeat reports is this term's.
+	s.n.sched.Lead(term)
 	if err := s.n.readBarrier(ctx); err != nil {
 		return nil, toStatus(err)
 	}
@@ -206,6 +233,13 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	s.partMu.Lock()
 	defer s.partMu.Unlock()
 	for _, pp := range req.GetPartitions() {
+		if cp := pp.GetCopyProgress(); cp > 0 {
+			// How far a copy to this store has got: an add to it is making
+			// progress while that rises (see SchedulerConfig.AddTimeout).
+			s.n.sched.ObserveCopy(pp.GetId(), sp.GetId(), CopyMark{
+				Index: pp.GetCopyIndex(), Term: pp.GetCopyTerm(), Furthest: cp,
+			})
+		}
 		cur, ok := s.n.State().Directory().Partitions[pp.GetId()]
 		if !ok {
 			continue
@@ -220,6 +254,14 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		// because no harness both heartbeated and routed until the chaos
 		// gate's worker started doing both.
 		next := cur.clone()
+		if pp.GetLeader() == sp.GetId() && cur.Leader == sp.GetId() && pp.GetConfVer() >= cur.ConfVer {
+			// Its log progress, which a promotion waits on: only from the
+			// replica the directory already has as leader, at its
+			// conf_ver or past it, so a deposed leader that still
+			// believes it leads cannot overwrite the real one's. Kept by
+			// the scheduler, not replicated: it moves with every write.
+			s.n.sched.ObserveProgress(pp.GetId(), pp.GetCommit(), pp.GetLearnerMatch())
+		}
 		if pp.GetLeader() == sp.GetId() {
 			// The leader's own report is the authority on membership and
 			// epoch: its ConfState is what an operator will be checked
@@ -227,7 +269,10 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			next.Leader = pp.GetLeader()
 			next.Voters = append([]uint64(nil), pp.GetVoters()...)
 			next.Learners = append([]uint64(nil), pp.GetLearners()...)
-			next.ConfVer = pp.GetConfVer()
+			// Never lowered: conf_ver is an epoch, and a report below
+			// PD's (or 0, no report: a leader whose count is still
+			// provisional) is not news about it.
+			next.ConfVer = max(cur.ConfVer, pp.GetConfVer())
 		} else if pp.GetLeader() != 0 && cur.Leader != pp.GetLeader() {
 			// A follower knows who leads; that much is worth taking
 			// before the leader's own heartbeat arrives.
@@ -328,7 +373,55 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 		}
 	}
 
-	ops := s.n.operatorsFor(sp.GetId(), term)
+	// Retire the stores down for good before planning, so the plan
+	// already sees them gone. Any heartbeat does it: the dead store sends
+	// none of its own.
+	d := s.n.State().Directory()
+	retired := false
+	for _, id := range s.n.sched.RetireDue(d, s.n.now(), term) {
+		// Conditional on the heartbeat this decision saw: one from the
+		// store applied before this does undoes it (see RetireStore).
+		b, err := EncodeRetireStore(id, d.Stores[id].LastHeartbeat)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+		retired = true
+		if st, ok := s.n.State().Store(id); ok && st.Explicit == StoreTombstone {
+			log.Printf("pd: store %d has been down for longer than %v; retired, and its id is never reused",
+				id, s.n.sched.cfg.StoreRetireAfter)
+		}
+	}
+	if retired {
+		d = s.n.State().Directory() // the plan must see the tombstones
+	}
+	ops := s.n.operatorsFor(sp.GetId(), term, d)
+	// A rebalance move is recorded before any of its operators leave PD,
+	// and forgotten once it ends: the record is how a new leader carries
+	// it on, source included (see Scheduler.MoveRecords). Heartbeats are
+	// handled one at a time from partMu on, so no other heartbeat hands
+	// out a move's step before its record is committed.
+	puts, clears := s.n.sched.MoveRecords(d)
+	for _, m := range puts {
+		b, err := EncodePutMove(m)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
+	for _, m := range clears {
+		b, err := EncodeClearMove(m)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if err := s.n.Propose(ctx, b); err != nil {
+			return nil, toStatus(err)
+		}
+	}
 	// A split's new id is replicated BEFORE the operator leaves PD. If the
 	// leader failed over in between, the successor would otherwise re-issue
 	// the same id for a different split.
@@ -353,7 +446,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
-	return &rpc.StoreHeartbeatResponse{Operators: ops}, nil
+	return &rpc.StoreHeartbeatResponse{
+		Operators: ops, AddTimeoutMs: s.n.sched.cfg.AddTimeout.Milliseconds(),
+	}, nil
 }
 
 // RequestOperator queues a manual SPLIT or MERGE. See Scheduler.Request.
@@ -371,6 +466,47 @@ func (s *Server) RequestOperator(ctx context.Context, req *rpc.RequestOperatorRe
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	return &rpc.RequestOperatorResponse{}, nil
+}
+
+// ForceRetireStore retires a store at once, whatever it still holds. See
+// the RPC in pd.proto: DANGEROUS, the operator's override of RetireDue's
+// rule that a store holding replicas is never retired. The replicas it
+// held are named in the response and the log.
+func (s *Server) ForceRetireStore(ctx context.Context, req *rpc.ForceRetireStoreRequest) (*rpc.ForceRetireStoreResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
+	}
+	id := req.GetStoreId()
+	d := s.n.State().Directory()
+	st, ok := d.Stores[id]
+	if !ok || id == 0 {
+		return nil, status.Errorf(codes.NotFound, "pd: no store %d", id)
+	}
+	// A store PD hears from, or heard from moments ago, is alive as far as
+	// PD knows: retiring it is refused unless the operator says so.
+	if state := st.StateAt(s.n.now(), s.n.cfg.Timeouts); (state == StoreUp || state == StoreDisconnected) && !req.GetLive() {
+		log.Printf("pd: force-retire of store %d refused: PD sees it as %v; confirm it as live to retire it anyway", id, state)
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"pd: store %d is %v to PD, not down; confirm it as live (--force-retire-live) to retire it anyway", id, state)
+	}
+	held := s.n.sched.HeldPartitions(d, id)
+	b, err := EncodeRemoveStore(id)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := s.n.Propose(ctx, b); err != nil {
+		return nil, toStatus(err)
+	}
+	if len(held) > 0 {
+		log.Printf("pd: WARNING: store %d force-retired by an operator while still a replica of partitions %v; "+
+			"those replicas are lost to their partitions, and its id is never reused", id, held)
+	} else {
+		log.Printf("pd: store %d force-retired by an operator; its id is never reused", id)
+	}
+	return &rpc.ForceRetireStoreResponse{HeldPartitions: held}, nil
 }
 
 func (s *Server) GetDirectory(ctx context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
@@ -407,6 +543,15 @@ func directoryToResponse(d *Directory) *rpc.GetDirectoryResponse {
 
 func toStatus(err error) error {
 	switch {
+	case errors.Is(err, ErrStoreRefused):
+		// Its own code, not ErrNotLeader's FailedPrecondition: every PD
+		// gives the same answer, so a client must stop on it rather than
+		// try the next PD (see Client.callLeader).
+		var r *storeRefused
+		if errors.As(err, &r) {
+			return status.Error(codes.PermissionDenied, r.msg)
+		}
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, ErrNotLeader):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
@@ -476,4 +621,19 @@ func (s *Server) GetNames(ctx context.Context, _ *rpc.GetNamesRequest) (*rpc.Get
 		return nil, toStatus(err)
 	}
 	return &rpc.GetNamesResponse{Names: namesToPb(s.n.State().Names())}, nil
+}
+
+// heldReplicas sorts a heartbeat's entries into the partitions the store
+// holds as placeholders and those it holds running with data. A stopped
+// replica is neither: it is not the new replica an add is waiting for.
+func heldReplicas(parts []*rpc.PartitionMetaPb) (placeholders, filled []uint32) {
+	for _, pp := range parts {
+		switch {
+		case pp.GetPlaceholder():
+			placeholders = append(placeholders, pp.GetId())
+		case !pp.GetStopped():
+			filled = append(filled, pp.GetId())
+		}
+	}
+	return placeholders, filled
 }

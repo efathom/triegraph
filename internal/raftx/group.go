@@ -147,7 +147,8 @@ type GroupConfig struct {
 	ResendAfter time.Duration
 
 	// OnConfChange, if set, sees the configuration each applied
-	// membership change produces (a clone). It runs on the apply
+	// membership change produces (a clone), and the one an installed
+	// snapshot carries. It runs on the apply
 	// goroutine after the change is persisted: quick, and no calls back
 	// into the group.
 	OnConfChange func(*raftpb.ConfState)
@@ -230,7 +231,17 @@ type Group struct {
 	lead    uint64
 	state   *raftpb.ConfState
 	confVer uint64
-	failErr error
+	// confVerAt is the index confVer was reached at: the last conf change
+	// counted, or the copy that carried it. A conf change at or below it
+	// is one a restart replays, already counted. Loop goroutine only.
+	confVerAt uint64
+	// provisional mirrors the Storage's mark that confVer is a
+	// provisional count; see ConfVerProvisional.
+	provisional bool
+	// noMembershipLogged: AdoptConfVer has said once why a group with no
+	// membership stays provisional. Loop goroutine only.
+	noMembershipLogged bool
+	failErr            error
 }
 
 // request is one unit of work for the loop goroutine.
@@ -323,6 +334,18 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 		}
 	}
 	g.snapIndex, _ = st.SnapshotInfo()
+	g.confVer, g.confVerAt = startConfVer(st, g.snapIndex)
+	// A group with membership and no ConfVer saved or carried was written
+	// before the ConfVer was kept: what it counts from here is a guess, and
+	// stays marked as one across restarts until something exact replaces it.
+	// A fresh group has nothing to have saved: its count starts here.
+	g.provisional = st.ConfVerProvisional()
+	if !g.provisional && !fresh && g.confVerAt == 0 {
+		if err := st.SetConfVerProvisional(true); err != nil {
+			return nil, fmt.Errorf("raftx: partition %d: mark its conf_ver provisional: %w", cfg.PartitionID, err)
+		}
+		g.provisional = true
+	}
 
 	rc := &raft.Config{
 		ID:              cfg.Self,
@@ -357,6 +380,31 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	go g.loop()
 	return g, nil
+}
+
+// startConfVer is the ConfVer a group starts from: the one persisted with
+// its ConfState, or the one its snapshot carries, if that is newer. The
+// snapshot's is newer after a kill between persisting a copy and recording
+// the ConfVer it carried; drainReady records it right after the install.
+//
+// A store written before the ConfVer was kept has none, and its group
+// counts from 0 the conf changes it replays, as it always has. So does a
+// group whose newest snapshot carries none: an old copy's descriptor, or
+// a whole dump. Any group's snapshot is looked at, not only one that
+// builds copies: whichever installed a stamped copy restores its count.
+func startConfVer(st Storage, snapIndex uint64) (confVer, at uint64) {
+	confVer, at = st.ConfVer()
+	if snapIndex <= at {
+		return confVer, at
+	}
+	snap, err := st.Snapshot()
+	if err != nil {
+		return confVer, at
+	}
+	if v, ok := carriedConfVer(snap.GetData()); ok {
+		return v, snap.GetMetadata().GetIndex()
+	}
+	return confVer, at
 }
 
 // repairInterruptedBootstrap empties a log a bootstrap left without its
@@ -972,7 +1020,44 @@ func (g *Group) drainReady() error {
 			}
 			g.installs.Add(1)
 			g.snapIndex = idx
-			g.copies.cs = cloneConfState(snap.GetMetadata().GetConfState())
+			cs := snap.GetMetadata().GetConfState()
+			g.copies.cs = cloneConfState(cs)
+			// The snapshot carries the membership as of its index, and the
+			// conf changes before it are never applied here: without this a
+			// replica filled by a copy -- an empty learner, always -- would
+			// report no membership until the next conf change. raft has
+			// already switched to it (restore); Save persisted it.
+			// And the ConfVer at its index, if it carries one: exact, so it
+			// clears a provisional mark. One that does not -- an old copy,
+			// a whole dump, or a copy from a leader whose own count is
+			// provisional -- leaves the count as it was, short of the conf
+			// changes the copy covers, so it is marked provisional. The
+			// mark goes first: killed before the count is recorded, a
+			// restart takes the count from the snapshot, which is saved.
+			confVer, carried := carriedConfVer(snap.GetData())
+			if g.ConfVerProvisional() == carried {
+				if err := g.st.SetConfVerProvisional(!carried); err != nil {
+					return fmt.Errorf("raftx: partition %d: mark the conf version of the snapshot at %d: %w",
+						g.cfg.PartitionID, idx, err)
+				}
+			}
+			if carried {
+				if err := g.st.SetConfState(cloneConfState(cs), confVer, idx); err != nil {
+					return fmt.Errorf("raftx: partition %d: persist the conf version of the snapshot at %d: %w",
+						g.cfg.PartitionID, idx, err)
+				}
+				g.confVerAt = idx
+			}
+			g.mu.Lock()
+			g.state = cloneConfState(cs)
+			if carried {
+				g.confVer = confVer
+			}
+			g.provisional = !carried
+			g.mu.Unlock()
+			if fn := g.cfg.OnConfChange; fn != nil {
+				fn(cloneConfState(cs))
+			}
 			// A snapshot moves the state machine wholesale. Without this a
 			// follower caught up by one would report the index it had
 			// before, and every read barrier on it would wait for an index
@@ -1061,6 +1146,9 @@ func (g *Group) drainReady() error {
 		// 4. ReadStates answer outstanding ReadIndex barriers.
 		g.wakeReaders(rd.ReadStates)
 
+		// No raft call between the g.applied stores above and this
+		// Advance: sendable.FirstIndex floors on g.applied, which in that
+		// window runs ahead of the applied index raft holds until Advance.
 		g.rn.Advance(rd)
 	}
 	if lead := g.rn.BasicStatus().Lead; lead != g.LeaderID() {
@@ -1181,7 +1269,7 @@ func (g *Group) pinLog() {
 		}
 	}
 	if leading && g.cfg.OpenSnapshot != nil {
-		first, err := g.st.FirstIndex()
+		first, err := g.raftFirstIndex()
 		if err != nil {
 			first = 0 // pin as though nobody were stranded
 		}
@@ -1223,9 +1311,62 @@ func (g *Group) pinLog() {
 // sendable is the Storage raft reads. It offers raft only a snapshot that
 // can be sent and that still covers where the log starts: a follower sent
 // one older would ask again forever.
+//
+// Once the group has applied anything, it also tells raft that the log
+// starts at 2 at the earliest: index 1 is presented as compacted. raft
+// sends a snapshot only to a follower whose next entry the log no longer
+// holds, so a peer at Next 1 -- an empty replica -- is then always sent a
+// copy, never the log from its start, whichever replica leads. A copy is
+// built at the applied index, at least 1, so it covers where the log
+// starts. The floor waits for the first apply: a group restarted with
+// nothing applied replays its log from index 1, and raft reads what it
+// applies through here. Only a group that builds copies on demand
+// (OpenSnapshot) has one: any other has no copy to send instead of the
+// log, and a peer at Next 1 would be stranded for good.
 type sendable struct {
 	Storage
 	g *Group
+}
+
+// logFloor is the lowest first index raft is shown once anything is
+// applied, by a group that builds copies on demand.
+const logFloor = 2
+
+// raftFirstIndex is where raft sees the log start (sendable.FirstIndex).
+// The leader's judgement of who is stranded behind the log, and so needs a
+// copy and holds nothing, must agree with raft's: a follower at Next 1 is
+// sent a copy, never the log.
+func (g *Group) raftFirstIndex() (uint64, error) {
+	return sendable{Storage: g.st, g: g}.FirstIndex()
+}
+
+// FirstIndex floors on g.applied, not on raft's own applied index. The
+// two differ between a Ready's g.applied store and its Advance, where
+// g.applied is ahead: no raft call may happen in that window (see
+// drainReady), or raft could see the floor before it has applied index 1.
+func (s sendable) FirstIndex() (uint64, error) {
+	first, err := s.Storage.FirstIndex()
+	if err != nil || s.g.cfg.OpenSnapshot == nil || s.g.applied.Load() == 0 {
+		return first, err
+	}
+	return max(first, logFloor), nil
+}
+
+// Term answers raft.ErrCompacted below the term raft may read, the one
+// just before FirstIndex, as a truncated log does.
+func (s sendable) Term(i uint64) (uint64, error) {
+	if first, err := s.FirstIndex(); err == nil && i+1 < first {
+		return 0, raft.ErrCompacted
+	}
+	return s.Storage.Term(i)
+}
+
+// Entries answers raft.ErrCompacted for a range starting below FirstIndex.
+func (s sendable) Entries(lo, hi, maxSize uint64) ([]*raftpb.Entry, error) {
+	if first, err := s.FirstIndex(); err == nil && lo < first {
+		return nil, raft.ErrCompacted
+	}
+	return s.Storage.Entries(lo, hi, maxSize)
 }
 
 func (s sendable) Snapshot() (*raftpb.Snapshot, error) {
@@ -1272,17 +1413,24 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 			g.cfg.PartitionID, e.GetIndex(), err))
 	}
 	st := g.rn.ApplyConfChange(cc)
+	// A change at or below confVerAt is one a restart replays: counted
+	// already, before the restart or by the copy that covered it.
+	confVer, at := g.ConfVer(), g.confVerAt
+	if e.GetIndex() > at {
+		confVer, at = confVer+1, e.GetIndex()
+	}
 	// Persisted before it is published: a restart that reads a ConfState the
 	// log does not justify is worse than one that reads a stale one, because
 	// the stale one is re-derived by replaying the conf-change entry.
-	if err := g.st.SetConfState(st); err != nil {
+	if err := g.st.SetConfState(st, confVer, at); err != nil {
 		return fmt.Errorf("raftx: partition %d: persist conf state at index %d: %w",
 			g.cfg.PartitionID, e.GetIndex(), err)
 	}
 	g.copies.cs = cloneConfState(st)
+	g.confVerAt = at
 	g.mu.Lock()
 	g.state = st
-	g.confVer++
+	g.confVer = confVer
 	g.mu.Unlock()
 	if fn := g.cfg.OnConfChange; fn != nil {
 		fn(proto.Clone(st).(*raftpb.ConfState))
@@ -1290,9 +1438,102 @@ func (g *Group) applyConfChange(e *raftpb.Entry) error {
 	return nil
 }
 
+// ConfVerProvisional reports whether the group's ConfVer is a provisional
+// count: its store was written before the ConfVer was kept, so it counted
+// from 0 the conf changes it replayed, or it was filled by a copy that
+// carried none. Durable, and not cleared by later conf changes: only
+// AdoptConfVer, or a copy that carries an exact count, clears it. While it
+// is set the count must not be reported or acted on as the group's epoch,
+// and copies built here carry no ConfVer.
+func (g *Group) ConfVerProvisional() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.provisional
+}
+
+// ErrAdoptLater refuses AdoptConfVer on a replica that cannot yet tell
+// which conf changes PD's count holds: it does not lead, or leads without
+// having committed an entry in its term, or has committed entries it has
+// not applied. The caller tries again later.
+var ErrAdoptLater = errors.New("raftx: cannot adopt a conf_ver yet")
+
+// AdoptConfVer replaces a provisional ConfVer with max(v, the group's own
+// count), v being the one PD holds for it, and clears the mark; it reports
+// whether it did. A group whose ConfVer is not provisional keeps its own:
+// never replaced, and never lowered.
+//
+// Only a leader that has committed an entry in its term and applied
+// everything committed adopts. Its log then holds every entry any earlier
+// leader committed, and it has applied all of them, so every conf change
+// PD's count can hold is at or below its applied index, which is where
+// the adopted count is recorded as reached. A follower may be missing a
+// conf change PD counted; adopting there, it would count that change
+// again when it arrived. Followers keep the mark and adopt when they lead.
+//
+// v may lag: PD's directory takes a conf_ver from the leader's heartbeat,
+// so the value read can be from before this group's last conf changes.
+// Adopting it then lets the group's count alias -- two configurations
+// carrying one conf_ver, the lagging value and a later one counted up from
+// it. That errs toward the weaker removal proof, and so is safe: a
+// removal is proven only by PD showing a conf_ver ABOVE a replica's own
+// (cluster's checkRemovals), and an aliased count is at most as high as
+// the true one, so it can make PD's proof look older, never newer; a
+// CREATE_REPLICA checked against a tombstone stamped from it is refused,
+// not wrongly taken. Aliasing can delay a drop or an add; it cannot cause
+// a wrong one. The max with the group's own count keeps it from going
+// backwards.
+func (g *Group) AdoptConfVer(v uint64) (bool, error) {
+	var adopted bool
+	err := g.do(func(rn *raft.RawNode) error {
+		g.mu.Lock()
+		own, cs, provisional := g.confVer, g.state, g.provisional
+		g.mu.Unlock()
+		if !provisional {
+			return nil
+		}
+		if cs == nil {
+			if !g.noMembershipLogged {
+				g.noMembershipLogged = true
+				log.Printf("raftx: partition %d: conf_ver %d stays provisional: the group has no membership to "+
+					"record an adopted count with", g.cfg.PartitionID, own)
+			}
+			return nil
+		}
+		st := rn.BasicStatus()
+		commit, applied := st.GetCommit(), g.applied.Load()
+		if st.RaftState != raft.StateLeader {
+			return fmt.Errorf("%w: partition %d: not the leader", ErrAdoptLater, g.cfg.PartitionID)
+		}
+		if t, err := g.st.Term(commit); err != nil || t != st.GetTerm() {
+			return fmt.Errorf("%w: partition %d: nothing committed in term %d yet", ErrAdoptLater, g.cfg.PartitionID, st.GetTerm())
+		}
+		if applied != commit {
+			return fmt.Errorf("%w: partition %d applied %d of %d", ErrAdoptLater, g.cfg.PartitionID, applied, commit)
+		}
+		v = max(v, own)
+		if err := g.st.SetConfState(cs, v, applied); err != nil {
+			return fmt.Errorf("raftx: partition %d: persist adopted conf_ver %d: %w", g.cfg.PartitionID, v, err)
+		}
+		if err := g.st.SetConfVerProvisional(false); err != nil {
+			return fmt.Errorf("raftx: partition %d: clear the provisional conf_ver mark: %w", g.cfg.PartitionID, err)
+		}
+		g.confVerAt = applied
+		g.mu.Lock()
+		g.confVer, g.provisional = v, false
+		g.mu.Unlock()
+		adopted = true
+		return nil
+	})
+	return adopted, err
+}
+
 // ConfVer counts the membership changes this group has APPLIED. It is the
 // local half of PD's epoch check: an operator carrying a different value was
 // computed against a configuration this group has moved past.
+//
+// A replica filled by a copy takes the count the copy carries, which is its
+// leader's at the copy's index, and persists it; a restart resumes it rather
+// than counting again the changes it replays.
 func (g *Group) ConfVer() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1318,6 +1559,33 @@ func (g *Group) Status() (lead, term uint64, err error) {
 		return 0, 0, err
 	}
 	return l, t, nil
+}
+
+// LearnerProgress reports, on the leader, its commit index and each
+// learner's match index: how far each learner's log agrees with the
+// leader's. ok is false on a replica that does not lead.
+func (g *Group) LearnerProgress() (commit uint64, match map[uint64]uint64, ok bool, err error) {
+	err = g.do(func(rn *raft.RawNode) error {
+		st := rn.BasicStatus()
+		if st.RaftState != raft.StateLeader {
+			return nil
+		}
+		ok, commit = true, st.GetCommit()
+		rn.WithProgress(func(id uint64, typ raft.ProgressType, pr tracker.Progress) {
+			if typ != raft.ProgressTypeLearner {
+				return
+			}
+			if match == nil {
+				match = map[uint64]uint64{}
+			}
+			match[id] = pr.Match
+		})
+		return nil
+	})
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return commit, match, ok, nil
 }
 
 // LeaderID returns the current known leader (0 = unknown).

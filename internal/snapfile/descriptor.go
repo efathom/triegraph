@@ -36,12 +36,18 @@ var descriptorMagic = [4]byte{'T', 'G', 'S', 'D'}
 
 const descriptorLen = 4 + 4 + 8 + 8 + 8 + 4 + 1
 
+// descriptorWithConfVerLen is the length of a descriptor that carries a
+// ConfVer: the old layout and 8 bytes more.
+const descriptorWithConfVerLen = descriptorLen + 8
+
 // Descriptor names a copy and carries what the receiver needs to verify it:
 // the exact size and the CRC32C of the whole file. It travels in the raft
 // snapshot payload in place of the data itself.
 //
 // Layout, little-endian: magic "TGSD" (4), Partition (4), Index (8), Term (8),
-// Size (8), CRC (4), Managed (1).
+// Size (8), CRC (4), Managed (1), and then, only when HasConfVer, ConfVer
+// (8). A descriptor without one is the old layout byte for byte, so a node
+// that predates the field still reads it.
 type Descriptor struct {
 	Partition uint32
 	Index     uint64
@@ -49,6 +55,11 @@ type Descriptor struct {
 	Size      uint64
 	CRC       uint32
 	Managed   bool
+	// ConfVer is the group's count of applied membership changes at Index
+	// (raftx.Group.ConfVer), when HasConfVer. A replica filled by the copy
+	// takes it as its own: it never applies the changes the copy covers.
+	ConfVer    uint64
+	HasConfVer bool
 }
 
 // ID is the stable name of the copy, used for its file names.
@@ -58,17 +69,22 @@ func (d Descriptor) ID() string {
 
 // Marshal encodes the descriptor.
 func (d Descriptor) Marshal() []byte {
-	b := make([]byte, 0, descriptorLen)
+	b := make([]byte, 0, descriptorWithConfVerLen)
 	b = append(b, descriptorMagic[:]...)
 	b = binary.LittleEndian.AppendUint32(b, d.Partition)
 	b = binary.LittleEndian.AppendUint64(b, d.Index)
 	b = binary.LittleEndian.AppendUint64(b, d.Term)
 	b = binary.LittleEndian.AppendUint64(b, d.Size)
 	b = binary.LittleEndian.AppendUint32(b, d.CRC)
+	managed := byte(0)
 	if d.Managed {
-		return append(b, 1)
+		managed = 1
 	}
-	return append(b, 0)
+	b = append(b, managed)
+	if d.HasConfVer {
+		b = binary.LittleEndian.AppendUint64(b, d.ConfVer)
+	}
+	return b
 }
 
 // IsDescriptor reports whether b starts with the descriptor magic. It is how
@@ -82,8 +98,9 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 	if !IsDescriptor(b) {
 		return Descriptor{}, errors.New("snapfile: not a descriptor")
 	}
-	if len(b) != descriptorLen {
-		return Descriptor{}, fmt.Errorf("snapfile: descriptor is %d bytes, want %d", len(b), descriptorLen)
+	if len(b) != descriptorLen && len(b) != descriptorWithConfVerLen {
+		return Descriptor{}, fmt.Errorf("snapfile: descriptor is %d bytes, want %d or %d",
+			len(b), descriptorLen, descriptorWithConfVerLen)
 	}
 	b = b[4:]
 	d := Descriptor{
@@ -99,6 +116,9 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 		d.Managed = true
 	default:
 		return Descriptor{}, fmt.Errorf("snapfile: descriptor managed flag is %d", b[32])
+	}
+	if len(b) > 33 {
+		d.ConfVer, d.HasConfVer = binary.LittleEndian.Uint64(b[33:]), true
 	}
 	return d, nil
 }

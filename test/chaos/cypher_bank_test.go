@@ -114,7 +114,10 @@ func TestNemesisCypherBankLosesNothing(t *testing.T) {
 		}(id)
 	}
 
-	n := NewNemesis(t, d.Supervisor, NemesisConfig{Seed: seed, Period: 3 * time.Second, PD: pdc})
+	// No replace fault: the workers and the final reads are tied to the
+	// Bolt drivers of the nodes started here. The Percolator bank's
+	// workers are its nodes, so TestNemesisLosesNothing runs it.
+	n := NewNemesis(t, d.Supervisor, NemesisConfig{Seed: seed, Period: 3 * time.Second, PD: pdc, NoReplace: true})
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
 	events := n.Run(ctx)
 	cancel()

@@ -31,7 +31,19 @@ const (
 	tagApplied   tag = 0x04
 	tagTrunc     tag = 0x05
 	tagSnapshot  tag = 0x06
+	tagConfVer   tag = 0x07
+	tagProvConfV tag = 0x08
+	tagIdentity  tag = 0x09
 )
+
+// identityGroup is the reserved group the node identity is kept under:
+// no partition (a uint32 id) and not PD's group 0.
+const identityGroup = ^uint64(0)
+
+// IdentityKey holds the node's store identity, the same record the data
+// store keeps (see cluster.Node.loadIdentity). It is node-wide, not a
+// group's, so it is never raft state.
+func IdentityKey() []byte { return hdr(identityGroup, tagIdentity) }
 
 func hdr(group uint64, t tag) []byte {
 	k := make([]byte, hdrLen, EntryKeyLen)
@@ -72,6 +84,15 @@ func HardStateKey(group uint64) []byte { return hdr(group, tagHardState) }
 // ConfStateKey holds the marshalled raftpb.ConfState as of the last applied
 // conf change. raft needs it at restart before any entry is replayed.
 func ConfStateKey(group uint64) []byte { return hdr(group, tagConfState) }
+
+// ConfVerKey holds the group's ConfVer and the index it was reached at,
+// 8 bytes each, big-endian: written with ConfStateKey, in one transaction.
+func ConfVerKey(group uint64) []byte { return hdr(group, tagConfVer) }
+
+// ProvisionalConfVerKey, when present, marks the group's ConfVer as a
+// provisional count: kept by a store written before the ConfVer was, and
+// not yet replaced by an exact one. See Storage.SetConfVerProvisional.
+func ProvisionalConfVerKey(group uint64) []byte { return hdr(group, tagProvConfV) }
 
 // AppliedKey holds the index this node's state machine has durably applied.
 // It is what stops a restart from re-applying entries the KV store already has.

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	badger "github.com/dgraph-io/badger/v4"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/protobuf/proto"
 
@@ -246,6 +247,45 @@ func waitConverged(t *testing.T, c *Cluster, pid uint32, ids []uint64) {
 	}
 }
 
+// addByCopy adds id to pid as PD's add sequence does, on a store already
+// running the partition's group (WithSpareNode): a learner first, then,
+// once a copy has filled it, a voter. Each step is skipped once done, so
+// running one again on a new leader cannot apply it twice.
+func addByCopy(t *testing.T, c *Cluster, pid uint32, id uint64, d time.Duration) {
+	t.Helper()
+	voter := func() bool {
+		lead := c.Leader(pid)
+		if lead == nil {
+			return false
+		}
+		vs, err := lead.Voters(pid)
+		return err == nil && slices.Contains(vs, id)
+	}
+	step := func(kind rpc.Operator_Kind, done func() bool) {
+		t.Helper()
+		if err := c.OnLeader(t, pid, func(lead *cluster.Node) error {
+			if done() {
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(20*time.Second))
+			defer cancel()
+			cv, err := lead.ConfVer(pid)
+			if err != nil {
+				return err
+			}
+			return lead.ApplyOperator(ctx, &rpc.Operator{Kind: kind, PartitionId: pid, Target: id, ConfVer: cv})
+		}); err != nil {
+			t.Fatalf("%v of node %d in partition %d: %v", kind, id, pid, err)
+		}
+	}
+	step(rpc.Operator_ADD_LEARNER, func() bool { return c.Node(id).IsLearner(pid) || voter() })
+	waitFor(t, d, fmt.Sprintf("learner %d of partition %d to install a copy", id, pid), func() bool {
+		return c.CopyStats(id).Installed > 0
+	})
+	step(rpc.Operator_ADD_REPLICA, voter)
+	waitFor(t, d, fmt.Sprintf("node %d to be a voter of partition %d", id, pid), voter)
+}
+
 // waitFor polls cond until it holds, failing the test after d, scaled.
 func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 	t.Helper()
@@ -373,8 +413,9 @@ func TestAFollowerFarBehindCatchesUpByCopy(t *testing.T) {
 }
 
 // PD moves a replica of a large partition onto a store that held none of
-// it. The store is caught up by a copy, and the partition ends on the new
-// set of voters, every one with the same bytes.
+// it. The store is added as PD adds every replica -- a learner, caught up
+// by a copy, then a voter -- and the move then vacates the source. The
+// partition ends on the new set of voters, every one with the same bytes.
 //
 // The new store is a spare (WithSpareNode), not a store that hosts nothing
 // (WithNonHostingNode): a node starts a partition's group only for a
@@ -386,9 +427,10 @@ func TestPDAddsAReplicaToALargePartition(t *testing.T) {
 	const spare = 4
 	fillPartition(t, c, 1, copyMiB)
 	source := follower(t, c, 1, 0)
+	addByCopy(t, c, 1, spare, copyWait)
 	ctx, cancel := context.WithTimeout(context.Background(), testkit.Scale(copyWait))
 	defer cancel()
-	// The operator PD's scheduler issues to replace a replica, on the
+	// The operator PD's scheduler issues to vacate a replica, on the
 	// leader. Issued again, at the conf_ver then current, only when
 	// leadership moved under it or raft dropped a proposal for want of a
 	// leader, as PD would issue it again: the move skips a step already
@@ -989,6 +1031,9 @@ func TestADataDirectoryFromTheLastReleaseStarts(t *testing.T) {
 		t.Fatalf("the dump is %d bytes, more than the old release could have written", len(dump))
 	}
 	writeLegacyRecord(t, cfg.RaftDir, 1, at, dump)
+	// The last release kept no store identity; this one's, left in the
+	// raft directory, would have the node refuse the empty data directory.
+	forgetRaftIdentity(t, cfg.RaftDir)
 	// The data store is gone: everything the partition holds on this node
 	// must come out of the old-format record, and nothing else could
 	// supply it, since the log is cut at the record.
@@ -1043,6 +1088,22 @@ func legacyDump(t *testing.T, dir string, pid uint32) []byte {
 // writeLegacyRecord records a whole dump as group's raftdb snapshot at
 // index and truncates the log to it, as the old release's periodic
 // snapshot did.
+// forgetRaftIdentity removes the store identity from a stopped node's raft
+// store, as a raft store written before identities existed has none.
+func forgetRaftIdentity(t *testing.T, dir string) {
+	t.Helper()
+	db, err := badger.Open(badger.DefaultOptions(dir).WithLogger(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(txn *badger.Txn) error { return txn.Delete(raftdb.IdentityKey()) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeLegacyRecord(t *testing.T, dir string, group, index uint64, dump []byte) {
 	t.Helper()
 	db, err := raftdb.Open(dir)

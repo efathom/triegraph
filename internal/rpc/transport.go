@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strconv"
 	"sync"
@@ -54,8 +55,17 @@ type Transport struct {
 	reg  *Registry
 	opts TransportOptions
 
-	queues map[uint64]chan *queued
-	stop   chan struct{}
+	// queues holds one queue per peer: the seed's from the start, and a
+	// peer resolved later (Registry.ResolveAsync) from its first message
+	// after. qmu guards it, since send runs on every group's loop, and
+	// qclosed keeps a sender from starting once Close is waiting on them.
+	qmu     sync.RWMutex
+	queues  map[uint64]chan *queued
+	qclosed bool
+	// quits stops one peer's sender: closed by retire, when PD has retired
+	// the peer or no longer knows it. Guarded by qmu.
+	quits map[uint64]chan struct{}
+	stop  chan struct{}
 	// ctx bounds every peer stream; cancelled by Close.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -121,6 +131,7 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 		reg:    reg,
 		opts:   opts,
 		queues: map[uint64]chan *queued{},
+		quits:  map[uint64]chan struct{}{},
 		stop:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -132,12 +143,65 @@ func newTransport(reg *Registry, opts TransportOptions, paused bool) *Transport 
 	// is check this and park.
 	t.paused.Store(paused)
 	for _, id := range reg.IDs() {
-		q := make(chan *queued, opts.QueueDepth)
-		t.queues[id] = q
-		t.wg.Add(1)
-		go t.sendLoop(id, q)
+		t.startPeerLocked(id)
 	}
+	reg.addRetireHook(t.retire)
 	return t
+}
+
+// retire stops id's sender, if it has one, and removes its queue: PD has
+// retired the peer or no longer knows it, so nothing will be sent to it
+// again, and a sender left idling would live as long as the node. The
+// sender fails whatever is still queued as unreachable. A message placed
+// on the queue between its removal and the sender's last drain goes
+// unreported; it was addressed to a node raft is no longer to reach.
+func (t *Transport) retire(id uint64) {
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	quit, ok := t.quits[id]
+	if !ok {
+		return
+	}
+	delete(t.queues, id)
+	delete(t.quits, id)
+	close(quit)
+}
+
+// startPeerLocked makes a peer's queue and starts its sender. The caller
+// holds qmu for writing (or is the constructor, before anything can run).
+func (t *Transport) startPeerLocked(id uint64) chan *queued {
+	q, quit := make(chan *queued, t.opts.QueueDepth), make(chan struct{})
+	t.queues[id], t.quits[id] = q, quit
+	t.wg.Add(1)
+	go t.sendLoop(id, q, quit)
+	return q
+}
+
+// queue returns a peer's queue, starting one for a peer the registry has
+// resolved since the transport started. A peer it has no address for gets
+// none: a lookup is started in the background instead, and the caller
+// drops the message for raft to resend. Never blocks on the network: send
+// runs on a group's loop.
+func (t *Transport) queue(to uint64) (chan *queued, bool) {
+	t.qmu.RLock()
+	q, ok := t.queues[to]
+	t.qmu.RUnlock()
+	if ok {
+		return q, true
+	}
+	if !t.reg.Known(to) {
+		t.reg.ResolveAsync(to)
+		return nil, false
+	}
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	if q, ok := t.queues[to]; ok {
+		return q, true
+	}
+	if t.qclosed {
+		return nil, false
+	}
+	return t.startPeerLocked(to), true
 }
 
 // ForGroup returns the raftx.Transport for one group.
@@ -219,7 +283,7 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 			t.failed(to, []*queued{item}, false)
 			continue
 		}
-		q, ok := t.queues[to]
+		q, ok := t.queue(to)
 		if !ok {
 			// Either an unknown peer, or addressed to this node. The
 			// latter cannot happen: etcd raft never emits self-directed
@@ -231,6 +295,7 @@ func (t *Transport) send(from *groupTransport, msgs []*raftpb.Message) {
 			// Step blocks waiting for that same goroutine.) So a
 			// missing queue means "not in the topology", and the
 			// message is dropped and counted for raft to retransmit.
+			// (An unknown peer is being looked up meanwhile: see queue.)
 			t.drop(to)
 			t.failed(to, []*queued{item}, true)
 			continue
@@ -299,7 +364,10 @@ func (t *Transport) sent(peer uint64, items []*queued) {
 // sendLoop owns one peer's stream. It coalesces everything queued into one
 // batch per flush, which is the point of sharing a queue across groups: a
 // node with 64 partitions sends one frame per heartbeat interval, not 64.
-func (t *Transport) sendLoop(peer uint64, q chan *queued) {
+//
+// It returns on Close, or when quit closes (retire), failing whatever is
+// still queued as unreachable.
+func (t *Transport) sendLoop(peer uint64, q chan *queued, quit chan struct{}) {
 	defer t.wg.Done()
 	var stream *peerStream
 	// held is a snapshot drained into the last batch's pass, for the next.
@@ -318,6 +386,9 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 			select {
 			case <-t.stop:
 				return
+			case <-quit:
+				t.abandon(peer, q, held)
+				return
 			case <-time.After(time.Millisecond):
 			}
 			continue
@@ -327,6 +398,9 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 		if first == nil {
 			select {
 			case <-t.stop:
+				return
+			case <-quit:
+				t.abandon(peer, q, nil)
 				return
 			case first = <-q:
 			}
@@ -379,6 +453,27 @@ func (t *Transport) sendLoop(peer uint64, q chan *queued) {
 	}
 }
 
+// abandon fails everything left on a retired peer's queue, and held if
+// set, as unreachable: raft must not wait on a snapshot to a node it will
+// never reach.
+func (t *Transport) abandon(peer uint64, q chan *queued, held *queued) {
+	var items []*queued
+	if held != nil {
+		items = append(items, held)
+	}
+	for {
+		select {
+		case it := <-q:
+			items = append(items, it)
+			continue
+		default:
+		}
+		break
+	}
+	t.dropN(peer, uint64(len(items)))
+	t.failed(peer, items, true)
+}
+
 // peerStream is one open stream plus the cancel that ends its ack reader,
 // so a reconnect does not leak the goroutine.
 type peerStream struct {
@@ -401,16 +496,32 @@ func (s *peerStream) close() {
 // the ack reader — a peer that flaps reconnects often, and an uncancelled
 // reader would leak a goroutine on every reconnect.
 func (t *Transport) openStream(peer uint64) *peerStream {
+	// Off the raft loop: a peer forgotten below is looked up again inline.
 	p, err := t.reg.Peer(peer)
 	if err != nil {
+		// PD does not know it (or it is backing off already): asked
+		// again on the backoff's schedule, not for every batch.
+		if errors.Is(err, ErrUnknownPeer) {
+			t.reg.lookupFailed(peer)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithCancel(t.ctx)
 	s, err := p.Client().Stream(ctx)
 	if err != nil {
 		cancel()
+		// A failed dial. An address PD gave is dropped, so the next
+		// attempt asks again: the node may have moved, or retired, and a
+		// retired store must not be dialled for ever on an address it
+		// gave while it was live. The id is backed off meanwhile, so a
+		// peer that refuses is not redialled on every send. A configured
+		// address is kept, and left to gRPC's own backoff.
+		if t.ctx.Err() == nil {
+			t.reg.DialFailed(peer)
+		}
 		return nil
 	}
+	t.reg.DialSucceeded(peer)
 	ps := &peerStream{RaftTransport_StreamClient: s, cancel: cancel}
 	go t.readAcks(peer, ps)
 	return ps
@@ -444,6 +555,9 @@ func (t *Transport) readAcks(peer uint64, s *peerStream) {
 // Close stops every sender. Idempotent.
 func (t *Transport) Close() {
 	t.closeOnce.Do(func() {
+		t.qmu.Lock()
+		t.qclosed = true
+		t.qmu.Unlock()
 		close(t.stop)
 		t.cancel() // tears down every peer stream
 		t.xferMu.Lock()
@@ -461,7 +575,11 @@ func (t *Transport) dropped() uint64 { return t.drops.Load() }
 
 // queueFor exposes a peer's queue so a test can observe what was enqueued
 // without a live peer on the other end.
-func (t *Transport) queueFor(peer uint64) chan *queued { return t.queues[peer] }
+func (t *Transport) queueFor(peer uint64) chan *queued {
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
+	return t.queues[peer]
+}
 
 // newPausedTransport builds a transport whose send loops are parked before
 // they start, so a test can fill a queue and then look at it without racing

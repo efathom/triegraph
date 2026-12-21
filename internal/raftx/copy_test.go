@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -192,7 +193,6 @@ type copyOpts struct {
 // for a node joining an existing group.
 func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, peers []raft.Peer) *copyNode {
 	t.Helper()
-	sm := &counterSM{}
 	var st Storage
 	if o.durable {
 		db, dst := openGroupStorage(t, t.TempDir())
@@ -203,6 +203,14 @@ func (r *copyRig) startNode(t *testing.T, net *memNet, o copyOpts, id uint64, pe
 	} else {
 		st = newGCMem(t, o.keep, o.gcEvery)
 	}
+	return r.startNodeOn(t, net, o, id, peers, st)
+}
+
+// startNodeOn is startNode on a store the caller made: one that outlives
+// the node, to restart it on.
+func (r *copyRig) startNodeOn(t *testing.T, net *memNet, o copyOpts, id uint64, peers []raft.Peer, st Storage) *copyNode {
+	t.Helper()
+	sm := &counterSM{}
 	g, err := StartGroup(GroupConfig{
 		PartitionID: 1, Self: id, Peers: peers, TickMS: cmp.Or(o.tickMS, 10), Storage: st,
 		Apply: sm.apply, Install: r.installer(sm), OpenSnapshot: r.openSnapshot(sm),
@@ -439,12 +447,22 @@ func sorted(s []uint64) []uint64 {
 }
 
 // writer proposes to g as fast as it applies until stopped. Stopping it
-// again returns what the first stop did.
+// again returns what the first stop did. A stop waits for the writer at
+// most writerStopWait, and is an error if it has not stopped by then.
+//
+// The stop is checked every round, not only by WaitApplied: WaitApplied
+// returns at once, without looking at its context, when the index is
+// applied already -- which is every round on a group that keeps up -- so
+// a writer that relied on it never stopped (found under -race).
 func writer(g *Group) (stop func() error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
 		for {
+			if ctx.Err() != nil {
+				errc <- nil
+				return
+			}
 			want := g.AppliedIndex() + 16
 			for i := 0; i < 16; i++ {
 				if err := g.Propose([]byte{byte(i)}); err != nil {
@@ -459,8 +477,19 @@ func writer(g *Group) (stop func() error) {
 		}
 	}()
 	// Once: a test may stop it, and stop it again on its way out.
-	return sync.OnceValue(func() error { cancel(); return <-errc })
+	return sync.OnceValue(func() error {
+		cancel()
+		select {
+		case err := <-errc:
+			return err
+		case <-time.After(testkit.Scale(writerStopWait)):
+			return fmt.Errorf("the writer did not stop within %v", testkit.Scale(writerStopWait))
+		}
+	})
 }
+
+// writerStopWait bounds a writer's stop: one round of proposals.
+const writerStopWait = 20 * time.Second
 
 // A copy being built, and then being installed, pins the leader's log at
 // its index, so the follower can be caught up from the log once it has
@@ -954,10 +983,13 @@ func TestAFollowerThatRecoversAfterBackoffCatchesUp(t *testing.T) {
 // offered as before.
 func TestAnUnusedReadyCopyIsForgottenBeforeItsFileIsSwept(t *testing.T) {
 	g := startStored(t, NewMemStorage(), 0, &installs{})
+	// Built under the group's configuration: loop goroutine only.
 	ready := func(used time.Time) *readyCopy {
 		return &readyCopy{used: used, sent: true, snap: &raftpb.Snapshot{
-			Data:     snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
-			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1)},
+			Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+			Metadata: &raftpb.SnapshotMetadata{
+				Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cloneConfState(g.copies.cs),
+			},
 		}}
 	}
 	check := func(used time.Time, offered bool) {
@@ -1021,5 +1053,528 @@ func TestACopyNotReadyYetIsAskedForAgainWithoutBackingOff(t *testing.T) {
 	// after the first.
 	if took := rig.open(0).at.Sub(refused[0]); took > 3*copyRetryMin {
 		t.Fatalf("the copy was opened %v after the first refusal: the refusals backed the builds off", took)
+	}
+}
+
+// A peer whose next entry is the log's first, index 1, is sent a copy and
+// never the log from its start: a placeholder replica is filled only by a
+// copy, whoever leads. The log still begins at 1 when the copy is asked
+// for: the GC keeps more than is written by then. While the learner waits
+// for its copy it holds nothing: more writes, and the leader's log is
+// truncated.
+func TestAPeerAtTheLogsStartIsSentACopy(t *testing.T) {
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		var fromStart atomic.Int64
+		net.sent = func(m *raftpb.Message) {
+			if m.GetType() != raftpb.MsgApp || m.GetTo() != 4 {
+				return
+			}
+			for _, e := range m.GetEntries() {
+				if e.GetIndex() == 1 {
+					fromStart.Add(1)
+				}
+			}
+		}
+		var installed atomic.Int64
+		rig.install = func(uint64) { installed.Add(1) }
+		// The build waits for release, so the learner waits for its copy
+		// while the leader writes.
+		release, building := make(chan struct{}), make(chan struct{}, 1)
+		rig.write = func(ctx context.Context, abort <-chan struct{}) error {
+			select {
+			case building <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return nil
+			case <-abort:
+				return errors.New("aborted")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		var once sync.Once
+		releaseBuild := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(releaseBuild)
+
+		o := copyOpts{keep: 64, hold: time.Minute}
+		nodes, lead := rig.copyTrio(t, net, o)
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		nodes[4] = rig.startNode(t, net, o, 4, nil)
+		typ, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the learner in the leader's membership", func() bool {
+			return slices.Contains(leader.ConfState().GetLearners(), 4)
+		})
+		propose(t, leader, 50)
+		testkit.WaitFor(t, 20*time.Second, func() bool {
+			select {
+			case <-building:
+				return true
+			default:
+				return fromStart.Load() > 0
+			}
+		}, "a copy to be built for the learner")
+		if n := fromStart.Load(); n > 0 {
+			t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+		}
+		if first := firstIndex(nodes[lead].st); first != 1 {
+			t.Fatalf("the leader's log starts at %d, want 1: the test needs a log not yet truncated", first)
+		}
+		propose(t, leader, 50)
+		waitFor(t, "the leader's log to be truncated while the learner waits for its copy", func() bool {
+			return firstIndex(nodes[lead].st) > 1
+		})
+		releaseBuild()
+		waitCaughtUp(t, nodes, lead, 4)
+		// The copy carries the membership: the learner knows it is one
+		// without having applied the conf change that made it so.
+		if cs := nodes[4].g.ConfState(); !slices.Equal(cs.GetLearners(), []uint64{4}) ||
+			!slices.Equal(sorted(cs.GetVoters()), []uint64{1, 2, 3}) {
+			t.Fatalf("the learner's membership after its copy is %v, want voters 1-3 and learner 4", cs)
+		}
+		if !was.heldOn(leader) {
+			return true
+		}
+		if n := installed.Load(); n != 1 {
+			t.Fatalf("the learner installed %d copies, want 1", n)
+		}
+		if n := fromStart.Load(); n > 0 {
+			t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+		}
+		return false
+	})
+}
+
+// A group restarted before it applied anything applies its log from index
+// 1: the floor raft sees is only for a group that has applied something.
+func TestARestartBeforeTheFirstApplyStillApplies(t *testing.T) {
+	st := NewMemStorage()
+	start := func(sm *counterSM) *Group {
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: 1, Peers: []raft.Peer{{ID: 1}}, Storage: st, Volatile: true, TickMS: 1,
+			Apply: sm.apply, Install: newCopyRig().installer(sm), OpenSnapshot: newCopyRig().openSnapshot(sm),
+			Transport: &recordingTransport{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start(&counterSM{})
+	waitFor(t, "a leader", func() bool { return g.LeaderID() == 1 })
+	propose(t, g, 20)
+	want := g.AppliedIndex()
+	g.Stop()
+
+	sm := &counterSM{}
+	g = start(sm)
+	t.Cleanup(g.Stop)
+	waitFor(t, "the restarted group to apply its log", func() bool { return g.AppliedIndex() >= want })
+	if first := firstIndex(st); first != 1 {
+		t.Fatalf("the log starts at %d, want 1: the test needs a log that is not truncated", first)
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.n != 20 {
+		t.Fatalf("the restarted group applied %d commands, want the 20 written", sm.n)
+	}
+}
+
+// A group that cannot build a copy on demand keeps catching a peer at
+// Next 1 up from the log: it has no copy to send instead, and floored it
+// would strand the peer for good.
+func TestWithoutCopiesAPeerAtTheLogsStartIsCaughtUpFromTheLog(t *testing.T) {
+	net := newMemNet()
+	start := func(id uint64, peers []raft.Peer) (*Group, *counterSM) {
+		sm := &counterSM{}
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: id, Peers: peers, TickMS: 1,
+			Apply: sm.apply, Transport: &memEnd{net: net, self: id},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(g.Stop)
+		net.set(func() { net.groups[id] = g })
+		return g, sm
+	}
+	leader, lsm := start(1, []raft.Peer{{ID: 1}})
+	waitFor(t, "a leader", func() bool { return leader.LeaderID() == 1 })
+	propose(t, leader, 20)
+	learner, sm := start(2, nil)
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(2)
+	if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	propose(t, leader, 1)
+	waitFor(t, "the learner to apply the log", func() bool {
+		return learner.AppliedIndex() >= leader.AppliedIndex()
+	})
+	waitFor(t, "the learner's state machine at the leader's index", func() bool {
+		i, _ := counterAt(sm)
+		li, _ := counterAt(lsm)
+		return i == li
+	})
+	i, n := counterAt(sm)
+	li, ln := counterAt(lsm)
+	if i != li || n != ln {
+		t.Fatalf("the learner counts %d commands at %d and the leader %d at %d", n, i, ln, li)
+	}
+}
+
+// The floor is every replica's, so a new leader also sends a peer at Next
+// 1 a copy and never the log from its start: leadership moves while the
+// learner waits for its copy, and it is still filled by exactly one copy.
+func TestAPeerAtTheLogsStartIsSentACopyAfterALeaderChange(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	var fromStart atomic.Int64
+	net.sent = func(m *raftpb.Message) {
+		if m.GetType() != raftpb.MsgApp || m.GetTo() != 4 {
+			return
+		}
+		for _, e := range m.GetEntries() {
+			if e.GetIndex() == 1 {
+				fromStart.Add(1)
+			}
+		}
+	}
+	var installed atomic.Int64
+	rig.install = func(uint64) { installed.Add(1) }
+	// Every build waits for release: the first leader's, and the new
+	// leader's own.
+	release := make(chan struct{})
+	var builds atomic.Int64
+	rig.write = func(ctx context.Context, abort <-chan struct{}) error {
+		builds.Add(1)
+		select {
+		case <-release:
+			return nil
+		case <-abort:
+			return errors.New("aborted")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	var once sync.Once
+	releaseBuilds := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseBuilds)
+
+	o := copyOpts{keep: 64, hold: time.Minute}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	nodes[4] = rig.startNode(t, net, o, 4, nil)
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+	if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner in the leader's membership", func() bool {
+		return slices.Contains(leader.ConfState().GetLearners(), 4)
+	})
+	propose(t, leader, 20)
+	waitFor(t, "a copy to be built for the learner", func() bool {
+		return builds.Load() >= 1 || fromStart.Load() > 0
+	})
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+	}
+
+	next := otherThan(map[uint64]*copyNode{1: nodes[1], 2: nodes[2], 3: nodes[3]}, lead)
+	if err := leader.TransferLeader(next); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "leadership to move", func() bool {
+		l := nodes[next].g.LeaderID()
+		return l != 0 && l != lead && nodes[l].g.LeaderID() == l
+	})
+	newLead := nodes[next].g.LeaderID()
+	propose(t, nodes[newLead].g, 20)
+	waitFor(t, "the new leader to build its own copy for the learner", func() bool {
+		return builds.Load() >= 2 || fromStart.Load() > 0
+	})
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner after the leader change", n)
+	}
+	releaseBuilds()
+	waitFor(t, "the learner to apply what the new leader has", func() bool {
+		l := nodes[4].g.LeaderID()
+		return l != 0 && nodes[4].g.AppliedIndex() >= nodes[l].g.AppliedIndex()
+	})
+	if n := installed.Load(); n != 1 {
+		t.Fatalf("the learner installed %d copies, want 1", n)
+	}
+	if n := fromStart.Load(); n > 0 {
+		t.Fatalf("%d appends carrying index 1 sent to the learner", n)
+	}
+}
+
+// A replica filled by a copy reports the ConfVer of the leader at the
+// copy's index -- the copy carries it -- and keeps it across a restart and
+// in step through the next conf change. PD's epoch check compares it with
+// the operator's: a low one on a copy-seeded leader would refuse them all.
+func TestACopySeededReplicaHasTheLeadersConfVer(t *testing.T) {
+	rig, net := newCopyRig(), newMemNet()
+	o := copyOpts{keep: 64, hold: time.Minute}
+	nodes, lead := rig.copyTrio(t, net, o)
+	leader := nodes[lead].g
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	nodes[4] = rig.startNodeOn(t, net, o, 4, nil, st)
+	addLearner := func(id uint64) {
+		t.Helper()
+		typ := raftpb.ConfChangeAddLearnerNode
+		if err := nodes[lead].g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the learner in membership", func() bool {
+			return slices.Contains(nodes[4].g.ConfState().GetLearners(), id)
+		})
+	}
+	sameConfVer := func(when string) {
+		t.Helper()
+		waitFor(t, "the learner to apply what the leader has", func() bool {
+			return nodes[4].g.AppliedIndex() >= leader.AppliedIndex()
+		})
+		if got, want := nodes[4].g.ConfVer(), leader.ConfVer(); got != want {
+			t.Fatalf("%s: the learner's ConfVer is %d and the leader's %d", when, got, want)
+		}
+	}
+	addLearner(4)
+	propose(t, leader, 10)
+	sameConfVer("after its copy")
+	if n := nodes[4].g.Installs(); n != 1 {
+		t.Fatalf("the learner installed %d snapshots, want 1: it must be seeded by a copy", n)
+	}
+
+	nodes[4].g.Stop()
+	nodes[4] = rig.startNodeOn(t, net, o, 4, nil, st)
+	propose(t, leader, 1)
+	sameConfVer("after a restart")
+
+	addLearner(5)
+	propose(t, leader, 1)
+	sameConfVer("after one more conf change")
+}
+
+// A restart that replays conf changes it already counted does not count
+// them again: the ConfVer is the same before and after.
+func TestARestartDoesNotCountReplayedConfChangesAgain(t *testing.T) {
+	db, st := openGroupStorage(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	start := func() *Group {
+		sm := &counterSM{}
+		g, err := StartGroup(GroupConfig{
+			PartitionID: 1, Self: 1, Peers: []raft.Peer{{ID: 1}}, Storage: st, Volatile: true, TickMS: 1,
+			Apply: sm.apply, Install: newCopyRig().installer(sm), OpenSnapshot: newCopyRig().openSnapshot(sm),
+			Transport: &recordingTransport{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	waitFor(t, "a leader", func() bool { return g.LeaderID() == 1 })
+	typ, id := raftpb.ConfChangeAddLearnerNode, uint64(2)
+	if err := g.ProposeConfChange(&raftpb.ConfChange{Type: &typ, NodeId: &id}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the learner in membership", func() bool { return slices.Contains(g.ConfState().GetLearners(), 2) })
+	propose(t, g, 1)
+	want := g.ConfVer()
+	g.Stop()
+
+	// Volatile with nothing applied: the whole log is replayed.
+	g = start()
+	t.Cleanup(g.Stop)
+	waitFor(t, "the log replayed", func() bool { return slices.Contains(g.ConfState().GetLearners(), 2) && g.AppliedIndex() > 2 })
+	if got := g.ConfVer(); got != want {
+		t.Fatalf("the ConfVer is %d after a restart that replayed the log, and was %d before", got, want)
+	}
+}
+
+// A group restored from a stored copy stamped with a ConfVer starts from
+// that count, whether or not it builds copies itself: here one without
+// OpenSnapshot, its state machine already at the copy's index.
+func TestAStampedStoredCopyRestoresTheConfVerWithoutOpenSnapshot(t *testing.T) {
+	desc := snapfile.Descriptor{Partition: 1, Index: 10, Term: 5, Size: 8, ConfVer: 7, HasConfVer: true}.Marshal()
+	st := storedGroup(t, desc)
+	sm := &counterSM{}
+	g, err := StartGroup(GroupConfig{
+		PartitionID: 1, Self: 1, Storage: st, Applied: 10, TickMS: 1,
+		Apply: sm.apply, Install: (&installs{}).fn("install"),
+		Transport: &recordingTransport{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+	if got := g.ConfVer(); got != 7 {
+		t.Fatalf("the ConfVer is %d, want the 7 the stored copy carries", got)
+	}
+}
+
+// An empty learner -- a placeholder -- that never installs its copy holds
+// the leader's log at the copy's index, but only while it is a member:
+// removing it releases the log at once, long before CopyPinFor.
+func TestRemovingAnEmptyLearnerReleasesItsCopyPinAtOnce(t *testing.T) {
+	old := CopyPinFor
+	CopyPinFor = time.Hour
+	t.Cleanup(func() { CopyPinFor = old })
+	untilLeadershipHolds(t, func(t *testing.T) bool {
+		rig, net := newCopyRig(), newMemNet()
+		net.dropSnaps = map[uint64]int{4: 1 << 30}
+		o := copyOpts{keep: 16, hold: 100 * time.Millisecond, gcEvery: 20 * time.Millisecond}
+		nodes, lead := rig.copyTrio(t, net, o)
+		leader := nodes[lead].g
+		was := leadershipOf(t, leader)
+		propose(t, leader, 50)
+		nodes[4] = rig.startNode(t, net, o, 4, nil)
+		add, id := raftpb.ConfChangeAddLearnerNode, uint64(4)
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &add, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		stopWriting := writer(leader)
+		defer func() {
+			if err := stopWriting(); err != nil {
+				t.Error(err)
+			}
+		}()
+		waitFor(t, "a copy to be sent to the learner and fail", func() bool { return net.dropped.Load() > 0 })
+		n := rig.open(0).index
+		// Held: the learner may yet install it.
+		time.Sleep(testkit.Scale(300 * time.Millisecond))
+		if first := firstIndex(nodes[lead].st); first > n+1 {
+			if !was.heldOn(leader) {
+				return true
+			}
+			t.Fatalf("the log moved to %d past the learner's copy at %d while the learner was a member", first, n)
+		}
+		remove := raftpb.ConfChangeRemoveNode
+		if err := leader.ProposeConfChange(&raftpb.ConfChange{Type: &remove, NodeId: &id}); err != nil {
+			t.Fatal(err)
+		}
+		removed := time.Now()
+		testkit.WaitFor(t, 10*time.Second, func() bool { return firstIndex(nodes[lead].st) > n+1 },
+			"the log to move past the removed learner's copy at %d", n)
+		if !was.heldOn(leader) {
+			return true
+		}
+		t.Logf("released %v after the removal", time.Since(removed).Round(time.Millisecond))
+		return false
+	})
+}
+
+// copyAt is a built copy of index 1 carrying cs.
+func copyAt(cs *raftpb.ConfState) *raftpb.Snapshot {
+	return &raftpb.Snapshot{
+		Data: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal(),
+		Metadata: &raftpb.SnapshotMetadata{
+			Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: cs,
+		},
+	}
+}
+
+// snapTo is the MsgSnap raft sends follower to with snap.
+func snapTo(to uint64, snap *raftpb.Snapshot) *raftpb.Message {
+	typ := raftpb.MessageType_MsgSnap
+	return &raftpb.Message{Type: &typ, From: proto.Uint64(1), To: proto.Uint64(to), Snapshot: snap}
+}
+
+// A copy that leaves out the follower it is sent to -- built before that
+// follower was added -- is not sent: raft there would ignore it, every
+// resend, for ever. It is dropped, and another is asked for. A copy whose
+// follower was promoted since still holds it, as a learner, and is sent.
+func TestACopyThatLeavesOutItsRecipientIsNotSent(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	for _, tc := range []struct {
+		name string
+		cs   *raftpb.ConfState
+		sent bool
+	}{
+		{"added after the build", &raftpb.ConfState{Voters: []uint64{1}}, false},
+		{"promoted after the build", &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{9}}, true},
+	} {
+		if err := g.do(func(*raft.RawNode) error {
+			snap := copyAt(tc.cs)
+			g.copies.want = false
+			g.copies.ready = &readyCopy{used: time.Now(), snap: snap}
+			out := g.copiesSent([]*raftpb.Message{snapTo(9, snap)})
+			if got := len(out) == 1; got != tc.sent {
+				t.Errorf("%s: sent %v, want %v", tc.name, got, tc.sent)
+			}
+			if kept := g.copies.ready != nil; kept != tc.sent {
+				t.Errorf("%s: the ready copy kept %v, want %v", tc.name, kept, tc.sent)
+			}
+			if g.copies.want == tc.sent {
+				t.Errorf("%s: another copy asked for %v, want %v", tc.name, g.copies.want, !tc.sent)
+			}
+			delete(g.copies.attempts, 9)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A promotion, or any change that keeps every follower in, does not
+// discard the ready copy: it is still offered.
+func TestAPromotionDoesNotDiscardTheReadyCopy(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	if err := g.do(func(*raft.RawNode) error {
+		old := cloneConfState(g.copies.cs)
+		old.Learners = append(old.Learners, 9)
+		g.copies.cs.Voters = append(g.copies.cs.Voters, 9)
+		g.copies.ready = &readyCopy{used: time.Now(), sent: true, snap: copyAt(old)}
+		if snap, err := g.copySnapshot(); err != nil || snap == nil {
+			t.Errorf("the copy from before learner 9's promotion was not offered: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A build finished after a follower was added leaves that follower out:
+// it is not made the ready copy (raft asks again, and another is built).
+// One that holds every follower is.
+func TestABuildThatLeavesOutAFollowerAddedMeanwhileIsDropped(t *testing.T) {
+	g := startStored(t, NewMemStorage(), 0, &installs{})
+	for _, tc := range []struct {
+		name string
+		cs   *raftpb.ConfState
+		kept bool
+	}{
+		{"follower added during the build", &raftpb.ConfState{Voters: []uint64{1}}, false},
+		{"follower in the build", &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{9}}, true},
+	} {
+		if err := g.do(func(rn *raft.RawNode) error {
+			if tc.name == "follower added during the build" {
+				// The store holds no configuration: this node joins it,
+				// then learner 9.
+				for _, cc := range []struct {
+					typ raftpb.ConfChangeType
+					id  uint64
+				}{{raftpb.ConfChangeType_ConfChangeAddNode, 1}, {raftpb.ConfChangeType_ConfChangeAddLearnerNode, 9}} {
+					rn.ApplyConfChange(&raftpb.ConfChange{Type: &cc.typ, NodeId: &cc.id})
+				}
+			}
+			done := make(chan struct{})
+			close(done)
+			b := &copyBuild{index: 1, term: 1, cs: tc.cs, began: time.Now()}
+			g.copies.build, g.copies.buildDone, g.copies.ready, g.copies.want = b, done, nil, false
+			g.copyBuilt(builtCopy{build: b, desc: snapfile.Descriptor{Partition: 1, Index: 1, Term: 1}.Marshal()})
+			if kept := g.copies.ready != nil; kept != tc.kept {
+				t.Errorf("%s: made the ready copy %v, want %v", tc.name, kept, tc.kept)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

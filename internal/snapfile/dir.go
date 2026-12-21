@@ -46,6 +46,17 @@ func FreeBytes(path string) (uint64, error) {
 	return uint64(st.Bavail) * uint64(st.Bsize), nil //nolint:gosec // both are non-negative
 }
 
+// DiskBytes reports the size of the filesystem holding path and the space
+// an unprivileged writer can still use on it.
+func DiskBytes(path string) (capacity, free uint64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	bs := uint64(st.Bsize) //nolint:gosec // never negative
+	return st.Blocks * bs, st.Bavail * bs, nil
+}
+
 // Margin is the free space that must remain after a copy of the given size
 // lands, so receiving it cannot fill the disk.
 func Margin(size uint64) uint64 { return max(256<<20, size/10) }

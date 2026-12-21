@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/pd"
 	"triegraph/internal/txn"
 )
 
@@ -222,5 +223,34 @@ func TestDiffReplicasListsACurrentDifferenceFirst(t *testing.T) {
 	}
 	if len(lines) != 2 || !strings.Contains(lines[0], "00000001047a") {
 		t.Fatalf("diff = %q, want the key whose current value differs first", lines)
+	}
+}
+
+// The replace fault's outcome is judged from PD's directory: the new node
+// votes in every partition and the lost one is in none, not even as a
+// learner, and no add is left half done.
+func TestRepairedOntoNeedsEveryPartitionOnTheNewNode(t *testing.T) {
+	dir := func(parts ...pd.PartitionMeta) *pd.Directory {
+		d := pd.NewDirectory()
+		for _, p := range parts {
+			d.Partitions[p.ID] = p
+		}
+		return d
+	}
+	for _, c := range []struct {
+		name string
+		d    *pd.Directory
+		want bool
+	}{
+		{"repaired", dir(pd.PartitionMeta{ID: 1, Voters: []uint64{1, 2, 7}}, pd.PartitionMeta{ID: 2, Voters: []uint64{7, 1, 2}}), true},
+		{"one partition left", dir(pd.PartitionMeta{ID: 1, Voters: []uint64{1, 2, 7}}, pd.PartitionMeta{ID: 2, Voters: []uint64{1, 2, 3}}), false},
+		{"old still votes", dir(pd.PartitionMeta{ID: 1, Voters: []uint64{1, 3, 7}}), false},
+		{"old a learner", dir(pd.PartitionMeta{ID: 1, Voters: []uint64{1, 2, 7}, Learners: []uint64{3}}), false},
+		{"new only a learner", dir(pd.PartitionMeta{ID: 1, Voters: []uint64{1, 2}, Learners: []uint64{7}}), false},
+		{"no partitions", dir(), false},
+	} {
+		if got, why := repairedOnto(c.d, 3, 7); got != c.want {
+			t.Errorf("%s: repairedOnto = %v (%s), want %v", c.name, got, why, c.want)
+		}
 	}
 }

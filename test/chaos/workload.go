@@ -42,7 +42,38 @@ func BuildWorker(t *testing.T) string {
 // which is a worker driving the bank workload.
 func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	t.Helper()
-	pdc := StartPDFor(t, 3, n)
+	return startWorkload(t, workloadOptions{Nodes: n, Accounts: accounts})
+}
+
+// workloadOptions shapes a bank cluster (startWorkload).
+type workloadOptions struct {
+	// Nodes is how many storage nodes start, every one a voter of every
+	// partition, and Accounts how many accounts the bank holds.
+	Nodes, Accounts int
+	// Parts is the partition count; 0 takes 2.
+	Parts int
+	// Replicas is the voter count PD keeps; 0 takes Nodes.
+	Replicas int
+	// FillBytes, when set, has the seeder also write about this many
+	// bytes of rows PD can measure (chaos.Fill).
+	FillBytes int
+	// Env adds environment variables to every node.
+	Env []string
+	// NoTransfers has every worker seed and serve, and transfer nothing.
+	NoTransfers bool
+}
+
+func startWorkload(t *testing.T, o workloadOptions) *Cluster {
+	t.Helper()
+	n, accounts := o.Nodes, o.Accounts
+	parts, replicas := o.Parts, o.Replicas
+	if parts == 0 {
+		parts = 2
+	}
+	if replicas == 0 {
+		replicas = n
+	}
+	pdc := StartPDFor(t, 3, replicas)
 	pdc.WaitReady(t)
 
 	s := &Supervisor{
@@ -54,7 +85,10 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 		dir:      t.TempDir(),
 		role:     "",
 		cfgFlag:  "--cluster-config",
-		parts:    2,
+		parts:    parts,
+	}
+	if len(o.Env) > 0 {
+		s.env = func(uint64) []string { return o.Env }
 	}
 	for i := 1; i <= n; i++ {
 		id := uint64(i)
@@ -79,6 +113,7 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 	bootstrapPD(t, pdc, s.ids, s.partitions(), nil, nil)
 	// Exactly one worker seeds. N workers seeding the same accounts is
 	// N-1 write conflicts before the run has begun.
+	seeder := s.ids[0]
 	s.extraArgs = func(id uint64) []string {
 		args := []string{
 			"--pd", pdc.AddrList(),
@@ -88,8 +123,14 @@ func StartWithWorkload(t *testing.T, n, accounts int) *Cluster {
 			"--seed", strconv.FormatUint(id, 10),
 			"--ready-marker", c.MarkerPath(),
 		}
-		if id == s.ids[0] {
+		if o.NoTransfers {
+			args = append(args, "--no-transfers")
+		}
+		if id == seeder {
 			args = append(args, "--seed-accounts")
+			if o.FillBytes > 0 {
+				args = append(args, "--fill-bytes", strconv.Itoa(o.FillBytes))
+			}
 		}
 		return args
 	}

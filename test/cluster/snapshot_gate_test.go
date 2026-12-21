@@ -281,11 +281,15 @@ func moveOnce(t *testing.T, size int) gateMove {
 
 	source := follower(t, c, 1, 0)
 	s := startSampling(t, c, ids, fmt.Sprintf("%dmib", size))
+	moved := time.Now()
+	// The spare is added as PD adds every replica, learner first and
+	// filled by a copy; the move then vacates the source.
+	addByCopy(t, c, 1, gateSpare, gateWait)
+	lead = c.Leader(1)
 	confVer, err := lead.ConfVer(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	moved := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), gateWait)
 	defer cancel()
 	if err := lead.ApplyOperator(ctx, &rpc.Operator{

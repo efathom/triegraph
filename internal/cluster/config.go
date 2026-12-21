@@ -38,6 +38,12 @@ type Config struct {
 	NodeID uint64 `json:"node_id"`
 	// Addr is this node's gRPC listen address.
 	Addr string `json:"addr"`
+	// AdvertiseAddr is the address other nodes dial this one at, which
+	// the node reports to PD in its heartbeat; empty means Addr. It is how
+	// a node no other node's configuration names is reached: their
+	// registries look it up in PD's directory. Set it when Addr is not
+	// dialable from elsewhere (a wildcard, say, or behind a NAT).
+	AdvertiseAddr string `json:"advertise_addr"`
 	// Listener, when set, is used instead of dialling Addr — the node
 	// takes ownership and closes it. It is not serialisable and never
 	// appears in a config file.
@@ -163,6 +169,16 @@ type Config struct {
 	// error refuses the copy, and its sender retries later. It exists for
 	// tests that order two copies' arrival; production never sets it.
 	ReceiveCopyHook func(pid uint32, id string) error `json:"-"`
+	// IdentityWriteHook, when set, is called between the two writes of a
+	// new store identity (see loadIdentity). An error ends the open there,
+	// as a crash between the writes would. It exists for tests of that
+	// crash; production never sets it.
+	IdentityWriteHook func() error `json:"-"`
+	// MergeDonorWait is how long an acceptor replica applying a merge
+	// waits for its own copy of the donor to reach the seal before it
+	// stops; 0 means 30 seconds (see applyMerge). It exists for tests,
+	// which stop an acceptor in seconds; production keeps the default.
+	MergeDonorWait time.Duration `json:"-"`
 	// DonorRetention is how long a merged-away partition's group, log and
 	// rows are kept on a replica after it applied the merge, so a replica
 	// that is behind can still bring its own copy of the donor up to the
@@ -248,6 +264,15 @@ func (c Config) soleMember() bool {
 		}
 	}
 	return true
+}
+
+// Advertise is the address this node reports to PD for others to dial:
+// AdvertiseAddr, or Addr when that is unset.
+func (c Config) Advertise() string {
+	if c.AdvertiseAddr != "" {
+		return c.AdvertiseAddr
+	}
+	return c.Addr
 }
 
 // Validate rejects topologies that would produce a node which starts and

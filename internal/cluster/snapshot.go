@@ -552,8 +552,8 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 	defer func() { _ = f.Close() }()
 	began := time.Now()
 
-	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
-		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	if err := n.markInstalling(pid); err != nil {
+		return err
 	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
@@ -563,6 +563,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		haveApplied bool
 		applied     = kv.AppliedIndexKey(pid)
 		batches     int
+		installed   uint64
 		paced       time.Duration
 		pacing      = true
 	)
@@ -618,6 +619,8 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		if err := installRows(n.data, rows); err != nil {
 			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 		}
+		installed += uint64(len(b))
+		n.copyReached(d, d.Size+installed)
 	}
 	if err := n.finishInstall(pid, index, newest, top); err != nil {
 		return err
@@ -706,14 +709,11 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 	if err := n.data.ApplyVersionedOps([]kv.Op{idx}); err != nil {
 		return fmt.Errorf("cluster: partition %d: install: record applied: %w", pid, err)
 	}
-	if err := n.data.SetAuto(kv.InstallingKey(pid), nil); err != nil {
-		return fmt.Errorf("cluster: partition %d: unmark install: %w", pid, err)
-	}
-	// Durable before the caller lets go of what it installed from: the
-	// data store runs without fsync, and the staged file, or an old raftdb
-	// record's dump, is the only other copy.
-	if err := n.data.Sync(); err != nil {
-		return fmt.Errorf("cluster: partition %d: install: sync: %w", pid, err)
+	// The marker cleared and, for a placeholder, its record made normal,
+	// in one synced write: a crash leaves the install to redo and the
+	// placeholder, or neither.
+	if err := n.completeInstall(pid); err != nil {
+		return err
 	}
 	if managed {
 		// Set, not merely forgotten, once the rows are in: the install runs
@@ -724,6 +724,17 @@ func (n *Node) finishInstall(pid uint32, index, newest, top uint64) error {
 		n.setNewestTS(pid, newest)
 	}
 	return n.installed(pid, top)
+}
+
+// markInstalling marks pid's install under way. At writeMeta's version,
+// as its clearing is (installDoneOps): a mark at the auto counter would
+// land below a clear written above a split's PD timestamp, and stay
+// hidden under it.
+func (n *Node) markInstalling(pid uint32) error {
+	if err := n.writeMeta([]kv.Op{{Key: kv.InstallingKey(pid), Val: []byte{1}}}); err != nil {
+		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	}
+	return nil
 }
 
 // installLegacy installs an old-format snapshot, a whole dump held in
@@ -738,8 +749,8 @@ func (n *Node) installLegacy(pid uint32, index uint64, data []byte) error {
 	}
 	// Dropped only once the payload has been read and checked in full, so
 	// every refusal above leaves this replica's state as it was.
-	if err := n.data.SetAuto(kv.InstallingKey(pid), []byte{1}); err != nil {
-		return fmt.Errorf("cluster: partition %d: mark install: %w", pid, err)
+	if err := n.markInstalling(pid); err != nil {
+		return err
 	}
 	if err := n.data.DropPrefix(kv.PartitionPrefix(pid)); err != nil {
 		return fmt.Errorf("cluster: partition %d: drop before install: %w", pid, err)
@@ -763,7 +774,7 @@ func (n *Node) recoverInstalls() ([]uint32, error) {
 	if err := n.data.ViewAt(0, func(x *kv.Txn) error {
 		return x.ScanPrefix(kv.InstallingPrefix(), func(k, v []byte) error {
 			if len(v) > 0 {
-				torn = append(torn, kv.RetiredPIDOf(k))
+				torn = append(torn, kv.MetaPIDOf(k))
 			}
 			return nil
 		})
@@ -861,7 +872,55 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 	if err != nil {
 		return nil, err
 	}
-	return st, nil
+	return countedStage{SnapshotStage: st, n: f.n, d: d}, nil
+}
+
+// countedStage marks how far a copy's stage has got, as copy progress.
+type countedStage struct {
+	rpc.SnapshotStage
+	n *Node
+	d snapfile.Descriptor
+}
+
+func (s countedStage) WriteAt(off int64, p []byte, crc uint32) error {
+	if err := s.SnapshotStage.WriteAt(off, p, crc); err != nil {
+		return err
+	}
+	s.n.copyReached(s.d, uint64(off)+uint64(len(p))) //nolint:gosec // the stage refuses a negative offset
+	return nil
+}
+
+// copyMark is how far this node has got with a copy of a partition: which
+// copy, by its raft snapshot's index and term, and the furthest it got --
+// the furthest byte received, then, past the copy's size, the bytes
+// installed.
+type copyMark struct {
+	index, term, furthest uint64
+}
+
+// copyReached records that this node has got to at in copy d. The mark is
+// a high-water mark for one copy: a copy started again from its first
+// byte, or an install redone, leaves it where it was. A different copy
+// starts a mark of its own.
+func (n *Node) copyReached(d snapfile.Descriptor, at uint64) {
+	n.copyMu.Lock()
+	defer n.copyMu.Unlock()
+	if n.copyMarks == nil {
+		n.copyMarks = map[uint32]copyMark{}
+	}
+	m := n.copyMarks[d.Partition]
+	if m.index != d.Index || m.term != d.Term {
+		m = copyMark{index: d.Index, term: d.Term}
+	}
+	m.furthest = max(m.furthest, at)
+	n.copyMarks[d.Partition] = m
+}
+
+// copyMarkOf is pid's copy mark: see copyReached.
+func (n *Node) copyMarkOf(pid uint32) copyMark {
+	n.copyMu.Lock()
+	defer n.copyMu.Unlock()
+	return n.copyMarks[pid]
 }
 
 // Supersede deletes the partition's older copies on disk, which d replaces.

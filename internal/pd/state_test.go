@@ -1,6 +1,7 @@
 package pd
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -153,14 +154,60 @@ func TestSnapshotRoundTrips(t *testing.T) {
 	}
 }
 
+// RemoveStore retires an id rather than forgetting it: a forgotten id
+// would be accepted again by the next heartbeat that named it.
 func TestRemoveStore(t *testing.T) {
 	s := NewState()
 	b, _ := EncodePutStore(&Store{ID: 1, Addr: "a"})
 	_ = s.Apply(1, b)
 	b, _ = EncodeRemoveStore(1)
 	_ = s.Apply(2, b)
-	if _, ok := s.Directory().Stores[1]; ok {
-		t.Error("the store survived removal")
+	_ = s.Apply(3, b) // idempotent
+	if st, ok := s.Directory().Stores[1]; !ok || st.Explicit != StoreTombstone {
+		t.Fatalf("store 1 after removal = %+v, want a tombstone", st)
+	}
+	b, _ = EncodePutStore(&Store{ID: 1, Addr: "a"})
+	if err := s.Apply(4, b); err == nil || !raftx.IsRejection(err) {
+		t.Errorf("a put of a retired store = %v, want a rejection", err)
+	}
+}
+
+// A store's incarnation and retirement are replicated state: a PD that
+// restored from a snapshot refuses a wrong incarnation and a retired id
+// just as the one that took it did.
+func TestARestoredPDKeepsStoreIdentities(t *testing.T) {
+	s := NewState()
+	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xA1, LastHeartbeat: time.UnixMilli(7_000)})
+	_ = s.Apply(1, b)
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", Incarnation: 0xB2})
+	_ = s.Apply(2, b)
+	b, _ = EncodeRemoveStore(5)
+	_ = s.Apply(3, b)
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewState()
+	if err := restored.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 0xC3})
+	err = restored.Apply(4, b)
+	want := "pd: store 4 was re-created with an empty data directory; give it a new id"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("a wrong incarnation after a restore = %v, want %q", err, want)
+	}
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", Incarnation: 0xB2})
+	if err := restored.Apply(5, b); err == nil {
+		t.Error("a retired store was accepted after a restore")
+	}
+	if got := restored.Directory().Stores[4].Incarnation; got != 0xA1 {
+		t.Errorf("restored incarnation = %#x, want 0xa1", got)
+	}
+	// The last heartbeat too: RetireStore is conditional on it, and a
+	// restored PD that lost it would retire nothing, or the wrong store.
+	if got := restored.Directory().Stores[4].LastHeartbeat; !got.Equal(time.UnixMilli(7_000)) {
+		t.Errorf("restored last heartbeat = %v, want %v", got, time.UnixMilli(7_000))
 	}
 }
 
@@ -204,4 +251,82 @@ func mustMarshal(t *testing.T, m proto.Message) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// A retirement is decided on the store's last heartbeat as PD saw it. A
+// heartbeat applied between that decision and the retirement's apply
+// means the store is alive: the retirement does nothing.
+func TestAHeartbeatBeforeTheRetirementKeepsTheStore(t *testing.T) {
+	s := NewState()
+	seen := time.UnixMilli(1_000)
+	b, _ := EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 9, LastHeartbeat: seen})
+	_ = s.Apply(1, b)
+	retire, _ := EncodeRetireStore(4, seen)
+	b, _ = EncodePutStore(&Store{ID: 4, Addr: "a", Incarnation: 9, LastHeartbeat: seen.Add(time.Hour)})
+	_ = s.Apply(2, b) // the heartbeat lands first
+	if err := s.Apply(3, retire); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Directory().Stores[4].Explicit; got == StoreTombstone {
+		t.Fatal("a store that heartbeated after the decision was retired")
+	}
+	// Decided on the heartbeat PD holds, it applies, and stays applied.
+	retire, _ = EncodeRetireStore(4, seen.Add(time.Hour))
+	_ = s.Apply(4, retire)
+	_ = s.Apply(5, retire)
+	if got := s.Directory().Stores[4].Explicit; got != StoreTombstone {
+		t.Errorf("store 4 is %v after a retirement on its last heartbeat, want tombstone", got)
+	}
+	// Nor does it retire a store an operator has taken over since.
+	b, _ = EncodePutStore(&Store{ID: 5, Addr: "b", LastHeartbeat: seen, Explicit: StoreOffline})
+	_ = s.Apply(6, b)
+	retire, _ = EncodeRetireStore(5, seen)
+	_ = s.Apply(7, retire)
+	if got := s.Directory().Stores[5].Explicit; got != StoreOffline {
+		t.Errorf("a drained store is %v after a retirement, want offline", got)
+	}
+}
+
+// A rebalance move is recorded as it starts and forgotten when it ends; a
+// clear for another move of the same partition leaves the record alone,
+// and the record survives a snapshot.
+func TestAMoveIsRecordedUntilItIsCleared(t *testing.T) {
+	s := NewState()
+	var index uint64
+	apply := func(b []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		index++
+		if err := s.Apply(index, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := Move{Partition: 7, Source: 1, Target: 4}
+	apply(EncodePutMove(m))
+	if got := s.Directory().Moves[7]; got != m {
+		t.Fatalf("Moves[7] = %+v, want %+v", got, m)
+	}
+	apply(EncodeClearMove(Move{Partition: 7, Source: 1, Target: 5}))
+	if got := s.Directory().Moves[7]; got != m {
+		t.Fatalf("a clear of another move dropped the record: %+v", got)
+	}
+
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := NewState()
+	if err := restored.Restore(snap); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Directory().Moves[7]; got != m {
+		t.Fatalf("restored Moves[7] = %+v, want %+v", got, m)
+	}
+
+	apply(EncodeClearMove(m))
+	if _, ok := s.Directory().Moves[7]; ok {
+		t.Fatal("the move's own clear left its record")
+	}
 }

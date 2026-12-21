@@ -205,31 +205,28 @@ away its raft log or hard state to ask for a copy would forget its term and
 vote, and risk voting twice in one term. Instead the node reports the
 replica as stopped to PD, and PD replaces it: it adds a replica on another
 store and then removes the stopped one. The new replica is caught up by a
-copy like any other.
-
-**Known gap (2026-12-14).** A store starts a partition's group only for a
-partition its configuration lists. A replica that PD adds on a store that
-did not host the partition is therefore never started there: the store
-answers every message for it with "partition is not hosted on this node",
-and the partition runs on its other voters. Until that is fixed, a stopped
-replica is replaced only onto a store whose configuration already lists the
-partition.
+copy like any other: every add starts as an empty placeholder that only a
+copy fills (see [repair-and-rebalance.md](repair-and-rebalance.md)). When
+there is no other store to add to, PD rebuilds any stopped replica in
+place, not only a merge acceptor's (below): it removes the stopped
+replica, if the voters left keep a live quorum, and adds it back on the
+same store from a copy.
 
 A replica killed part way through an install is not stopped: it starts with
 its install marker set and installs again from its staged file.
 
-## Known limitations
+A merge acceptor replica whose own copy of the donor can catch up only by a
+copy stops too. That copy is built after the leader applied the merge, so it
+lacks the donor's range record, and applying the merge from it would absorb
+none of the donor's rows. The acceptor waits 30 s for its donor, then stops
+and is reported. PD replaces it like any stopped replica. With no free store
+(three stores, three replicas), PD removes the stopped replica first, as
+long as the voters left still have a live quorum, and then adds it back on
+the same store from a copy of the acceptor. When the node drops the removed
+acceptor, it also retires the donor it was stuck on, in the same synced
+write as the acceptor's tombstone, so the re-add is not refused for
+overlapping it.
 
-**A merge on a replica whose donor needs a copy.** An acceptor replica
-whose own donor replica can only catch up by a copy cannot take part in
-the merge. The donor's copy is built after the leader has applied the
-merge. It still holds the donor's rows, but not the donor's range record,
-which the merge deleted, so the acceptor would take the donor for already
-absorbed and take in none of its rows. Rather than apply the merge from it
-and silently diverge, the acceptor replica stops after waiting
-30 s for its donor, and is reported. It stays stopped until it is repaired.
-The fix, recovering the acceptor from a copy of the acceptor, is a planned
-follow-up.
 
 ## Upgrading from a release before copy files
 
@@ -258,6 +255,9 @@ copies: upgrade the whole cluster together.
   was. The knobs reach the nodes through `TRIEGRAPH_CHAOS_*` variables,
   which only a binary built with the `chaos` tag reads
   (`internal/cluster/knobs_chaos.go`).
+- Each Percolator-bank nemesis run also replaces one node with a fresh one
+  under a new id, and checks the new node is filled by copies (see
+  [repair-and-rebalance.md](repair-and-rebalance.md)).
 - `CHAOS_ARTIFACTS=<dir>` keeps every node's log from a failed chaos test
   under that directory; `CHAOS_KEEP_LOGS=always` keeps them from a passing
   one too.

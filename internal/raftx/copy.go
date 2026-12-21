@@ -125,6 +125,8 @@ type copies struct {
 type copyBuild struct {
 	index, term uint64
 	cs          *raftpb.ConfState
+	confVer     uint64 // the group's ConfVer at index
+	stamp       bool   // confVer is exact, not provisional: the copy carries it
 	b           SnapshotBuild
 	began       time.Time
 	cancel      context.CancelFunc
@@ -248,7 +250,7 @@ func (g *Group) maybeOpenCopy() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), CopyPinFor)
-	build := &copyBuild{index: index, term: term, cs: cs, b: b, began: now, cancel: cancel}
+	build := &copyBuild{index: index, term: term, cs: cs, confVer: g.ConfVer(), stamp: !g.ConfVerProvisional(), b: b, began: now, cancel: cancel}
 	// A new build supersedes the ready copy, which the log no longer
 	// reaches or raft would have been sent it: its pin moves here.
 	c.build, c.ready = build, nil
@@ -268,7 +270,7 @@ func (g *Group) maybeOpenCopy() {
 // backed off: raft asks for a copy without saying for whom, and one for a
 // backed-off follower is not built.
 func (g *Group) copyNeeded(now time.Time) bool {
-	first, err := g.st.FirstIndex()
+	first, err := g.raftFirstIndex()
 	if err != nil {
 		return true
 	}
@@ -298,11 +300,24 @@ func (g *Group) copyBuilt(r builtCopy) {
 		// Aborted when it was abandoned; the result is nobody's.
 	case r.err != nil:
 		g.copyFailed(now, "build the copy at %d: %v", r.build.index, r.err)
+	case g.leftOutOfCopy(r.build.cs) != 0:
+		// A follower was added while it was built: the copy leaves it
+		// out, and raft ignores a snapshot that does. Built again under
+		// the configuration that has it; a promotion, or a removal, keeps
+		// every follower in and the copy with it.
+		log.Printf("raftx: partition %d: the copy at %d leaves out follower %d, added while it was built; "+
+			"building another", g.cfg.PartitionID, r.build.index, g.leftOutOfCopy(r.build.cs))
+		c.want = true
 	default:
 		// raft kept asking while the copy was built; the copy is the
 		// answer, and it gets it when it next asks.
 		c.want = false
 		c.backoff = 0
+		// A provisional count is never spread: the copy carries none, and
+		// the replica it fills marks its own provisional.
+		if r.build.stamp {
+			r.desc = g.withConfVer(r.desc, r.build.index, r.build.confVer)
+		}
 		c.ready = &readyCopy{
 			snap: &raftpb.Snapshot{
 				Data: r.desc,
@@ -318,6 +333,39 @@ func (g *Group) copyBuilt(r builtCopy) {
 			r.build.index, now.Sub(r.build.began).Round(time.Millisecond))
 	}
 	g.pinLog()
+}
+
+// withConfVer stamps a copy's descriptor with the group's ConfVer at its
+// index, so that the replica it fills takes it as its own (see
+// Group.ConfVer). It is stamped here, not by the state machine that built
+// the copy, because the count is the group's. Anything not a descriptor is
+// returned as it is; so is a descriptor that does not parse, which is
+// logged as an error: the replica it fills keeps its own count.
+func (g *Group) withConfVer(desc []byte, index, confVer uint64) []byte {
+	if !snapfile.IsDescriptor(desc) {
+		return desc
+	}
+	d, err := snapfile.ParseDescriptor(desc)
+	if err != nil {
+		log.Printf("raftx: partition %d: ERROR: the copy at %d has a descriptor that does not parse, "+
+			"and is sent without the ConfVer %d: %v", g.cfg.PartitionID, index, confVer, err)
+		return desc
+	}
+	d.ConfVer, d.HasConfVer = confVer, true
+	return d.Marshal()
+}
+
+// carriedConfVer is the ConfVer a snapshot's payload carries, if it is a
+// copy's descriptor stamped with one.
+func carriedConfVer(data []byte) (uint64, bool) {
+	if !snapfile.IsDescriptor(data) {
+		return 0, false
+	}
+	d, err := snapfile.ParseDescriptor(data)
+	if err != nil || !d.HasConfVer {
+		return 0, false
+	}
+	return d.ConfVer, true
 }
 
 // copyFailed logs a failed build and delays the next.
@@ -348,6 +396,21 @@ func (g *Group) copiesSent(msgs []*raftpb.Message) []*raftpb.Message {
 			continue
 		}
 		to, index := m.GetTo(), m.GetSnapshot().GetMetadata().GetIndex()
+		if !inSnapshotConf(m.GetSnapshot().GetMetadata().GetConfState(), to) {
+			// Built before the follower was added. raft ignores a
+			// snapshot that leaves out its recipient -- every resend of
+			// it, for ever -- so it is not sent: the ready copy is
+			// dropped, raft is told the send failed and asks again, and
+			// a copy is built under the configuration that has it.
+			if r := c.ready; r != nil && r.snap.GetMetadata().GetIndex() == index {
+				c.ready = nil
+			}
+			c.want = true
+			log.Printf("raftx: partition %d: the copy at %d leaves out follower %d, added since; building another",
+				g.cfg.PartitionID, index, to)
+			g.ReportSnapshotFailure(to)
+			continue
+		}
 		a, ok := c.attempts[to]
 		switch {
 		case ok && a.index == index && !a.expired:
@@ -482,4 +545,24 @@ func cloneConfState(cs *raftpb.ConfState) *raftpb.ConfState {
 		return &raftpb.ConfState{}
 	}
 	return proto.Clone(cs).(*raftpb.ConfState)
+}
+
+// inSnapshotConf reports whether raft on id takes a snapshot carrying cs:
+// it restores one only if id is among its voters, learners or outgoing
+// voters.
+func inSnapshotConf(cs *raftpb.ConfState, id uint64) bool {
+	return slices.Contains(cs.GetVoters(), id) || slices.Contains(cs.GetLearners(), id) ||
+		slices.Contains(cs.GetVotersOutgoing(), id)
+}
+
+// leftOutOfCopy is a follower this group sends to that a copy carrying cs
+// would leave out, 0 for none. Loop goroutine only.
+func (g *Group) leftOutOfCopy(cs *raftpb.ConfState) uint64 {
+	var out uint64
+	g.rn.WithProgress(func(id uint64, _ raft.ProgressType, _ tracker.Progress) {
+		if out == 0 && id != g.cfg.Self && !inSnapshotConf(cs, id) {
+			out = id
+		}
+	})
+	return out
 }

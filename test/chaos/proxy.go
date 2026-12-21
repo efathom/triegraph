@@ -28,6 +28,8 @@ type link struct {
 	mu   sync.Mutex
 	cut  bool
 	live map[net.Conn]struct{}
+	// used counts the connections it has forwarded.
+	used int
 }
 
 // NewLinkProxy listens on one address per ordered pair drawn from ids,
@@ -57,6 +59,29 @@ func NewLinkProxy(t *testing.T, backends map[uint64]string, ids []uint64) *LinkP
 	return p
 }
 
+// AddPair listens on one more address, for from to dial to reach to,
+// forwarding to backend: the link for an ordered pair whose node joined
+// after the proxy was built (Supervisor.AddNode). A pair it already has is
+// kept.
+func (p *LinkProxy) AddPair(t *testing.T, from, to uint64, backend string) {
+	t.Helper()
+	p.mu.Lock()
+	_, ok := p.links[[2]uint64{from, to}]
+	p.mu.Unlock()
+	if ok {
+		return
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &link{ln: ln, backend: backend, live: map[net.Conn]struct{}{}}
+	p.mu.Lock()
+	p.links[[2]uint64{from, to}] = l
+	p.mu.Unlock()
+	go l.serve()
+}
+
 // Addr is the address `from` should dial to reach `to`.
 func (p *LinkProxy) Addr(from, to uint64) string {
 	p.mu.Lock()
@@ -66,6 +91,18 @@ func (p *LinkProxy) Addr(from, to uint64) string {
 		return ""
 	}
 	return l.ln.Addr().String()
+}
+
+// Used reports how many connections the link from `from` to `to` has
+// forwarded: whether that pair's traffic goes through the proxy at all.
+func (p *LinkProxy) Used(from, to uint64) int {
+	l := p.link(from, to)
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.used
 }
 
 // Cut breaks one direction of one link: new connections are refused and
@@ -152,6 +189,9 @@ func (l *link) forward(in net.Conn) {
 		_ = in.Close()
 		return
 	}
+	l.mu.Lock()
+	l.used++
+	l.mu.Unlock()
 	l.track(in)
 	l.track(out)
 	done := make(chan struct{}, 2)

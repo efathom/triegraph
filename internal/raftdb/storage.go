@@ -149,6 +149,12 @@ type Storage struct {
 	st indexState
 	hs *raftpb.HardState
 	cs *raftpb.ConfState
+	// confVer and confVerAt are the group's count of applied membership
+	// changes and the index it was reached at (see SetConfState).
+	confVer, confVerAt uint64
+	// provisional marks confVer as a provisional count (see
+	// SetConfVerProvisional).
+	provisional bool
 	// applied is the index the state machine has durably applied. It is
 	// advanced by the apply loop, not by raft.
 	applied uint64
@@ -214,6 +220,20 @@ func (s *Storage) load() error {
 			s.setSnapLocked(&sn)
 			return nil
 		}); err != nil {
+			return err
+		}
+		if err := getProto(txn, ConfVerKey(s.group), func(b []byte) error {
+			if len(b) != 16 {
+				return fmt.Errorf("raftdb: conf version is %d bytes, want 16", len(b))
+			}
+			s.confVer, s.confVerAt = beUint64(b[:8]), beUint64(b[8:])
+			return nil
+		}); err != nil {
+			return err
+		}
+		if _, err := txn.Get(ProvisionalConfVerKey(s.group)); err == nil {
+			s.provisional = true
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
 			return err
 		}
 		if err := getProto(txn, AppliedKey(s.group), func(b []byte) error {

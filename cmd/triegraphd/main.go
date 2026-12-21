@@ -74,7 +74,16 @@ func run() int {
 	deltaRingBytes := flag.Int("delta-ring-bytes", 0,
 		"bytes each hosted partition's change ring may hold (0 = 64 MiB); "+
 			"memory use is this times the hosted partitions, worst case")
+	forceRetire := flag.Uint64("force-retire-store", 0,
+		"DANGEROUS: retire this store id at PD (named by --pd) for good, even while it still holds "+
+			"replicas, then exit. For a store that will never come back; see docs/repair-and-rebalance.md")
+	forceRetireLive := flag.Bool("force-retire-live", false,
+		"with --force-retire-store: retire the store even though PD sees it as up or disconnected")
 	flag.Parse()
+
+	if *forceRetire != 0 {
+		return runForceRetire(*pdAddrs, *forceRetire, *forceRetireLive)
+	}
 
 	shutdown := obs.InitTracer("triegraphd")
 	obs.MustRegister()
@@ -207,6 +216,35 @@ func run() int {
 	return exit
 }
 
+// runForceRetire asks PD to retire store id at once, whatever it holds,
+// and reports what that cost. See pd.Server.ForceRetireStore.
+func runForceRetire(pdList string, id uint64, live bool) int {
+	addrs, err := parsePDAddrs(pdList)
+	if err != nil {
+		log.Printf("triegraphd: --force-retire-store needs --pd: %v", err)
+		return 2
+	}
+	c, err := pd.NewClient(addrs, pd.ClientOptions{})
+	if err != nil {
+		log.Printf("triegraphd: PD client: %v", err)
+		return 2
+	}
+	defer func() { _ = c.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	held, err := c.ForceRetireStore(ctx, id, live)
+	if err != nil {
+		log.Printf("triegraphd: force-retire store %d: %v", id, err)
+		return 1
+	}
+	if len(held) > 0 {
+		log.Printf("triegraphd: store %d retired while still a replica of partitions %v; those replicas are lost", id, held)
+	} else {
+		log.Printf("triegraphd: store %d retired", id)
+	}
+	return 0
+}
+
 // clusterOptions is what runCluster needs. A struct rather than six
 // positional parameters, four of which are strings — a caller that
 // transposed httpAddr and boltAddr would compile cleanly and bind the
@@ -258,8 +296,8 @@ func runCluster(opts clusterOptions) int {
 		}
 	}
 	sort.Slice(hosted, func(i, j int) bool { return hosted[i] < hosted[j] })
-	log.Printf("triegraphd: node %d listening on %s, hosting partitions %v",
-		cfg.NodeID, cfg.Addr, hosted)
+	log.Printf("triegraphd: node %d listening on %s (advertised as %s), hosting partitions %v",
+		cfg.NodeID, cfg.Addr, cfg.Advertise(), hosted)
 
 	// The Bolt surface needs PD. Not as a convenience — routing IS the
 	// directory: without it nothing can say which partition owns a vertex,
@@ -368,7 +406,24 @@ func runCluster(opts clusterOptions) int {
 		log.Printf("triegraphd: signalled while starting; shutting down")
 		return 0
 	}
-	return adm.serveUntilSignal(sctx, bsrv)
+	// PD refusing this store later (its id retired, say) has stopped its
+	// groups already; the daemon then shuts down as on a signal, and exits
+	// with an error, so a supervisor does not take it for a clean stop.
+	rctx, rstop := context.WithCancel(sctx)
+	defer rstop()
+	go func() {
+		select {
+		case <-node.PDRefused():
+			rstop()
+		case <-rctx.Done():
+		}
+	}()
+	code := adm.serveUntilSignal(rctx, bsrv)
+	if err := node.PDRefusal(); err != nil {
+		log.Printf("triegraphd: PD refused this store: %v", err)
+		return 1
+	}
+	return code
 }
 
 // parsePDAddrs turns the --pd flag into the id-to-address map the client
@@ -424,6 +479,11 @@ func parsePDAddrs(list string) (map[uint64]string, error) {
 func bootstrapFromConfig(cfg cluster.Config) *rpc.BootstrapRequest {
 	req := &rpc.BootstrapRequest{}
 	for id, addr := range cfg.Peers {
+		// This node's own entry is the address others are to dial it at,
+		// which its heartbeats report too (cluster.Config.AdvertiseAddr).
+		if id == cfg.NodeID && cfg.AdvertiseAddr != "" {
+			addr = cfg.AdvertiseAddr
+		}
 		req.Stores = append(req.Stores, &rpc.StorePb{Id: id, Addr: addr})
 	}
 	for pid, p := range cfg.Partitions {
@@ -453,6 +513,24 @@ func runPD(cfgPath, httpAddr string, pprof bool) int {
 	}()
 	log.Printf("triegraphd: PD node %d listening on %s (peers %v)",
 		cfg.NodeID, cfg.Addr, cfg.Peers)
+	// Rebalancing is on unless the config says otherwise (replica_imbalance
+	// 0); an operator reading the log should not have to know that.
+	if cfg.Sizing.NoRebalance {
+		log.Printf("triegraphd: PD replica rebalancing is off (replica_imbalance 0)")
+	} else {
+		imbalance, perStore, moves := cfg.Sizing.ReplicaImbalance, cfg.Sizing.MaxMovesPerStore, cfg.Sizing.MaxMoves
+		if imbalance == 0 {
+			imbalance = pd.DefaultReplicaImbalance
+		}
+		if perStore == 0 {
+			perStore = pd.DefaultMaxMovesPerStore
+		}
+		if moves == 0 {
+			moves = pd.DefaultMaxMoves
+		}
+		log.Printf("triegraphd: PD moves replicas when a store is over %.0f%% from the mean, "+
+			"%d moves at a time per store and %d in all", imbalance*100, perStore, moves)
+	}
 	return serveUntilSignal(httpAddr, pprof)
 }
 

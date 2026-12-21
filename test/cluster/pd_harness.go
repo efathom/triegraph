@@ -15,8 +15,9 @@ type PDCluster struct {
 	cli   *pd.Client
 }
 
-// StartPD brings up a PD cluster and waits for it to elect.
-func StartPD(t *testing.T, nodes int) *PDCluster {
+// StartPD brings up a PD cluster and waits for it to elect. Each opt
+// adjusts every PD node's configuration before it opens.
+func StartPD(t *testing.T, nodes int, opts ...func(*pd.Config)) *PDCluster {
 	t.Helper()
 	// Reserved with their sockets held open — see reservePort. PD peers
 	// need each other's addresses before any of them starts, so the
@@ -52,6 +53,11 @@ func StartPD(t *testing.T, nodes int) *PDCluster {
 			// long enough that it is not one Raft write per timestamp.
 			SaveInterval: 200 * time.Millisecond,
 		}
+		cfg := c.cfgs[id]
+		for _, opt := range opts {
+			opt(&cfg)
+		}
+		c.cfgs[id] = cfg
 	}
 	for id := range addrs {
 		c.open(t, id)

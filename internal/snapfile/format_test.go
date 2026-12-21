@@ -181,6 +181,28 @@ func TestDescriptorRoundTripsAndIsRecognised(t *testing.T) {
 	}
 }
 
+// A descriptor may carry the group's ConfVer at its index. One without it
+// keeps the old layout, byte for byte, so that a node that does not know
+// the field still parses it; and an old one parses with HasConfVer false.
+func TestADescriptorCarriesTheConfVerOnlyWhenKnown(t *testing.T) {
+	d := Descriptor{Partition: 4, Index: 10, Term: 2, Size: 8, CRC: 1, ConfVer: 7, HasConfVer: true}
+	got, err := ParseDescriptor(d.Marshal())
+	if err != nil || got != d {
+		t.Fatalf("round trip gave %+v, %v; want %+v", got, err, d)
+	}
+	old := Descriptor{Partition: 4, Index: 10, Term: 2, Size: 8, CRC: 1}
+	if n := len(old.Marshal()); n != 4+4+8+8+8+4+1 {
+		t.Fatalf("a descriptor without a ConfVer is %d bytes, want the old 37", n)
+	}
+	got, err = ParseDescriptor(old.Marshal())
+	if err != nil || got != old || got.HasConfVer {
+		t.Fatalf("an old descriptor parsed as %+v, %v; want %+v", got, err, old)
+	}
+	if _, err := ParseDescriptor(d.Marshal()[:40]); err == nil {
+		t.Fatal("a descriptor cut inside its ConfVer parsed")
+	}
+}
+
 // zeroReader returns (0, nil) on every other call, which io.Reader permits.
 type zeroReader struct {
 	r    io.Reader

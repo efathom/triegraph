@@ -37,7 +37,35 @@ message PdCommand {
     // registered keeps the existing id, so a retry or a concurrent first
     // registration can never give one name two ids.
     RegisterName register_name = 8;
+    // retire_store is the scheduler's retirement of a store down for
+    // good. Unlike remove_store it is conditional: see RetireStore.
+    RetireStore retire_store = 9;
+    // put_move records a rebalance move as it starts, and clear_move
+    // forgets it once it has finished or been abandoned. The record is how
+    // a new PD leader carries a move on, its source included, instead of
+    // leaving a half-added replica behind. clear_move is conditional: it
+    // forgets the record only while it is still that move.
+    Move put_move = 10;
+    Move clear_move = 11;
   }
+}
+
+// Move is a rebalance move: partition_id's replica on source is being
+// replaced by one on target.
+message Move {
+  uint32 partition_id = 1;
+  uint64 source = 2;
+  uint64 target = 3;
+}
+
+// RetireStore tombstones store id, but only if PD still holds what the
+// leader decided on: the apply does nothing if the store's recorded
+// last heartbeat is no longer last_heartbeat_ms (a heartbeat landed
+// between the decision and the apply, so the store is alive) or an
+// explicit state has been set since (drained, or already retired).
+message RetireStore {
+  uint64 id = 1;
+  int64 last_heartbeat_ms = 2;
 }
 
 message RegisterName {
@@ -89,6 +117,19 @@ message StorePb {
   int64 last_heartbeat_ms = 9;
   // explicit_state is set by an operator draining a store; 0 means unset.
   int32 explicit_state = 10;
+  // incarnation is the random token a store wrote into its data directory
+  // when the directory was created. PD records the first one it sees for
+  // an id and refuses a heartbeat that carries another: an empty data
+  // directory under an id that held replicas would lose the votes raft
+  // recorded under it. 0 means a store from before the token existed.
+  fixed64 incarnation = 12;
+  // placeholders are the partitions this store's last heartbeat reported
+  // as placeholders no copy has filled yet, and filled those it reported
+  // running with data, from the heartbeat's own entries. PD's add sequence
+  // reads them: a CREATE_REPLICA is done when its placeholder is reported,
+  // and a learner is promoted only once its replica is filled.
+  repeated uint32 placeholders = 13;
+  repeated uint32 filled = 14;
 }
 
 message PartitionMetaPb {
@@ -120,6 +161,28 @@ message PartitionMetaPb {
   // stopped. The scheduler counts them as lost, so the partition gets a
   // replacement and the stopped replica is the one removed.
   repeated uint64 stopped_replicas = 10;
+  // In a store's heartbeat: this store's replica is a placeholder that no
+  // copy has filled yet (CREATE_REPLICA). It holds no data and never
+  // votes.
+  bool placeholder = 11;
+  // In a store's heartbeat, from the partition's leader only: its commit
+  // index and each learner's match index (store id to index). PD promotes
+  // a filled learner only once its match is within PromoteLag of the
+  // commit: caught up with the log, not just filled by a copy.
+  uint64 commit = 12;
+  map<uint64, uint64> learner_match = 13;
+  // In a store's heartbeat: the copy of the partition this store last
+  // received or installed (copy_index, copy_term: its raft snapshot), and
+  // copy_progress, the furthest it got with it: the furthest byte
+  // received, and past the copy's size, the bytes installed. A high-water
+  // mark, never lowered for one copy, so a copy redone from its first
+  // byte shows no progress until it gets further. PD restarts an add's
+  // clock only when the mark rises past the furthest it has seen for the
+  // add (see SchedulerConfig.AddTimeout). 0 for no copy since the store
+  // started.
+  uint64 copy_progress = 14;
+  uint64 copy_index = 15;
+  uint64 copy_term = 16;
 }
 
 // ---------------------------------------------------------------------
@@ -151,6 +214,15 @@ service Pd {
   // the partition's leader, and is subject to the one-operator-per-
   // partition rule. Leader-only, like every other write.
   rpc RequestOperator(RequestOperatorRequest) returns (RequestOperatorResponse);
+
+  // ForceRetireStore retires a store id at once, for good, whatever it
+  // still holds: DANGEROUS. PD on its own never retires a store that is
+  // still a voter or a learner of any partition (its copies may be the only
+  // ones); this is the operator's override, for a store known never to
+  // come back. A retired id is refused for ever, so the replicas it held
+  // are lost to their partitions, and a partition left short of a quorum
+  // by it stays so. Leader-only, and logged.
+  rpc ForceRetireStore(ForceRetireStoreRequest) returns (ForceRetireStoreResponse);
 
   // RegisterName returns the cluster-wide id of a catalog name, allocating
   // one on first use. Leader-only. Catalog ids used to be allocated per
@@ -193,6 +265,19 @@ message RequestOperatorRequest {
 
 message RequestOperatorResponse {}
 
+message ForceRetireStoreRequest {
+  uint64 store_id = 1;
+  // live confirms the retirement of a store PD sees as Up or Disconnected:
+  // alive, as far as PD knows. Without it such a request is refused.
+  bool live = 2;
+}
+
+message ForceRetireStoreResponse {
+  // The partitions the store was still a voter or a learner of when it was
+  // retired: what the retirement cost.
+  repeated uint32 held_partitions = 1;
+}
+
 message BootstrapRequest {
   repeated StorePb stores = 1;
   repeated PartitionMetaPb partitions = 2;
@@ -231,10 +316,19 @@ message StoreHeartbeatRequest {
   // numbers are used: every replica reports its own, and a follower mid
   // snapshot-install would otherwise look like a partition that shrank.
   map<uint32, uint64> partition_bytes = 3;
+  // identity_only asks PD only to judge and record the store's identity:
+  // the partitions are not read and nothing is planned, so no operator is
+  // handed out. A store sends one as it links, to learn before it serves
+  // anything whether PD refuses it (see cluster.Node.StartPDLink).
+  bool identity_only = 4;
 }
 
 message StoreHeartbeatResponse {
   repeated Operator operators = 1;
+  // PD's add timeout (SchedulerConfig.AddTimeout), in milliseconds: a
+  // store drops a placeholder that has not become a learner within it,
+  // and a margin, of its creation. 0 from a PD that predates this.
+  int64 add_timeout_ms = 2;
 }
 
 // Operator is one placement instruction (spec §6.5).
@@ -261,6 +355,11 @@ message Operator {
     // partition without touching the voters that serve OLTP.
     ADD_LEARNER = 7;
     REMOVE_LEARNER = 8;
+    // CREATE_REPLICA is carried out by the TARGET store, not the leader:
+    // it records an empty placeholder replica and starts its group with no
+    // peers and no data. Only a copy fills it, and until then it never
+    // votes and never campaigns. The first step of every add.
+    CREATE_REPLICA = 9;
   }
   Kind kind = 1;
   uint32 partition_id = 2;
@@ -276,6 +375,13 @@ message Operator {
   uint64 source = 6;
   // new_partition_id is the id PD allocated for a SPLIT.
   uint32 new_partition_id = 7;
+  // range_lo and range_hi are the partition's range, [range_lo, range_hi),
+  // for CREATE_REPLICA: the target refuses a placeholder that overlaps a
+  // partition it already holds.
+  uint64 range_lo = 8;
+  uint64 range_hi = 9;
+  // voters are the partition's voters when PD issued CREATE_REPLICA.
+  repeated uint64 voters = 10;
 }
 
 // PdSnapshot is the state machine's whole state, for Raft snapshot install.
@@ -293,6 +399,8 @@ message PdSnapshot {
   // names is the catalog name registry. A restored PD without it would
   // hand a known name a new id, or a new name a known one.
   repeated Name names = 6;
+  // moves is every rebalance move under way (see PdCommand.put_move).
+  repeated Move moves = 7;
 }
 
 message GetDirectoryRequest {}

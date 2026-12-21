@@ -19,13 +19,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Pd_Bootstrap_FullMethodName       = "/triegraph.pd.v1.Pd/Bootstrap"
-	Pd_Tso_FullMethodName             = "/triegraph.pd.v1.Pd/Tso"
-	Pd_StoreHeartbeat_FullMethodName  = "/triegraph.pd.v1.Pd/StoreHeartbeat"
-	Pd_GetDirectory_FullMethodName    = "/triegraph.pd.v1.Pd/GetDirectory"
-	Pd_RequestOperator_FullMethodName = "/triegraph.pd.v1.Pd/RequestOperator"
-	Pd_RegisterName_FullMethodName    = "/triegraph.pd.v1.Pd/RegisterName"
-	Pd_GetNames_FullMethodName        = "/triegraph.pd.v1.Pd/GetNames"
+	Pd_Bootstrap_FullMethodName        = "/triegraph.pd.v1.Pd/Bootstrap"
+	Pd_Tso_FullMethodName              = "/triegraph.pd.v1.Pd/Tso"
+	Pd_StoreHeartbeat_FullMethodName   = "/triegraph.pd.v1.Pd/StoreHeartbeat"
+	Pd_GetDirectory_FullMethodName     = "/triegraph.pd.v1.Pd/GetDirectory"
+	Pd_RequestOperator_FullMethodName  = "/triegraph.pd.v1.Pd/RequestOperator"
+	Pd_ForceRetireStore_FullMethodName = "/triegraph.pd.v1.Pd/ForceRetireStore"
+	Pd_RegisterName_FullMethodName     = "/triegraph.pd.v1.Pd/RegisterName"
+	Pd_GetNames_FullMethodName         = "/triegraph.pd.v1.Pd/GetNames"
 )
 
 // PdClient is the client API for Pd service.
@@ -52,6 +53,14 @@ type PdClient interface {
 	// the partition's leader, and is subject to the one-operator-per-
 	// partition rule. Leader-only, like every other write.
 	RequestOperator(ctx context.Context, in *RequestOperatorRequest, opts ...grpc.CallOption) (*RequestOperatorResponse, error)
+	// ForceRetireStore retires a store id at once, for good, whatever it
+	// still holds: DANGEROUS. PD on its own never retires a store that is
+	// still a voter or a learner of any partition (its copies may be the only
+	// ones); this is the operator's override, for a store known never to
+	// come back. A retired id is refused for ever, so the replicas it held
+	// are lost to their partitions, and a partition left short of a quorum
+	// by it stays so. Leader-only, and logged.
+	ForceRetireStore(ctx context.Context, in *ForceRetireStoreRequest, opts ...grpc.CallOption) (*ForceRetireStoreResponse, error)
 	// RegisterName returns the cluster-wide id of a catalog name, allocating
 	// one on first use. Leader-only. Catalog ids used to be allocated per
 	// partition, so partitions -- and replicas of one partition -- disagreed
@@ -121,6 +130,16 @@ func (c *pdClient) RequestOperator(ctx context.Context, in *RequestOperatorReque
 	return out, nil
 }
 
+func (c *pdClient) ForceRetireStore(ctx context.Context, in *ForceRetireStoreRequest, opts ...grpc.CallOption) (*ForceRetireStoreResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ForceRetireStoreResponse)
+	err := c.cc.Invoke(ctx, Pd_ForceRetireStore_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *pdClient) RegisterName(ctx context.Context, in *RegisterNameRequest, opts ...grpc.CallOption) (*RegisterNameResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RegisterNameResponse)
@@ -165,6 +184,14 @@ type PdServer interface {
 	// the partition's leader, and is subject to the one-operator-per-
 	// partition rule. Leader-only, like every other write.
 	RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error)
+	// ForceRetireStore retires a store id at once, for good, whatever it
+	// still holds: DANGEROUS. PD on its own never retires a store that is
+	// still a voter or a learner of any partition (its copies may be the only
+	// ones); this is the operator's override, for a store known never to
+	// come back. A retired id is refused for ever, so the replicas it held
+	// are lost to their partitions, and a partition left short of a quorum
+	// by it stays so. Leader-only, and logged.
+	ForceRetireStore(context.Context, *ForceRetireStoreRequest) (*ForceRetireStoreResponse, error)
 	// RegisterName returns the cluster-wide id of a catalog name, allocating
 	// one on first use. Leader-only. Catalog ids used to be allocated per
 	// partition, so partitions -- and replicas of one partition -- disagreed
@@ -198,6 +225,9 @@ func (UnimplementedPdServer) GetDirectory(context.Context, *GetDirectoryRequest)
 }
 func (UnimplementedPdServer) RequestOperator(context.Context, *RequestOperatorRequest) (*RequestOperatorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RequestOperator not implemented")
+}
+func (UnimplementedPdServer) ForceRetireStore(context.Context, *ForceRetireStoreRequest) (*ForceRetireStoreResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ForceRetireStore not implemented")
 }
 func (UnimplementedPdServer) RegisterName(context.Context, *RegisterNameRequest) (*RegisterNameResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RegisterName not implemented")
@@ -316,6 +346,24 @@ func _Pd_RequestOperator_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Pd_ForceRetireStore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ForceRetireStoreRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PdServer).ForceRetireStore(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Pd_ForceRetireStore_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PdServer).ForceRetireStore(ctx, req.(*ForceRetireStoreRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Pd_RegisterName_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RegisterNameRequest)
 	if err := dec(in); err != nil {
@@ -378,6 +426,10 @@ var Pd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RequestOperator",
 			Handler:    _Pd_RequestOperator_Handler,
+		},
+		{
+			MethodName: "ForceRetireStore",
+			Handler:    _Pd_ForceRetireStore_Handler,
 		},
 		{
 			MethodName: "RegisterName",

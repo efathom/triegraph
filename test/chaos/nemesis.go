@@ -41,6 +41,9 @@ type NemesisConfig struct {
 	// Nothing to heal: a split partition is a legitimate topology, and a
 	// later merge draw folds it back.
 	PD *pd.Client
+	// NoReplace leaves the replace fault out of a schedule that has PD:
+	// for a test whose workload is tied to the nodes it started with.
+	NoReplace bool
 }
 
 // Nemesis breaks a cluster on a schedule.
@@ -51,6 +54,13 @@ type NemesisConfig struct {
 //
 // The consequence is that this harness does NOT test loss of quorum. That
 // case is covered statically by TestLosingQuorumIsSurvivable.
+//
+// With PD, one round early in the run replaces a node instead
+// (Supervisor.Replace): its disks are lost for good and a fresh node joins
+// under a new id. Once per run, and only with every other node up, since
+// the lost node's replicas stay one short until PD has rebuilt them on the
+// new one. Early, so that PD declares the old store down and repairs onto
+// the new node while the nemesis is still at work.
 type Nemesis struct {
 	s   *Supervisor
 	cfg NemesisConfig
@@ -61,6 +71,15 @@ type Nemesis struct {
 	// success alone does not give.
 	lastPIDs        []uint32
 	topologyChanges int
+	// replaced is the node Replace stopped and the one that took its
+	// place; zero until the replace fault has run.
+	replaced [2]uint64
+}
+
+// Replaced reports the node the replace fault stopped for good and the
+// node that joined in its place; ok is false if it never ran.
+func (n *Nemesis) Replaced() (old, joined uint64, ok bool) {
+	return n.replaced[0], n.replaced[1], n.replaced[0] != 0
 }
 
 // TopologyChanges reports how many times a directory read found the
@@ -89,7 +108,13 @@ func (n *Nemesis) Run(ctx context.Context) []Event {
 		n.t.Log("nemesis " + e.String())
 	}
 
-	all := n.s.AllIDs()
+	// The round the replace fault is due: the second to the sixth, so the
+	// repair it needs has most of even a 90-second run to happen in.
+	replaceAt := 0
+	if n.cfg.PD != nil && !n.cfg.NoReplace {
+		replaceAt = 2 + r.Intn(5)
+	}
+	round := 0
 	tick := time.NewTicker(n.cfg.Period)
 	defer tick.Stop()
 	for {
@@ -112,6 +137,15 @@ func (n *Nemesis) Run(ctx context.Context) []Event {
 		case <-time.After(n.cfg.Period / 2):
 		}
 
+		round++
+		all := n.s.Members()
+		if replaceAt > 0 && round >= replaceAt && n.replaced[0] == 0 && n.allUp(all) {
+			old := all[r.Intn(len(all))]
+			joined := n.s.Replace(n.t, old)
+			n.replaced = [2]uint64{old, joined}
+			record("replace", fmt.Sprintf("node %d by node %d (disks lost; the new node's config names only itself)", old, joined))
+			continue
+		}
 		victim := all[r.Intn(len(all))]
 		kinds := 3
 		if n.cfg.PD != nil {
@@ -199,14 +233,25 @@ func sortPIDs(xs []uint32) {
 	sort.Slice(xs, func(i, j int) bool { return xs[i] < xs[j] })
 }
 
+// allUp reports whether every node in ids is running and answers: the
+// replace fault waits for that, so the node it takes is the only one down.
+func (n *Nemesis) allUp(ids []uint64) bool {
+	for _, id := range ids {
+		if !n.s.Running(id) || !n.s.Responsive(id, time.Second) {
+			return false
+		}
+	}
+	return true
+}
+
 // healAll undoes every fault: links restored, paused nodes resumed, killed
-// nodes restarted.
+// nodes restarted. A node Replace stopped for good stays stopped.
 func (n *Nemesis) healAll(record func(kind, target string)) {
 	n.s.Proxy().HealAll()
-	for _, id := range n.s.AllIDs() {
+	for _, id := range n.s.Members() {
 		n.s.Resume(id)
 	}
-	for _, id := range n.s.AllIDs() {
+	for _, id := range n.s.Members() {
 		if !n.s.Running(id) {
 			record("restart", fmt.Sprintf("node %d", id))
 			n.s.Restart(n.t, id)

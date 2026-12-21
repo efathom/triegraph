@@ -88,6 +88,13 @@ func TestNemesisLosesNothing(t *testing.T) {
 	// Counted once the cluster has settled: a node the nemesis restarted
 	// near the end may be caught up by a copy only now.
 	requireCopies(t, c.Supervisor)
+	// The replace fault: PD has rebuilt the lost node's replicas on the
+	// node that joined in its place, by copies, with no config edited.
+	if old, joined, ok := n.Replaced(); ok {
+		requireReplaced(t, c.Supervisor, pdc, old, joined, 3*time.Minute)
+	} else {
+		t.Error("the replace fault never ran; repair onto a new node was NOT exercised")
+	}
 
 	// The nemesis kills, pauses and cuts links. A daemon that ended any
 	// other way crashed, and that is a defect whether or not the bank
@@ -165,7 +172,9 @@ func TestNemesisLosesNothing(t *testing.T) {
 	// compared even before -- only 1 was.
 	all := map[uint64]map[uint32]Digest{}
 	digests := map[uint64]Digest{} // partition 1's, for dumpAccounts
-	for _, id := range c.AllIDs() {
+	// Members: the node the replace fault took has no store left, and the
+	// one that joined in its place is compared like any other.
+	for _, id := range c.Members() {
 		ds, err := StoreDigests(c.DataDir(id))
 		if err != nil {
 			t.Fatalf("node %d's store did not reopen after the run: %v", id, err)

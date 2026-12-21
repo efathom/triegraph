@@ -39,6 +39,16 @@ type Node struct {
 	gsrv  *grpc.Server
 	lis   net.Listener
 	gcOff chan struct{}
+
+	// incarnation is the token this data directory was created with; see
+	// loadIdentity. Every heartbeat carries it.
+	incarnation uint64
+	// refused is closed, with refusal set, when PD refuses this store;
+	// see refuse.
+	refused    chan struct{}
+	refusal    error
+	refuseOnce sync.Once
+
 	// snaps holds the partition copies this node builds and receives, in
 	// snapDir.
 	snaps   *snapfile.Dir
@@ -50,6 +60,17 @@ type Node struct {
 	// for tests: InstalledCopiesForTest.
 	installedMu     sync.Mutex
 	installedCopies []InstalledCopy
+	// copyMarks is, per partition, the copy last received or installed
+	// here since the node started, and the furthest it got: reported to
+	// PD, for which its rising is an add's progress (see copyReached).
+	copyMu    sync.Mutex
+	copyMarks map[uint32]copyMark
+	// placeholderSince is when each placeholder here was made, or, for one
+	// made before this start, when the node opened it. Under mu.
+	placeholderSince map[uint32]time.Time
+	// pdEvery is the PD heartbeat interval StartPDLink runs at, in
+	// nanoseconds; 0 before it runs.
+	pdEvery atomic.Int64
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
@@ -66,6 +87,34 @@ type Node struct {
 	// removal. Guarded by mu.
 	pdRemoved map[uint32]bool
 	pdStrikes map[uint32]int
+	// unfilled holds the partitions running here as placeholders no copy
+	// has filled: they never vote and never campaign. Set as the group
+	// starts, cleared once the install's record is synced. Guarded by mu.
+	unfilled map[uint32]bool
+	// removedPending holds, by partition, the conf_ver of a removal its
+	// group applied before startGroup had made it one of groups -- on a
+	// replay as it starts -- for startGroup to drop it once it has.
+	// Guarded by mu.
+	removedPending map[uint32]uint64
+	// placeMu serialises creating and dropping placeholders, and the
+	// install that fills one. dropping holds the placeholders being
+	// dropped, whose fill is refused. Guarded by placeMu.
+	placeMu  sync.Mutex
+	dropping map[uint32]bool
+	// wholeRangeLogged holds the partitions heldRange has logged as taken
+	// for the whole keyspace, so it says so once each.
+	wholeRangeLogged sync.Map // uint32 -> bool
+	// installDecidedHook, when set (tests only), runs in completeInstall
+	// between deciding the install's completing write and making it.
+	installDecidedHook func(pid uint32)
+	// removalTombstonedHook, when set (tests only), runs in dropRemoved
+	// once the tombstone is synced and before the rows and log are
+	// dropped; an error it returns stops the drop there, as a crash would.
+	removalTombstonedHook func(pid uint32) error
+	// removalBatchHook, when set (tests only), runs in dropRemoved just
+	// before the tombstone's batch is written; an error it returns fails
+	// the batch, as a failed write would.
+	removalBatchHook func(pid uint32) error
 	// afterSealHook, when set (tests only), runs in Merge between the
 	// donor's seal and the merge proposal: the window in which a merge can
 	// become invalid after it has sealed.
@@ -85,6 +134,11 @@ type Node struct {
 	// nil means no PD, which is legal for a single-partition cluster and
 	// refused for a larger one — see commitTS.
 	pd atomic.Pointer[pd.Client]
+	// confVerDir is PD's directory as adoptConfVers last read it, and
+	// when: read at most every confVerDirEvery. StartPDLink's goroutine
+	// only, after its first call.
+	confVerDir   *pd.Directory
+	confVerDirAt time.Time
 	// tsFn, when set, stands in for PD as the timestamp source. A test
 	// seam: it lets a test count and shape allocations.
 	tsFn atomic.Pointer[func(context.Context) (uint64, error)]
@@ -168,15 +222,21 @@ func Open(cfg Config) (*Node, error) {
 	}
 	applyTestKnobs(&cfg)
 	n := &Node{
-		cfg:       cfg,
-		groups:    map[uint32]*raftx.Group{},
-		writeMu:   map[uint32]*latch{},
-		pdRemoved: map[uint32]bool{},
-		pdStrikes: map[uint32]int{},
-		newest:    map[uint32]uint64{},
-		locks:     newLockIndex(),
-		published: map[uint32]uint64{},
-		gcOff:     make(chan struct{}),
+		cfg:              cfg,
+		groups:           map[uint32]*raftx.Group{},
+		writeMu:          map[uint32]*latch{},
+		pdRemoved:        map[uint32]bool{},
+		pdStrikes:        map[uint32]int{},
+		unfilled:         map[uint32]bool{},
+		placeholderSince: map[uint32]time.Time{},
+		dropping:         map[uint32]bool{},
+
+		removedPending: map[uint32]uint64{},
+		newest:         map[uint32]uint64{},
+		locks:          newLockIndex(),
+		published:      map[uint32]uint64{},
+		gcOff:          make(chan struct{}),
+		refused:        make(chan struct{}),
 	}
 	n.stopped, n.stop = context.WithCancel(context.Background())
 
@@ -211,6 +271,12 @@ func Open(cfg Config) (*Node, error) {
 	}
 	if n.data, err = kv.Open(dataOpts); err != nil {
 		return nil, errors.Join(err, n.raft.Close())
+	}
+	// Before anything else reads the directory: one created for another
+	// store is refused whole. And before the counter below is seeded, so
+	// it starts above the identity's version on a managed store.
+	if n.incarnation, err = n.loadIdentity(); err != nil {
+		return fail(err)
 	}
 	// Seed the fallback timestamp counter above whatever the store already
 	// holds. See the localTS field comment: starting from zero over
@@ -269,68 +335,12 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return fail(err)
 	}
-	for pid, p := range cfg.Partitions {
-		if !cfg.Hosts(pid) {
-			continue
-		}
-		// A partition this node merged away is not resurrected from the
-		// static config: surviving replicas still lead that group id at a
-		// high index, and a fresh bootstrap here would collide and panic
-		// etcd/raft. See retireDonor.
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, p); err != nil {
+	if cfg.keepsRecords() {
+		if err := n.startFromRecords(torn); err != nil {
 			return fail(err)
 		}
-	}
-
-	// Learners start with NO peer list, so they do not bootstrap
-	// themselves into a configuration. etcd/raft has no learner form of
-	// raft.Peer, so a node that bootstraps with a peer list is a voter
-	// whatever the directory says; a learner's membership arrives as the
-	// ConfChangeAddLearnerNode the leader replicates.
-	for pid := range cfg.Partitions {
-		if !cfg.HostsAsLearner(pid) || cfg.Hosts(pid) {
-			continue
-		}
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, Partition{}); err != nil {
-			return fail(err)
-		}
-	}
-
-	// Partitions created by a split are not in the static config; their
-	// range record is the evidence they exist.
-	discovered, err := n.discoverPartitions(torn)
-	if err != nil {
+	} else if err := n.startFromConfig(torn); err != nil {
 		return fail(err)
-	}
-	// A donor this replica merged away but had not yet retired when it
-	// last stopped: its group is not restarted (no range record), so it
-	// can serve no laggard from here, and its rows and log are dead
-	// weight. Drop them now.
-	if err := n.dropLeftoverDonors(); err != nil {
-		return fail(err)
-	}
-	for pid, voters := range discovered {
-		if _, ok := cfg.Partitions[pid]; ok {
-			continue
-		}
-		if retired, err := n.isRetired(pid); err != nil {
-			return fail(err)
-		} else if retired {
-			continue
-		}
-		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
-			return fail(err)
-		}
 	}
 
 	n.loops.Add(1)
@@ -355,6 +365,103 @@ func Open(cfg Config) (*Node, error) {
 		n.data.Janitor(n.gcOff)
 	}()
 	return n, nil
+}
+
+// startFromRecords starts a node that keeps replica records: from its
+// records, written first from what it hosts if it has none yet.
+func (n *Node) startFromRecords(torn []uint32) error {
+	discovered, err := n.discoverPartitions(torn)
+	if err != nil {
+		return err
+	}
+	seeded, err := n.recordsSeeded()
+	if err != nil {
+		return err
+	}
+	if !seeded {
+		if err := n.seedReplicaRecords(discovered); err != nil {
+			return err
+		}
+	}
+	// As below, and before anything starts: a leftover donor is
+	// tombstoned here, so it is not started.
+	if err := n.dropLeftoverDonors(); err != nil {
+		return err
+	}
+	if err := n.dropLeftoverRemoved(); err != nil {
+		return err
+	}
+	return n.startRecorded(discovered)
+}
+
+// startFromConfig starts a node with no PD from its static config, and
+// the split children its range records show.
+func (n *Node) startFromConfig(torn []uint32) error {
+	for pid, p := range n.cfg.Partitions {
+		if !n.cfg.Hosts(pid) {
+			continue
+		}
+		// A partition this node merged away is not resurrected from the
+		// static config: surviving replicas still lead that group id at a
+		// high index, and a fresh bootstrap here would collide and panic
+		// etcd/raft. See retireDonor.
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, p); err != nil {
+			return err
+		}
+	}
+
+	// Learners start with NO peer list, so they do not bootstrap
+	// themselves into a configuration. etcd/raft has no learner form of
+	// raft.Peer, so a node that bootstraps with a peer list is a voter
+	// whatever the directory says; a learner's membership arrives as the
+	// ConfChangeAddLearnerNode the leader replicates.
+	for pid := range n.cfg.Partitions {
+		if !n.cfg.HostsAsLearner(pid) || n.cfg.Hosts(pid) {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{}); err != nil {
+			return err
+		}
+	}
+
+	// Partitions created by a split are not in the static config; their
+	// range record is the evidence they exist.
+	discovered, err := n.discoverPartitions(torn)
+	if err != nil {
+		return err
+	}
+	// A donor this replica merged away but had not yet retired when it
+	// last stopped: its group is not restarted (no range record), so it
+	// can serve no laggard from here, and its rows and log are dead
+	// weight. Drop them now.
+	if err := n.dropLeftoverDonors(); err != nil {
+		return err
+	}
+	for pid, voters := range discovered {
+		if _, ok := n.cfg.Partitions[pid]; ok {
+			continue
+		}
+		if retired, err := n.isRetired(pid); err != nil {
+			return err
+		} else if retired {
+			continue
+		}
+		if err := n.startGroup(pid, Partition{Voters: voters}); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // runLogGC truncates the raft logs until Close. See raftdb.RunGC.
@@ -558,6 +665,13 @@ func (n *Node) RemovedFrom(pid uint32) bool {
 	return !isMember(cs, n.cfg.NodeID)
 }
 
+// emptyConf reports whether cs names no one: a learner not yet added, or
+// a placeholder no copy has filled.
+func emptyConf(cs *raftpb.ConfState) bool {
+	return len(cs.GetVoters()) == 0 && len(cs.GetVotersOutgoing()) == 0 &&
+		len(cs.GetLearners()) == 0 && len(cs.GetLearnersNext()) == 0
+}
+
 // isMember reports whether id is in cs in any role, joint halves included.
 func isMember(cs *raftpb.ConfState, id uint64) bool {
 	return contains(cs.GetVoters(), id) || contains(cs.GetVotersOutgoing(), id) ||
@@ -565,6 +679,18 @@ func isMember(cs *raftpb.ConfState, id uint64) bool {
 }
 
 func (n *Node) startGroup(pid uint32, p Partition) error {
+	// A placeholder starts with no peers, whatever the caller says, and
+	// takes no part in elections until a copy fills it.
+	var unfilled bool
+	if n.cfg.keepsRecords() {
+		r, ok, err := n.replicaRecord(pid)
+		if err != nil {
+			return err
+		}
+		if unfilled = ok && r.State == ReplicaPlaceholder; unfilled {
+			p = Partition{}
+		}
+	}
 	st, err := n.raft.Storage(uint64(pid))
 	if err != nil {
 		return err
@@ -608,14 +734,28 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		InstallLegacy: func(i uint64, b []byte) error { return n.installLegacy(pid, i, b) },
 		CheckSnapshot: func(_ uint64, b []byte) error { return n.CheckSnapshot(pid, b) },
 		// A replica moved off this node (MOVE_REPLICA, or a PD remove)
-		// gets no more entries, so what it keeps for subscribers -- its
-		// delta ring -- is dead weight. The group itself stays: it holds
-		// the log and applied state a later re-add resumes from.
+		// gets no more entries. On a node that keeps replica records it
+		// is dropped: stopped, tombstoned at the removal's conf_ver, and
+		// its rows and log deleted (dropRemoved). A later re-add goes
+		// through a placeholder and a full copy, never this log. A node
+		// with no records has nothing to keep the partition down across a
+		// restart -- its config would bootstrap it again -- so it keeps
+		// the group and drops only what it holds for subscribers, its
+		// delta ring.
 		OnConfChange: func(cs *raftpb.ConfState) {
-			if !isMember(cs, n.cfg.NodeID) {
+			switch {
+			case isMember(cs, n.cfg.NodeID):
+				if n.pdSaysRemoved(pid) {
+					n.withdrawRemoval(pid) // re-added: see checkRemovals
+				}
+			case n.cfg.keepsRecords() && !emptyConf(cs):
+				// The group's count, persisted before this runs: the
+				// removal's conf_ver. (The second value is the index it
+				// was reached at; ConfVer reads memory and cannot fail.)
+				confVer, _ := st.ConfVer()
+				n.dropRemovedLater(pid, confVer)
+			default:
 				n.notifyDropped(pid)
-			} else if n.pdSaysRemoved(pid) {
-				n.withdrawRemoval(pid) // re-added: see checkRemovals
 			}
 		},
 	})
@@ -631,13 +771,39 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 		n.mu.Unlock()
 		g.Stop()
 		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrClosing)
+	case <-n.refused:
+		// PD refused this store and stopGroups has taken, or is about to
+		// take, the groups it stops: one started now would vote on under
+		// an id PD no longer accepts. refuse closes refused before
+		// stopGroups takes n.mu, so a group added before this check is
+		// one stopGroups stops.
+		n.mu.Unlock()
+		g.Stop()
+		return fmt.Errorf("cluster: start partition %d: %w", pid, ErrRefused)
 	default:
 	}
+	// With the group, under one lock: Deliver never sees the group
+	// without its mark. The record is read again: the group may have
+	// finished an install already -- a torn one, redone as it starts --
+	// and filled the placeholder before it was here to be unmarked. A
+	// fill after this read takes n.mu after it, and unmarks it.
 	n.groups[pid] = g
+	if unfilled {
+		r, ok, err := n.replicaRecord(pid)
+		n.unfilled[pid] = err != nil || (ok && r.State == ReplicaPlaceholder)
+		if _, ok := n.placeholderSince[pid]; !ok && n.unfilled[pid] {
+			n.placeholderSince[pid] = time.Now()
+		}
+	}
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()
 	}
+	removedAt, removed := n.removedPending[pid]
+	delete(n.removedPending, pid)
 	n.mu.Unlock()
+	if removed {
+		n.dropRemovedLater(pid, removedAt)
+	}
 	return nil
 }
 
@@ -1097,10 +1263,22 @@ func (n *Node) RaftLogForTest(pid uint32) (entries, snapIndex uint64, snapSize i
 }
 
 // Deliver routes an inbound raft message to its group (rpc.Router).
+//
+// A placeholder no copy has filled is asked nothing about elections: a
+// vote request, or a leader's handover, is dropped unanswered. It holds no
+// data, so its vote would elect a candidate whatever that candidate's log
+// holds, and it must never count toward a quorum.
 func (n *Node) Deliver(group uint64, m *raftpb.Message) error {
-	g, err := n.group(uint32(group))
-	if err != nil {
-		return err
+	pid := uint32(group)
+	n.mu.RLock()
+	g, ok := n.groups[pid]
+	unfilled := n.unfilled[pid]
+	n.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %d", ErrNotHosted, pid)
+	}
+	if unfilled && electionMessage(m.GetType()) {
+		return nil
 	}
 	return g.Step(m)
 }
@@ -1111,6 +1289,9 @@ func (n *Node) Campaign(pid uint32) error {
 	g, err := n.group(pid)
 	if err != nil {
 		return err
+	}
+	if n.isUnfilled(pid) {
+		return fmt.Errorf("cluster: campaign for partition %d: %w", pid, ErrPlaceholder)
 	}
 	return g.Campaign()
 }

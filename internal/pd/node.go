@@ -42,6 +42,12 @@ type Config struct {
 	// Sizing is the split/merge policy. Zero values take the spec's
 	// thresholds with both policies on.
 	Sizing SizingConfig
+	// StoreRetireAfter is how long a store stays down before PD retires
+	// its id for good. 0 takes 30 minutes; see SchedulerConfig.
+	StoreRetireAfter time.Duration
+	// AddTimeout is how long an add may go without progress before it is
+	// abandoned. 0 takes 20 minutes; see SchedulerConfig.
+	AddTimeout time.Duration
 	// Clock is PD's clock, injectable for tests.
 	Clock Clock
 	// Listener, when set, is used instead of dialling Addr — the node
@@ -67,6 +73,32 @@ type SizingConfig struct {
 	// Replicas is the voter count the replica policy keeps every
 	// partition at. 0 takes the spec's 3.
 	Replicas int
+	// ReplicaImbalance is how far from the mean a store's data may be
+	// before PD moves replicas (SchedulerConfig.ReplicaImbalance);
+	// 0 takes DefaultReplicaImbalance, so a cluster rebalances unless told
+	// not to. NoRebalance switches it off. MaxMovesPerStore and MaxMoves
+	// cap the moves under way; 0 takes the scheduler's 1 and 2.
+	ReplicaImbalance           float64
+	NoRebalance                bool
+	MaxMovesPerStore, MaxMoves int
+}
+
+// scheduler is the part of a SchedulerConfig this sets.
+func (c SizingConfig) scheduler() SchedulerConfig {
+	imbalance := c.ReplicaImbalance
+	if imbalance == 0 {
+		imbalance = DefaultReplicaImbalance
+	}
+	if c.NoRebalance {
+		imbalance = 0
+	}
+	return SchedulerConfig{
+		Replicas:  c.Replicas,
+		SplitSize: c.SplitSize, MergeSize: c.MergeSize,
+		NoSplit: c.NoSplit, NoMerge: c.NoMerge,
+		ReplicaImbalance: imbalance,
+		MaxMovesPerStore: c.MaxMovesPerStore, MaxMoves: c.MaxMoves,
+	}
 }
 
 func (c Config) validate() error {
@@ -81,6 +113,9 @@ func (c Config) validate() error {
 	}
 	if c.RaftDir == "" {
 		return errors.New("pd: RaftDir is required")
+	}
+	if c.Sizing.ReplicaImbalance < 0 || c.Sizing.MaxMovesPerStore < 0 || c.Sizing.MaxMoves < 0 {
+		return errors.New("pd: replica_imbalance, max_moves_per_store and max_moves must not be negative")
 	}
 	return nil
 }
@@ -125,12 +160,10 @@ func Open(cfg Config) (*Node, error) {
 		cfg.Clock = SystemClock{}
 	}
 	n := &Node{cfg: cfg, st: NewState()}
-	n.sched = NewScheduler(SchedulerConfig{
-		Timeouts:  cfg.Timeouts,
-		Replicas:  cfg.Sizing.Replicas,
-		SplitSize: cfg.Sizing.SplitSize, MergeSize: cfg.Sizing.MergeSize,
-		NoSplit: cfg.Sizing.NoSplit, NoMerge: cfg.Sizing.NoMerge,
-	})
+	sched := cfg.Sizing.scheduler()
+	sched.Timeouts, sched.StoreRetireAfter = cfg.Timeouts, cfg.StoreRetireAfter
+	sched.AddTimeout = cfg.AddTimeout
+	n.sched = NewScheduler(sched)
 
 	var err error
 	if n.raft, err = raftdb.Open(cfg.RaftDir); err != nil {
@@ -460,9 +493,9 @@ func (n *Node) now() time.Time { return time.UnixMilli(n.cfg.Clock.NowMilli()) }
 
 // operatorsFor returns the operators the scheduler wants this store to run,
 // for a leader in term.
-func (n *Node) operatorsFor(store, term uint64) []*rpc.Operator {
+func (n *Node) operatorsFor(store, term uint64, d *Directory) []*rpc.Operator {
 	n.sched.Lead(term)
-	return n.sched.OperatorsFor(store, n.st.Directory(), n.now())
+	return n.sched.OperatorsFor(store, d, n.now())
 }
 
 // stepDownForTest makes this node report a different leader. Test-only.

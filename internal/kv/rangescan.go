@@ -493,3 +493,57 @@ func (s *Store) PartitionCopySize(pid uint32) (uint64, error) {
 	share := float64(vlog) * float64(part) / float64(lsm)
 	return part + uint64(share), nil
 }
+
+// FirstAndLastKeys returns the first and the last key under prefix, as of
+// this transaction's read: two seeks, keys only, not a scan. ok is false
+// when no key is under prefix. Read-only views only: a write transaction's
+// overlay is not consulted, so one is refused.
+func (x *Txn) FirstAndLastKeys(prefix []byte) (first, last []byte, ok bool, err error) {
+	if x.overlay != nil {
+		return nil, nil, false, fmt.Errorf("kv: first and last keys under %x: not in a write transaction", prefix)
+	}
+	opts := badger.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	opts.Prefix = prefix
+	it := x.t.NewIterator(opts)
+	it.Rewind()
+	if !it.Valid() {
+		it.Close()
+		return nil, nil, false, nil
+	}
+	first = it.Item().KeyCopy(nil)
+	it.Close()
+
+	// Reverse, from the first key past every key under prefix: Seek lands
+	// on the largest key at or below it.
+	opts.Prefix = nil
+	opts.Reverse = true
+	it = x.t.NewIterator(opts)
+	defer it.Close()
+	end, bounded := prefixEnd(prefix)
+	if bounded {
+		it.Seek(end)
+		if it.Valid() && bytes.Equal(it.Item().Key(), end) {
+			it.Next()
+		}
+	} else {
+		it.Rewind()
+	}
+	if !it.ValidForPrefix(prefix) {
+		return first, first, true, nil // only the one key, gone between the seeks
+	}
+	return first, it.Item().KeyCopy(nil), true, nil
+}
+
+// prefixEnd is the smallest key above every key under prefix; false when
+// there is none (prefix is all 0xFF).
+func prefixEnd(prefix []byte) ([]byte, bool) {
+	end := bytes.Clone(prefix)
+	for i := len(end) - 1; i >= 0; i-- {
+		if end[i] < 0xFF {
+			end[i]++
+			return end[:i+1], true
+		}
+	}
+	return nil, false
+}

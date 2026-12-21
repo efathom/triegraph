@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
@@ -112,6 +114,9 @@ type Client struct {
 	idNames map[idKey]string
 
 	dirCalls atomic.Uint64
+	// addTimeout is PD's add timeout as its last heartbeat response gave
+	// it, in nanoseconds; 0 until one does. See AddTimeout.
+	addTimeout atomic.Int64
 }
 
 func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
@@ -340,6 +345,9 @@ func (c *Client) Heartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequest) 
 			return err
 		}
 		ops = resp.GetOperators()
+		if ms := resp.GetAddTimeoutMs(); ms > 0 {
+			c.addTimeout.Store(int64(time.Duration(ms) * time.Millisecond))
+		}
 		return nil
 	})
 	return ops, err
@@ -365,6 +373,35 @@ func (c *Client) RequestOperator(ctx context.Context, kind rpc.Operator_Kind, pi
 	return err
 }
 
+// AddTimeout is PD's add timeout, as the last heartbeat response carried
+// it: how long an add may go without progress before PD abandons it.
+// DefaultAddTimeout until a response has carried one.
+func (c *Client) AddTimeout() time.Duration {
+	if d := time.Duration(c.addTimeout.Load()); d > 0 {
+		return d
+	}
+	return DefaultAddTimeout
+}
+
+// ForceRetireStore retires store id at once, whatever it holds, and
+// returns the partitions it was still a replica of. DANGEROUS: see
+// Server.ForceRetireStore.
+//
+// live confirms the retirement of a store PD sees as Up or Disconnected;
+// without it, such a store is refused.
+func (c *Client) ForceRetireStore(ctx context.Context, id uint64, live bool) ([]uint32, error) {
+	var held []uint32
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		resp, err := cl.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: id, Live: live})
+		if err != nil {
+			return err
+		}
+		held = resp.GetHeldPartitions()
+		return nil
+	})
+	return held, err
+}
+
 // callLeader runs fn against the PD that can answer.
 //
 // It tries the remembered leader, follows a redirect hint if one comes back,
@@ -385,6 +422,9 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 			c.setLeader(id)
 			return id, nil
 		}
+		if r := asRefusal(err); r != nil {
+			return 0, r
+		}
 		lastErr = err
 		// A redirect names the node that can answer; jump straight there
 		// rather than continuing the sweep.
@@ -398,6 +438,9 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 						c.setLeader(hinted)
 						return hinted, nil
 					}
+					if r := asRefusal(err); r != nil {
+						return 0, r
+					}
 					lastErr = err
 				}
 			}
@@ -407,6 +450,18 @@ func (c *Client) callLeader(ctx context.Context, fn func(context.Context, rpc.Pd
 		}
 	}
 	return 0, fmt.Errorf("pd: no PD could serve the request: %w", lastErr)
+}
+
+// asRefusal is a PD's refusal of a store (codes.PermissionDenied, see
+// toStatus) as an ErrStoreRefused carrying PD's message, or nil for any
+// other error. Every PD answers a refused store the same way, so the
+// caller gets it at once: sweeping on would only bury it under the other
+// PDs' redirects.
+func asRefusal(err error) error {
+	if st, ok := status.FromError(err); ok && st.Code() == codes.PermissionDenied {
+		return &storeRefused{st.Message()}
+	}
+	return nil
 }
 
 // tryOrder puts the remembered leader first.
@@ -634,4 +689,28 @@ func (c *Client) cacheName(n Name) {
 	}
 	c.nameIDs[nameKey{n.NS, n.Name}] = n.ID
 	c.idNames[idKey{n.NS, n.ID}] = n.Name
+}
+
+// CachedDirectory is a copy of the directory this client last fetched,
+// however old: no call to PD. nil when it holds none.
+func (c *Client) CachedDirectory() *Directory {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil {
+		return nil
+	}
+	return c.dir.Clone()
+}
+
+// CachedConfVer is pid's conf_ver in the directory this client last
+// fetched, however old: no call to PD. false when it holds none, or the
+// partition is not in it. A conf_ver only rises, so an old one is a floor.
+func (c *Client) CachedConfVer(pid uint32) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dir == nil {
+		return 0, false
+	}
+	p, ok := c.dir.Partitions[pid]
+	return p.ConfVer, ok
 }
