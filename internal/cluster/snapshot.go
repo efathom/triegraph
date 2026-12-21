@@ -618,6 +618,7 @@ func (n *Node) InstallSnapshot(pid uint32, index uint64, data []byte) error {
 		if err := installRows(n.data, rows); err != nil {
 			return fmt.Errorf("cluster: partition %d: install: %w", pid, err)
 		}
+		n.copyMoved(pid, uint64(len(b)))
 	}
 	if err := n.finishInstall(pid, index, newest, top); err != nil {
 		return err
@@ -869,7 +870,39 @@ func (f nodeSnapshotFiles) Stage(group uint64, d snapfile.Descriptor) (rpc.Snaps
 	if err != nil {
 		return nil, err
 	}
-	return st, nil
+	return countedStage{SnapshotStage: st, n: f.n, pid: d.Partition}, nil
+}
+
+// countedStage counts the bytes a copy's stage takes in, as copy progress.
+type countedStage struct {
+	rpc.SnapshotStage
+	n   *Node
+	pid uint32
+}
+
+func (s countedStage) WriteAt(off int64, p []byte, crc uint32) error {
+	if err := s.SnapshotStage.WriteAt(off, p, crc); err != nil {
+		return err
+	}
+	s.n.copyMoved(s.pid, uint64(len(p)))
+	return nil
+}
+
+// copyMoved counts b more bytes of a copy of pid received or installed.
+func (n *Node) copyMoved(pid uint32, b uint64) {
+	n.copyMu.Lock()
+	defer n.copyMu.Unlock()
+	if n.copyProgress == nil {
+		n.copyProgress = map[uint32]uint64{}
+	}
+	n.copyProgress[pid] += b
+}
+
+// copyProgressOf is pid's copy progress: see Node.copyProgress.
+func (n *Node) copyProgressOf(pid uint32) uint64 {
+	n.copyMu.Lock()
+	defer n.copyMu.Unlock()
+	return n.copyProgress[pid]
 }
 
 // Supersede deletes the partition's older copies on disk, which d replaces.

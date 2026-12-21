@@ -55,11 +55,21 @@ type SchedulerConfig struct {
 	// retires it as StoreTombstone, for good: its id is never accepted
 	// again. 0 takes 30 minutes.
 	StoreRetireAfter time.Duration
-	// AddTimeout is how long an add sequence -- placeholder, learner,
-	// copy, vote -- may take before PD abandons it: its learner is
-	// removed, and the partition is planned again elsewhere. 0 takes 20
-	// minutes.
+	// AddTimeout is how long an add sequence may go without progress
+	// before PD abandons it: its learner is removed, and the partition is
+	// planned again elsewhere. Two clocks: until its ADD_LEARNER is issued
+	// it is counted from the intent (the placeholder must appear); from
+	// then on, from the ADD_LEARNER or the learner's last progress -- its
+	// store reporting copy bytes received or installed, its being filled,
+	// or its match index advancing -- so an add whose copy is moving is
+	// never abandoned, however large the partition. 0 takes 20 minutes
+	// (PD config add_timeout).
 	AddTimeout time.Duration
+	// MaxAddsPerStore caps the adds waiting on one target store -- intents
+	// whose target does not vote yet, so is waiting for its placeholder or
+	// its copy. More wait unstarted, rather than start and time out behind
+	// the store's copy concurrency (2 in at once). 0 takes 2.
+	MaxAddsPerStore int
 	// ReplicaImbalance is how far, as a fraction of the mean store score
 	// -- the bytes of the partitions a store votes in -- a store may be
 	// above or below it before PD moves a replica (design §6). 0 switches rebalancing
@@ -105,6 +115,9 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 	}
 	if c.AddTimeout == 0 {
 		c.AddTimeout = 20 * time.Minute
+	}
+	if c.MaxAddsPerStore == 0 {
+		c.MaxAddsPerStore = 2
 	}
 	if c.MaxMovesPerStore == 0 {
 		c.MaxMovesPerStore = DefaultMaxMovesPerStore
@@ -163,6 +176,10 @@ type Scheduler struct {
 	// and the next leader heartbeat fills it in. Until then nothing is
 	// promoted, which costs a heartbeat. See ObserveProgress.
 	progress map[uint32]logProgress
+	// copying is, per partition and store, the copy progress the store
+	// last reported (PartitionMetaPb.copy_progress): leader-only memory,
+	// like progress. See ObserveCopy.
+	copying map[uint32]map[uint64]uint64
 	// quorumHeld is the conf_ver at which each partition's stopped
 	// replica was last found unsafe to remove (see removeStoppedLocked),
 	// so that is logged once rather than with every heartbeat.
@@ -220,6 +237,16 @@ type addIntent struct {
 	// source still in: the source's removal is ordered for AddTimeout
 	// from then, and no longer.
 	voterAt time.Time
+	// learnerAt is when the add's clock last started past its CREATE
+	// stage: its ADD_LEARNER issued, a learner found already there, or
+	// the learner's last progress. Zero until then. See AddTimeout.
+	learnerAt time.Time
+	// lastMatch, filled and lastCopy are the learner's progress as last
+	// seen: its match index, whether its store reported it filled, and its
+	// store's copy progress. A change in any is progress.
+	lastMatch uint64
+	filled    bool
+	lastCopy  uint64
 }
 
 // AvoidHold is the least time an abandoned add's store is avoided, listed
@@ -263,6 +290,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		cfg: cfg.withDefaults(), inflight: map[uint32]inflightOp{},
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
+		copying:  map[uint32]map[uint64]uint64{},
 		movedOff: map[uint32]movedOff{}, ended: map[uint32]Move{},
 		retireHeld: map[uint64][]uint32{},
 	}
@@ -279,6 +307,7 @@ func (s *Scheduler) Lead(term uint64) {
 		clear(s.inflight)
 		clear(s.pending)
 		clear(s.progress)
+		clear(s.copying)
 		clear(s.movedOff)
 		clear(s.ended)
 	}
@@ -668,6 +697,11 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			delete(s.progress, pid)
 		}
 	}
+	for pid := range s.copying {
+		if _, ok := d.Partitions[pid]; !ok {
+			delete(s.copying, pid)
+		}
+	}
 	for pid := range s.quorumHeld {
 		if _, ok := d.Partitions[pid]; !ok {
 			delete(s.quorumHeld, pid)
@@ -699,6 +733,7 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 		}
 		return move(a) - move(b)
 	})
+	adds := s.addsPerTargetLocked(d)
 	for _, pid := range pids {
 		if _, busy := s.inflight[pid]; busy {
 			continue
@@ -723,8 +758,11 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 			// partition. An add a previous leader started is carried on
 			// rather than a second begun beside it.
 			tgt := s.resumeTargetLocked(d, p, now, budget)
+			if tgt != 0 && adds[tgt] >= s.cfg.MaxAddsPerStore {
+				continue // the add under way there waits its turn
+			}
 			if tgt == 0 {
-				tgt = s.pickTargetLocked(d, p, now, budget)
+				tgt = s.pickTargetLocked(d, p, now, budget, adds)
 			}
 			if tgt == 0 {
 				// No store to add to. A stopped replica is made room for
@@ -740,11 +778,15 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 				}
 				continue
 			}
-			s.pending[pid] = addIntent{
+			a := addIntent{
 				target: tgt, started: now, confVer: p.ConfVer,
 				learner: p.HasLearner(tgt), adopted: p.HasLearner(tgt),
 			}
-			if op := s.addStepLocked(d, p, tgt); op != nil {
+			adds[tgt]++
+			op := s.addStepLocked(d, p, tgt)
+			startedLearnerLocked(&a, op, now)
+			s.pending[pid] = a
+			if op != nil {
 				budget[tgt]++
 				ops = append(ops, op)
 			}
@@ -921,6 +963,7 @@ func (s *Scheduler) addStepLocked(d *Directory, p PartitionMeta, target uint64) 
 func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) (*rpc.Operator, bool) {
 	a := s.pending[p.ID]
 	ownStep := p.ConfVer == a.confVer+1 && !a.learner && p.HasLearner(a.target)
+	clock := s.addClockLocked(d, p, &a, now)
 	switch {
 	case p.HasVoter(a.target):
 		if a.source == 0 || !p.HasVoter(a.source) {
@@ -952,8 +995,8 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 		a.confVer, a.learner = p.ConfVer, false
 		s.pending[p.ID] = a
 		return s.vacateLocked(p, a), true
-	case now.Sub(a.started) >= s.cfg.AddTimeout:
-		log.Printf("pd: partition %d: adding store %d has not finished in %v; abandoned",
+	case now.Sub(clock) >= s.cfg.AddTimeout:
+		log.Printf("pd: partition %d: adding store %d has made no progress in %v; abandoned",
 			p.ID, a.target, s.cfg.AddTimeout)
 		return s.abandonAddLocked(d, p, a, now, true), false
 	case p.ConfVer != a.confVer && !ownStep:
@@ -968,7 +1011,6 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 		return s.abandonAddLocked(d, p, a, now, false), false
 	}
 	a.confVer, a.learner = p.ConfVer, p.HasLearner(a.target)
-	s.pending[p.ID] = a
 	op := s.addStepLocked(d, p, a.target)
 	limit := s.cfg.MaxOpsPerStore
 	if a.source != 0 {
@@ -977,6 +1019,8 @@ func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Tim
 	if op != nil && budget[a.target] >= limit {
 		op = nil // its turn comes
 	}
+	startedLearnerLocked(&a, op, now)
+	s.pending[p.ID] = a
 	return op, true
 }
 
@@ -987,6 +1031,67 @@ func (s *Scheduler) ObserveProgress(pid uint32, commit uint64, match map[uint64]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.progress[pid] = logProgress{commit: commit, match: maps.Clone(match)}
+}
+
+// ObserveCopy records a store's report of the copy bytes of pid it has
+// received and installed (PartitionMetaPb.copy_progress). A change resets
+// the clock of an add to that store (see AddTimeout).
+func (s *Scheduler) ObserveCopy(pid uint32, store uint64, progress uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.copying[pid] == nil {
+		s.copying[pid] = map[uint64]uint64{}
+	}
+	s.copying[pid][store] = progress
+}
+
+// addClockLocked is when a's timeout is counted from (see AddTimeout),
+// after recording in a the progress its learner has made since last seen.
+// Caller holds mu.
+func (s *Scheduler) addClockLocked(d *Directory, p PartitionMeta, a *addIntent, now time.Time) time.Time {
+	if a.learnerAt.IsZero() {
+		if !p.HasLearner(a.target) {
+			return a.started // the CREATE stage
+		}
+		a.learnerAt = now // a learner already there: adopted, or resumed
+	}
+	progressed := false
+	if m, ok := s.progress[p.ID].match[a.target]; ok && m > a.lastMatch {
+		a.lastMatch, progressed = m, true
+	}
+	st, ok := d.Stores[a.target]
+	filled := ok && slices.Contains(st.Filled, p.ID)
+	if filled && !a.filled {
+		progressed = true
+	}
+	a.filled = filled
+	if c := s.copying[p.ID][a.target]; c != a.lastCopy {
+		a.lastCopy, progressed = c, true
+	}
+	if progressed {
+		a.learnerAt = now
+	}
+	return a.learnerAt
+}
+
+// startedLearnerLocked starts a's learner clock when op, about to be
+// issued for it, is its ADD_LEARNER. Caller holds mu.
+func startedLearnerLocked(a *addIntent, op *rpc.Operator, now time.Time) {
+	if op != nil && op.GetKind() == rpc.Operator_ADD_LEARNER && a.learnerAt.IsZero() {
+		a.learnerAt = now
+	}
+}
+
+// addsPerTargetLocked counts, per store, the adds under way whose target
+// does not vote yet: waiting for a placeholder or a copy. Caller holds mu.
+func (s *Scheduler) addsPerTargetLocked(d *Directory) map[uint64]int {
+	adds := map[uint64]int{}
+	for pid, a := range s.pending {
+		if !d.Partitions[pid].HasVoter(a.target) {
+			adds[a.target]++
+		}
+	}
+	return adds
 }
 
 // caughtUpLocked reports whether learner's match, as pid's leader last
@@ -1122,7 +1227,7 @@ func actionable(st StoreState) voterHealth {
 
 // pickTargetLocked chooses where to put a new replica: an Up store that does
 // not already hold one, with the most free capacity.
-func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) uint64 {
+func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Time, budget, adds map[uint64]int) uint64 {
 	var best uint64
 	var bestFree uint64
 	for _, id := range sortedStores(d) {
@@ -1133,7 +1238,7 @@ func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Tim
 		if p.HasVoter(id) || s.avoidedLocked(d, p.ID, id, now) {
 			continue
 		}
-		if budget[id] >= s.cfg.MaxOpsPerStore {
+		if budget[id] >= s.cfg.MaxOpsPerStore || adds[id] >= s.cfg.MaxAddsPerStore {
 			continue
 		}
 		if best == 0 || st.Available > bestFree {

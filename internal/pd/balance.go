@@ -158,6 +158,7 @@ func (s *Scheduler) planReplicaBalanceLocked(d *Directory, now time.Time, budget
 		return cmp.Or(cmp.Compare(score[a], score[b]),
 			cmp.Compare(d.Stores[b].Available, d.Stores[a].Available), cmp.Compare(a, b))
 	})
+	adds := s.addsPerTargetLocked(d)
 	for _, src := range sources {
 		if touched[src] >= perStore {
 			continue
@@ -171,7 +172,8 @@ func (s *Scheduler) planReplicaBalanceLocked(d *Directory, now time.Time, budget
 			if float64(score[src]) <= limit && float64(score[tgt]) >= low {
 				continue
 			}
-			if tgt == src || touched[tgt] >= perStore || budget[tgt] >= s.cfg.MaxOpsPerStore-1 {
+			if tgt == src || touched[tgt] >= perStore || budget[tgt] >= s.cfg.MaxOpsPerStore-1 ||
+				adds[tgt] >= s.cfg.MaxAddsPerStore {
 				continue
 			}
 			p, ok := s.pickMoveLocked(d, now, src, tgt, score[src]-score[tgt], limit-float64(score[tgt]))
@@ -186,9 +188,11 @@ func (s *Scheduler) planReplicaBalanceLocked(d *Directory, now time.Time, budget
 				}
 				continue
 			}
-			s.pending[p.ID] = addIntent{target: tgt, source: src, started: now, confVer: p.ConfVer}
+			a := addIntent{target: tgt, source: src, started: now, confVer: p.ConfVer}
 			s.movedOff[p.ID] = movedOff{store: src, at: now}
 			op := s.addStepLocked(d, p, tgt)
+			startedLearnerLocked(&a, op, now)
+			s.pending[p.ID] = a
 			if op == nil {
 				return nil
 			}

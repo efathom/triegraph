@@ -60,6 +60,11 @@ type Node struct {
 	// for tests: InstalledCopiesForTest.
 	installedMu     sync.Mutex
 	installedCopies []InstalledCopy
+	// copyProgress is, per partition, the bytes of copies received and
+	// installed here since the node started: reported to PD, for which it
+	// is an add's progress while the copy moves (see copyMoved).
+	copyMu       sync.Mutex
+	copyProgress map[uint32]uint64
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.

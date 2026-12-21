@@ -171,6 +171,11 @@ message PartitionMetaPb {
   // commit: caught up with the log, not just filled by a copy.
   uint64 commit = 12;
   map<uint64, uint64> learner_match = 13;
+  // In a store's heartbeat: how many bytes of copies of the partition this
+  // store has received and installed since it started. It moves while a
+  // copy is arriving or being installed, which the learner's match index
+  // does not: PD never abandons an add whose copy is moving.
+  uint64 copy_progress = 14;
 }
 
 // ---------------------------------------------------------------------

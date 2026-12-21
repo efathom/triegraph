@@ -139,3 +139,30 @@ func TestLoadConfigStoreDownAfter(t *testing.T) {
 		}
 	}
 }
+
+// add_timeout sets how long an add may go without progress; a duration
+// string like the others, absent the scheduler's 20 minutes.
+func TestLoadConfigAddTimeout(t *testing.T) {
+	dir := t.TempDir()
+	load := func(extra string) (Config, error) {
+		path := filepath.Join(dir, "pd.json")
+		body := `{"node_id":1,"addr":"a","peers":{"1":"a"},"raft_dir":"r"` + extra + `}`
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(path)
+	}
+	cfg, err := load(`,"add_timeout":"45m"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AddTimeout != 45*time.Minute {
+		t.Errorf("AddTimeout = %v, want 45m", cfg.AddTimeout)
+	}
+	if _, err := load(`,"add_timeout":"soon"`); err == nil {
+		t.Error("a bad add_timeout was accepted")
+	}
+	if _, err := load(`,"add_timeout":"-1m"`); err == nil {
+		t.Error("a negative add_timeout was accepted")
+	}
+}

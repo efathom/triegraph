@@ -233,6 +233,11 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 	s.partMu.Lock()
 	defer s.partMu.Unlock()
 	for _, pp := range req.GetPartitions() {
+		if cp := pp.GetCopyProgress(); cp > 0 {
+			// A copy arriving or being installed: an add to this store is
+			// making progress (see SchedulerConfig.AddTimeout).
+			s.n.sched.ObserveCopy(pp.GetId(), sp.GetId(), cp)
+		}
 		cur, ok := s.n.State().Directory().Partitions[pp.GetId()]
 		if !ok {
 			continue

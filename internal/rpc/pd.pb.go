@@ -916,8 +916,13 @@ type PartitionMetaPb struct {
 	// index and each learner's match index (store id to index). PD promotes
 	// a filled learner only once its match is within PromoteLag of the
 	// commit: caught up with the log, not just filled by a copy.
-	Commit        uint64            `protobuf:"varint,12,opt,name=commit,proto3" json:"commit,omitempty"`
-	LearnerMatch  map[uint64]uint64 `protobuf:"bytes,13,rep,name=learner_match,json=learnerMatch,proto3" json:"learner_match,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	Commit       uint64            `protobuf:"varint,12,opt,name=commit,proto3" json:"commit,omitempty"`
+	LearnerMatch map[uint64]uint64 `protobuf:"bytes,13,rep,name=learner_match,json=learnerMatch,proto3" json:"learner_match,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	// In a store's heartbeat: how many bytes of copies of the partition this
+	// store has received and installed since it started. It moves while a
+	// copy is arriving or being installed, which the learner's match index
+	// does not: PD never abandons an add whose copy is moving.
+	CopyProgress  uint64 `protobuf:"varint,14,opt,name=copy_progress,json=copyProgress,proto3" json:"copy_progress,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1041,6 +1046,13 @@ func (x *PartitionMetaPb) GetLearnerMatch() map[uint64]uint64 {
 		return x.LearnerMatch
 	}
 	return nil
+}
+
+func (x *PartitionMetaPb) GetCopyProgress() uint64 {
+	if x != nil {
+		return x.CopyProgress
+	}
+	return 0
 }
 
 type RegisterNameRequest struct {
@@ -2137,7 +2149,7 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\xf8\x03\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x9d\x04\n" +
 	"\x0fPartitionMetaPb\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x16\n" +
 	"\x06voters\x18\x02 \x03(\x04R\x06voters\x12\x16\n" +
@@ -2153,7 +2165,8 @@ const file_proto_pd_proto_rawDesc = "" +
 	" \x03(\x04R\x0fstoppedReplicas\x12 \n" +
 	"\vplaceholder\x18\v \x01(\bR\vplaceholder\x12\x16\n" +
 	"\x06commit\x18\f \x01(\x04R\x06commit\x12W\n" +
-	"\rlearner_match\x18\r \x03(\v22.triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntryR\flearnerMatch\x1a?\n" +
+	"\rlearner_match\x18\r \x03(\v22.triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntryR\flearnerMatch\x12#\n" +
+	"\rcopy_progress\x18\x0e \x01(\x04R\fcopyProgress\x1a?\n" +
 	"\x11LearnerMatchEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"R\n" +

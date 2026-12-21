@@ -41,6 +41,10 @@ func LoadConfig(path string) (Config, error) {
 		// How long a store goes without a heartbeat before PD rebuilds
 		// its replicas elsewhere, as a duration; absent takes 30 minutes.
 		StoreDownAfter string `json:"store_down_after"`
+		// How long an add may go without progress -- its placeholder not
+		// made a learner, or its learner's copy and log not moving --
+		// before PD abandons it, as a duration; absent takes 20 minutes.
+		AddTimeout string `json:"add_timeout"`
 		// Rebalancing (design §6): how far from the mean a store's data
 		// may be before replicas move, absent 0.2 and 0 OFF; and
 		// the moves under way at once per store and in all, absent 1
@@ -80,6 +84,16 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("pd: %s: store_retire_after: %w", path, err)
 		}
 		cfg.StoreRetireAfter = d
+	}
+	if raw.AddTimeout != "" {
+		d, err := time.ParseDuration(raw.AddTimeout)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: add_timeout: %w", path, err)
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("pd: %s: add_timeout must be positive, not %v", path, d)
+		}
+		cfg.AddTimeout = d
 	}
 	if raw.StoreDownAfter != "" {
 		d, err := time.ParseDuration(raw.StoreDownAfter)

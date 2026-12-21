@@ -205,6 +205,9 @@ func (n *Node) heartbeatRequest() *rpc.StoreHeartbeatRequest {
 			Placeholder:  n.isUnfilled(pid),
 			Commit:       commit,
 			LearnerMatch: learnerMatch,
+			// Bytes of copies received and installed: an add's progress
+			// while its copy moves, which its match does not show.
+			CopyProgress: n.copyProgressOf(pid),
 		})
 		if sz, err := n.data.PartitionSize(pid); err == nil {
 			req.PartitionBytes[pid] = sz

@@ -45,6 +45,9 @@ type Config struct {
 	// StoreRetireAfter is how long a store stays down before PD retires
 	// its id for good. 0 takes 30 minutes; see SchedulerConfig.
 	StoreRetireAfter time.Duration
+	// AddTimeout is how long an add may go without progress before it is
+	// abandoned. 0 takes 20 minutes; see SchedulerConfig.
+	AddTimeout time.Duration
 	// Clock is PD's clock, injectable for tests.
 	Clock Clock
 	// Listener, when set, is used instead of dialling Addr — the node
@@ -159,6 +162,7 @@ func Open(cfg Config) (*Node, error) {
 	n := &Node{cfg: cfg, st: NewState()}
 	sched := cfg.Sizing.scheduler()
 	sched.Timeouts, sched.StoreRetireAfter = cfg.Timeouts, cfg.StoreRetireAfter
+	sched.AddTimeout = cfg.AddTimeout
 	n.sched = NewScheduler(sched)
 
 	var err error

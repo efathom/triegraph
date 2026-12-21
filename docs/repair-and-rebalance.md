@@ -38,10 +38,24 @@ confirmed before the next:
    source.
 
 An empty replica never votes. If a step fails, it is retried. If the
-partition's membership changed under it, or the add has run for 20 minutes
-(`AddTimeout`), the add is abandoned: the learner is removed, the
-placeholder is dropped, and PD avoids that store for the partition for a
-while (at least 10 s) before trying again elsewhere.
+partition's membership changed under it, or the add stops making progress
+for `add_timeout` (20 minutes), the add is abandoned: the learner is
+removed, and PD avoids that store for the partition for a while (at least
+10 s) before trying again elsewhere. The placeholder is dropped by its
+store (see "When a placeholder is dropped" below).
+
+**What counts as progress.** Until `ADD_LEARNER` is issued, the add has
+`add_timeout` from when it began to get its placeholder listed. From
+`ADD_LEARNER` on, the clock starts again whenever the learner moves: its
+store reports more copy bytes received or installed (every heartbeat
+carries the count), the store reports it filled, or the leader reports its
+match index advancing. An add whose copy is moving is never abandoned, so
+a 16 GiB partition copied at 10 MiB/s (about 27 minutes) completes.
+
+**How many at once.** At most 2 adds wait on any one target store
+(`MaxAddsPerStore`, matching the 2 copies a store takes in at once). When a
+dead store held hundreds of partitions, the rest wait their turn unstarted,
+rather than start together and time out.
 
 **Replica records.** Each store keeps one record per partition in its data
 store: `normal`, `placeholder` or `tombstone`. They decide what the store
@@ -170,7 +184,7 @@ move it carries on after a leader change:
 
     pd: store 4 has been down for longer than 30m0s; retired, and its id is never reused
     pd: store 4 has been down for longer than 1h0m0s, but is still a replica of partitions [3 7]; not retired until they are repaired off it
-    pd: partition 7: adding store 5 has not finished in 20m0s; abandoned
+    pd: partition 7: adding store 5 has made no progress in 20m0s; abandoned
     pd: partition 7: carrying on the move of its replica on store 2 to store 5
 
 ## Tunables
@@ -182,6 +196,7 @@ PD config (`--pd-config`):
 | `replicas` | 3 | Voters per partition |
 | `store_down_after` | `"30m"` | A duration string. No heartbeat this long: the store is down and its replicas are rebuilt elsewhere |
 | `store_retire_after` | `"30m"` | A duration string. Down this much longer: the store id is retired for good |
+| `add_timeout` | `"20m"` | A duration string. An add that makes no progress this long is abandoned (see "What counts as progress") |
 | `replica_imbalance` | 0.2 | How far from the mean score a store may be; 0 turns rebalancing off |
 | `max_moves_per_store` | 1 | Moves in flight touching one store |
 | `max_moves` | 2 | Moves in flight in the cluster |
@@ -197,7 +212,7 @@ Fixed in code (`internal/pd/scheduler.go`):
 
 | Name | Value | What |
 |---|---|---|
-| `AddTimeout` | 20 min | An add not finished in this time is abandoned |
+| `MaxAddsPerStore` | 2 | Adds waiting for a placeholder or a copy on one target store |
 | `PromoteLag` | 64 entries | How close to the leader's commit a filled learner must be to vote |
 | `AvoidHold` | 10 s | Least time an abandoned target is avoided for the partition |
 | `MoveBackHold` | 30 min | A partition moved off a store is not moved back for this long |
@@ -214,7 +229,7 @@ Fixed in code (`internal/pd/scheduler.go`):
   differently. Stores of small partitions may stay further apart than
   `replica_imbalance` suggests.
 - **A PD leader change restarts adds.** An add's progress is kept in the
-  PD leader's memory. After a leader change, `AddTimeout` starts again, and
+  PD leader's memory. After a leader change, `add_timeout` starts again, and
   a learner's progress is known again only from the next heartbeats. A
   rebalance move survives, from its replicated record.
 - **An old directory with a lost raft directory.** A data directory from a
