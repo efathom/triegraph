@@ -6,13 +6,16 @@ import (
 
 	"triegraph/internal/kv"
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
+// dirWith is a directory of Up stores each reporting room for any copy, and
+// partitions led by their first voter.
 func dirWith(t *testing.T, now time.Time, stores []uint64, parts map[uint32][]uint64) *Directory {
 	t.Helper()
 	d := NewDirectory()
 	for _, id := range stores {
-		d.Stores[id] = &Store{ID: id, Addr: "a", LastHeartbeat: now, Capacity: 100, Available: 50}
+		d.Stores[id] = &Store{ID: id, Addr: "a", LastHeartbeat: now, Capacity: 1 << 40, Available: 1 << 39}
 	}
 	for pid, voters := range parts {
 		d.Partitions[pid] = PartitionMeta{ID: pid, Voters: voters, Leader: voters[0], ConfVer: 1}
@@ -800,4 +803,54 @@ func TestAStoppedReplicaIsNotRemovedBelowAQuorum(t *testing.T) {
 
 	d.Stores[4] = &Store{ID: 4, LastHeartbeat: now, Available: 50}
 	wantOp(t, s.Plan(d, now), rpc.Operator_CREATE_REPLICA, 4, 5)
+}
+
+// A repair's target must have room for the copy: free space at least the
+// partition's size and the margin a store keeps when it takes one. A store
+// that reports no capacity is not known to be full, and stays eligible,
+// after every store known to have room.
+func TestARepairTargetNeedsRoomForTheCopy(t *testing.T) {
+	const size = 1 << 30
+	now := time.UnixMilli(1_800_000_000_000)
+	for _, tc := range []struct {
+		name   string
+		stores map[uint64]*Store // stores 4 and up
+		want   uint64
+	}{
+		{"too small is no target", map[uint64]*Store{
+			4: {Capacity: 1 << 40, Available: size + snapfile.Margin(size) - 1},
+		}, 0},
+		{"just enough room", map[uint64]*Store{
+			4: {Capacity: 1 << 40, Available: size + snapfile.Margin(size)},
+		}, 4},
+		{"unknown sorts last", map[uint64]*Store{
+			4: {Available: 1 << 40},
+			5: {Capacity: 1 << 40, Available: 2 * size},
+		}, 5},
+		{"unknown is still eligible", map[uint64]*Store{
+			4: {Available: 0},
+			5: {Capacity: 1 << 40, Available: size},
+		}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := repairFixture(now)
+			d.Stores[1].PartitionBytes = map[uint32]uint64{1: size}
+			delete(d.Stores, 4)
+			for id, st := range tc.stores {
+				st.ID, st.LastHeartbeat = id, now
+				d.Stores[id] = st
+			}
+			s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+			ops := s.Plan(d, now)
+			if tc.want == 0 {
+				for _, op := range ops {
+					if op.GetKind() == rpc.Operator_CREATE_REPLICA {
+						t.Fatalf("%v on a store without room for the copy", op)
+					}
+				}
+				return
+			}
+			wantOp(t, ops, rpc.Operator_CREATE_REPLICA, tc.want, 5)
+		})
+	}
 }

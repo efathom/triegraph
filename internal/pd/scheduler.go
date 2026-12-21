@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"triegraph/internal/rpc"
+	"triegraph/internal/snapfile"
 )
 
 // SchedulerConfig tunes placement.
@@ -1232,9 +1233,18 @@ func actionable(st StoreState) voterHealth {
 }
 
 // pickTargetLocked chooses where to put a new replica: an Up store that does
-// not already hold one, with the most free capacity.
+// not already hold one, with room for its copy, the most free space first.
+//
+// Room is free space of at least the partition's size and the margin a
+// store keeps when it takes a copy (snapfile.Margin), or it would refuse
+// it. A store that reports no capacity reports nothing about its space: it
+// is not known to be full, so it stays eligible, but sorts after every
+// store known to have room.
 func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Time, budget, adds map[uint64]int) uint64 {
+	b := sizeOf(d, p)
+	need := b + snapfile.Margin(b)
 	var best uint64
+	var bestKnown bool
 	var bestFree uint64
 	for _, id := range sortedStores(d) {
 		st := d.Stores[id]
@@ -1247,8 +1257,12 @@ func (s *Scheduler) pickTargetLocked(d *Directory, p PartitionMeta, now time.Tim
 		if budget[id] >= s.cfg.MaxOpsPerStore || adds[id] >= s.cfg.MaxAddsPerStore {
 			continue
 		}
-		if best == 0 || st.Available > bestFree {
-			best, bestFree = id, st.Available
+		known := st.Capacity > 0
+		if known && st.Available < need {
+			continue
+		}
+		if best == 0 || (known && !bestKnown) || (known == bestKnown && st.Available > bestFree) {
+			best, bestKnown, bestFree = id, known, st.Available
 		}
 	}
 	return best
