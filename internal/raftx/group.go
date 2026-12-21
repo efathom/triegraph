@@ -1469,6 +1469,19 @@ var ErrAdoptLater = errors.New("raftx: cannot adopt a conf_ver yet")
 // the adopted count is recorded as reached. A follower may be missing a
 // conf change PD counted; adopting there, it would count that change
 // again when it arrived. Followers keep the mark and adopt when they lead.
+//
+// v may lag: PD's directory takes a conf_ver from the leader's heartbeat,
+// so the value read can be from before this group's last conf changes.
+// Adopting it then lets the group's count alias -- two configurations
+// carrying one conf_ver, the lagging value and a later one counted up from
+// it. That errs toward the weaker removal proof, and so is safe: a
+// removal is proven only by PD showing a conf_ver ABOVE a replica's own
+// (cluster's checkRemovals), and an aliased count is at most as high as
+// the true one, so it can make PD's proof look older, never newer; a
+// CREATE_REPLICA checked against a tombstone stamped from it is refused,
+// not wrongly taken. Aliasing can delay a drop or an add; it cannot cause
+// a wrong one. The max with the group's own count keeps it from going
+// backwards.
 func (g *Group) AdoptConfVer(v uint64) (bool, error) {
 	var adopted bool
 	err := g.do(func(rn *raft.RawNode) error {

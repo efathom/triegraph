@@ -465,6 +465,11 @@ func TestBalanceWaitsForRepair(t *testing.T) {
 // A target that cannot take the copy -- its store reports too little free
 // space -- abandons the move by the add's timeout, and the next move goes
 // to another store.
+//
+// PD only: the store here is played by cluster, which never fills store 4.
+// That a real receiver refuses a copy its disk cannot hold is covered by
+// the snapshot tests: TestTooLittleDiskRefusesBeforeAnyChunk (internal/rpc)
+// and TestACopyIsRefusedUpFrontWhenTheDiskIsShort (internal/cluster).
 func TestAFullTargetIsAbandonedForAnother(t *testing.T) {
 	now := time.UnixMilli(1_800_000_000_000)
 	parts := map[uint32][]uint64{}

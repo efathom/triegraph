@@ -186,6 +186,41 @@ recorded in PD's replicated state, so a new PD leader carries it on.
 
 **Turning it off.** `replica_imbalance: 0` turns rebalancing off.
 
+**Full targets.** PD places a replica only on a store reporting free
+space for its copy: the partition's size plus the margin a store keeps
+when it takes one. A store that reports no capacity is tried last. If a
+target fills up anyway, its store refuses the copy (covered by the
+snapshot tests, `TestTooLittleDiskRefusesBeforeAnyChunk` and
+`TestACopyIsRefusedUpFrontWhenTheDiskIsShort`); the add makes no progress
+and is abandoned after `add_timeout`, and PD tries another store.
+`TestAFullTargetIsAbandonedForAnother` checks that last step at PD only.
+
+**What a PD leader change forgets.** `MoveBackHold` is kept in the PD
+leader's memory, so a failover forgets it. What keeps the new leader from
+undoing a recent move is the narrowing rule above; the hold only guards
+against sizes that shift with writes.
+
+**Analytics learners.** While a partition is short of voters, PD takes a
+learner it already has as the add to finish, and promotes it to voter once
+it is filled and caught up. A learner added for analytics can therefore
+become a voter when its partition is under-replicated: durability comes
+before the read capacity it gave.
+
+## Upgrade notes
+
+- **Upgrade the whole cluster.** This release changes the copy descriptor
+  and the heartbeat. Upgrade every store and every PD node; don't run a
+  mixed cluster longer than the rolling restart takes.
+- **Rebalancing turns on at upgrade, and data starts moving.** With no
+  `replica_imbalance` in the PD config it takes 0.2, so a cluster that is
+  out of balance starts moving replicas as soon as PD runs the new
+  release. To hold that off, set `replica_imbalance: 0` in every PD
+  config before upgrading, and turn it on when you are ready.
+- **`Config.Partitions` is read only once.** On the first start of the new
+  release a store records the replicas it holds, and from then on its
+  records, not the `partitions` in its config, say what it hosts. Later
+  edits to `partitions` are ignored, with a warning in the log.
+
 ## What an operator does
 
 **A node's disk dies.** Do nothing in a hurry. After `store_down_after`, PD
