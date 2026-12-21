@@ -386,10 +386,13 @@ func (c *Client) AddTimeout() time.Duration {
 // ForceRetireStore retires store id at once, whatever it holds, and
 // returns the partitions it was still a replica of. DANGEROUS: see
 // Server.ForceRetireStore.
-func (c *Client) ForceRetireStore(ctx context.Context, id uint64) ([]uint32, error) {
+//
+// live confirms the retirement of a store PD sees as Up or Disconnected;
+// without it, such a store is refused.
+func (c *Client) ForceRetireStore(ctx context.Context, id uint64, live bool) ([]uint32, error) {
 	var held []uint32
 	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
-		resp, err := cl.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: id})
+		resp, err := cl.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: id, Live: live})
 		if err != nil {
 			return err
 		}

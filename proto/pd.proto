@@ -260,6 +260,9 @@ message RequestOperatorResponse {}
 
 message ForceRetireStoreRequest {
   uint64 store_id = 1;
+  // live confirms the retirement of a store PD sees as Up or Disconnected:
+  // alive, as far as PD knows. Without it such a request is refused.
+  bool live = 2;
 }
 
 message ForceRetireStoreResponse {

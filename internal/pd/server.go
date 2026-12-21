@@ -479,8 +479,16 @@ func (s *Server) ForceRetireStore(ctx context.Context, req *rpc.ForceRetireStore
 	}
 	id := req.GetStoreId()
 	d := s.n.State().Directory()
-	if _, ok := d.Stores[id]; !ok || id == 0 {
+	st, ok := d.Stores[id]
+	if !ok || id == 0 {
 		return nil, status.Errorf(codes.NotFound, "pd: no store %d", id)
+	}
+	// A store PD hears from, or heard from moments ago, is alive as far as
+	// PD knows: retiring it is refused unless the operator says so.
+	if state := st.StateAt(s.n.now(), s.n.cfg.Timeouts); (state == StoreUp || state == StoreDisconnected) && !req.GetLive() {
+		log.Printf("pd: force-retire of store %d refused: PD sees it as %v; confirm it as live to retire it anyway", id, state)
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"pd: store %d is %v to PD, not down; confirm it as live (--force-retire-live) to retire it anyway", id, state)
 	}
 	held := s.n.sched.HeldPartitions(d, id)
 	b, err := EncodeRemoveStore(id)

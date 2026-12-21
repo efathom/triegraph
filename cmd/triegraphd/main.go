@@ -77,10 +77,12 @@ func run() int {
 	forceRetire := flag.Uint64("force-retire-store", 0,
 		"DANGEROUS: retire this store id at PD (named by --pd) for good, even while it still holds "+
 			"replicas, then exit. For a store that will never come back; see docs/repair-and-rebalance.md")
+	forceRetireLive := flag.Bool("force-retire-live", false,
+		"with --force-retire-store: retire the store even though PD sees it as up or disconnected")
 	flag.Parse()
 
 	if *forceRetire != 0 {
-		return runForceRetire(*pdAddrs, *forceRetire)
+		return runForceRetire(*pdAddrs, *forceRetire, *forceRetireLive)
 	}
 
 	shutdown := obs.InitTracer("triegraphd")
@@ -216,7 +218,7 @@ func run() int {
 
 // runForceRetire asks PD to retire store id at once, whatever it holds,
 // and reports what that cost. See pd.Server.ForceRetireStore.
-func runForceRetire(pdList string, id uint64) int {
+func runForceRetire(pdList string, id uint64, live bool) int {
 	addrs, err := parsePDAddrs(pdList)
 	if err != nil {
 		log.Printf("triegraphd: --force-retire-store needs --pd: %v", err)
@@ -230,7 +232,7 @@ func runForceRetire(pdList string, id uint64) int {
 	defer func() { _ = c.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	held, err := c.ForceRetireStore(ctx, id)
+	held, err := c.ForceRetireStore(ctx, id, live)
 	if err != nil {
 		log.Printf("triegraphd: force-retire store %d: %v", id, err)
 		return 1

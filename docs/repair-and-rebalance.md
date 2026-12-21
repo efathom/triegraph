@@ -133,8 +133,10 @@ back, an operator can retire it at once, whatever it holds:
 
     triegraphd --pd=1=pd1:2379,2=pd2:2379,3=pd3:2379 --force-retire-store=4
 
-(or the `ForceRetireStore` RPC). It is logged at PD with the partitions the
-store still held. Those replicas are lost to their partitions for good; a
+(or the `ForceRetireStore` RPC). A store PD still sees as up or
+disconnected is refused, and the refusal logged, unless
+`--force-retire-live` confirms it. A retirement is logged at PD with the
+partitions the store still held. Those replicas are lost to their partitions for good; a
 partition that needed them for a quorum stays without one. Use it only
 when the store's disks are gone, and never as a way to speed repair up.
 

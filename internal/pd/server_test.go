@@ -413,7 +413,9 @@ func TestAStoreCanBeForceRetired(t *testing.T) {
 	if _, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 9}); status.Code(err) != codes.NotFound {
 		t.Errorf("force-retiring unknown store 9 = %v, want NotFound", err)
 	}
-	resp, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 2})
+	// Just bootstrapped, store 2 is Up to PD: confirmed as live (see
+	// TestForceRetiringALiveStoreNeedsConfirming for the refusal).
+	resp, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 2, Live: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,5 +442,30 @@ func TestAHeartbeatCarriesTheAddTimeout(t *testing.T) {
 	}
 	if got := time.Duration(resp.GetAddTimeoutMs()) * time.Millisecond; got != 45*time.Minute {
 		t.Errorf("add timeout in the response = %v, want 45m", got)
+	}
+}
+
+// A store PD sees as Up or Disconnected is alive, as far as PD knows: a
+// force-retire of one is refused unless the operator confirms it (live).
+func TestForceRetiringALiveStoreNeedsConfirming(t *testing.T) {
+	n := singlePD(t)
+	srv := NewServer(n)
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if err := heartbeatAs(ctx, srv, 4, 104); err != nil {
+		t.Fatal(err)
+	}
+	_, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 4})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("force-retiring live store 4 = %v, want FailedPrecondition", err)
+	}
+	if got := n.State().Directory().Stores[4].Explicit; got == StoreTombstone {
+		t.Fatal("a refused force-retire retired the store")
+	}
+	if _, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 4, Live: true}); err != nil {
+		t.Fatalf("a confirmed force-retire of a live store: %v", err)
+	}
+	if got := n.State().Directory().Stores[4].Explicit; got != StoreTombstone {
+		t.Fatalf("store 4 is %v after a confirmed force-retire, want tombstone", got)
 	}
 }

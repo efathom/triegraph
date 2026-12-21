@@ -1334,8 +1334,11 @@ func (*RequestOperatorResponse) Descriptor() ([]byte, []int) {
 }
 
 type ForceRetireStoreRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	StoreId uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	// live confirms the retirement of a store PD sees as Up or Disconnected:
+	// alive, as far as PD knows. Without it such a request is refused.
+	Live          bool `protobuf:"varint,2,opt,name=live,proto3" json:"live,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1375,6 +1378,13 @@ func (x *ForceRetireStoreRequest) GetStoreId() uint64 {
 		return x.StoreId
 	}
 	return 0
+}
+
+func (x *ForceRetireStoreRequest) GetLive() bool {
+	if x != nil {
+		return x.Live
+	}
+	return false
 }
 
 type ForceRetireStoreResponse struct {
@@ -2193,9 +2203,10 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x16RequestOperatorRequest\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\"\x19\n" +
-	"\x17RequestOperatorResponse\"4\n" +
+	"\x17RequestOperatorResponse\"H\n" +
 	"\x17ForceRetireStoreRequest\x12\x19\n" +
-	"\bstore_id\x18\x01 \x01(\x04R\astoreId\"C\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x12\n" +
+	"\x04live\x18\x02 \x01(\bR\x04live\"C\n" +
 	"\x18ForceRetireStoreResponse\x12'\n" +
 	"\x0fheld_partitions\x18\x01 \x03(\rR\x0eheldPartitions\"\x86\x01\n" +
 	"\x10BootstrapRequest\x120\n" +
