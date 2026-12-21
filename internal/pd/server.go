@@ -459,6 +459,39 @@ func (s *Server) RequestOperator(ctx context.Context, req *rpc.RequestOperatorRe
 	return &rpc.RequestOperatorResponse{}, nil
 }
 
+// ForceRetireStore retires a store at once, whatever it still holds. See
+// the RPC in pd.proto: DANGEROUS, the operator's override of RetireDue's
+// rule that a store holding replicas is never retired. The replicas it
+// held are named in the response and the log.
+func (s *Server) ForceRetireStore(ctx context.Context, req *rpc.ForceRetireStoreRequest) (*rpc.ForceRetireStoreResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	if err := s.n.readBarrier(ctx); err != nil {
+		return nil, toStatus(err)
+	}
+	id := req.GetStoreId()
+	d := s.n.State().Directory()
+	if _, ok := d.Stores[id]; !ok || id == 0 {
+		return nil, status.Errorf(codes.NotFound, "pd: no store %d", id)
+	}
+	held := s.n.sched.HeldPartitions(d, id)
+	b, err := EncodeRemoveStore(id)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if err := s.n.Propose(ctx, b); err != nil {
+		return nil, toStatus(err)
+	}
+	if len(held) > 0 {
+		log.Printf("pd: WARNING: store %d force-retired by an operator while still a replica of partitions %v; "+
+			"those replicas are lost to their partitions, and its id is never reused", id, held)
+	} else {
+		log.Printf("pd: store %d force-retired by an operator; its id is never reused", id)
+	}
+	return &rpc.ForceRetireStoreResponse{HeldPartitions: held}, nil
+}
+
 func (s *Server) GetDirectory(ctx context.Context, _ *rpc.GetDirectoryRequest) (*rpc.GetDirectoryResponse, error) {
 	if err := s.requireLeader(); err != nil {
 		return nil, err

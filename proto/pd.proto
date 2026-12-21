@@ -203,6 +203,15 @@ service Pd {
   // partition rule. Leader-only, like every other write.
   rpc RequestOperator(RequestOperatorRequest) returns (RequestOperatorResponse);
 
+  // ForceRetireStore retires a store id at once, for good, whatever it
+  // still holds: DANGEROUS. PD on its own never retires a store that is
+  // still a voter or a learner of any partition (its copies may be the only
+  // ones); this is the operator's override, for a store known never to
+  // come back. A retired id is refused for ever, so the replicas it held
+  // are lost to their partitions, and a partition left short of a quorum
+  // by it stays so. Leader-only, and logged.
+  rpc ForceRetireStore(ForceRetireStoreRequest) returns (ForceRetireStoreResponse);
+
   // RegisterName returns the cluster-wide id of a catalog name, allocating
   // one on first use. Leader-only. Catalog ids used to be allocated per
   // partition, so partitions -- and replicas of one partition -- disagreed
@@ -243,6 +252,16 @@ message RequestOperatorRequest {
 }
 
 message RequestOperatorResponse {}
+
+message ForceRetireStoreRequest {
+  uint64 store_id = 1;
+}
+
+message ForceRetireStoreResponse {
+  // The partitions the store was still a voter or a learner of when it was
+  // retired: what the retirement cost.
+  repeated uint32 held_partitions = 1;
+}
 
 message BootstrapRequest {
   repeated StorePb stores = 1;

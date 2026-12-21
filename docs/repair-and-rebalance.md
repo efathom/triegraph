@@ -75,9 +75,31 @@ A store's id is used once:
   node logs the refusal and stops.
 - A node refuses to start when only one of its two directories holds its
   identity, or when they hold different ones: one of them was re-created.
-- A store down for a further `store_retire_after` (30 minutes) is retired:
-  about an hour after its last heartbeat with the defaults. A retired id
-  is refused for good and never handed out again.
+- A store down for a further `store_retire_after` (30 minutes) is retired,
+  about an hour after its last heartbeat with the defaults, **but only once
+  it holds nothing**: no voter or learner of any partition, and no add
+  under way to it. A retired id is refused for good and never handed out
+  again.
+
+**Maintenance windows.** A store that is down but still holds replicas is
+never retired, however long it is away. It stays Down: PD places nothing
+on it, and repair moves its voters (and removes its learners) onto other
+stores as room allows. Only when everything has been moved off it is it
+retired. So if two stores of three are down for longer than the timers
+(a maintenance window that overran), neither is retired: their replicas
+may be the only copies, and when the stores come back they rejoin and
+serve. A store PD cannot repair away from (no free store to add to) stays
+Down until it returns, and holds rebalancing off meanwhile.
+
+**Force-retiring a store (dangerous).** For a store that will never come
+back, an operator can retire it at once, whatever it holds:
+
+    triegraphd --pd=1=pd1:2379,2=pd2:2379,3=pd3:2379 --force-retire-store=4
+
+(or the `ForceRetireStore` RPC). It is logged at PD with the partitions the
+store still held. Those replicas are lost to their partitions for good; a
+partition that needed them for a quorum stays without one. Use it only
+when the store's disks are gone, and never as a way to speed repair up.
 
 So a node whose disk was wiped cannot come back under its old id. It
 would rejoin with an empty raft log, losing its votes, which is unsafe.
@@ -147,6 +169,7 @@ through PD, and rebalancing moves replicas onto it until it is within
 move it carries on after a leader change:
 
     pd: store 4 has been down for longer than 30m0s; retired, and its id is never reused
+    pd: store 4 has been down for longer than 1h0m0s, but is still a replica of partitions [3 7]; not retired until they are repaired off it
     pd: partition 7: adding store 5 has not finished in 20m0s; abandoned
     pd: partition 7: carrying on the move of its replica on store 2 to store 5
 

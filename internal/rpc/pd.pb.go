@@ -100,7 +100,7 @@ func (x Operator_Kind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Operator_Kind.Descriptor instead.
 func (Operator_Kind) EnumDescriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{21, 0}
+	return file_proto_pd_proto_rawDescGZIP(), []int{23, 0}
 }
 
 // PdCommand is one mutation of PD's state machine.
@@ -1321,6 +1321,96 @@ func (*RequestOperatorResponse) Descriptor() ([]byte, []int) {
 	return file_proto_pd_proto_rawDescGZIP(), []int{14}
 }
 
+type ForceRetireStoreRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ForceRetireStoreRequest) Reset() {
+	*x = ForceRetireStoreRequest{}
+	mi := &file_proto_pd_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForceRetireStoreRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForceRetireStoreRequest) ProtoMessage() {}
+
+func (x *ForceRetireStoreRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_pd_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForceRetireStoreRequest.ProtoReflect.Descriptor instead.
+func (*ForceRetireStoreRequest) Descriptor() ([]byte, []int) {
+	return file_proto_pd_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ForceRetireStoreRequest) GetStoreId() uint64 {
+	if x != nil {
+		return x.StoreId
+	}
+	return 0
+}
+
+type ForceRetireStoreResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The partitions the store was still a voter or a learner of when it was
+	// retired: what the retirement cost.
+	HeldPartitions []uint32 `protobuf:"varint,1,rep,packed,name=held_partitions,json=heldPartitions,proto3" json:"held_partitions,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ForceRetireStoreResponse) Reset() {
+	*x = ForceRetireStoreResponse{}
+	mi := &file_proto_pd_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForceRetireStoreResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForceRetireStoreResponse) ProtoMessage() {}
+
+func (x *ForceRetireStoreResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_pd_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForceRetireStoreResponse.ProtoReflect.Descriptor instead.
+func (*ForceRetireStoreResponse) Descriptor() ([]byte, []int) {
+	return file_proto_pd_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ForceRetireStoreResponse) GetHeldPartitions() []uint32 {
+	if x != nil {
+		return x.HeldPartitions
+	}
+	return nil
+}
+
 type BootstrapRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Stores        []*StorePb             `protobuf:"bytes,1,rep,name=stores,proto3" json:"stores,omitempty"`
@@ -1331,7 +1421,7 @@ type BootstrapRequest struct {
 
 func (x *BootstrapRequest) Reset() {
 	*x = BootstrapRequest{}
-	mi := &file_proto_pd_proto_msgTypes[15]
+	mi := &file_proto_pd_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1343,7 +1433,7 @@ func (x *BootstrapRequest) String() string {
 func (*BootstrapRequest) ProtoMessage() {}
 
 func (x *BootstrapRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[15]
+	mi := &file_proto_pd_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1356,7 +1446,7 @@ func (x *BootstrapRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapRequest.ProtoReflect.Descriptor instead.
 func (*BootstrapRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{15}
+	return file_proto_pd_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *BootstrapRequest) GetStores() []*StorePb {
@@ -1385,7 +1475,7 @@ type BootstrapResponse struct {
 
 func (x *BootstrapResponse) Reset() {
 	*x = BootstrapResponse{}
-	mi := &file_proto_pd_proto_msgTypes[16]
+	mi := &file_proto_pd_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1397,7 +1487,7 @@ func (x *BootstrapResponse) String() string {
 func (*BootstrapResponse) ProtoMessage() {}
 
 func (x *BootstrapResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[16]
+	mi := &file_proto_pd_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1410,7 +1500,7 @@ func (x *BootstrapResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapResponse.ProtoReflect.Descriptor instead.
 func (*BootstrapResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{16}
+	return file_proto_pd_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *BootstrapResponse) GetStores() []*StorePb {
@@ -1450,7 +1540,7 @@ type TsoRequest struct {
 
 func (x *TsoRequest) Reset() {
 	*x = TsoRequest{}
-	mi := &file_proto_pd_proto_msgTypes[17]
+	mi := &file_proto_pd_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1462,7 +1552,7 @@ func (x *TsoRequest) String() string {
 func (*TsoRequest) ProtoMessage() {}
 
 func (x *TsoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[17]
+	mi := &file_proto_pd_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1475,7 +1565,7 @@ func (x *TsoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TsoRequest.ProtoReflect.Descriptor instead.
 func (*TsoRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{17}
+	return file_proto_pd_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *TsoRequest) GetCount() uint32 {
@@ -1496,7 +1586,7 @@ type TsoResponse struct {
 
 func (x *TsoResponse) Reset() {
 	*x = TsoResponse{}
-	mi := &file_proto_pd_proto_msgTypes[18]
+	mi := &file_proto_pd_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1508,7 +1598,7 @@ func (x *TsoResponse) String() string {
 func (*TsoResponse) ProtoMessage() {}
 
 func (x *TsoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[18]
+	mi := &file_proto_pd_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1521,7 +1611,7 @@ func (x *TsoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TsoResponse.ProtoReflect.Descriptor instead.
 func (*TsoResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{18}
+	return file_proto_pd_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *TsoResponse) GetFirst() uint64 {
@@ -1559,7 +1649,7 @@ type StoreHeartbeatRequest struct {
 
 func (x *StoreHeartbeatRequest) Reset() {
 	*x = StoreHeartbeatRequest{}
-	mi := &file_proto_pd_proto_msgTypes[19]
+	mi := &file_proto_pd_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1571,7 +1661,7 @@ func (x *StoreHeartbeatRequest) String() string {
 func (*StoreHeartbeatRequest) ProtoMessage() {}
 
 func (x *StoreHeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[19]
+	mi := &file_proto_pd_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1584,7 +1674,7 @@ func (x *StoreHeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreHeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*StoreHeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{19}
+	return file_proto_pd_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *StoreHeartbeatRequest) GetStore() *StorePb {
@@ -1624,7 +1714,7 @@ type StoreHeartbeatResponse struct {
 
 func (x *StoreHeartbeatResponse) Reset() {
 	*x = StoreHeartbeatResponse{}
-	mi := &file_proto_pd_proto_msgTypes[20]
+	mi := &file_proto_pd_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1636,7 +1726,7 @@ func (x *StoreHeartbeatResponse) String() string {
 func (*StoreHeartbeatResponse) ProtoMessage() {}
 
 func (x *StoreHeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[20]
+	mi := &file_proto_pd_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1649,7 +1739,7 @@ func (x *StoreHeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoreHeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*StoreHeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{20}
+	return file_proto_pd_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *StoreHeartbeatResponse) GetOperators() []*Operator {
@@ -1693,7 +1783,7 @@ type Operator struct {
 
 func (x *Operator) Reset() {
 	*x = Operator{}
-	mi := &file_proto_pd_proto_msgTypes[21]
+	mi := &file_proto_pd_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1705,7 +1795,7 @@ func (x *Operator) String() string {
 func (*Operator) ProtoMessage() {}
 
 func (x *Operator) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[21]
+	mi := &file_proto_pd_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1718,7 +1808,7 @@ func (x *Operator) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Operator.ProtoReflect.Descriptor instead.
 func (*Operator) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{21}
+	return file_proto_pd_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Operator) GetKind() Operator_Kind {
@@ -1815,7 +1905,7 @@ type PdSnapshot struct {
 
 func (x *PdSnapshot) Reset() {
 	*x = PdSnapshot{}
-	mi := &file_proto_pd_proto_msgTypes[22]
+	mi := &file_proto_pd_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1827,7 +1917,7 @@ func (x *PdSnapshot) String() string {
 func (*PdSnapshot) ProtoMessage() {}
 
 func (x *PdSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[22]
+	mi := &file_proto_pd_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1840,7 +1930,7 @@ func (x *PdSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PdSnapshot.ProtoReflect.Descriptor instead.
 func (*PdSnapshot) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{22}
+	return file_proto_pd_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *PdSnapshot) GetDirectory() *GetDirectoryResponse {
@@ -1900,7 +1990,7 @@ type GetDirectoryRequest struct {
 
 func (x *GetDirectoryRequest) Reset() {
 	*x = GetDirectoryRequest{}
-	mi := &file_proto_pd_proto_msgTypes[23]
+	mi := &file_proto_pd_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1912,7 +2002,7 @@ func (x *GetDirectoryRequest) String() string {
 func (*GetDirectoryRequest) ProtoMessage() {}
 
 func (x *GetDirectoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[23]
+	mi := &file_proto_pd_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1925,7 +2015,7 @@ func (x *GetDirectoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDirectoryRequest.ProtoReflect.Descriptor instead.
 func (*GetDirectoryRequest) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{23}
+	return file_proto_pd_proto_rawDescGZIP(), []int{25}
 }
 
 type GetDirectoryResponse struct {
@@ -1938,7 +2028,7 @@ type GetDirectoryResponse struct {
 
 func (x *GetDirectoryResponse) Reset() {
 	*x = GetDirectoryResponse{}
-	mi := &file_proto_pd_proto_msgTypes[24]
+	mi := &file_proto_pd_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1950,7 +2040,7 @@ func (x *GetDirectoryResponse) String() string {
 func (*GetDirectoryResponse) ProtoMessage() {}
 
 func (x *GetDirectoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_pd_proto_msgTypes[24]
+	mi := &file_proto_pd_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1963,7 +2053,7 @@ func (x *GetDirectoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDirectoryResponse.ProtoReflect.Descriptor instead.
 func (*GetDirectoryResponse) Descriptor() ([]byte, []int) {
-	return file_proto_pd_proto_rawDescGZIP(), []int{24}
+	return file_proto_pd_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *GetDirectoryResponse) GetStores() []*StorePb {
@@ -2079,7 +2169,11 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x16RequestOperatorRequest\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\"\x19\n" +
-	"\x17RequestOperatorResponse\"\x86\x01\n" +
+	"\x17RequestOperatorResponse\"4\n" +
+	"\x17ForceRetireStoreRequest\x12\x19\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\"C\n" +
+	"\x18ForceRetireStoreResponse\x12'\n" +
+	"\x0fheld_partitions\x18\x01 \x03(\rR\x0eheldPartitions\"\x86\x01\n" +
 	"\x10BootstrapRequest\x120\n" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +
 	"\n" +
@@ -2146,13 +2240,14 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\x06stores\x18\x01 \x03(\v2\x18.triegraph.pd.v1.StorePbR\x06stores\x12@\n" +
 	"\n" +
 	"partitions\x18\x02 \x03(\v2 .triegraph.pd.v1.PartitionMetaPbR\n" +
-	"partitions2\xee\x04\n" +
+	"partitions2\xd7\x05\n" +
 	"\x02Pd\x12R\n" +
 	"\tBootstrap\x12!.triegraph.pd.v1.BootstrapRequest\x1a\".triegraph.pd.v1.BootstrapResponse\x12@\n" +
 	"\x03Tso\x12\x1b.triegraph.pd.v1.TsoRequest\x1a\x1c.triegraph.pd.v1.TsoResponse\x12a\n" +
 	"\x0eStoreHeartbeat\x12&.triegraph.pd.v1.StoreHeartbeatRequest\x1a'.triegraph.pd.v1.StoreHeartbeatResponse\x12[\n" +
 	"\fGetDirectory\x12$.triegraph.pd.v1.GetDirectoryRequest\x1a%.triegraph.pd.v1.GetDirectoryResponse\x12d\n" +
-	"\x0fRequestOperator\x12'.triegraph.pd.v1.RequestOperatorRequest\x1a(.triegraph.pd.v1.RequestOperatorResponse\x12[\n" +
+	"\x0fRequestOperator\x12'.triegraph.pd.v1.RequestOperatorRequest\x1a(.triegraph.pd.v1.RequestOperatorResponse\x12g\n" +
+	"\x10ForceRetireStore\x12(.triegraph.pd.v1.ForceRetireStoreRequest\x1a).triegraph.pd.v1.ForceRetireStoreResponse\x12[\n" +
 	"\fRegisterName\x12$.triegraph.pd.v1.RegisterNameRequest\x1a%.triegraph.pd.v1.RegisterNameResponse\x12O\n" +
 	"\bGetNames\x12 .triegraph.pd.v1.GetNamesRequest\x1a!.triegraph.pd.v1.GetNamesResponseB\x1cZ\x1atriegraph/internal/rpc;rpcb\x06proto3"
 
@@ -2169,38 +2264,40 @@ func file_proto_pd_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_pd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 29)
+var file_proto_pd_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_proto_pd_proto_goTypes = []any{
-	(Operator_Kind)(0),              // 0: triegraph.pd.v1.Operator.Kind
-	(*PdCommand)(nil),               // 1: triegraph.pd.v1.PdCommand
-	(*Move)(nil),                    // 2: triegraph.pd.v1.Move
-	(*RetireStore)(nil),             // 3: triegraph.pd.v1.RetireStore
-	(*RegisterName)(nil),            // 4: triegraph.pd.v1.RegisterName
-	(*Name)(nil),                    // 5: triegraph.pd.v1.Name
-	(*ApplySplit)(nil),              // 6: triegraph.pd.v1.ApplySplit
-	(*ApplyMerge)(nil),              // 7: triegraph.pd.v1.ApplyMerge
-	(*StorePb)(nil),                 // 8: triegraph.pd.v1.StorePb
-	(*PartitionMetaPb)(nil),         // 9: triegraph.pd.v1.PartitionMetaPb
-	(*RegisterNameRequest)(nil),     // 10: triegraph.pd.v1.RegisterNameRequest
-	(*RegisterNameResponse)(nil),    // 11: triegraph.pd.v1.RegisterNameResponse
-	(*GetNamesRequest)(nil),         // 12: triegraph.pd.v1.GetNamesRequest
-	(*GetNamesResponse)(nil),        // 13: triegraph.pd.v1.GetNamesResponse
-	(*RequestOperatorRequest)(nil),  // 14: triegraph.pd.v1.RequestOperatorRequest
-	(*RequestOperatorResponse)(nil), // 15: triegraph.pd.v1.RequestOperatorResponse
-	(*BootstrapRequest)(nil),        // 16: triegraph.pd.v1.BootstrapRequest
-	(*BootstrapResponse)(nil),       // 17: triegraph.pd.v1.BootstrapResponse
-	(*TsoRequest)(nil),              // 18: triegraph.pd.v1.TsoRequest
-	(*TsoResponse)(nil),             // 19: triegraph.pd.v1.TsoResponse
-	(*StoreHeartbeatRequest)(nil),   // 20: triegraph.pd.v1.StoreHeartbeatRequest
-	(*StoreHeartbeatResponse)(nil),  // 21: triegraph.pd.v1.StoreHeartbeatResponse
-	(*Operator)(nil),                // 22: triegraph.pd.v1.Operator
-	(*PdSnapshot)(nil),              // 23: triegraph.pd.v1.PdSnapshot
-	(*GetDirectoryRequest)(nil),     // 24: triegraph.pd.v1.GetDirectoryRequest
-	(*GetDirectoryResponse)(nil),    // 25: triegraph.pd.v1.GetDirectoryResponse
-	nil,                             // 26: triegraph.pd.v1.StorePb.LabelsEntry
-	nil,                             // 27: triegraph.pd.v1.StorePb.PartitionBytesEntry
-	nil,                             // 28: triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
-	nil,                             // 29: triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
+	(Operator_Kind)(0),               // 0: triegraph.pd.v1.Operator.Kind
+	(*PdCommand)(nil),                // 1: triegraph.pd.v1.PdCommand
+	(*Move)(nil),                     // 2: triegraph.pd.v1.Move
+	(*RetireStore)(nil),              // 3: triegraph.pd.v1.RetireStore
+	(*RegisterName)(nil),             // 4: triegraph.pd.v1.RegisterName
+	(*Name)(nil),                     // 5: triegraph.pd.v1.Name
+	(*ApplySplit)(nil),               // 6: triegraph.pd.v1.ApplySplit
+	(*ApplyMerge)(nil),               // 7: triegraph.pd.v1.ApplyMerge
+	(*StorePb)(nil),                  // 8: triegraph.pd.v1.StorePb
+	(*PartitionMetaPb)(nil),          // 9: triegraph.pd.v1.PartitionMetaPb
+	(*RegisterNameRequest)(nil),      // 10: triegraph.pd.v1.RegisterNameRequest
+	(*RegisterNameResponse)(nil),     // 11: triegraph.pd.v1.RegisterNameResponse
+	(*GetNamesRequest)(nil),          // 12: triegraph.pd.v1.GetNamesRequest
+	(*GetNamesResponse)(nil),         // 13: triegraph.pd.v1.GetNamesResponse
+	(*RequestOperatorRequest)(nil),   // 14: triegraph.pd.v1.RequestOperatorRequest
+	(*RequestOperatorResponse)(nil),  // 15: triegraph.pd.v1.RequestOperatorResponse
+	(*ForceRetireStoreRequest)(nil),  // 16: triegraph.pd.v1.ForceRetireStoreRequest
+	(*ForceRetireStoreResponse)(nil), // 17: triegraph.pd.v1.ForceRetireStoreResponse
+	(*BootstrapRequest)(nil),         // 18: triegraph.pd.v1.BootstrapRequest
+	(*BootstrapResponse)(nil),        // 19: triegraph.pd.v1.BootstrapResponse
+	(*TsoRequest)(nil),               // 20: triegraph.pd.v1.TsoRequest
+	(*TsoResponse)(nil),              // 21: triegraph.pd.v1.TsoResponse
+	(*StoreHeartbeatRequest)(nil),    // 22: triegraph.pd.v1.StoreHeartbeatRequest
+	(*StoreHeartbeatResponse)(nil),   // 23: triegraph.pd.v1.StoreHeartbeatResponse
+	(*Operator)(nil),                 // 24: triegraph.pd.v1.Operator
+	(*PdSnapshot)(nil),               // 25: triegraph.pd.v1.PdSnapshot
+	(*GetDirectoryRequest)(nil),      // 26: triegraph.pd.v1.GetDirectoryRequest
+	(*GetDirectoryResponse)(nil),     // 27: triegraph.pd.v1.GetDirectoryResponse
+	nil,                              // 28: triegraph.pd.v1.StorePb.LabelsEntry
+	nil,                              // 29: triegraph.pd.v1.StorePb.PartitionBytesEntry
+	nil,                              // 30: triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
+	nil,                              // 31: triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
 }
 var file_proto_pd_proto_depIdxs = []int32{
 	8,  // 0: triegraph.pd.v1.PdCommand.put_store:type_name -> triegraph.pd.v1.StorePb
@@ -2211,9 +2308,9 @@ var file_proto_pd_proto_depIdxs = []int32{
 	3,  // 5: triegraph.pd.v1.PdCommand.retire_store:type_name -> triegraph.pd.v1.RetireStore
 	2,  // 6: triegraph.pd.v1.PdCommand.put_move:type_name -> triegraph.pd.v1.Move
 	2,  // 7: triegraph.pd.v1.PdCommand.clear_move:type_name -> triegraph.pd.v1.Move
-	26, // 8: triegraph.pd.v1.StorePb.labels:type_name -> triegraph.pd.v1.StorePb.LabelsEntry
-	27, // 9: triegraph.pd.v1.StorePb.partition_bytes:type_name -> triegraph.pd.v1.StorePb.PartitionBytesEntry
-	28, // 10: triegraph.pd.v1.PartitionMetaPb.learner_match:type_name -> triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
+	28, // 8: triegraph.pd.v1.StorePb.labels:type_name -> triegraph.pd.v1.StorePb.LabelsEntry
+	29, // 9: triegraph.pd.v1.StorePb.partition_bytes:type_name -> triegraph.pd.v1.StorePb.PartitionBytesEntry
+	30, // 10: triegraph.pd.v1.PartitionMetaPb.learner_match:type_name -> triegraph.pd.v1.PartitionMetaPb.LearnerMatchEntry
 	5,  // 11: triegraph.pd.v1.GetNamesResponse.names:type_name -> triegraph.pd.v1.Name
 	0,  // 12: triegraph.pd.v1.RequestOperatorRequest.kind:type_name -> triegraph.pd.v1.Operator.Kind
 	8,  // 13: triegraph.pd.v1.BootstrapRequest.stores:type_name -> triegraph.pd.v1.StorePb
@@ -2222,30 +2319,32 @@ var file_proto_pd_proto_depIdxs = []int32{
 	9,  // 16: triegraph.pd.v1.BootstrapResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
 	8,  // 17: triegraph.pd.v1.StoreHeartbeatRequest.store:type_name -> triegraph.pd.v1.StorePb
 	9,  // 18: triegraph.pd.v1.StoreHeartbeatRequest.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	29, // 19: triegraph.pd.v1.StoreHeartbeatRequest.partition_bytes:type_name -> triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
-	22, // 20: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
+	31, // 19: triegraph.pd.v1.StoreHeartbeatRequest.partition_bytes:type_name -> triegraph.pd.v1.StoreHeartbeatRequest.PartitionBytesEntry
+	24, // 20: triegraph.pd.v1.StoreHeartbeatResponse.operators:type_name -> triegraph.pd.v1.Operator
 	0,  // 21: triegraph.pd.v1.Operator.kind:type_name -> triegraph.pd.v1.Operator.Kind
-	25, // 22: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
+	27, // 22: triegraph.pd.v1.PdSnapshot.directory:type_name -> triegraph.pd.v1.GetDirectoryResponse
 	5,  // 23: triegraph.pd.v1.PdSnapshot.names:type_name -> triegraph.pd.v1.Name
 	2,  // 24: triegraph.pd.v1.PdSnapshot.moves:type_name -> triegraph.pd.v1.Move
 	8,  // 25: triegraph.pd.v1.GetDirectoryResponse.stores:type_name -> triegraph.pd.v1.StorePb
 	9,  // 26: triegraph.pd.v1.GetDirectoryResponse.partitions:type_name -> triegraph.pd.v1.PartitionMetaPb
-	16, // 27: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
-	18, // 28: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
-	20, // 29: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
-	24, // 30: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
+	18, // 27: triegraph.pd.v1.Pd.Bootstrap:input_type -> triegraph.pd.v1.BootstrapRequest
+	20, // 28: triegraph.pd.v1.Pd.Tso:input_type -> triegraph.pd.v1.TsoRequest
+	22, // 29: triegraph.pd.v1.Pd.StoreHeartbeat:input_type -> triegraph.pd.v1.StoreHeartbeatRequest
+	26, // 30: triegraph.pd.v1.Pd.GetDirectory:input_type -> triegraph.pd.v1.GetDirectoryRequest
 	14, // 31: triegraph.pd.v1.Pd.RequestOperator:input_type -> triegraph.pd.v1.RequestOperatorRequest
-	10, // 32: triegraph.pd.v1.Pd.RegisterName:input_type -> triegraph.pd.v1.RegisterNameRequest
-	12, // 33: triegraph.pd.v1.Pd.GetNames:input_type -> triegraph.pd.v1.GetNamesRequest
-	17, // 34: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
-	19, // 35: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
-	21, // 36: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
-	25, // 37: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
-	15, // 38: triegraph.pd.v1.Pd.RequestOperator:output_type -> triegraph.pd.v1.RequestOperatorResponse
-	11, // 39: triegraph.pd.v1.Pd.RegisterName:output_type -> triegraph.pd.v1.RegisterNameResponse
-	13, // 40: triegraph.pd.v1.Pd.GetNames:output_type -> triegraph.pd.v1.GetNamesResponse
-	34, // [34:41] is the sub-list for method output_type
-	27, // [27:34] is the sub-list for method input_type
+	16, // 32: triegraph.pd.v1.Pd.ForceRetireStore:input_type -> triegraph.pd.v1.ForceRetireStoreRequest
+	10, // 33: triegraph.pd.v1.Pd.RegisterName:input_type -> triegraph.pd.v1.RegisterNameRequest
+	12, // 34: triegraph.pd.v1.Pd.GetNames:input_type -> triegraph.pd.v1.GetNamesRequest
+	19, // 35: triegraph.pd.v1.Pd.Bootstrap:output_type -> triegraph.pd.v1.BootstrapResponse
+	21, // 36: triegraph.pd.v1.Pd.Tso:output_type -> triegraph.pd.v1.TsoResponse
+	23, // 37: triegraph.pd.v1.Pd.StoreHeartbeat:output_type -> triegraph.pd.v1.StoreHeartbeatResponse
+	27, // 38: triegraph.pd.v1.Pd.GetDirectory:output_type -> triegraph.pd.v1.GetDirectoryResponse
+	15, // 39: triegraph.pd.v1.Pd.RequestOperator:output_type -> triegraph.pd.v1.RequestOperatorResponse
+	17, // 40: triegraph.pd.v1.Pd.ForceRetireStore:output_type -> triegraph.pd.v1.ForceRetireStoreResponse
+	11, // 41: triegraph.pd.v1.Pd.RegisterName:output_type -> triegraph.pd.v1.RegisterNameResponse
+	13, // 42: triegraph.pd.v1.Pd.GetNames:output_type -> triegraph.pd.v1.GetNamesResponse
+	35, // [35:43] is the sub-list for method output_type
+	27, // [27:35] is the sub-list for method input_type
 	27, // [27:27] is the sub-list for extension type_name
 	27, // [27:27] is the sub-list for extension extendee
 	0,  // [0:27] is the sub-list for field type_name
@@ -2275,7 +2374,7 @@ func file_proto_pd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_pd_proto_rawDesc), len(file_proto_pd_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   29,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

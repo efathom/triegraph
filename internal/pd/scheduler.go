@@ -138,6 +138,10 @@ type Scheduler struct {
 	// when it first ran in it. See RetireDue.
 	retireTerm  uint64
 	retireSince time.Time
+	// retireHeld is, per store due for retirement but still holding
+	// replicas, the partitions it held when that was last logged, so it is
+	// logged when they change rather than with every heartbeat.
+	retireHeld map[uint64][]uint32
 	// pending is the add sequence each partition is running: one at a
 	// time, and the next step is always derived from the directory (see
 	// addStepLocked). Leader-only memory, so it is cleared on a term
@@ -260,6 +264,7 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		pending: map[uint32]addIntent{}, avoid: map[uint32]map[uint64]avoidance{},
 		progress: map[uint32]logProgress{}, quorumHeld: map[uint32]uint64{},
 		movedOff: map[uint32]movedOff{}, ended: map[uint32]Move{},
+		retireHeld: map[uint64][]uint32{},
 	}
 }
 
@@ -725,7 +730,11 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 				// No store to add to. A stopped replica is made room for
 				// on its own store: removed, and then added back there
 				// by the sequence above, at the conf_ver its removal made.
-				if op := s.removeStoppedLocked(d, p, now, budget); op != nil {
+				op := s.removeStoppedLocked(d, p, now, budget)
+				if op == nil {
+					op = s.removeDeadLearnerLocked(d, p, now, budget)
+				}
+				if op != nil {
 					budget[op.GetTarget()]++
 					ops = append(ops, op)
 				}
@@ -749,9 +758,41 @@ func (s *Scheduler) planReplicaCountLocked(d *Directory, now time.Time, budget m
 				Kind: rpc.Operator_REMOVE_REPLICA, PartitionId: pid,
 				Target: victim, ConfVer: p.ConfVer,
 			})
+		default:
+			if op := s.removeDeadLearnerLocked(d, p, now, budget); op != nil {
+				budget[op.GetTarget()]++
+				ops = append(ops, op)
+			}
 		}
 	}
 	return ops
+}
+
+// removeDeadLearnerLocked is the REMOVE_LEARNER of a learner of p whose
+// store is down or retired, or nil. Repair moves a dead store's voters
+// off it; this does the same for its learners, which nothing else
+// removes, so the store, once it holds nothing, can be retired (see
+// RetireDue). A learner holds no vote, so removing one never costs a
+// quorum. Caller holds mu, and p has no add under way.
+func (s *Scheduler) removeDeadLearnerLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) *rpc.Operator {
+	for _, l := range p.Learners {
+		st, ok := d.Stores[l]
+		if !ok {
+			continue
+		}
+		if state := st.StateAt(now, s.cfg.Timeouts); state != StoreDown && state != StoreTombstone {
+			continue
+		}
+		if budget[l] >= s.cfg.MaxOpsPerStore {
+			return nil
+		}
+		log.Printf("pd: partition %d: its learner on store %d, which is down, is removed", p.ID, l)
+		return &rpc.Operator{
+			Kind: rpc.Operator_REMOVE_LEARNER, PartitionId: p.ID,
+			Target: l, ConfVer: p.ConfVer,
+		}
+	}
+	return nil
 }
 
 // removeStoppedLocked is the first half of rebuilding a stopped replica
@@ -1205,11 +1246,21 @@ func sortedStores(d *Directory) []uint64 {
 }
 
 // RetireDue lists, in id order, the stores that have been StoreDown for
-// longer than StoreRetireAfter, for a leader in term: silent for the down
-// timeout (Timeouts.Down) and then StoreRetireAfter more. PD's leader
-// retires each through the RetireStore command (see Server.StoreHeartbeat),
-// which applies only if no heartbeat has landed since. A retired id is
-// refused for good, and nothing places a replica on it.
+// longer than StoreRetireAfter, for a leader in term, and that hold
+// nothing: silent for the down timeout (Timeouts.Down) and then
+// StoreRetireAfter more. PD's leader retires each through the RetireStore
+// command (see Server.StoreHeartbeat), which applies only if no heartbeat
+// has landed since. A retired id is refused for good, and nothing places a
+// replica on it.
+//
+// A store still a voter or a learner of any partition in d, or the target
+// of an add under way here (whose placeholder it holds), is never listed,
+// however long it has been down: its copies may be the only ones left -- a
+// maintenance window that outlasts the timer takes down two stores of
+// three, say -- and retiring it would make losing them permanent. It stays
+// Down, which is never a target, until repair has moved everything off it
+// (see heldStoresLocked), and is retired then. An operator who knows it
+// will never come back retires it by hand (Server.ForceRetireStore).
 //
 // A store an operator is draining (Explicit Offline) is never Down, so
 // never retired from under the drain; one already retired is not listed
@@ -1222,11 +1273,13 @@ func sortedStores(d *Directory) []uint64 {
 // retirement cannot be undone.
 func (s *Scheduler) RetireDue(d *Directory, now time.Time, term uint64) []uint64 {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.retireTerm != term {
 		s.retireTerm, s.retireSince = term, now
+		clear(s.retireHeld)
 	}
 	since := s.retireSince
-	s.mu.Unlock()
+	held := s.heldStoresLocked(d)
 	var out []uint64
 	for _, id := range sortedStores(d) {
 		st := d.Stores[id]
@@ -1240,7 +1293,43 @@ func (s *Scheduler) RetireDue(d *Directory, now time.Time, term uint64) []uint64
 		if now.Sub(heard) < s.cfg.Timeouts.Down+s.cfg.StoreRetireAfter {
 			continue
 		}
+		if pids := held[id]; len(pids) > 0 {
+			if !slices.Equal(s.retireHeld[id], pids) {
+				s.retireHeld[id] = pids
+				log.Printf("pd: store %d has been down for longer than %v, but is still a replica of partitions %v; "+
+					"not retired until they are repaired off it", id, s.cfg.Timeouts.Down+s.cfg.StoreRetireAfter, pids)
+			}
+			continue
+		}
+		delete(s.retireHeld, id)
 		out = append(out, id)
 	}
 	return out
+}
+
+// heldStoresLocked is, per store, the partitions in d it is a voter or a
+// learner of, or is the target of an add under way for, in id order.
+// Caller holds mu.
+func (s *Scheduler) heldStoresLocked(d *Directory) map[uint64][]uint32 {
+	held := map[uint64][]uint32{}
+	for _, pid := range sortedPartitions(d) {
+		p := d.Partitions[pid]
+		for _, id := range slices.Concat(p.Voters, p.Learners) {
+			if !slices.Contains(held[id], pid) {
+				held[id] = append(held[id], pid)
+			}
+		}
+		if a, ok := s.pending[pid]; ok && !slices.Contains(held[a.target], pid) {
+			held[a.target] = append(held[a.target], pid)
+		}
+	}
+	return held
+}
+
+// HeldPartitions is the partitions in d that store is a voter or a learner
+// of, or the target of an add under way for, in id order.
+func (s *Scheduler) HeldPartitions(d *Directory, store uint64) []uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.heldStoresLocked(d)[store]
 }

@@ -367,6 +367,22 @@ func (c *Client) RequestOperator(ctx context.Context, kind rpc.Operator_Kind, pi
 	return err
 }
 
+// ForceRetireStore retires store id at once, whatever it holds, and
+// returns the partitions it was still a replica of. DANGEROUS: see
+// Server.ForceRetireStore.
+func (c *Client) ForceRetireStore(ctx context.Context, id uint64) ([]uint32, error) {
+	var held []uint32
+	_, err := c.callLeader(ctx, func(ctx context.Context, cl rpc.PdClient) error {
+		resp, err := cl.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: id})
+		if err != nil {
+			return err
+		}
+		held = resp.GetHeldPartitions()
+		return nil
+	})
+	return held, err
+}
+
 // callLeader runs fn against the PD that can answer.
 //
 // It tries the remembered leader, follows a redirect hint if one comes back,

@@ -358,3 +358,72 @@ func TestALeaderHeartbeatReportsLearnerProgress(t *testing.T) {
 	beat(1, 1, 4, 999, 1) // deposed, and does not know it yet
 	want(210, 160)
 }
+
+// A store down past the retirement timer that is still a voter, or a
+// learner, of a partition is not retired: its copies may be the only ones
+// (a maintenance window that outlasts the timer). It stays Down until
+// repair has moved them off it, and is retired then.
+func TestADownStoreStillHoldingReplicasIsNotRetired(t *testing.T) {
+	now := time.UnixMilli(net3Epoch)
+	d := NewDirectory()
+	for id := uint64(1); id <= 5; id++ {
+		d.Stores[id] = &Store{ID: id, LastHeartbeat: now.Add(-24 * time.Hour)}
+	}
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 2, 3}, Leader: 1, ConfVer: 4}
+	d.Partitions[2] = PartitionMeta{ID: 2, Voters: []uint64{1, 3, 5}, Learners: []uint64{4}, Leader: 1, ConfVer: 4}
+	s := NewScheduler(SchedulerConfig{})
+	s.RetireDue(d, now.Add(-24*time.Hour), 1) // led for a day
+	if got := s.RetireDue(d, now, 1); len(got) != 0 {
+		t.Fatalf("RetireDue = %v, want none: every down store still holds a replica", got)
+	}
+	// Repair moved store 2's voter and store 4's learner off them.
+	d.Partitions[1] = PartitionMeta{ID: 1, Voters: []uint64{1, 3, 5}, Leader: 1, ConfVer: 7}
+	d.Partitions[2] = PartitionMeta{ID: 2, Voters: []uint64{1, 3, 5}, Leader: 1, ConfVer: 5}
+	if got := s.RetireDue(d, now, 1); !slices.Equal(got, []uint64{2, 4}) {
+		t.Errorf("RetireDue = %v, want [2 4]: emptied by repair", got)
+	}
+}
+
+// Repair removes a learner whose store is down, as it removes a dead
+// voter: nothing else would, and the store could never be retired.
+func TestALearnerOnADownStoreIsRemoved(t *testing.T) {
+	now := time.UnixMilli(net3Epoch)
+	d := dirWith(t, now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {1, 2, 3}})
+	p := d.Partitions[1]
+	p.Learners = []uint64{4}
+	d.Partitions[1] = p
+	d.Stores[4].LastHeartbeat = now.Add(-DefaultTimeouts().Down - time.Minute)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true})
+	wantOp(t, s.Plan(d, now), rpc.Operator_REMOVE_LEARNER, 4, 1)
+}
+
+// An operator may retire a store that still holds replicas, by hand: it is
+// refused from then on, whatever it holds.
+func TestAStoreCanBeForceRetired(t *testing.T) {
+	n := singlePD(t)
+	srv := NewServer(n)
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	if _, err := srv.Bootstrap(ctx, &rpc.BootstrapRequest{
+		Stores:     []*rpc.StorePb{{Id: 1, Addr: "s1"}, {Id: 2, Addr: "s2"}},
+		Partitions: []*rpc.PartitionMetaPb{{Id: 1, Voters: []uint64{1, 2}, Leader: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 9}); status.Code(err) != codes.NotFound {
+		t.Errorf("force-retiring unknown store 9 = %v, want NotFound", err)
+	}
+	resp, err := srv.ForceRetireStore(ctx, &rpc.ForceRetireStoreRequest{StoreId: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(resp.GetHeldPartitions(), []uint32{1}) {
+		t.Errorf("held partitions = %v, want [1]: the retirement is reported as dangerous", resp.GetHeldPartitions())
+	}
+	if got := n.State().Directory().Stores[2].Explicit; got != StoreTombstone {
+		t.Fatalf("store 2 is %v after a force-retire, want tombstone", got)
+	}
+	if err := heartbeatAs(ctx, srv, 2, 0); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("a heartbeat from force-retired store 2 = %v, want PermissionDenied", err)
+	}
+}

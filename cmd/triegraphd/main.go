@@ -74,7 +74,14 @@ func run() int {
 	deltaRingBytes := flag.Int("delta-ring-bytes", 0,
 		"bytes each hosted partition's change ring may hold (0 = 64 MiB); "+
 			"memory use is this times the hosted partitions, worst case")
+	forceRetire := flag.Uint64("force-retire-store", 0,
+		"DANGEROUS: retire this store id at PD (named by --pd) for good, even while it still holds "+
+			"replicas, then exit. For a store that will never come back; see docs/repair-and-rebalance.md")
 	flag.Parse()
+
+	if *forceRetire != 0 {
+		return runForceRetire(*pdAddrs, *forceRetire)
+	}
 
 	shutdown := obs.InitTracer("triegraphd")
 	obs.MustRegister()
@@ -205,6 +212,35 @@ func run() int {
 		log.Printf("triegraphd: tracer shutdown: %v", err)
 	}
 	return exit
+}
+
+// runForceRetire asks PD to retire store id at once, whatever it holds,
+// and reports what that cost. See pd.Server.ForceRetireStore.
+func runForceRetire(pdList string, id uint64) int {
+	addrs, err := parsePDAddrs(pdList)
+	if err != nil {
+		log.Printf("triegraphd: --force-retire-store needs --pd: %v", err)
+		return 2
+	}
+	c, err := pd.NewClient(addrs, pd.ClientOptions{})
+	if err != nil {
+		log.Printf("triegraphd: PD client: %v", err)
+		return 2
+	}
+	defer func() { _ = c.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	held, err := c.ForceRetireStore(ctx, id)
+	if err != nil {
+		log.Printf("triegraphd: force-retire store %d: %v", id, err)
+		return 1
+	}
+	if len(held) > 0 {
+		log.Printf("triegraphd: store %d retired while still a replica of partitions %v; those replicas are lost", id, held)
+	} else {
+		log.Printf("triegraphd: store %d retired", id)
+	}
+	return 0
 }
 
 // clusterOptions is what runCluster needs. A struct rather than six
