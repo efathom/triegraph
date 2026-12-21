@@ -157,8 +157,8 @@ PD config (`--pd-config`):
 | Key | Default | What |
 |---|---|---|
 | `replicas` | 3 | Voters per partition |
-| `store_down_after` | 30m | No heartbeat this long: the store is down and its replicas are rebuilt elsewhere |
-| `store_retire_after` | 30m | Down this much longer: the store id is retired for good |
+| `store_down_after` | `"30m"` | A duration string. No heartbeat this long: the store is down and its replicas are rebuilt elsewhere |
+| `store_retire_after` | `"30m"` | A duration string. Down this much longer: the store id is retired for good |
 | `replica_imbalance` | 0.2 | How far from the mean score a store may be; 0 turns rebalancing off |
 | `max_moves_per_store` | 1 | Moves in flight touching one store |
 | `max_moves` | 2 | Moves in flight in the cluster |
@@ -168,7 +168,7 @@ Store config (`--cluster-config`):
 | Key | Default | What |
 |---|---|---|
 | `advertise_addr` | `addr` | The address other nodes dial this one at, from PD's directory |
-| `heartbeat_interval` | 5s | How often the store reports to PD; each add step waits for one |
+| `heartbeat_interval` | `5000000000` (5 s) | An integer number of nanoseconds, not a duration string. How often the store reports to PD; each add step waits for one |
 
 Fixed in code (`internal/pd/scheduler.go`):
 

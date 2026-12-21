@@ -415,6 +415,9 @@ type resolvedPeers interface {
 
 // resolve is an rpc.Resolver.
 func (r *pdResolver) resolve(ctx context.Context, id uint64) (string, bool) {
+	if a, ok := peerAddrOverride(id); ok {
+		return a, true
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dir == nil || time.Since(r.at) >= pdResolverTTL {

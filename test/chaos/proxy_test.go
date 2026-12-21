@@ -142,63 +142,61 @@ func TestIsolateSplitsBothWays(t *testing.T) {
 	}
 }
 
-// A node that joined later is reached through one exposed link, which
-// isolating the node cuts and healing restores.
-func TestAnExposedLinkIsCutByIsolation(t *testing.T) {
+// After a node joins, the proxy has a link each way between it and every
+// node, so isolating an original node cuts its round trips to the joined
+// node, both ways, and leaves the joined node's links to the others.
+func TestIsolationCoversAJoinedNodesPairs(t *testing.T) {
 	back := echoServer(t)
 	p := NewLinkProxy(t, map[uint64]string{1: back, 2: back}, []uint64{1, 2})
 	defer p.Close()
-	addr := p.Expose(t, 3, back)
+	for _, m := range []uint64{1, 2} {
+		p.AddPair(t, m, 3, back)
+		p.AddPair(t, 3, m, back)
+	}
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}, {2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err != nil {
+			t.Fatalf("%d->%d does not forward: %v", pair[0], pair[1], err)
+		}
+	}
 
-	if _, err := dialAndEcho(t, addr, "x"); err != nil {
-		t.Fatalf("the exposed link does not forward: %v", err)
+	p.Isolate([]uint64{1}, []uint64{2, 3})
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err == nil {
+			t.Errorf("%d->%d survived isolating node 1", pair[0], pair[1])
+		}
 	}
-	p.Isolate([]uint64{3}, []uint64{1, 2})
-	if _, err := dialAndEcho(t, addr, "x"); err == nil {
-		t.Error("the exposed link survived isolating its node")
-	}
-	if _, err := dialAndEcho(t, p.Addr(1, 2), "x"); err != nil {
-		t.Errorf("1->2 should be unaffected: %v", err)
+	for _, pair := range [][2]uint64{{2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err != nil {
+			t.Errorf("%d->%d should be unaffected: %v", pair[0], pair[1], err)
+		}
 	}
 	p.HealAll()
-	if _, err := dialAndEcho(t, addr, "x"); err != nil {
-		t.Errorf("a healed exposed link stayed broken: %v", err)
+
+	p.Isolate([]uint64{3}, []uint64{1, 2})
+	for _, pair := range [][2]uint64{{1, 3}, {3, 1}, {2, 3}, {3, 2}} {
+		if _, err := dialAndEcho(t, p.Addr(pair[0], pair[1]), "x"); err == nil {
+			t.Errorf("%d->%d survived isolating node 3", pair[0], pair[1])
+		}
+	}
+	p.HealAll()
+	if _, err := dialAndEcho(t, p.Addr(3, 1), "x"); err != nil {
+		t.Errorf("3->1 stayed broken after healing: %v", err)
 	}
 }
 
-// A node that joined later dials its peers at the addresses they advertise
-// through PD: their exposed links. Isolating it cuts those too, so its own
-// sends fail as well as everyone's sends to it.
-func TestIsolatingAJoinedNodeCutsItsOwnSends(t *testing.T) {
+// Used counts what a link forwarded, so a run can tell that a pair's
+// traffic went through the proxy and not around it.
+func TestUsedCountsForwardedConnections(t *testing.T) {
 	back := echoServer(t)
-	p := NewLinkProxy(t, map[uint64]string{1: back, 2: back}, []uint64{1, 2})
+	p := NewLinkProxy(t, map[uint64]string{2: back}, []uint64{1, 2})
 	defer p.Close()
-	to1 := p.Expose(t, 1, back)
-	to2 := p.Expose(t, 2, back)
-	to3 := p.Expose(t, 3, back)
-	p.MarkJoined(3)
-
-	p.Isolate([]uint64{3}, []uint64{1, 2})
-	for name, addr := range map[string]string{"3->1": to1, "3->2": to2, "->3": to3} {
-		if _, err := dialAndEcho(t, addr, "x"); err == nil {
-			t.Errorf("%s survived isolating node 3", name)
-		}
+	if n := p.Used(1, 2); n != 0 {
+		t.Fatalf("Used before any dial = %d", n)
 	}
 	if _, err := dialAndEcho(t, p.Addr(1, 2), "x"); err != nil {
-		t.Errorf("1->2 should be unaffected: %v", err)
+		t.Fatal(err)
 	}
-	p.HealAll()
-	if _, err := dialAndEcho(t, to1, "x"); err != nil {
-		t.Errorf("3->1 stayed broken after healing: %v", err)
-	}
-
-	// Isolating an original node cuts the joined node's sends to it, and
-	// leaves its sends to the others.
-	p.Isolate([]uint64{1}, []uint64{2, 3})
-	if _, err := dialAndEcho(t, to1, "x"); err == nil {
-		t.Error("3->1 survived isolating node 1")
-	}
-	if _, err := dialAndEcho(t, to2, "x"); err != nil {
-		t.Errorf("3->2 should be unaffected: %v", err)
+	if n := p.Used(1, 2); n != 1 {
+		t.Errorf("Used after one dial = %d, want 1", n)
 	}
 }

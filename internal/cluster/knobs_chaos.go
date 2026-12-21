@@ -3,6 +3,7 @@
 package cluster
 
 import (
+	"encoding/json"
 	"log"
 	"os"
 	"strconv"
@@ -27,7 +28,13 @@ import (
 //	                                     partition of a few MiB is in flushed
 //	                                     tables, which is all PD's size
 //	                                     estimate (kv.PartitionSize) counts
+//	TRIEGRAPH_CHAOS_PEER_ADDRS_FILE      a JSON object of peer id to address,
+//	                                     read on every lookup and consulted
+//	                                     before PD's directory (peerAddrOverride)
 func init() {
+	if path := os.Getenv("TRIEGRAPH_CHAOS_PEER_ADDRS_FILE"); path != "" {
+		peerAddrOverride = func(id uint64) (string, bool) { return peerAddrFrom(path, id) }
+	}
 	applyTestKnobs = func(cfg *Config) {
 		if v, ok := knob("TRIEGRAPH_CHAOS_LOG_KEEP_ENTRIES", strconv.Atoi); ok {
 			cfg.LogKeepEntries = uint64(max(v, 0))
@@ -63,4 +70,20 @@ func knob[T any](name string, parse func(string) (T, error)) (T, bool) {
 	}
 	log.Printf("cluster: chaos knob %s=%s", name, s)
 	return v, true
+}
+
+// peerAddrFrom reads a peer's address from the harness's file. A missing
+// or unreadable file, or an id it does not name, leaves the lookup to PD.
+func peerAddrFrom(path string, id uint64) (string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	var addrs map[string]string
+	if err := json.Unmarshal(b, &addrs); err != nil {
+		log.Printf("cluster: chaos peer addresses %s: %v; ignored", path, err)
+		return "", false
+	}
+	a, ok := addrs[strconv.FormatUint(id, 10)]
+	return a, ok && a != ""
 }

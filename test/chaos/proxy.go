@@ -19,9 +19,6 @@ import (
 type LinkProxy struct {
 	mu    sync.Mutex
 	links map[[2]uint64]*link
-	// joined are the nodes that joined after the proxy was built
-	// (MarkJoined): they reach their peers through the exposed links.
-	joined map[uint64]bool
 }
 
 type link struct {
@@ -31,6 +28,8 @@ type link struct {
 	mu   sync.Mutex
 	cut  bool
 	live map[net.Conn]struct{}
+	// used counts the connections it has forwarded.
+	used int
 }
 
 // NewLinkProxy listens on one address per ordered pair drawn from ids,
@@ -60,45 +59,27 @@ func NewLinkProxy(t *testing.T, backends map[uint64]string, ids []uint64) *LinkP
 	return p
 }
 
-// anyone is the "from" of a node's exposed link: see Expose.
-const anyone = 0
-
-// Expose listens on one more address for node to, forwarding to backend:
-// the address the node advertises to PD. A node finds a peer its config
-// does not name through PD, so only a node that joined after the proxy was
-// built (Supervisor.AddNode) dials an exposed link; the others dial their
-// per-pair links, which their configs name. All of them dial a joined node
-// at its exposed link, as they find it through PD too. One link per node,
-// keyed (anyone, to), not one per ordered pair.
-func (p *LinkProxy) Expose(t *testing.T, to uint64, backend string) string {
+// AddPair listens on one more address, for from to dial to reach to,
+// forwarding to backend: the link for an ordered pair whose node joined
+// after the proxy was built (Supervisor.AddNode). A pair it already has is
+// kept.
+func (p *LinkProxy) AddPair(t *testing.T, from, to uint64, backend string) {
 	t.Helper()
+	p.mu.Lock()
+	_, ok := p.links[[2]uint64{from, to}]
+	p.mu.Unlock()
+	if ok {
+		return
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	l := &link{ln: ln, backend: backend, live: map[net.Conn]struct{}{}}
 	p.mu.Lock()
-	p.links[[2]uint64{anyone, to}] = l
+	p.links[[2]uint64{from, to}] = l
 	p.mu.Unlock()
 	go l.serve()
-	return ln.Addr().String()
-}
-
-// MarkJoined records that id joined after the proxy was built, so that it
-// sends through its peers' exposed links (see Isolate).
-func (p *LinkProxy) MarkJoined(id uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.joined == nil {
-		p.joined = map[uint64]bool{}
-	}
-	p.joined[id] = true
-}
-
-func (p *LinkProxy) isJoined(id uint64) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.joined[id]
 }
 
 // Addr is the address `from` should dial to reach `to`.
@@ -110,6 +91,18 @@ func (p *LinkProxy) Addr(from, to uint64) string {
 		return ""
 	}
 	return l.ln.Addr().String()
+}
+
+// Used reports how many connections the link from `from` to `to` has
+// forwarded: whether that pair's traffic goes through the proxy at all.
+func (p *LinkProxy) Used(from, to uint64) int {
+	l := p.link(from, to)
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.used
 }
 
 // Cut breaks one direction of one link: new connections are refused and
@@ -134,27 +127,11 @@ func (p *LinkProxy) CutBoth(a, b uint64) {
 	p.Cut(b, a)
 }
 
-// Isolate cuts every link between two sets, both ways, the exposed links
-// included (see Expose):
-//
-//   - a node on side has its exposed link cut, so the joined nodes in other
-//     cannot reach it;
-//   - a joined node on side also has every exposed link of other cut, which
-//     are the links it sends through.
-//
-// One gap: a joined node in other is still reached by side through its
-// exposed link, which every node shares, so cutting it would isolate the
-// joined node from all. The nemesis isolates one node at a time, so a
-// joined node it isolates is cut both ways.
+// Isolate cuts every link between two sets, both ways.
 func (p *LinkProxy) Isolate(side, other []uint64) {
 	for _, a := range side {
-		p.Cut(anyone, a)
-		joined := p.isJoined(a)
 		for _, b := range other {
 			p.CutBoth(a, b)
-			if joined {
-				p.Cut(anyone, b)
-			}
 		}
 	}
 }
@@ -212,6 +189,9 @@ func (l *link) forward(in net.Conn) {
 		_ = in.Close()
 		return
 	}
+	l.mu.Lock()
+	l.used++
+	l.mu.Unlock()
 	l.track(in)
 	l.track(out)
 	done := make(chan struct{}, 2)

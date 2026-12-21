@@ -553,6 +553,21 @@ func requireReplaced(t *testing.T, s *Supervisor, pdc *pd.Client, old, joined ui
 		s.DumpLogs(t, 40)
 		return
 	}
+	// Its traffic goes through the proxy's pair links, both ways, so a
+	// partition fault cuts it as it cuts any other node's. Raft talks
+	// leader to follower, so not every pair need have talked; some must
+	// have, each way.
+	in, out := 0, 0
+	for _, m := range s.Members() {
+		if m != joined {
+			in += s.proxy.Used(m, joined)
+			out += s.proxy.Used(joined, m)
+		}
+	}
+	t.Logf("replace: node %d's proxy links forwarded %d connections to it and %d from it", joined, in, out)
+	if in == 0 || out == 0 {
+		t.Errorf("node %d's traffic did not go through its proxy links both ways (%d in, %d out)", joined, in, out)
+	}
 	n := s.CopiesSentTo(joined)
 	t.Logf("replace: node %d holds every partition in node %d's place; %d partition copies sent to it", joined, old, n)
 	if n == 0 {
