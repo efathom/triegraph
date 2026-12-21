@@ -126,7 +126,10 @@ retired. So if two stores of three are down for longer than the timers
 (a maintenance window that overran), neither is retired: their replicas
 may be the only copies, and when the stores come back they rejoin and
 serve. A store PD cannot repair away from (no free store to add to) stays
-Down until it returns, and holds rebalancing off meanwhile.
+Down until it returns, and holds rebalancing off meanwhile. If it is not
+coming back, either add a node (with a new id), so repair moves the
+replicas onto it, empties the dead store and retires it; or force-retire
+it (below).
 
 **Force-retiring a store (dangerous).** For a store that will never come
 back, an operator can retire it at once, whatever it holds:
@@ -182,7 +185,11 @@ like any other.
 **Repair first.** PD rebalances only when every store is up (or
 retired), no partition is short of voters or has a stopped replica, and no
 repair is under way. A dead store therefore holds rebalancing off until it
-is retired, about an hour with the defaults. A move never takes a store's
+is retired: once repair has moved every replica off it, and it has been
+down for `store_down_after` plus `store_retire_after`, whichever comes
+later. A dead store repair cannot empty (no free store to add to) holds
+rebalancing off until it returns, a node is added, or it is force-retired
+(see "Store identity and retirement"). A move never takes a store's
 last operator slot, so a repair that starts during moves has one. A move is
 recorded in PD's replicated state, so a new PD leader carries it on.
 
