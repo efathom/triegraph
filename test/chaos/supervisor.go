@@ -119,10 +119,12 @@ type Supervisor struct {
 	env func(id uint64) []string
 	// gone are the nodes Replace stopped for good: never restarted, and
 	// left out of Members. joined maps a node AddNode started to the proxy
-	// address it advertises. Both under mu, as are ids and specs once the
-	// cluster is up: the reaper reads specs for a log's path.
-	gone   map[uint64]bool
-	joined map[uint64]string
+	// address it advertises, and advertised every node's (see
+	// writeConfig). All under mu, as are ids and specs once the cluster is
+	// up: the reaper reads specs for a log's path.
+	gone       map[uint64]bool
+	joined     map[uint64]string
+	advertised map[uint64]string
 }
 
 // storageKnobs are environment variables every spawned node is given, and
@@ -297,6 +299,11 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 		// StartDaemons' clusters are managed, and say so just as
 		// explicitly: a fresh multi-node directory refuses to guess.
 		"managed_store": s.managed,
+		// What PD hands out for this node: its exposed proxy link. Only a
+		// node that joined later dials it (the others are named in each
+		// other's peers, which win), so its sends go through the proxy
+		// too, and a partition fault cuts them.
+		"advertise_addr": s.exposed(t, id),
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -305,6 +312,27 @@ func (s *Supervisor) writeConfig(t *testing.T, id uint64, voters []uint64) {
 	if err := os.WriteFile(s.configPath(id), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// exposed is node id's exposed proxy link (LinkProxy.Expose), the address
+// it advertises; made on first use.
+func (s *Supervisor) exposed(t *testing.T, id uint64) string {
+	t.Helper()
+	s.mu.Lock()
+	adv, ok := s.advertised[id]
+	back := s.specs[id].BindAddr
+	s.mu.Unlock()
+	if ok {
+		return adv
+	}
+	adv = s.proxy.Expose(t, id, back)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.advertised == nil {
+		s.advertised = map[uint64]string{}
+	}
+	s.advertised[id] = adv
+	return adv
 }
 
 // writeJoinerConfig is the config of a node that joins a running cluster:
@@ -360,17 +388,22 @@ func (s *Supervisor) logPath(id uint64) string {
 // AddNode starts a new node under a fresh id, one above every id this
 // supervisor has started, with an empty data directory and a config that
 // names only itself: it joins through PD, as an operator adds a node. Its
-// advertised address is a proxy link (LinkProxy.Expose), so the nemesis can
-// still cut it off.
+// advertised address is a proxy link (LinkProxy.Expose), and it reaches
+// its peers at theirs, so the nemesis can cut it off both ways.
 func (s *Supervisor) AddNode(t *testing.T) uint64 {
 	t.Helper()
 	all := s.AllIDs()
 	id := all[len(all)-1] + 1
 	spec := s.makeSpec(t, id)
-	adv := s.proxy.Expose(t, id, spec.BindAddr)
 	s.mu.Lock()
 	s.specs[id] = spec
 	s.ids = append(s.ids, id)
+	s.mu.Unlock()
+	adv := s.exposed(t, id)
+	// It finds its peers through PD, at their exposed links: the proxy
+	// cuts those when it is isolated.
+	s.proxy.MarkJoined(id)
+	s.mu.Lock()
 	if s.joined == nil {
 		s.joined = map[uint64]string{}
 	}

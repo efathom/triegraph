@@ -165,3 +165,40 @@ func TestAnExposedLinkIsCutByIsolation(t *testing.T) {
 		t.Errorf("a healed exposed link stayed broken: %v", err)
 	}
 }
+
+// A node that joined later dials its peers at the addresses they advertise
+// through PD: their exposed links. Isolating it cuts those too, so its own
+// sends fail as well as everyone's sends to it.
+func TestIsolatingAJoinedNodeCutsItsOwnSends(t *testing.T) {
+	back := echoServer(t)
+	p := NewLinkProxy(t, map[uint64]string{1: back, 2: back}, []uint64{1, 2})
+	defer p.Close()
+	to1 := p.Expose(t, 1, back)
+	to2 := p.Expose(t, 2, back)
+	to3 := p.Expose(t, 3, back)
+	p.MarkJoined(3)
+
+	p.Isolate([]uint64{3}, []uint64{1, 2})
+	for name, addr := range map[string]string{"3->1": to1, "3->2": to2, "->3": to3} {
+		if _, err := dialAndEcho(t, addr, "x"); err == nil {
+			t.Errorf("%s survived isolating node 3", name)
+		}
+	}
+	if _, err := dialAndEcho(t, p.Addr(1, 2), "x"); err != nil {
+		t.Errorf("1->2 should be unaffected: %v", err)
+	}
+	p.HealAll()
+	if _, err := dialAndEcho(t, to1, "x"); err != nil {
+		t.Errorf("3->1 stayed broken after healing: %v", err)
+	}
+
+	// Isolating an original node cuts the joined node's sends to it, and
+	// leaves its sends to the others.
+	p.Isolate([]uint64{1}, []uint64{2, 3})
+	if _, err := dialAndEcho(t, to1, "x"); err == nil {
+		t.Error("3->1 survived isolating node 1")
+	}
+	if _, err := dialAndEcho(t, to2, "x"); err != nil {
+		t.Errorf("3->2 should be unaffected: %v", err)
+	}
+}

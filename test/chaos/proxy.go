@@ -19,6 +19,9 @@ import (
 type LinkProxy struct {
 	mu    sync.Mutex
 	links map[[2]uint64]*link
+	// joined are the nodes that joined after the proxy was built
+	// (MarkJoined): they reach their peers through the exposed links.
+	joined map[uint64]bool
 }
 
 type link struct {
@@ -57,15 +60,16 @@ func NewLinkProxy(t *testing.T, backends map[uint64]string, ids []uint64) *LinkP
 	return p
 }
 
-// anyone is the "from" of a link any node dials: see Expose.
+// anyone is the "from" of a node's exposed link: see Expose.
 const anyone = 0
 
-// Expose listens on one address that forwards to backend, for a node that
-// joined after the proxy was built (Supervisor.AddNode). Its peers learn
-// it from PD, not from their configs, so every one of them dials the same
-// address: there is one link into the node, keyed (anyone, to), and not
-// one per ordered pair. Isolate cuts it whole; the node's own dials go to
-// the addresses PD has for its peers, which no proxy is in front of.
+// Expose listens on one more address for node to, forwarding to backend:
+// the address the node advertises to PD. A node finds a peer its config
+// does not name through PD, so only a node that joined after the proxy was
+// built (Supervisor.AddNode) dials an exposed link; the others dial their
+// per-pair links, which their configs name. All of them dial a joined node
+// at its exposed link, as they find it through PD too. One link per node,
+// keyed (anyone, to), not one per ordered pair.
 func (p *LinkProxy) Expose(t *testing.T, to uint64, backend string) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -78,6 +82,23 @@ func (p *LinkProxy) Expose(t *testing.T, to uint64, backend string) string {
 	p.mu.Unlock()
 	go l.serve()
 	return ln.Addr().String()
+}
+
+// MarkJoined records that id joined after the proxy was built, so that it
+// sends through its peers' exposed links (see Isolate).
+func (p *LinkProxy) MarkJoined(id uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.joined == nil {
+		p.joined = map[uint64]bool{}
+	}
+	p.joined[id] = true
+}
+
+func (p *LinkProxy) isJoined(id uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.joined[id]
 }
 
 // Addr is the address `from` should dial to reach `to`.
@@ -113,14 +134,27 @@ func (p *LinkProxy) CutBoth(a, b uint64) {
 	p.Cut(b, a)
 }
 
-// Isolate cuts every link between two sets, both ways. A node on side
-// that joined later (Expose) has its one inbound link cut, which isolates
-// it from everyone's dials, and not its own dials out: one way only.
+// Isolate cuts every link between two sets, both ways, the exposed links
+// included (see Expose):
+//
+//   - a node on side has its exposed link cut, so the joined nodes in other
+//     cannot reach it;
+//   - a joined node on side also has every exposed link of other cut, which
+//     are the links it sends through.
+//
+// One gap: a joined node in other is still reached by side through its
+// exposed link, which every node shares, so cutting it would isolate the
+// joined node from all. The nemesis isolates one node at a time, so a
+// joined node it isolates is cut both ways.
 func (p *LinkProxy) Isolate(side, other []uint64) {
 	for _, a := range side {
 		p.Cut(anyone, a)
+		joined := p.isJoined(a)
 		for _, b := range other {
 			p.CutBoth(a, b)
+			if joined {
+				p.Cut(anyone, b)
+			}
 		}
 	}
 }
