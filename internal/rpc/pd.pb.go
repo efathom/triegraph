@@ -1718,8 +1718,12 @@ func (x *StoreHeartbeatRequest) GetIdentityOnly() bool {
 }
 
 type StoreHeartbeatResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Operators     []*Operator            `protobuf:"bytes,1,rep,name=operators,proto3" json:"operators,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Operators []*Operator            `protobuf:"bytes,1,rep,name=operators,proto3" json:"operators,omitempty"`
+	// PD's add timeout (SchedulerConfig.AddTimeout), in milliseconds: a
+	// store drops a placeholder that has not become a learner within it,
+	// and a margin, of its creation. 0 from a PD that predates this.
+	AddTimeoutMs  int64 `protobuf:"varint,2,opt,name=add_timeout_ms,json=addTimeoutMs,proto3" json:"add_timeout_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1759,6 +1763,13 @@ func (x *StoreHeartbeatResponse) GetOperators() []*Operator {
 		return x.Operators
 	}
 	return nil
+}
+
+func (x *StoreHeartbeatResponse) GetAddTimeoutMs() int64 {
+	if x != nil {
+		return x.AddTimeoutMs
+	}
+	return 0
 }
 
 // Operator is one placement instruction (spec §6.5).
@@ -2213,9 +2224,10 @@ const file_proto_pd_proto_rawDesc = "" +
 	"\ridentity_only\x18\x04 \x01(\bR\fidentityOnly\x1aA\n" +
 	"\x13PartitionBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"Q\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"w\n" +
 	"\x16StoreHeartbeatResponse\x127\n" +
-	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\"\xed\x03\n" +
+	"\toperators\x18\x01 \x03(\v2\x19.triegraph.pd.v1.OperatorR\toperators\x12$\n" +
+	"\x0eadd_timeout_ms\x18\x02 \x01(\x03R\faddTimeoutMs\"\xed\x03\n" +
 	"\bOperator\x122\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1e.triegraph.pd.v1.Operator.KindR\x04kind\x12!\n" +
 	"\fpartition_id\x18\x02 \x01(\rR\vpartitionId\x12\x16\n" +

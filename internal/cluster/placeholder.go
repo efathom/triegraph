@@ -297,6 +297,9 @@ func (n *Node) dropPlaceholder(pid uint32) error {
 	if err := n.data.Sync(); err != nil {
 		return fmt.Errorf("cluster: drop placeholder %d's record: %w", pid, err)
 	}
+	n.mu.Lock()
+	delete(n.placeholderSince, pid)
+	n.mu.Unlock()
 	log.Printf("cluster: node %d: partition %d: placeholder dropped", n.cfg.NodeID, pid)
 	return nil
 }
@@ -372,6 +375,7 @@ func (n *Node) installDoneOps(pid uint32) (ops []kv.Op, filled bool, err error) 
 func (n *Node) filled(pid uint32) {
 	n.mu.Lock()
 	delete(n.unfilled, pid)
+	delete(n.placeholderSince, pid)
 	n.mu.Unlock()
 	log.Printf("cluster: node %d: partition %d: a copy filled the placeholder; it is a replica like any other",
 		n.cfg.NodeID, pid)

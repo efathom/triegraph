@@ -84,6 +84,9 @@ type SchedulerConfig struct {
 	MaxMoves         int
 }
 
+// DefaultAddTimeout is SchedulerConfig.AddTimeout's when none is set.
+const DefaultAddTimeout = 20 * time.Minute
+
 // The rebalancing knobs' starting values (design §6).
 const (
 	DefaultReplicaImbalance = 0.2
@@ -114,7 +117,7 @@ func (c SchedulerConfig) withDefaults() SchedulerConfig {
 		c.StoreRetireAfter = 30 * time.Minute
 	}
 	if c.AddTimeout == 0 {
-		c.AddTimeout = 20 * time.Minute
+		c.AddTimeout = DefaultAddTimeout
 	}
 	if c.MaxAddsPerStore == 0 {
 		c.MaxAddsPerStore = 2
@@ -165,7 +168,7 @@ type Scheduler struct {
 	// how long each is not taken up again. Any abandon avoids its store
 	// while the store still lists the partition's placeholder, for at most
 	// AddTimeout: taken up again, the add would race the store's drop of
-	// that placeholder (cluster's checkPlaceholder). One abandoned for its
+	// that placeholder (cluster's checkPlaceholders). One abandoned for its
 	// timeout is avoided for the whole AddTimeout, listed or not: an add
 	// that timed out there would time out there again.
 	avoid map[uint32]map[uint64]avoidance
@@ -433,7 +436,8 @@ func (s *Scheduler) mergeOpLocked(d *Directory, p PartitionMeta) *rpc.Operator {
 	if _, busy := s.inflight[from.ID]; busy {
 		return nil
 	}
-	if s.addingLocked(into.ID) || s.addingLocked(from.ID) {
+	if s.addingLocked(into.ID) || s.addingLocked(from.ID) ||
+		placeholderListed(d, into.ID) || placeholderListed(d, from.ID) {
 		return nil
 	}
 	return &rpc.Operator{
@@ -950,7 +954,8 @@ func (s *Scheduler) addStepLocked(d *Directory, p PartitionMeta, target uint64) 
 // issue, if any, and whether the sequence is still running. Caller holds
 // mu, and p has no operator in flight.
 //
-// The sequence is abandoned when it has run for AddTimeout; when p's
+// The sequence is abandoned when it has gone AddTimeout without progress
+// (see SchedulerConfig.AddTimeout); when p's
 // conf_ver has moved by anything but its own step, because an order
 // carrying the old conf_ver is refused, and could be refused for good (a
 // tombstone's stamp can pass it), so nothing is sent at it again; when its
@@ -958,8 +963,9 @@ func (s *Scheduler) addStepLocked(d *Directory, p PartitionMeta, target uint64) 
 // repair, when p has its voters back, so it is not wanted. Abandoning removes
 // the learner if one was added. A placeholder that never became one is
 // left to its store, which drops it once p's conf_ver passes the one it
-// was ordered at (cluster's checkPlaceholder): PD has no order that drops
-// a placeholder.
+// was ordered at, once p is gone from the directory, or once it is older
+// than AddTimeout and a margin without being a member (cluster's
+// checkPlaceholders): PD has no order that drops a placeholder.
 func (s *Scheduler) advanceAddLocked(d *Directory, p PartitionMeta, now time.Time, budget map[uint64]int) (*rpc.Operator, bool) {
 	a := s.pending[p.ID]
 	ownStep := p.ConfVer == a.confVer+1 && !a.learner && p.HasLearner(a.target)

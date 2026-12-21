@@ -444,7 +444,9 @@ func (s *Server) StoreHeartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequ
 			return nil, toStatus(err)
 		}
 	}
-	return &rpc.StoreHeartbeatResponse{Operators: ops}, nil
+	return &rpc.StoreHeartbeatResponse{
+		Operators: ops, AddTimeoutMs: s.n.sched.cfg.AddTimeout.Milliseconds(),
+	}, nil
 }
 
 // RequestOperator queues a manual SPLIT or MERGE. See Scheduler.Request.

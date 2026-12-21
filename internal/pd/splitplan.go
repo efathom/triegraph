@@ -1,6 +1,7 @@
 package pd
 
 import (
+	"slices"
 	"sort"
 
 	"triegraph/internal/rpc"
@@ -110,7 +111,8 @@ func (s *Scheduler) planMergeLocked(d *Directory) []*rpc.Operator {
 		if _, busy := s.inflight[b.ID]; busy {
 			continue
 		}
-		if s.addingLocked(a.ID) || s.addingLocked(b.ID) {
+		if s.addingLocked(a.ID) || s.addingLocked(b.ID) ||
+			placeholderListed(d, a.ID) || placeholderListed(d, b.ID) {
 			continue
 		}
 		// An empty range is degenerate — a partition that holds nothing.
@@ -143,4 +145,18 @@ func sizeOf(d *Directory, p PartitionMeta) uint64 {
 		return st.PartitionBytes[p.ID]
 	}
 	return 0
+}
+
+// placeholderListed reports whether a store not retired lists pid as a
+// placeholder. Such a partition is not merged: merged away, its
+// placeholder's range would overlap the acceptor's on that store, and
+// refuse the acceptor's every CREATE_REPLICA there until the store drops
+// it (cluster's checkPlaceholders).
+func placeholderListed(d *Directory, pid uint32) bool {
+	for _, st := range d.Stores {
+		if st.Explicit != StoreTombstone && slices.Contains(st.Placeholders, pid) {
+			return true
+		}
+	}
+	return false
 }

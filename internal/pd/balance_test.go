@@ -686,3 +686,31 @@ func TestNoSplitOrMergeWhileAnAddIsUnderWay(t *testing.T) {
 		}
 	}
 }
+
+// Neither a planned nor a requested merge takes in a partition any store
+// lists as a placeholder: merged away, the placeholder's range would
+// overlap the acceptor's on that store and refuse its every
+// CREATE_REPLICA there. A retired store's listing does not count.
+func TestNoMergeOfAPartitionWithAPlaceholder(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	for _, pid := range []uint32{1, 2} {
+		d := balanceDir(now, []uint64{1, 2, 3, 4}, map[uint32][]uint64{1: {2, 1, 3}, 2: {2, 1, 3}},
+			map[uint32]uint64{1: 100, 2: 100})
+		d.Stores[4].Placeholders = []uint32{pid}
+		s := NewScheduler(SchedulerConfig{Replicas: 3})
+		s.mu.Lock()
+		merge := s.planMergeLocked(d)
+		requested := s.mergeOpLocked(d, d.Partitions[1])
+		s.mu.Unlock()
+		if len(merge) != 0 || requested != nil {
+			t.Errorf("placeholder of %d listed: merge %v, requested merge %v", pid, merge, requested)
+		}
+		d.Stores[4].Explicit = StoreTombstone
+		s.mu.Lock()
+		merge = s.planMergeLocked(d)
+		s.mu.Unlock()
+		if len(merge) != 1 {
+			t.Errorf("placeholder of %d listed by a retired store: merge %v, want one", pid, merge)
+		}
+	}
+}

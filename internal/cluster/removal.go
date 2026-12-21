@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"time"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/pd"
@@ -102,9 +103,7 @@ func (n *Node) checkRemovals(ctx context.Context, c *pd.Client) {
 	}
 	n.retireLeftoverDonors(leftovers, d)
 	self := n.cfg.NodeID
-	for _, pid := range placeholders {
-		n.checkPlaceholder(pid, d)
-	}
+	n.checkPlaceholders(ctx, c, placeholders, d)
 	for _, cd := range cands {
 		p, ok := d.Partitions[cd.pid]
 		listed := slices.Contains(p.Voters, self) || slices.Contains(p.Learners, self)
@@ -154,20 +153,72 @@ func (n *Node) dropRemovedNow(pid uint32, confVer uint64, why string) {
 	}
 }
 
-// checkPlaceholder drops placeholder pid if PD shows the partition at a
-// conf_ver past the one it was ordered at, without this node: the add it
-// was made for was abandoned, or went elsewhere.
-func (n *Node) checkPlaceholder(pid uint32, d *pd.Directory) {
-	p, ok := d.Partitions[pid]
-	if !ok || slices.Contains(p.Voters, n.cfg.NodeID) || slices.Contains(p.Learners, n.cfg.NodeID) {
-		return
+// checkPlaceholders drops each placeholder in pids that is an add PD no
+// longer runs. A placeholder holds no data and never votes, so dropping one
+// that is not a member is always safe (PD makes it again if it still wants
+// it); one that is a learner in PD's directory is never dropped here.
+// Dropped, when PD's directory leaves this node out of the partition:
+//   - at a conf_ver past the one the placeholder was ordered at: the add
+//     was abandoned after its learner landed, or went elsewhere (d, the
+//     directory as cached, will do: conf_ver only rises);
+//   - not listing the partition at all, in a fresh read: merged away (ids
+//     are never reused). Left, its range would refuse every CREATE_REPLICA
+//     of the partition that absorbed it;
+//   - in a fresh read, when it was made longer ago than PD's add timeout
+//     and a margin of two heartbeats: the add was abandoned before its
+//     learner landed, or a new PD leader found the partition healthy, and
+//     nothing else would ever drop it.
+func (n *Node) checkPlaceholders(ctx context.Context, c *pd.Client, pids []uint32, d *pd.Directory) {
+	every := time.Duration(n.pdEvery.Load())
+	if every <= 0 {
+		every = 5 * time.Second
 	}
-	r, held, err := n.replicaRecord(pid)
-	if err != nil || !held || r.State != ReplicaPlaceholder || p.ConfVer <= r.ConfVer {
-		return
+	stale := c.AddTimeout() + 2*every
+	var fresh *pd.Directory
+	for _, pid := range pids {
+		r, held, err := n.replicaRecord(pid)
+		if err != nil || !held || r.State != ReplicaPlaceholder {
+			continue
+		}
+		p, ok := d.Partitions[pid]
+		if ok && n.leftOut(p) && p.ConfVer > r.ConfVer {
+			n.dropPlaceholderNow(pid, fmt.Sprintf("PD shows it at conf_ver %d without this node; it was ordered at %d",
+				p.ConfVer, r.ConfVer))
+			continue
+		}
+		n.mu.RLock()
+		since, known := n.placeholderSince[pid]
+		n.mu.RUnlock()
+		old := known && time.Since(since) >= stale
+		if ok && !old {
+			continue
+		}
+		// Absent, or old: decided on a fresh read, never on a cached one
+		// that may predate the partition or its learner.
+		if fresh == nil {
+			if fresh, err = c.RefreshDirectory(ctx); err != nil {
+				return // next tick
+			}
+		}
+		switch p, ok := fresh.Partitions[pid]; {
+		case !ok:
+			n.dropPlaceholderNow(pid, "PD's directory no longer has the partition")
+		case old && n.leftOut(p):
+			n.dropPlaceholderNow(pid, fmt.Sprintf("it was made %v ago, past PD's add timeout and a margin (%v), "+
+				"and PD shows it at conf_ver %d without this node", time.Since(since).Round(time.Second), stale, p.ConfVer))
+		}
 	}
-	log.Printf("cluster: node %d: partition %d: PD shows it at conf_ver %d without this node; "+
-		"dropping the placeholder ordered at %d", n.cfg.NodeID, pid, p.ConfVer, r.ConfVer)
+}
+
+// leftOut reports whether p's membership leaves this node out.
+func (n *Node) leftOut(p pd.PartitionMeta) bool {
+	return !slices.Contains(p.Voters, n.cfg.NodeID) && !slices.Contains(p.Learners, n.cfg.NodeID)
+}
+
+// dropPlaceholderNow drops placeholder pid, for why, and logs a failure:
+// the next check tries again.
+func (n *Node) dropPlaceholderNow(pid uint32, why string) {
+	log.Printf("cluster: node %d: partition %d: %s; dropping the placeholder", n.cfg.NodeID, pid, why)
 	if err := n.dropPlaceholder(pid); err != nil {
 		log.Printf("cluster: node %d: partition %d: drop placeholder: %v", n.cfg.NodeID, pid, err)
 	}
@@ -247,7 +298,7 @@ func (n *Node) dropRemoved(pid uint32, confVer uint64) error {
 		return nil // dropped already
 	case ok && r.State == ReplicaPlaceholder:
 		// It holds nothing, and raft takes no configuration into it that
-		// leaves it out: PD's view drops it (checkPlaceholder).
+		// leaves it out: PD's view drops it (checkPlaceholders).
 		err = fmt.Errorf("cluster: partition %d is a placeholder here; it is dropped as one", pid)
 	case ok && r.State != ReplicaTombstone && r.ConfVer > confVer:
 		// Created here after that removal: the removal is not this

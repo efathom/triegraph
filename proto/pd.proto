@@ -315,6 +315,10 @@ message StoreHeartbeatRequest {
 
 message StoreHeartbeatResponse {
   repeated Operator operators = 1;
+  // PD's add timeout (SchedulerConfig.AddTimeout), in milliseconds: a
+  // store drops a placeholder that has not become a learner within it,
+  // and a margin, of its creation. 0 from a PD that predates this.
+  int64 add_timeout_ms = 2;
 }
 
 // Operator is one placement instruction (spec §6.5).

@@ -299,6 +299,7 @@ func (n *Node) StartPDLink(ctx context.Context, c *pd.Client, every time.Duratio
 	if every <= 0 {
 		every = 5 * time.Second // spec §6.5: store heartbeats every 5s
 	}
+	n.pdEvery.Store(int64(every))
 	n.mu.Lock()
 	select {
 	case <-n.gcOff:

@@ -65,6 +65,12 @@ type Node struct {
 	// is an add's progress while the copy moves (see copyMoved).
 	copyMu       sync.Mutex
 	copyProgress map[uint32]uint64
+	// placeholderSince is when each placeholder here was made, or, for one
+	// made before this start, when the node opened it. Under mu.
+	placeholderSince map[uint32]time.Time
+	// pdEvery is the PD heartbeat interval StartPDLink runs at, in
+	// nanoseconds; 0 before it runs.
+	pdEvery atomic.Int64
 
 	// closeDelay delays each of the closer's proposals, in nanoseconds: a
 	// test seam for a slow close.
@@ -216,13 +222,14 @@ func Open(cfg Config) (*Node, error) {
 	}
 	applyTestKnobs(&cfg)
 	n := &Node{
-		cfg:       cfg,
-		groups:    map[uint32]*raftx.Group{},
-		writeMu:   map[uint32]*latch{},
-		pdRemoved: map[uint32]bool{},
-		pdStrikes: map[uint32]int{},
-		unfilled:  map[uint32]bool{},
-		dropping:  map[uint32]bool{},
+		cfg:              cfg,
+		groups:           map[uint32]*raftx.Group{},
+		writeMu:          map[uint32]*latch{},
+		pdRemoved:        map[uint32]bool{},
+		pdStrikes:        map[uint32]int{},
+		unfilled:         map[uint32]bool{},
+		placeholderSince: map[uint32]time.Time{},
+		dropping:         map[uint32]bool{},
 
 		removedPending: map[uint32]uint64{},
 		newest:         map[uint32]uint64{},
@@ -784,6 +791,9 @@ func (n *Node) startGroup(pid uint32, p Partition) error {
 	if unfilled {
 		r, ok, err := n.replicaRecord(pid)
 		n.unfilled[pid] = err != nil || (ok && r.State == ReplicaPlaceholder)
+		if _, ok := n.placeholderSince[pid]; !ok && n.unfilled[pid] {
+			n.placeholderSince[pid] = time.Now()
+		}
 	}
 	if _, ok := n.writeMu[pid]; !ok {
 		n.writeMu[pid] = newLatch()

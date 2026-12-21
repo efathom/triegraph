@@ -114,6 +114,9 @@ type Client struct {
 	idNames map[idKey]string
 
 	dirCalls atomic.Uint64
+	// addTimeout is PD's add timeout as its last heartbeat response gave
+	// it, in nanoseconds; 0 until one does. See AddTimeout.
+	addTimeout atomic.Int64
 }
 
 func NewClient(addrs map[uint64]string, opts ClientOptions) (*Client, error) {
@@ -342,6 +345,9 @@ func (c *Client) Heartbeat(ctx context.Context, req *rpc.StoreHeartbeatRequest) 
 			return err
 		}
 		ops = resp.GetOperators()
+		if ms := resp.GetAddTimeoutMs(); ms > 0 {
+			c.addTimeout.Store(int64(time.Duration(ms) * time.Millisecond))
+		}
 		return nil
 	})
 	return ops, err
@@ -365,6 +371,16 @@ func (c *Client) RequestOperator(ctx context.Context, kind rpc.Operator_Kind, pi
 		return err
 	})
 	return err
+}
+
+// AddTimeout is PD's add timeout, as the last heartbeat response carried
+// it: how long an add may go without progress before PD abandons it.
+// DefaultAddTimeout until a response has carried one.
+func (c *Client) AddTimeout() time.Duration {
+	if d := time.Duration(c.addTimeout.Load()); d > 0 {
+		return d
+	}
+	return DefaultAddTimeout
 }
 
 // ForceRetireStore retires store id at once, whatever it holds, and

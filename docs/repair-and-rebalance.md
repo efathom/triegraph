@@ -57,6 +57,29 @@ a 16 GiB partition copied at 10 MiB/s (about 27 minutes) completes.
 dead store held hundreds of partitions, the rest wait their turn unstarted,
 rather than start together and time out.
 
+**When a placeholder is dropped.** A placeholder holds no data and never
+votes, so its store may drop it whenever it is not a member; PD makes it
+again if it still wants the add. PD has no order that drops one: the store
+drops it itself, from PD's directory, when the directory leaves it out of
+the partition's voters and learners and
+
+- shows the partition at a conf_ver past the one the placeholder was
+  ordered at (the add was abandoned after its learner landed, or went
+  elsewhere); or
+- no longer lists the partition at all, in a fresh read (it was merged
+  away; ids are never reused); or
+- in a fresh read, when the placeholder was made more than `add_timeout`
+  plus two heartbeat intervals ago (the add was abandoned before
+  `ADD_LEARNER` landed, or a new PD leader found the partition healthy).
+  The store learns `add_timeout` from PD's heartbeat responses. A
+  placeholder made before the store's last restart is aged from the
+  restart.
+
+A learner is never dropped this way. PD also never merges a partition that
+any store (other than a retired one) lists as a placeholder: merged away,
+the placeholder's range would overlap the acceptor's there and refuse its
+`CREATE_REPLICA`.
+
 **Replica records.** Each store keeps one record per partition in its data
 store: `normal`, `placeholder` or `tombstone`. They decide what the store
 hosts when it starts; the `partitions` in its config are read only on the

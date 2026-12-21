@@ -427,3 +427,18 @@ func TestAStoreCanBeForceRetired(t *testing.T) {
 		t.Errorf("a heartbeat from force-retired store 2 = %v, want PermissionDenied", err)
 	}
 }
+
+// A heartbeat response carries PD's add timeout, so a store drops a stale
+// placeholder by PD's clock for adds, not a guess.
+func TestAHeartbeatCarriesTheAddTimeout(t *testing.T) {
+	srv := NewServer(singlePDWith(t, func(c *Config) { c.AddTimeout = 45 * time.Minute }))
+	ctx, cancel := pdTestCtx(t)
+	defer cancel()
+	resp, err := srv.StoreHeartbeat(ctx, &rpc.StoreHeartbeatRequest{Store: &rpc.StorePb{Id: 4, Addr: "s"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := time.Duration(resp.GetAddTimeoutMs()) * time.Millisecond; got != 45*time.Minute {
+		t.Errorf("add timeout in the response = %v, want 45m", got)
+	}
+}
