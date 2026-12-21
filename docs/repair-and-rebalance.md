@@ -1,0 +1,219 @@
+# Replica repair and rebalancing
+
+**Date:** 2026-12-20
+**Spec:** `internal_docs/superpowers/specs/2026-12-19-replica-repair-and-rebalance-design.md`
+
+With PD running, a cluster looks after its own redundancy:
+
+- When a store dies, PD rebuilds its replicas on other stores.
+- When an operator adds an empty store, PD moves replicas onto it until
+  the stores hold about the same data.
+
+No config file is edited for either. Clusters without PD keep their config
+file as their only topology, and none of this applies to them.
+
+## How repair works
+
+**When.** A store that has not heartbeated for `store_down_after` (30
+minutes) is down. Every partition it voted in is short a voter, and PD adds
+one on another store. A store that is only disconnected (no heartbeat for
+20 s) is left alone, so a rolling restart moves nothing. A replica that
+stopped (see [snapshots.md](snapshots.md), "A stopped replica") is repaired
+the same way, without waiting.
+
+**Every add goes learner first.** Repair, a rebalance move and a stopped
+replica's replacement all take the same steps, one at a time, each
+confirmed before the next:
+
+1. `CREATE_REPLICA` on the target store. The store writes a
+   **placeholder** record and starts the partition's group, empty. Done
+   when its heartbeat reports the placeholder.
+2. `ADD_LEARNER` on the leader. The learner gets no votes.
+3. The leader sends the learner a full copy of the partition. A
+   placeholder is filled only by a copy, never by replaying the log: no
+   partition's log reaches back to its first entry, so raft must send one.
+4. When the learner holds the copy and is within 64 entries of the
+   leader's commit, `ADD_REPLICA` promotes it to voter.
+5. For a repair or a move, `REMOVE_REPLICA` removes the dead voter or the
+   source.
+
+An empty replica never votes. If a step fails, it is retried. If the
+partition's membership changed under it, or the add has run for 20 minutes
+(`AddTimeout`), the add is abandoned: the learner is removed, the
+placeholder is dropped, and PD avoids that store for the partition for a
+while (at least 10 s) before trying again elsewhere.
+
+**Replica records.** Each store keeps one record per partition in its data
+store: `normal`, `placeholder` or `tombstone`. They decide what the store
+hosts when it starts; the `partitions` in its config are read only on the
+first start of a data directory, and ignored after that, with a warning.
+
+**Removal on proof only.** A store drops a replica only when it has proof
+that it was removed:
+
+- it applied its own removal, or
+- PD's directory shows the partition at a higher conf_ver, with this store
+  in neither its voters nor its learners.
+
+Before dropping the data and log, it writes a synced tombstone holding the
+conf_ver of the removal, so a crash midway cannot bring the replica back.
+A `CREATE_REPLICA` below the tombstone's conf_ver is refused. A re-add at
+or above it starts a new placeholder, filled by a full copy.
+
+**A merge acceptor that stops for its donor** is replaced like any stopped
+replica. With no free store, PD removes it first and adds it back on the
+same store from a copy. The node retires the leftover donor at the same
+time, so the re-add does not overlap it.
+
+## Store identity and retirement
+
+A store's id is used once:
+
+- On its first start, a node writes an identity record (its id and a
+  random incarnation) to both its data store and its raft log store.
+- PD refuses a heartbeat from a known id with a different incarnation. The
+  node logs the refusal and stops.
+- A node refuses to start when only one of its two directories holds its
+  identity, or when they hold different ones: one of them was re-created.
+- A store down for a further `store_retire_after` (30 minutes) is retired:
+  about an hour after its last heartbeat with the defaults. A retired id
+  is refused for good and never handed out again.
+
+So a node whose disk was wiped cannot come back under its old id. It
+would rejoin with an empty raft log, losing its votes, which is unsafe.
+
+## Peer addresses
+
+A node dials a peer at the address in its own config's `peers`, if it is
+there. For any other store it asks PD's directory, where every store's
+heartbeat registers its `advertise_addr` (or `addr` when unset). Addresses
+are cached and looked up again when a connection fails. A retired store's
+address is never dialled. A config's `peers` therefore only needs this
+node.
+
+## Rebalancing
+
+**Score.** A store's score is the total size of the partitions it votes
+in, as each partition's leader measures it.
+
+**When.** When some store scores more than `replica_imbalance` (0.2) above
+the mean, or less than that below it, PD moves one replica from the
+fullest store to the emptiest. Both sides count, so a new empty store is
+filled even when no other store is far above the mean.
+
+**Which replica.** Each move must narrow the gap: the replica moved must
+be smaller than the difference between the two stores' scores, and must
+not put the target over the limit. Otherwise the move could swap which
+store is fullest, and the next pass would move it back. The largest such
+replica goes, preferring one the source doesn't lead; if it leads, its
+leadership is moved off first. A store that already holds the partition,
+or hasn't room for the copy, is never a target.
+
+**No flapping.** With sizes standing still, every move lowers the spread
+of the scores, so moves never come back round. Sizes do change with
+writes, so a partition moved off a store is also not moved back onto it
+for 30 minutes (`MoveBackHold`).
+
+**Limits.** At most `max_moves_per_store` (1) moves touch any one store,
+and `max_moves` (2) run in the cluster at once. A move's copy paces itself
+like any other.
+
+**Repair first.** PD rebalances only when every store is up (or
+retired), no partition is short of voters or has a stopped replica, and no
+repair is under way. A dead store therefore holds rebalancing off until it
+is retired, about an hour with the defaults. A move never takes a store's
+last operator slot, so a repair that starts during moves has one. A move is
+recorded in PD's replicated state, so a new PD leader carries it on.
+
+**Turning it off.** `replica_imbalance: 0` turns rebalancing off.
+
+## What an operator does
+
+**A node's disk dies.** Do nothing in a hurry. After `store_down_after`, PD
+rebuilds the node's replicas on the other stores, if there is room for
+them. To replace the machine, start a new node with an empty data
+directory and a **new id**: the old id is refused. Don't reuse the old
+directories, even half of them: a node that has lost either its data
+directory or its raft directory must also come back under a new id.
+
+**Adding a node.** Give it a new id, an empty data directory, and a config
+that names only itself in `peers` and PD in `pd`. Set `advertise_addr` if
+other nodes can't dial its `addr` (a wildcard address, or behind NAT). The
+node registers with PD on its first heartbeat, the other nodes find it
+through PD, and rebalancing moves replicas onto it until it is within
+`replica_imbalance` of the mean.
+
+**What to watch.** PD logs a store's retirement, an abandoned add, and a
+move it carries on after a leader change:
+
+    pd: store 4 has been down for longer than 30m0s; retired, and its id is never reused
+    pd: partition 7: adding store 5 has not finished in 20m0s; abandoned
+    pd: partition 7: carrying on the move of its replica on store 2 to store 5
+
+## Tunables
+
+PD config (`--pd-config`):
+
+| Key | Default | What |
+|---|---|---|
+| `replicas` | 3 | Voters per partition |
+| `store_down_after` | 30m | No heartbeat this long: the store is down and its replicas are rebuilt elsewhere |
+| `store_retire_after` | 30m | Down this much longer: the store id is retired for good |
+| `replica_imbalance` | 0.2 | How far from the mean score a store may be; 0 turns rebalancing off |
+| `max_moves_per_store` | 1 | Moves in flight touching one store |
+| `max_moves` | 2 | Moves in flight in the cluster |
+
+Store config (`--cluster-config`):
+
+| Key | Default | What |
+|---|---|---|
+| `advertise_addr` | `addr` | The address other nodes dial this one at, from PD's directory |
+| `heartbeat_interval` | 5s | How often the store reports to PD; each add step waits for one |
+
+Fixed in code (`internal/pd/scheduler.go`):
+
+| Name | Value | What |
+|---|---|---|
+| `AddTimeout` | 20 min | An add not finished in this time is abandoned |
+| `PromoteLag` | 64 entries | How close to the leader's commit a filled learner must be to vote |
+| `AvoidHold` | 10 s | Least time an abandoned target is avoided for the partition |
+| `MoveBackHold` | 30 min | A partition moved off a store is not moved back for this long |
+| disconnect timeout | 20 s | No heartbeat this long: disconnected, which the scheduler ignores |
+
+## Known limitations
+
+- **Balancing is coarse for small partitions.** A partition's size comes
+  from `kv.PartitionSize`, which counts only flushed tables lying wholly
+  inside the partition. Data still in memtables, in the value log (values
+  over 1 KiB), or in tables shared with a neighbour is not counted. A
+  partition of a few MiB can read as much smaller than it is, or zero. The
+  size also depends on which store leads it, since each store's tables fall
+  differently. Stores of small partitions may stay further apart than
+  `replica_imbalance` suggests.
+- **A PD leader change restarts adds.** An add's progress is kept in the
+  PD leader's memory. After a leader change, `AddTimeout` starts again, and
+  a learner's progress is known again only from the next heartbeats. A
+  rebalance move survives, from its replicated record.
+- **An old directory with a lost raft directory.** A data directory from a
+  release before store identity, whose raft directory was lost before the
+  upgrade, holds no identity record. On its first open it looks like a new
+  node under its configured id and is not detected.
+- **One directory lost means a new id.** A node that loses its data
+  directory or its raft directory, but not both, is refused at start. The
+  operator must wipe both and re-add the node under a new id; it can't be
+  repaired in place.
+- **No placement rules.** Placement doesn't consider zones, racks or hosts,
+  and balancing is by data size only, not by load.
+
+## Testing notes
+
+- `make chaos` replaces one node per nemesis run of the Percolator bank: its
+  directories are wiped, and a fresh node joins under a new id with only
+  itself in its config. The run fails unless PD rebuilds every partition
+  on the new node, by copies, with the bank's total unchanged and every
+  replica identical. Its PD config sets `store_down_after` to 15 s.
+- `TestRebalanceSettles` (in `make chaos`) adds an empty node to a loaded
+  3-node cluster, waits until every store is within 20% of the mean, then
+  watches for two minutes that no replica moves, and that no partition ever
+  went back to a store it was moved off. `CHAOS_SOAK_MINUTES=10` runs the
+  design's 10-minute soak.

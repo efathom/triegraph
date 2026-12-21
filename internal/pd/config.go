@@ -38,6 +38,9 @@ func LoadConfig(path string) (Config, error) {
 		// How long a store stays down before its id is retired for
 		// good, as a duration ("30m"); absent takes 30 minutes.
 		StoreRetireAfter string `json:"store_retire_after"`
+		// How long a store goes without a heartbeat before PD rebuilds
+		// its replicas elsewhere, as a duration; absent takes 30 minutes.
+		StoreDownAfter string `json:"store_down_after"`
 		// Rebalancing (design §6): how far from the mean a store's data
 		// may be before replicas move, absent 0.2 and 0 OFF; and
 		// the moves under way at once per store and in all, absent 1
@@ -77,6 +80,17 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("pd: %s: store_retire_after: %w", path, err)
 		}
 		cfg.StoreRetireAfter = d
+	}
+	if raw.StoreDownAfter != "" {
+		d, err := time.ParseDuration(raw.StoreDownAfter)
+		if err != nil {
+			return Config{}, fmt.Errorf("pd: %s: store_down_after: %w", path, err)
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("pd: %s: store_down_after must be positive, not %v", path, d)
+		}
+		// A store is disconnected before it is down, never after.
+		cfg.Timeouts = Timeouts{Disconnect: min(DefaultTimeouts().Disconnect, d), Down: d}
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("pd: %s: %w", path, err)

@@ -141,3 +141,27 @@ func TestIsolateSplitsBothWays(t *testing.T) {
 		t.Errorf("1->2 should be unaffected: %v", err)
 	}
 }
+
+// A node that joined later is reached through one exposed link, which
+// isolating the node cuts and healing restores.
+func TestAnExposedLinkIsCutByIsolation(t *testing.T) {
+	back := echoServer(t)
+	p := NewLinkProxy(t, map[uint64]string{1: back, 2: back}, []uint64{1, 2})
+	defer p.Close()
+	addr := p.Expose(t, 3, back)
+
+	if _, err := dialAndEcho(t, addr, "x"); err != nil {
+		t.Fatalf("the exposed link does not forward: %v", err)
+	}
+	p.Isolate([]uint64{3}, []uint64{1, 2})
+	if _, err := dialAndEcho(t, addr, "x"); err == nil {
+		t.Error("the exposed link survived isolating its node")
+	}
+	if _, err := dialAndEcho(t, p.Addr(1, 2), "x"); err != nil {
+		t.Errorf("1->2 should be unaffected: %v", err)
+	}
+	p.HealAll()
+	if _, err := dialAndEcho(t, addr, "x"); err != nil {
+		t.Errorf("a healed exposed link stayed broken: %v", err)
+	}
+}

@@ -205,18 +205,12 @@ away its raft log or hard state to ask for a copy would forget its term and
 vote, and risk voting twice in one term. Instead the node reports the
 replica as stopped to PD, and PD replaces it: it adds a replica on another
 store and then removes the stopped one. The new replica is caught up by a
-copy like any other. When there is no other store to add to, PD rebuilds
-any stopped replica in place, not only a merge acceptor's (below): it
-removes the stopped replica, if the voters left keep a live quorum, and
-adds it back on the same store from a copy.
-
-**Known gap (2026-12-14).** A store starts a partition's group only for a
-partition its configuration lists. A replica that PD adds on a store that
-did not host the partition is therefore never started there: the store
-answers every message for it with "partition is not hosted on this node",
-and the partition runs on its other voters. Until that is fixed, a stopped
-replica is replaced only onto a store whose configuration already lists the
-partition.
+copy like any other: every add starts as an empty placeholder that only a
+copy fills (see [repair-and-rebalance.md](repair-and-rebalance.md)). When
+there is no other store to add to, PD rebuilds any stopped replica in
+place, not only a merge acceptor's (below): it removes the stopped
+replica, if the voters left keep a live quorum, and adds it back on the
+same store from a copy.
 
 A replica killed part way through an install is not stopped: it starts with
 its install marker set and installs again from its staged file.
@@ -261,6 +255,9 @@ copies: upgrade the whole cluster together.
   was. The knobs reach the nodes through `TRIEGRAPH_CHAOS_*` variables,
   which only a binary built with the `chaos` tag reads
   (`internal/cluster/knobs_chaos.go`).
+- Each Percolator-bank nemesis run also replaces one node with a fresh one
+  under a new id, and checks the new node is filled by copies (see
+  [repair-and-rebalance.md](repair-and-rebalance.md)).
 - `CHAOS_ARTIFACTS=<dir>` keeps every node's log from a failed chaos test
   under that directory; `CHAOS_KEEP_LOGS=always` keeps them from a passing
   one too.

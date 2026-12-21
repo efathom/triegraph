@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"time"
 
 	"triegraph/internal/kv"
 	"triegraph/internal/txn"
@@ -86,6 +87,67 @@ func Seed(ctx context.Context, c *txn.Coordinator, accounts int, each int64) err
 		}
 	}
 	return nil
+}
+
+// fillRowBytes is the value of each row Fill writes: under the data
+// store's 1 KiB value-log threshold, so the rows live in the LSM tables,
+// which is all kv.PartitionSize -- and so PD's view of a store's data --
+// counts. The bank's padding does not: it is in the value log.
+const fillRowBytes = 900
+
+// fillSlices is how many equal slices of the keyspace Fill spreads its rows
+// over, each written in its own transactions: a multiple of the partition
+// counts the harness bootstraps, so each partition gets an equal share and
+// almost every transaction touches one partition.
+const fillSlices = 64
+
+// FillKey is the transactional key of one of Fill's rows: a property of a
+// vertex no account uses (accounts sit at the start of a slice of the
+// keyspace, these two ids on).
+func FillKey(vid uint64) []byte { return kv.VertexPropKey(1, vid, 2) }
+
+// Fill writes about total bytes of rows that are never read, spread evenly
+// across the keyspace, so a cluster holds data PD can measure and move.
+// Each batch is retried until it commits or ctx ends; the rows are the same
+// on every attempt, so a retry is an overwrite.
+func Fill(ctx context.Context, c *txn.Coordinator, total int) error {
+	const perTxn = 32
+	rows := (total + fillRowBytes - 1) / fillRowBytes
+	perSlice := (rows + fillSlices - 1) / fillSlices
+	step := (^uint64(0)) / fillSlices
+	for j := range uint64(fillSlices) {
+		for k := 0; k < perSlice; k += perTxn {
+			for {
+				err := fillBatch(ctx, c, j*step+2+uint64(k), min(perTxn, perSlice-k))
+				if err == nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return fmt.Errorf("chaos: fill slice %d: %w", j, err)
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func fillBatch(ctx context.Context, c *txn.Coordinator, from uint64, n int) error {
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	for vid := from; vid < from+uint64(n); vid++ {
+		v := make([]byte, fillRowBytes)
+		r := rand.New(rand.NewPCG(vid, 0x66696c6c))
+		for i := 0; i+8 <= len(v); i += 8 {
+			binary.LittleEndian.PutUint64(v[i:], r.Uint64())
+		}
+		tx.Set(FillKey(vid), v)
+	}
+	_, err = tx.Commit(ctx)
+	return err
 }
 
 // Transfer moves amount from one account to another in ONE transaction and

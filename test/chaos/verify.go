@@ -3,16 +3,23 @@
 package chaos
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"testing"
+	"time"
 
 	"triegraph/internal/kv"
+	"triegraph/internal/pd"
+	"triegraph/internal/testkit"
 	"triegraph/internal/txn"
 )
 
@@ -487,11 +494,81 @@ func ExplainDivergence(t interface{ Logf(string, ...any) }, dirs map[uint64]stri
 	}
 }
 
-// dataDirs is every node's data directory.
+// dataDirs is every member's data directory: a node Replace stopped for
+// good has none left, and the node that joined in its place is a member.
 func dataDirs(s *Supervisor) map[uint64]string {
 	out := map[uint64]string{}
-	for _, id := range s.AllIDs() {
+	for _, id := range s.Members() {
 		out[id] = s.DataDir(id)
 	}
 	return out
+}
+
+// repairedOnto reports whether PD's directory has every partition voted in
+// by joined and held by old in no form: what the replace fault leaves once
+// PD has rebuilt the lost node's replicas on the new one. It says why not
+// when it is not.
+func repairedOnto(d *pd.Directory, old, joined uint64) (bool, string) {
+	pids := make([]uint32, 0, len(d.Partitions))
+	for pid := range d.Partitions {
+		pids = append(pids, pid)
+	}
+	sortPIDs(pids)
+	for _, pid := range pids {
+		p := d.Partitions[pid]
+		switch {
+		case !p.HasVoter(joined):
+			return false, fmt.Sprintf("partition %d: voters %v, learners %v, without node %d", pid, p.Voters, p.Learners, joined)
+		case p.HasVoter(old) || slices.Contains(p.Learners, old):
+			return false, fmt.Sprintf("partition %d: voters %v, learners %v, still with node %d", pid, p.Voters, p.Learners, old)
+		case len(p.Learners) > 0:
+			return false, fmt.Sprintf("partition %d: learners %v left", pid, p.Learners)
+		}
+	}
+	return len(pids) > 0, "no partitions"
+}
+
+// requireReplaced checks the replace fault's outcome: within d, PD has
+// rebuilt every partition on the node that joined and dropped the lost
+// one, and the new node was filled by partition copies.
+func requireReplaced(t *testing.T, s *Supervisor, pdc *pd.Client, old, joined uint64, d time.Duration) {
+	t.Helper()
+	why := "PD never answered"
+	ok := testkit.Within(d, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		dir, err := pdc.RefreshDirectory(ctx)
+		cancel()
+		if err != nil {
+			why = err.Error()
+		} else if done, w := repairedOnto(dir, old, joined); done {
+			return true
+		} else {
+			why = w
+		}
+		time.Sleep(500 * time.Millisecond)
+		return false
+	})
+	if !ok {
+		t.Errorf("node %d replaced node %d, and PD did not repair onto it in %v: %s", joined, old, d, why)
+		s.DumpLogs(t, 40)
+		return
+	}
+	n := s.CopiesSentTo(joined)
+	t.Logf("replace: node %d holds every partition in node %d's place; %d partition copies sent to it", joined, old, n)
+	if n == 0 {
+		t.Errorf("node %d votes in every partition but was sent no partition copy", joined)
+	}
+}
+
+// CopiesSentTo counts the partition copies delivered whole to node id,
+// from every node's log.
+func (s *Supervisor) CopiesSentTo(id uint64) int {
+	re := regexp.MustCompile(fmt.Sprintf(`rpc: copy \S+ sent to node %d\b`, id))
+	n := 0
+	for _, from := range s.AllIDs() {
+		if b, err := os.ReadFile(s.logPath(from)); err == nil {
+			n += len(re.FindAll(b, -1))
+		}
+	}
+	return n
 }

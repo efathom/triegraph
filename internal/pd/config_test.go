@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadConfigRoundTrips(t *testing.T) {
@@ -95,5 +96,46 @@ func TestSizingRebalanceDefaults(t *testing.T) {
 	got := (SizingConfig{ReplicaImbalance: 0.5, MaxMovesPerStore: 3, MaxMoves: 6}).scheduler()
 	if got.ReplicaImbalance != 0.5 || got.MaxMovesPerStore != 3 || got.MaxMoves != 6 {
 		t.Errorf("set: %+v", got)
+	}
+}
+
+// store_down_after sets when a silent store's replicas are rebuilt
+// elsewhere; a store is never disconnected for longer than it takes to be
+// down. Absent keeps the defaults.
+func TestLoadConfigStoreDownAfter(t *testing.T) {
+	load := func(extra string) (Config, error) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "pd.json")
+		body := `{"node_id":1,"addr":"a","peers":{"1":"a"},"raft_dir":"/r"` + extra + `}`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(p)
+	}
+	cfg, err := load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Timeouts != (Timeouts{}) {
+		t.Errorf("absent: Timeouts = %+v, want zero (the defaults)", cfg.Timeouts)
+	}
+	cfg, err = load(`,"store_down_after":"15s"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Timeouts{Disconnect: 15 * time.Second, Down: 15 * time.Second}); cfg.Timeouts != want {
+		t.Errorf("15s: Timeouts = %+v, want %+v", cfg.Timeouts, want)
+	}
+	cfg, err = load(`,"store_down_after":"1h"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Timeouts{Disconnect: DefaultTimeouts().Disconnect, Down: time.Hour}); cfg.Timeouts != want {
+		t.Errorf("1h: Timeouts = %+v, want %+v", cfg.Timeouts, want)
+	}
+	for _, bad := range []string{`"0s"`, `"-1m"`, `"soon"`} {
+		if _, err := load(`,"store_down_after":` + bad); err == nil {
+			t.Errorf("store_down_after %s was accepted", bad)
+		}
 	}
 }

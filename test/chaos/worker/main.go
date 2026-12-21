@@ -44,6 +44,10 @@ func main() {
 	seed := flag.Int64("seed", 1, "workload seed")
 	seedAccounts := flag.Bool("seed-accounts", false,
 		"seed the account balances; exactly one worker should do this")
+	noTransfers := flag.Bool("no-transfers", false,
+		"seed (with --seed-accounts) and serve, but make no transfers")
+	fillBytes := flag.Int("fill-bytes", 0,
+		"with --seed-accounts, also write about this many bytes of rows PD can measure (chaos.Fill)")
 	readyMarker := flag.String("ready-marker", "",
 		"path the seeding worker creates, and the others wait for")
 	flag.Parse()
@@ -51,7 +55,7 @@ func main() {
 	if err := run(cfg{
 		path: *cfgPath, pdList: *pdList, oplog: *oplog, snapshot: *snapshot,
 		httpAddr: *httpAddr, pprof: *pprof, accounts: *accounts, seed: *seed, doSeed: *seedAccounts,
-		marker: *readyMarker,
+		marker: *readyMarker, fill: *fillBytes, noTransfers: *noTransfers,
 	}); err != nil {
 		log.Printf("worker: %v", err)
 		os.Exit(1)
@@ -69,6 +73,9 @@ type cfg struct {
 	seed     int64
 	doSeed   bool
 	marker   string
+	fill     int
+	// noTransfers keeps the node serving with no workload of its own.
+	noTransfers bool
 }
 
 func run(c cfg) error {
@@ -76,6 +83,9 @@ func run(c cfg) error {
 	if err != nil {
 		return err
 	}
+	// Linked to PD below, as triegraphd with --pd is: so the node keeps
+	// replica records, and can take a replica PD orders onto it.
+	ccfg.LinksPD = c.pdList != ""
 	node, err := cluster.Open(ccfg)
 	if err != nil {
 		return err
@@ -211,6 +221,15 @@ func run(c cfg) error {
 			log.Printf("worker %d: seed attempt failed, retrying: %v", ccfg.NodeID, err)
 			time.Sleep(time.Second)
 		}
+		if c.fill > 0 {
+			ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(5*time.Minute))
+			err := chaos.Fill(ctx, coord, c.fill)
+			cancel()
+			if err != nil {
+				return err
+			}
+			log.Printf("worker %d: filled %d bytes", ccfg.NodeID, c.fill)
+		}
 		// The marker is what tells the other workers the balances are
 		// final. Without it they transfer against a half-seeded ledger
 		// while a retry resets the accounts underneath them, and the total
@@ -237,6 +256,10 @@ func run(c cfg) error {
 		}
 	}
 
+	if c.noTransfers {
+		log.Printf("worker %d: serving, no transfers", ccfg.NodeID)
+		select {} // SIGTERM ends the process
+	}
 	r := rand.New(rand.NewSource(c.seed))
 	ids := chaos.AccountIDs(c.accounts)
 	// Continue above whatever this node's previous life reached. Starting
