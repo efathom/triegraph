@@ -107,8 +107,7 @@ func TestASlowButProgressingAddIsNotAbandoned(t *testing.T) {
 
 // A copy that keeps starting again from its first byte -- refused, cut
 // off, redone -- moves bytes but makes no progress: only its furthest byte
-// rising does. Nor does a new copy, until it gets beyond where the last
-// one got. Such an add is abandoned AddTimeout after the furthest byte
+// rising does. Such an add is abandoned AddTimeout after the furthest byte
 // last rose.
 func TestACopyLoopingFromZeroIsAbandoned(t *testing.T) {
 	start := time.UnixMilli(1_800_000_000_000)
@@ -126,14 +125,11 @@ func TestACopyLoopingFromZeroIsAbandoned(t *testing.T) {
 		}
 	}
 	peak := now
-	// Then it loops: the same copy from 0 to 2 GiB, again and again, and
-	// a newer copy from 0 to 2 GiB too. Bytes move; nothing gets further.
+	// Then it loops: the same copy from 0 to 2 GiB, again and again. Bytes
+	// move; nothing gets further.
 	for i := 0; now.Sub(peak) < 10*time.Minute-time.Minute; i++ {
 		now = now.Add(30 * time.Second)
 		c := first
-		if i%4 >= 2 {
-			c = CopyMark{Index: 200, Term: 2}
-		}
 		c.Furthest = uint64(i%2+1) << 30
 		s.ObserveCopy(1, 4, c)
 		if abandoned(s, d, now) {
@@ -141,9 +137,67 @@ func TestACopyLoopingFromZeroIsAbandoned(t *testing.T) {
 		}
 	}
 	now = peak.Add(10*time.Minute + time.Second)
-	s.ObserveCopy(1, 4, CopyMark{Index: 200, Term: 2, Furthest: 2 << 30})
+	s.ObserveCopy(1, 4, CopyMark{Index: 100, Term: 2, Furthest: 2 << 30})
 	if !abandoned(s, d, now) {
 		t.Fatal("a looping copy was not abandoned AddTimeout after its furthest byte last rose")
+	}
+}
+
+// A copy that got far and failed is rebuilt at a newer index: the new copy
+// starts the add's clock again when it first reports, and from then on is
+// judged by how far it gets itself, not by where the failed one got. A
+// slow, steady copy is not abandoned on its way past the old mark.
+func TestANewerCopyAfterAFarFailedOneIsNotAbandoned(t *testing.T) {
+	start := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true, AddTimeout: 10 * time.Minute})
+	d := repairFixture(start)
+	now := learnerAdded(t, s, d, start, time.Second)
+	for gib := uint64(1); gib <= 9; gib++ {
+		now = now.Add(2 * time.Minute)
+		s.ObserveCopy(1, 4, CopyMark{Index: 100, Term: 2, Furthest: gib << 30})
+		if abandoned(s, d, now) {
+			t.Fatalf("abandoned at %d GiB of a copy that is moving", gib)
+		}
+	}
+	// It fails at 9 GiB of 10; the leader builds a newer one, which takes
+	// as long to get as far.
+	for gib := uint64(1); gib <= 10; gib++ {
+		now = now.Add(2 * time.Minute)
+		s.ObserveCopy(1, 4, CopyMark{Index: 300, Term: 2, Furthest: gib << 30})
+		if abandoned(s, d, now) {
+			t.Fatalf("abandoned at %d GiB of a newer copy that is moving", gib)
+		}
+	}
+}
+
+// Newer copies each reset the clock once, at most MaxCopyRestarts per add:
+// a chain of rebuilds that each fail short of the furthest yet is
+// abandoned, AddTimeout after the last reset it was allowed.
+func TestAChainOfFailingNewerCopiesIsAbandoned(t *testing.T) {
+	start := time.UnixMilli(1_800_000_000_000)
+	s := NewScheduler(SchedulerConfig{Replicas: 3, NoSplit: true, NoMerge: true, AddTimeout: 10 * time.Minute})
+	d := repairFixture(start)
+	now := learnerAdded(t, s, d, start, time.Second)
+	now = now.Add(time.Minute)
+	s.ObserveCopy(1, 4, CopyMark{Index: 100, Term: 2, Furthest: 3 << 30})
+	if abandoned(s, d, now) {
+		t.Fatal("abandoned as the first copy moved")
+	}
+	var lastReset time.Time
+	for k := uint64(1); k <= MaxCopyRestarts+1; k++ {
+		for gib := uint64(1); gib <= 2; gib++ {
+			now = now.Add(4 * time.Minute)
+			s.ObserveCopy(1, 4, CopyMark{Index: 100 + 100*k, Term: 2, Furthest: gib << 30})
+			if k <= MaxCopyRestarts {
+				lastReset = now
+			}
+			if now.Sub(lastReset) < 10*time.Minute && abandoned(s, d, now) {
+				t.Fatalf("newer copy %d: abandoned %v after the last reset", k, now.Sub(lastReset))
+			}
+		}
+	}
+	if !abandoned(s, d, lastReset.Add(10*time.Minute+time.Second)) {
+		t.Fatalf("a chain of %d failing newer copies was not abandoned", MaxCopyRestarts+1)
 	}
 }
 

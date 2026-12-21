@@ -85,6 +85,10 @@ type SchedulerConfig struct {
 	MaxMoves         int
 }
 
+// MaxCopyRestarts is how many times, per add, a newer copy may restart the
+// add's clock.
+const MaxCopyRestarts = 3
+
 // DefaultAddTimeout is SchedulerConfig.AddTimeout's when none is set.
 const DefaultAddTimeout = 20 * time.Minute
 
@@ -245,13 +249,17 @@ type addIntent struct {
 	// stage: its ADD_LEARNER issued, a learner found already there, or
 	// the learner's last progress. Zero until then. See AddTimeout.
 	learnerAt time.Time
-	// lastMatch, filled and lastCopy are the learner's progress as last
-	// seen: its match index, whether its store reported it filled, and the
-	// furthest any copy to it has got (CopyMark). Any of them rising is
-	// progress.
+	// lastMatch and filled are the learner's progress as last seen: its
+	// match index, and whether its store reported it filled. copy is the
+	// copy to it the add judges by -- the newest seen, with the furthest it
+	// got -- and peak the furthest any copy got. newCopies counts the
+	// clock restarts newer copies have had (MaxCopyRestarts). See
+	// copyProgressedLocked.
 	lastMatch uint64
 	filled    bool
-	lastCopy  uint64
+	copy      CopyMark
+	peak      uint64
+	newCopies int
 }
 
 // AvoidHold is the least time an abandoned add's store is avoided, listed
@@ -1080,16 +1088,54 @@ func (s *Scheduler) addClockLocked(d *Directory, p PartitionMeta, a *addIntent, 
 		progressed = true
 	}
 	a.filled = filled
-	// The add's high-water mark across its copies: a copy looping from its
-	// first byte, or a new one still short of where the last got, is
-	// bytes moving but no progress.
-	if c := s.copying[p.ID][a.target]; c.Furthest > a.lastCopy {
-		a.lastCopy, progressed = c.Furthest, true
+	if copyProgressed(a, s.copying[p.ID][a.target]) {
+		progressed = true
 	}
 	if progressed {
 		a.learnerAt = now
 	}
 	return a.learnerAt
+}
+
+// copyProgressed records in a the store's latest copy mark c and reports
+// whether it is progress. Each copy is judged by its own high-water mark,
+// by identity (index, term):
+//   - the same copy getting further is progress; started again from its
+//     first byte it is not, until it passes where it got;
+//   - a newer copy is progress once, when it first reports -- the add's
+//     first copy, or a rebuild of one that failed, however far that got --
+//     and from then on is judged by its own mark; but only MaxCopyRestarts
+//     rebuilds per add restart the clock. Past them a newer copy is
+//     progress only beyond the furthest any copy got, so an endless chain
+//     of failing rebuilds is abandoned;
+//   - an older copy than the one judged by is ignored.
+func copyProgressed(a *addIntent, c CopyMark) bool {
+	if c.Furthest == 0 {
+		return false
+	}
+	progressed := false
+	switch {
+	case c.Index == a.copy.Index && c.Term == a.copy.Term:
+		if c.Furthest > a.copy.Furthest {
+			a.copy.Furthest = c.Furthest
+			progressed = a.newCopies <= MaxCopyRestarts || c.Furthest > a.peak
+		}
+	case c.Index > a.copy.Index || (c.Index == a.copy.Index && c.Term > a.copy.Term):
+		first := a.copy == (CopyMark{})
+		a.copy = c
+		switch {
+		case first:
+			progressed = true
+		case a.newCopies < MaxCopyRestarts:
+			a.newCopies++
+			progressed = true
+		default:
+			a.newCopies = MaxCopyRestarts + 1 // past the cap: judged by peak
+			progressed = c.Furthest > a.peak
+		}
+	}
+	a.peak = max(a.peak, c.Furthest)
+	return progressed
 }
 
 // startedLearnerLocked starts a's learner clock when op, about to be
