@@ -43,7 +43,7 @@ jobs:
       # first Go test that shells out to pytest does not pay for it (or
       # time out doing so). Torch resolves to the CPU wheel on Linux via
       # the index pinned in sidecar/pyproject.toml.
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - name: sync the sidecar environment
