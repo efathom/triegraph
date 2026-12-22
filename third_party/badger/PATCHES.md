@@ -25,7 +25,7 @@ drop the tombstones there.
 (l0l0_tombstone_test.go). It fails on unpatched v4.9.6: the deleted key is
 read again after the compaction.
 
-Reported upstream: dgraph-io/badger#2379 (fix PR dgraph-io/badger#2380).
+Reported upstream, with the fix: dgraph-io/badger#2379.
 
 ## Updating Badger
 
