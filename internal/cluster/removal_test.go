@@ -175,6 +175,13 @@ func TestARemovedReplicaLeavesATombstoneAndNoData(t *testing.T) {
 		rows, log := holdsData(t, gone, 1)
 		return !rows && !log
 	}, "the removed replica's rows and log to be dropped")
+	// The rows go before the drop finishes; until it does, a CREATE_REPLICA
+	// is refused as racing it.
+	testkit.WaitFor(t, testkit.Scale(20*time.Second), func() bool {
+		gone.placeMu.Lock()
+		defer gone.placeMu.Unlock()
+		return !gone.dropping[1]
+	}, "the drop to finish")
 	wantTombstone(t, gone, 1, removedAt)
 
 	if err := gone.Deliver(1, staleMessage(goneID)); !errors.Is(err, ErrNotHosted) {

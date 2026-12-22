@@ -442,9 +442,11 @@ func TestACopyIsDeliveredOnlyAfterItIsComplete(t *testing.T) {
 	if to := recvWithin(t, r.rep.finished, "the finish report"); to != 2 {
 		t.Errorf("finish reported for %d, want 2", to)
 	}
-	if h := r.rcv.heldOf(d); h != int64(d.Size) { //nolint:gosec // test sizes are small
-		t.Errorf("receiver holds %d of %d bytes", h, d.Size)
-	}
+	// The receiver closes its file after it answers the sender, so the
+	// finish report can come first.
+	testkit.WaitFor(t, testkit.Scale(5*time.Second), func() bool {
+		return r.rcv.heldOf(d) == int64(d.Size) //nolint:gosec // test sizes are small
+	}, "the receiver to hold the whole copy")
 	select {
 	case extra := <-r.router.got:
 		t.Errorf("the MsgSnap was delivered twice: %v", extra.m.GetType())
