@@ -64,7 +64,7 @@ VETLAX      := ./internal/cypher/... ./internal/plan/ ./internal/server/ \
 	./internal/cluster/ ./internal/ingest/ ./internal/ldbc/ ./internal/snbgen/ \
 	./cmd/... ./test/cluster/ ./test/acceptance/
 
-.PHONY: all build test race sidecar-test vet lint fmt-check tools proto grammar drift-check ci chaos \
+.PHONY: all build test race sidecar-test badger-patch-test vet lint fmt-check tools proto grammar drift-check ci chaos \
 	bench-all bench-gc fuzz-parser clean
 
 all: build
@@ -241,7 +241,14 @@ drift-check: proto
 
 # fmt-check runs first: it is the cheapest check and the one most likely to
 # be the reason a diff is noisy.
-ci: fmt-check vet lint test race sidecar-test drift-check
+# third_party/badger is Badger v4.9.6 with a local patch (see its PATCHES.md).
+# It is its own module, so ./... above never reaches it: run the patch's
+# regression test and Badger's own compaction tests here.
+badger-patch-test:
+	cd third_party/badger && $(GO) test -count=1 -timeout 10m \
+	  -run 'TestL0ToL0|TestCompaction|TestL0|TestDiscard|TestDeletedKeyReappears|TestKeyVersions|TestSameLevel|TestCheckOverlap|TestLevelGet|TestStaleDataCleanup|TestFillTableCleanup' .
+
+ci: fmt-check vet lint test race sidecar-test badger-patch-test drift-check
 
 # Parse is network-facing; FuzzParse asserts it never panics and never
 # returns neither a statement nor a classified error.
