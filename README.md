@@ -8,7 +8,7 @@ A distributed graph database in Go that handles transactions, analytics and GNN 
 
 The name comes from the per-partition sorted trie indexes, modelled on *The Ring* (Arroyuelo et al., SIGMOD 2021). The same index serves both worst-case-optimal Cypher joins and GNN neighbour sampling.
 
-> **Status: under active development, not yet production-ready.** The core engine, distribution, transactions, analytics and GNN serving are built and tested. Each milestone has a recorded gate under [`docs/`](docs/), and every change runs a chaos suite that checks no committed write is lost. Backup/PITR, the security work (mTLS, RBAC, audit log) and dynamic GNN features are still to come.
+> **Status: under active development, not yet production-ready.** The core engine, distribution, transactions, analytics and GNN serving are built and tested. Every change runs a chaos suite that checks no committed write is lost. Backup/PITR, the security work (mTLS, RBAC, audit log) and dynamic GNN features are still to come.
 
 ## Features
 
@@ -22,13 +22,11 @@ The name comes from the per-partition sorted trie indexes, modelled on *The Ring
 - **Self-healing:**
   - a dead or replaced node's replicas are rebuilt on other nodes, including on new nodes that know only PD's address;
   - replicas are rebalanced by data size.
-
-  See [Repair and rebalance](docs/repair-and-rebalance.md).
-- **Partition copies of any size.** A lagging or new replica receives a streamed, resumable, checksummed copy rather than a replay of the log. See [Snapshots](docs/snapshots.md).
+- **Partition copies of any size.** A lagging or new replica receives a streamed, resumable, checksummed copy rather than a replay of the log.
 - **Analytics replicas.** Learner replicas serve analytics without slowing the voters that serve transactions.
 - **Analytics procedures** are called from Cypher: `triegraph.pagerank.global`, `triegraph.wcc` and `triegraph.bfs`, plus FORA personalized PageRank.
 - **GNN serving.** Neighbour sampling and feature reads are served over gRPC. A Python sidecar (`sidecar/`) builds PyG mini-batches from shared-memory arenas, with a cache that stays consistent as the graph changes.
-- **Off-heap graph data.** Hot data lives in pointer-free arenas, which keeps garbage-collection pauses low (27× lower median GC cycle in the [baseline](docs/m0-gc-baseline.md)).
+- **Off-heap graph data.** Hot data lives in pointer-free arenas, which keeps garbage-collection pauses low (27× lower median GC cycle in our baseline).
 
 ## Quick start
 
@@ -95,27 +93,9 @@ done
 
 Every storage node serves Bolt for the whole cluster: a row written through `:7681` can be read through `:7683`.
 
-In production, run three or five PD replicas (list them all in `--pd`). The [repair and rebalance guide](docs/repair-and-rebalance.md) covers:
-- adding and replacing nodes;
-- what happens when a node dies;
-- every PD and store setting.
+In production, run three or five PD replicas (list them all in `--pd`).
 
 Each node serves `/metrics`, `/livez` and (with `--pprof`) `/debug/pprof/` on its `--http` address. That address binds to loopback by default, because it has no authentication. Bolt and the cluster ports have none yet either: keep them on a trusted network.
-
-## Documentation
-
-| Doc | What it covers |
-|---|---|
-| [Repair and rebalance](docs/repair-and-rebalance.md) | Adding, replacing and retiring nodes; automatic repair; rebalancing; settings; upgrade notes |
-| [Snapshots](docs/snapshots.md) | How a replica that is behind, or new, gets a full copy of a partition |
-| [Snapshot-consistent reads](docs/snapshot-reads.md) | How Cypher reads see one consistent snapshot |
-| [Snapshot gate](docs/snapshot-gate.md) | Measured copy speed and memory at 1 GiB and 4 GiB |
-| [M1-6 SNB baseline](docs/m1-6-snb-baseline.md) | Interactive query latency baseline |
-| [M3 exit gate](docs/m3-exit-gate.md) | Analytics engine gate |
-| [M4 exit gate](docs/m4-exit-gate.md), [M4-6c](docs/m4-6c-gate.md), [sidecar zero-copy](docs/m4-sidecar-zero-copy.md) | GNN sampling throughput, zero-copy proof, PyG batches |
-| [M5-1 gate](docs/m5-1-gate.md) | Cypher writes and real Bolt transactions |
-| [GC baseline](docs/m0-gc-baseline.md) | Off-heap arenas versus the Go heap |
-| [ADR 0001](docs/adr/0001-kv-backend-abstraction.md) | The storage-engine boundary (Badger today) |
 
 ## Building and testing
 
