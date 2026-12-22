@@ -1,0 +1,28 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
+    ignore:
+      # Built from third_party/badger (a local patch, see its PATCHES.md)
+      # through a replace in go.mod: a version bump here would change
+      # nothing. Update it by hand, as PATCHES.md describes.
+      - dependency-name: "github.com/dgraph-io/badger/v4"
+    groups:
+      go-modules:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "uv"
+    directory: "/sidecar"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 10
